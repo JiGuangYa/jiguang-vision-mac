@@ -28,6 +28,7 @@ enum JiGuangInstanceLease {
 final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
     private weak var model: AppModel?
     private var pendingURLs: [URL] = []
+    private var terminationIsWaitingForProcessing = false
     private let instanceLease = JiGuangInstanceLease.shared
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -60,6 +61,7 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if terminationIsWaitingForProcessing { return .terminateLater }
         guard instanceLease.isHeld else { return .terminateNow }
         guard let model else { return .terminateNow }
         if model.canRetryRecoveryCleanup {
@@ -71,6 +73,15 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
             alert.addButton(withTitle: "仍然退出")
             return alert.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
         }
+        if model.canRetryContinuationSave {
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = "最新续跑点尚未保存"
+            alert.informativeText = "任务已经停止，但磁盘上的恢复记录尚未包含全部完成结果。建议返回应用点击“重试保存续跑点”；强制退出可能导致下次恢复时重复处理已完成素材。"
+            alert.addButton(withTitle: "返回并重试保存")
+            alert.addButton(withTitle: "仍然退出")
+            return alert.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
+        }
         guard model.isProcessing else { return .terminateNow }
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -79,7 +90,17 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "继续处理")
         alert.addButton(withTitle: "退出并稍后恢复")
         if alert.runModal() == .alertSecondButtonReturn {
-            return model.prepareForRecoveryTermination() ? .terminateNow : .terminateCancel
+            terminationIsWaitingForProcessing = true
+            Task { [weak self, weak sender] in
+                guard let self else {
+                    sender?.reply(toApplicationShouldTerminate: false)
+                    return
+                }
+                let canTerminate = await model.prepareForRecoveryTermination()
+                self.terminationIsWaitingForProcessing = false
+                sender?.reply(toApplicationShouldTerminate: canTerminate)
+            }
+            return .terminateLater
         }
         return .terminateCancel
     }
@@ -105,10 +126,10 @@ struct JiGuangVisionMacApp: App {
             CommandGroup(after: .newItem) {
                 Button("选择文件…") { model.chooseFiles() }
                     .keyboardShortcut("o")
-                    .disabled(model.isProcessing || model.isScanningFiles)
+                    .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen)
                 Button("选择文件夹…") { model.chooseFolder() }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
-                    .disabled(model.isProcessing || model.isScanningFiles)
+                    .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen)
                 Divider()
                 Button("智能局部对比") { model.generatePreview() }
                     .keyboardShortcut("p", modifiers: [.command, .option])
@@ -117,7 +138,7 @@ struct JiGuangVisionMacApp: App {
                     .keyboardShortcut("p", modifiers: [.command, .control])
                     .disabled(!model.canGenerateEnginePreview)
                 Divider()
-                Button("应用设置后开始") { model.start() }
+                Button(model.startActionTitle) { model.start() }
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(!model.canStart)
                 Button("仅重试失败项") { model.retryFailed() }
@@ -127,6 +148,8 @@ struct JiGuangVisionMacApp: App {
                     Button("取消任务") { model.cancel() }
                         .keyboardShortcut(.escape, modifiers: [])
                 }
+                Divider()
+                Button("打开 Release 下载页") { model.openReleaseDownloads() }
                 Divider()
                 Button("安装 VOSR 模型包…") { model.chooseAndInstallGenerativeModels() }
                     .disabled(model.isProcessing || model.isGeneratingPreview || model.isInstallingGenerativeModels || model.isScanningFiles)
