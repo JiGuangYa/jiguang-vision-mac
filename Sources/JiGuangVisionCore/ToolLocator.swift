@@ -96,6 +96,14 @@ public enum ToolLocator {
             roots.append(executableDirectory.appendingPathComponent(relativePath, isDirectory: true))
         }
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        // Prefer the last verified self-contained app when a developer runs a
+        // SwiftPM CLI from an iCloud-backed checkout. File Provider may leave
+        // vendor weights as dataless placeholders, while build-app materializes
+        // and verifies every packaged tool and model.
+        roots.append(cwd.appendingPathComponent(
+            "dist/JiGuang Vision Mac.app/Contents/Resources/\(relativePath)",
+            isDirectory: true
+        ))
         roots.append(cwd.appendingPathComponent("vendor/\(relativePath)", isDirectory: true))
         roots.append(cwd.appendingPathComponent(relativePath, isDirectory: true))
         return roots

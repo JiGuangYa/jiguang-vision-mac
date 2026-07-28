@@ -6,12 +6,24 @@ project_dir="$(cd "$script_dir/.." && pwd)"
 model_root="${1:-${HOME}/Library/Application Support/JiGuang Vision Mac/models/vosr-coreml}"
 test_dir="$(mktemp -d /tmp/jgv-generative-regression.XXXXXX)"
 started_at="$(date +%s)"
+build_scratch_owned=0
+if [[ -n "${JGV_SWIFT_SCRATCH_PATH:-}" ]]; then
+  build_scratch="$JGV_SWIFT_SCRATCH_PATH"
+  mkdir -p "$build_scratch"
+else
+  build_scratch="$(mktemp -d /tmp/jgv-generative-build.XXXXXX)"
+  build_scratch_owned=1
+fi
+cli="$build_scratch/debug/jgv-cli"
 
 cleanup() {
   if [[ "${JGV_KEEP_TEST_ARTIFACTS:-0}" == "1" ]]; then
     echo "生成式测试产物保留在：$test_dir"
   elif [[ "$test_dir" == /tmp/jgv-generative-regression.* && -d "$test_dir" ]]; then
     rm -rf -- "$test_dir"
+  fi
+  if [[ "$build_scratch_owned" == "1" ]]; then
+    rm -rf "$build_scratch"
   fi
 }
 trap cleanup EXIT
@@ -23,19 +35,22 @@ fail() {
 
 [[ -d "$model_root" ]] || fail "找不到模型目录：$model_root"
 cd "$project_dir"
-swift build --product jgv-cli >/dev/null
+if ! swift build --scratch-path "$build_scratch" --product jgv-cli >/dev/null; then
+  echo "首次构建受文件提供器影响，重试 jgv-cli…" >&2
+  swift build --scratch-path "$build_scratch" --product jgv-cli >/dev/null
+fi
 
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i "testsrc2=size=128x128:rate=1" -frames:v 1 "$test_dir/input.png"
 
 if [[ "$model_root" == "${HOME}/Library/Application Support/JiGuang Vision Mac/models/vosr-coreml" ]]; then
-  .build/debug/jgv-cli check | tee "$test_dir/check.log"
-  .build/debug/jgv-cli image "$test_dir/input.png" \
+  "$cli" check | tee "$test_dir/check.log"
+  "$cli" image "$test_dir/input.png" \
     --engine generative --seed 42 --color-alignment adaptive --output "$test_dir" \
     | tee "$test_dir/run.log"
 else
-  JGV_GENERATIVE_MODELS_DIR="$model_root" .build/debug/jgv-cli check | tee "$test_dir/check.log"
-  JGV_GENERATIVE_MODELS_DIR="$model_root" .build/debug/jgv-cli image "$test_dir/input.png" \
+  JGV_GENERATIVE_MODELS_DIR="$model_root" "$cli" check | tee "$test_dir/check.log"
+  JGV_GENERATIVE_MODELS_DIR="$model_root" "$cli" image "$test_dir/input.png" \
     --engine generative --seed 42 --color-alignment adaptive --output "$test_dir" \
     | tee "$test_dir/run.log"
 fi
@@ -49,7 +64,7 @@ dimensions="$(sips -g pixelWidth -g pixelHeight "$output" | awk '/pixelWidth/ { 
 sips -g format "$output" | rg -q 'png' || fail "输出不是可解码 PNG"
 rg -q 'VOSR Core ML（可选）: .+vosr-coreml' "$test_dir/check.log" || fail "工具发现未找到模型包"
 rg -q '质量闸门 结构' "$test_dir/run.log" || fail "生成式处理没有执行结构质量闸门"
-.build/debug/jgv-cli audit-image "$test_dir/input.png" "$output" \
+"$cli" audit-image "$test_dir/input.png" "$output" \
   --scale 4 --engine generative >/dev/null
 
 elapsed="$(( $(date +%s) - started_at ))"
