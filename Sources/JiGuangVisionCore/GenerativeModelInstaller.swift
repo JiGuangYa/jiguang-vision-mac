@@ -32,6 +32,7 @@ public enum GenerativeModelInstallError: LocalizedError, Equatable {
     case incompleteBundle(String)
     case checksumMismatch(String)
     case symbolicLink(String)
+    case archiveListingTooLarge
     case oversizedArchive(Int64)
     case insufficientDiskSpace(required: Int64, available: Int64)
     case installationFailed(String)
@@ -50,6 +51,8 @@ public enum GenerativeModelInstallError: LocalizedError, Equatable {
             return "模型校验失败：\(path) 的 SHA-256 不匹配"
         case .symbolicLink(let path):
             return "模型包包含不允许的符号链接：\(path)"
+        case .archiveListingTooLarge:
+            return "模型 ZIP 文件条目异常多，已拒绝安装"
         case .oversizedArchive(let bytes):
             return String(format: "模型 ZIP 解压后体积异常（%.2f GB），已拒绝安装", Double(bytes) / 1_000_000_000)
         case .insufficientDiskSpace(let required, let available):
@@ -64,6 +67,8 @@ public enum GenerativeModelInstallError: LocalizedError, Equatable {
 
 public final class GenerativeModelInstaller: @unchecked Sendable {
     public typealias ProgressHandler = @Sendable (GenerativeModelInstallProgress) -> Void
+
+    private static let maximumArchiveListingBytes = 8 * 1_024 * 1_024
 
     private struct Artifact: Sendable {
         let relativePath: String
@@ -202,15 +207,23 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
             progress(.init(fraction: 0.02, stage: "检查模型 ZIP", detail: "验证压缩包路径安全性"))
             let listing = try await runner.run(
                 executable: URL(fileURLWithPath: "/usr/bin/unzip"),
-                arguments: ["-Z1", source.path]
+                arguments: ["-Z1", source.path],
+                maximumCapturedOutputBytes: Self.maximumArchiveListingBytes
             )
+            guard !ProcessRunner.capturedOutputWasTruncated(listing) else {
+                throw GenerativeModelInstallError.archiveListingTooLarge
+            }
             if let unsafe = Self.firstUnsafeArchivePath(in: listing) {
                 throw GenerativeModelInstallError.unsafeArchivePath(unsafe)
             }
             let metadata = try await runner.run(
                 executable: URL(fileURLWithPath: "/usr/bin/unzip"),
-                arguments: ["-Zl", source.path]
+                arguments: ["-Zl", source.path],
+                maximumCapturedOutputBytes: Self.maximumArchiveListingBytes
             )
+            guard !ProcessRunner.capturedOutputWasTruncated(metadata) else {
+                throw GenerativeModelInstallError.archiveListingTooLarge
+            }
             if let link = Self.firstSymbolicLink(in: metadata) {
                 throw GenerativeModelInstallError.symbolicLink(link)
             }
@@ -226,7 +239,8 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
             progress(.init(fraction: 0.08, stage: "解压模型包", detail: "约 624 MB，请稍候"))
             _ = try await runner.run(
                 executable: URL(fileURLWithPath: "/usr/bin/ditto"),
-                arguments: ["-x", "-k", source.path, expanded.path]
+                arguments: ["-x", "-k", source.path, expanded.path],
+                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
             )
             searchRoot = expanded
         } else {

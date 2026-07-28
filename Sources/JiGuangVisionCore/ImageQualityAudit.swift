@@ -133,12 +133,20 @@ public enum ImageQualityAuditor {
             if outputAlpha >= 0.0625 { outputVisible += 1 }
             alphaError += abs(inputAlpha - outputAlpha)
 
-            let inputColor = compositedRGB(inputPixels, offset: offset, alpha: inputAlpha)
-            let outputColor = compositedRGB(outputPixels, offset: offset, alpha: outputAlpha)
-            inputRGB.append(contentsOf: inputColor)
-            outputRGB.append(contentsOf: outputColor)
-            inputLuma.append(luma(inputColor))
-            outputLuma.append(luma(outputColor))
+            let inputRed = compositedComponent(inputPixels[offset], alpha: inputAlpha)
+            let inputGreen = compositedComponent(inputPixels[offset + 1], alpha: inputAlpha)
+            let inputBlue = compositedComponent(inputPixels[offset + 2], alpha: inputAlpha)
+            let outputRed = compositedComponent(outputPixels[offset], alpha: outputAlpha)
+            let outputGreen = compositedComponent(outputPixels[offset + 1], alpha: outputAlpha)
+            let outputBlue = compositedComponent(outputPixels[offset + 2], alpha: outputAlpha)
+            inputRGB.append(inputRed)
+            inputRGB.append(inputGreen)
+            inputRGB.append(inputBlue)
+            outputRGB.append(outputRed)
+            outputRGB.append(outputGreen)
+            outputRGB.append(outputBlue)
+            inputLuma.append(0.2126 * inputRed + 0.7152 * inputGreen + 0.0722 * inputBlue)
+            outputLuma.append(0.2126 * outputRed + 0.7152 * outputGreen + 0.0722 * outputBlue)
         }
 
         let inputStats = moments(inputLuma)
@@ -156,7 +164,12 @@ public enum ImageQualityAuditor {
             inputLumaStandardDeviation: inputStats.standardDeviation,
             outputLumaStandardDeviation: outputStats.standardDeviation,
             rgbMeanAbsoluteError: meanAbsoluteError(inputRGB, outputRGB),
-            lumaCorrelation: correlation(inputLuma, outputLuma),
+            lumaCorrelation: correlation(
+                inputLuma,
+                outputLuma,
+                lhsMean: inputStats.mean,
+                rhsMean: outputStats.mean
+            ),
             gradientCorrelation: correlation(inputGradients, outputGradients),
             inputHalfPeriodicity: halfPeriodicity(inputRGB, width: sampleWidth, height: sampleHeight),
             outputHalfPeriodicity: halfPeriodicity(outputRGB, width: sampleWidth, height: sampleHeight)
@@ -317,18 +330,13 @@ public enum ImageQualityAuditor {
         return pixels
     }
 
-    private static func compositedRGB(_ pixels: [UInt8], offset: Int, alpha: Double) -> [Double] {
+    @inline(__always)
+    private static func compositedComponent(_ value: UInt8, alpha: Double) -> Double {
         let background = 0.5
-        guard alpha > 0.0001 else { return [background, background, background] }
-        return (0..<3).map { channel in
-            let premultiplied = Double(pixels[offset + channel]) / 255
-            let unpremultiplied = min(1, max(0, premultiplied / alpha))
-            return unpremultiplied * alpha + background * (1 - alpha)
-        }
-    }
-
-    private static func luma(_ rgb: [Double]) -> Double {
-        0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+        guard alpha > 0.0001 else { return background }
+        let premultiplied = Double(value) / 255
+        let unpremultiplied = min(1, max(0, premultiplied / alpha))
+        return unpremultiplied * alpha + background * (1 - alpha)
     }
 
     private static func moments(_ values: [Double]) -> (mean: Double, standardDeviation: Double) {
@@ -347,6 +355,16 @@ public enum ImageQualityAuditor {
         guard lhs.count == rhs.count, lhs.count >= 2 else { return 0 }
         let lhsMean = lhs.reduce(0, +) / Double(lhs.count)
         let rhsMean = rhs.reduce(0, +) / Double(rhs.count)
+        return correlation(lhs, rhs, lhsMean: lhsMean, rhsMean: rhsMean)
+    }
+
+    private static func correlation(
+        _ lhs: [Double],
+        _ rhs: [Double],
+        lhsMean: Double,
+        rhsMean: Double
+    ) -> Double {
+        guard lhs.count == rhs.count, lhs.count >= 2 else { return 0 }
         var covariance = 0.0
         var lhsVariance = 0.0
         var rhsVariance = 0.0

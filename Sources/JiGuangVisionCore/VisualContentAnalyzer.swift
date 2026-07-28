@@ -55,10 +55,10 @@ public enum VisualContentAnalyzer {
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 1024, height: 1024)
-        let image = try generator.copyCGImage(
-            at: CMTime(seconds: seconds, preferredTimescale: 600),
-            actualTime: nil
+        let generated = try await generator.image(
+            at: CMTime(seconds: seconds, preferredTimescale: 600)
         )
+        let image = generated.image
         let request = VNClassifyImageRequest()
         try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
         return observations(from: request)

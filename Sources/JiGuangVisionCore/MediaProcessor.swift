@@ -334,6 +334,7 @@ public final class MediaProcessor: @unchecked Sendable {
             _ = try await runner.run(
                 executable: ffmpeg,
                 arguments: ["-hide_banner", "-loglevel", "warning", "-y", "-i", input.path, "-frames:v", "1", preparedInput.path],
+                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                 onOutput: logForwarder(stage: "转换图片格式", progress: progress)
             )
         }
@@ -357,6 +358,7 @@ public final class MediaProcessor: @unchecked Sendable {
                     options: options,
                     inferenceScale: inferenceScale
                 ),
+                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                 onOutput: percentForwarder(
                     start: 0.1,
                     end: inferenceScale == options.scale ? 0.96 : 0.9,
@@ -382,6 +384,7 @@ public final class MediaProcessor: @unchecked Sendable {
                         "-vf", resizeFilter(from: inferenceScale, to: options.scale),
                         stagedOutput.path,
                     ],
+                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                     onOutput: logForwarder(stage: "生成目标倍率", progress: progress)
                 )
             }
@@ -519,6 +522,7 @@ public final class MediaProcessor: @unchecked Sendable {
                     "-t", formatDecimal(duration), "-map", "0:v:0", "-fps_mode", "passthrough",
                     sourceFrames.appendingPathComponent("%08d.png").path,
                 ],
+                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                 onOutput: logForwarder(stage: "提取画面", progress: progress)
             )
             let sourceCount = countFrames(in: sourceFrames)
@@ -544,6 +548,7 @@ public final class MediaProcessor: @unchecked Sendable {
                         options: options,
                         inferenceScale: inferenceScale
                     ),
+                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                     onOutput: percentForwarder(
                         start: chunkBase + chunkSpan * 0.16,
                         end: chunkBase + chunkSpan * (requiresResize ? (mode.performsInterpolation ? 0.52 : 0.70) : (mode.performsInterpolation ? 0.58 : 0.78)),
@@ -570,6 +575,7 @@ public final class MediaProcessor: @unchecked Sendable {
                             "-vf", resizeFilter(from: inferenceScale, to: options.scale),
                             resizedFrames.appendingPathComponent("%08d.png").path,
                         ],
+                        maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                         onOutput: logForwarder(stage: "生成目标倍率", progress: progress)
                     )
                     try? FileManager.default.removeItem(at: upscaledFrames)
@@ -597,6 +603,7 @@ public final class MediaProcessor: @unchecked Sendable {
                         "-g", "0",
                         "-f", "%08d.png",
                     ],
+                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                     onOutput: percentForwarder(
                         start: chunkBase + chunkSpan * (mode.performsUpscale ? 0.6 : 0.22),
                         end: chunkBase + chunkSpan * 0.8,
@@ -620,6 +627,7 @@ public final class MediaProcessor: @unchecked Sendable {
             _ = try await runner.run(
                 executable: ffmpeg,
                 arguments: encodeArguments(frames: processedFrames, fps: targetFPS, encoder: encoder, output: segmentURL),
+                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                 onOutput: logForwarder(stage: "编码视频", progress: progress)
             )
             segmentURLs.append(segmentURL)
@@ -651,6 +659,7 @@ public final class MediaProcessor: @unchecked Sendable {
             executable: ffmpeg,
             arguments: ["-hide_banner", "-loglevel", "warning", "-y", "-f", "concat", "-safe", "0", "-i", manifest.path, "-c", "copy", silentVideo.path],
             currentDirectory: segmentsDirectory,
+            maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
             onOutput: logForwarder(stage: "合并视频分段", progress: progress)
         )
 
@@ -692,6 +701,7 @@ public final class MediaProcessor: @unchecked Sendable {
             _ = try await runner.run(
                 executable: ffmpeg,
                 arguments: muxArguments,
+                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                 onOutput: logForwarder(stage: muxStage, progress: progress)
             )
         } else {
@@ -916,7 +926,8 @@ public final class MediaProcessor: @unchecked Sendable {
                             "-hide_banner", "-loglevel", "error", "-y",
                             "-f", "lavfi", "-i", "color=black:size=\(size.width)x\(size.height):rate=1",
                             "-frames:v", "1",
-                        ] + candidate.arguments + ["-pix_fmt", "yuv420p", testOutput.path]
+                        ] + candidate.arguments + ["-pix_fmt", "yuv420p", testOutput.path],
+                        maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
                     )
                     try? FileManager.default.removeItem(at: testOutput)
                     if candidate.usesHardware {
@@ -1023,7 +1034,8 @@ public final class MediaProcessor: @unchecked Sendable {
             arguments: [
                 "-hide_banner", "-loglevel", "error",
                 "-i", output.path, "-frames:v", "1", "-f", "null", "-",
-            ]
+            ],
+            maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
         )
         return try await Task.detached(priority: .utility) {
             try ImageQualityAuditor.audit(input: input, output: output, profile: profile)

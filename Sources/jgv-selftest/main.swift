@@ -7,8 +7,36 @@ import JiGuangVisionCore
 struct SelfTest {
     private static var checkCount = 0
 
-    static func main() {
+    static func main() async {
         var failures: [String] = []
+
+        let boundedOutput = try? await ProcessRunner().run(
+            executable: URL(fileURLWithPath: "/usr/bin/printf"),
+            arguments: [String(repeating: "z", count: 4_096)],
+            maximumCapturedOutputBytes: 128
+        )
+        check(
+            boundedOutput.map(ProcessRunner.capturedOutputWasTruncated) == true
+                && boundedOutput?.hasSuffix(String(repeating: "z", count: 128)) == true,
+            "外部进程诊断输出有界并保留末尾",
+            into: &failures
+        )
+        let cancellationStarted = Date()
+        let cancellationTask = Task {
+            try await ProcessRunner().run(
+                executable: URL(fileURLWithPath: "/bin/sleep"),
+                arguments: ["5"]
+            )
+        }
+        cancellationTask.cancel()
+        let cancellationWasImmediate: Bool
+        do {
+            _ = try await cancellationTask.value
+            cancellationWasImmediate = false
+        } catch {
+            cancellationWasImmediate = Date().timeIntervalSince(cancellationStarted) < 2
+        }
+        check(cancellationWasImmediate, "启动窗口取消不会继续运行子进程", into: &failures)
 
         check(abs(MediaProcessor.parseRate("24000/1001") - 23.976023976) < 0.000001, "解析 24000/1001 帧率", into: &failures)
         check(MediaProcessor.parseRate("60/1") == 60, "解析整数帧率", into: &failures)

@@ -1,19 +1,58 @@
 import Foundation
 
+private let outputTruncationPrefix = "[已省略此前 "
+
 final class LockedOutput: @unchecked Sendable {
     private let lock = NSLock()
-    private var storage = ""
+    private let maximumBytes: Int?
+    private var storage = Data()
+    private var omittedByteCount = 0
 
-    func append(_ text: String) {
+    init(maximumBytes: Int?) {
+        self.maximumBytes = maximumBytes.map { max(0, $0) }
+    }
+
+    func append(_ data: Data) {
         lock.lock()
-        storage.append(text)
-        lock.unlock()
+        defer { lock.unlock() }
+
+        guard let maximumBytes else {
+            storage.append(data)
+            return
+        }
+        guard maximumBytes > 0 else {
+            omittedByteCount += data.count
+            return
+        }
+
+        let trimThreshold = maximumBytes <= Int.max / 2 ? maximumBytes * 2 : Int.max
+        if data.count >= trimThreshold {
+            omittedByteCount += storage.count + data.count - maximumBytes
+            storage = Data(data.suffix(maximumBytes))
+            return
+        }
+        storage.append(data)
+        if storage.count > trimThreshold {
+            let bytesToRemove = storage.count - maximumBytes
+            storage = Data(storage.suffix(maximumBytes))
+            omittedByteCount += bytesToRemove
+        }
     }
 
     var value: String {
         lock.lock()
         defer { lock.unlock() }
-        return storage
+
+        var captured = storage
+        var omitted = omittedByteCount
+        if let maximumBytes, captured.count > maximumBytes {
+            let bytesToRemove = captured.count - maximumBytes
+            captured = Data(captured.suffix(maximumBytes))
+            omitted += bytesToRemove
+        }
+        let text = String(decoding: captured, as: UTF8.self)
+        guard omitted > 0 else { return text }
+        return "\(outputTruncationPrefix)\(omitted) 字节进程输出]\n" + text
     }
 }
 
@@ -31,6 +70,14 @@ final class CompletionGate: @unchecked Sendable {
 }
 
 public final class ProcessRunner: @unchecked Sendable {
+    public static let maximumDiagnosticOutputBytes = 1_048_576
+
+    /// Bounded captures begin with an omission notice when earlier bytes were
+    /// discarded. Streaming callbacks still receive every chunk.
+    public static func capturedOutputWasTruncated(_ output: String) -> Bool {
+        output.hasPrefix(outputTruncationPrefix)
+    }
+
     private let stateLock = NSLock()
     private var activeProcess: Process?
     private var activeProcessWasCancelled = false
@@ -47,19 +94,31 @@ public final class ProcessRunner: @unchecked Sendable {
         }
     }
 
+    /// Runs one child process. A nil limit preserves complete output for small
+    /// structured responses; long-running media jobs pass the diagnostic limit
+    /// so only the most relevant tail remains resident.
     @discardableResult
     public func run(
         executable: URL,
         arguments: [String],
         currentDirectory: URL? = nil,
-        onOutput: @escaping @Sendable (String) -> Void = { _ in }
+        maximumCapturedOutputBytes: Int? = nil,
+        onOutput: (@Sendable (String) -> Void)? = nil
     ) async throws -> String {
         try await withTaskCancellationHandler(operation: {
-            try await withCheckedThrowingContinuation { continuation in
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
                 let process = Process()
                 let pipe = Pipe()
-                let output = LockedOutput()
+                let output = LockedOutput(maximumBytes: maximumCapturedOutputBytes)
                 let gate = CompletionGate()
+                let readLock = NSLock()
+                let consume: @Sendable (Data) -> Void = { data in
+                    output.append(data)
+                    if let onOutput {
+                        onOutput(String(decoding: data, as: UTF8.self))
+                    }
+                }
 
                 process.executableURL = executable
                 process.arguments = arguments
@@ -69,21 +128,28 @@ public final class ProcessRunner: @unchecked Sendable {
                 process.environment = processEnvironment()
 
                 pipe.fileHandleForReading.readabilityHandler = { handle in
-                    let data = handle.availableData
-                    guard !data.isEmpty else { return }
-                    let text = String(decoding: data, as: UTF8.self)
-                    output.append(text)
-                    onOutput(text)
+                    readLock.lock()
+                    defer { readLock.unlock() }
+                    autoreleasepool {
+                        guard let data = try? handle.read(upToCount: 65_536),
+                              !data.isEmpty else { return }
+                        consume(data)
+                    }
                 }
 
                 process.terminationHandler = { [weak self] finished in
                     pipe.fileHandleForReading.readabilityHandler = nil
-                    let remaining = pipe.fileHandleForReading.readDataToEndOfFile()
-                    if !remaining.isEmpty {
-                        let text = String(decoding: remaining, as: UTF8.self)
-                        output.append(text)
-                        onOutput(text)
+                    readLock.lock()
+                    while true {
+                        let consumed = autoreleasepool { () -> Bool in
+                            guard let data = try? pipe.fileHandleForReading.read(upToCount: 65_536),
+                                  !data.isEmpty else { return false }
+                            consume(data)
+                            return true
+                        }
+                        if !consumed { break }
                     }
+                    readLock.unlock()
                     self?.stateLock.lock()
                     let wasCancelled = self?.activeProcessWasCancelled ?? false
                     if self?.activeProcess === finished { self?.activeProcess = nil }
@@ -110,7 +176,9 @@ public final class ProcessRunner: @unchecked Sendable {
                     activeProcess = process
                     activeProcessWasCancelled = false
                     stateLock.unlock()
+                    try Task.checkCancellation()
                     try process.run()
+                    if Task.isCancelled { cancel() }
                 } catch {
                     stateLock.lock()
                     if activeProcess === process { activeProcess = nil }
