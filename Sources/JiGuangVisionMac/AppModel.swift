@@ -88,7 +88,36 @@ final class AppModel: ObservableObject {
             mode = .imageUpscale
             options = ProcessingOptions()
         }
-        interruptedSession = try? processingSessionStore.load()
+        switch processingSessionStore.loadForLaunch() {
+        case .noSession:
+            break
+        case .session(let session):
+            interruptedSession = session
+        case .corruptFilesArchived(let archive):
+            alertMessage = """
+            检测到上次任务的恢复记录已损坏，未自动继续，以免错误清理或覆盖文件。
+
+            原记录已完整保留在：
+            \(archive.path)
+
+            已完成的输出不会被删除；请重新加入仍需处理的源文件。
+            """
+        case .corruptFilesMissing:
+            alertMessage = "检测到上次任务的恢复记录已损坏，但记录文件已经不存在。"
+        case .corruptFilesCouldNotBeArchived(let decodingError, let archiveError):
+            alertMessage = """
+            检测到上次任务的恢复记录已损坏，但无法完整归档。应用未继续恢复，也不会自动清理相关暂存目录；请保留恢复目录并导出诊断。
+
+            解码错误：\(decodingError)
+            归档错误：\(archiveError)
+            """
+        case .readFailed(let message):
+            alertMessage = """
+            暂时无法读取上次任务的恢复记录，原文件未被修改，稍后重新启动仍可再次尝试。
+
+            \(message)
+            """
+        }
     }
 
     var canStart: Bool {

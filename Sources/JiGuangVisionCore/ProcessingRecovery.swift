@@ -148,6 +148,15 @@ private struct ProcessingSessionJournalEntry: Codable {
     }
 }
 
+public enum ProcessingSessionLoadOutcome: Sendable, Equatable {
+    case noSession
+    case session(PendingProcessingSession)
+    case corruptFilesArchived(URL)
+    case corruptFilesMissing
+    case corruptFilesCouldNotBeArchived(decodingError: String, archiveError: String)
+    case readFailed(String)
+}
+
 public final class ProcessingSessionStore: @unchecked Sendable {
     public let fileURL: URL
     public let journalFileURL: URL
@@ -176,6 +185,78 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             entry.apply(to: &session)
         }
         return session
+    }
+
+    /// Loads recovery state for app launch and distinguishes confirmed JSON
+    /// corruption from transient file-system failures. Only decode-corrupt
+    /// records are quarantined; unreadable files remain in place for retry.
+    public func loadForLaunch(quarantineDate: Date = Date()) -> ProcessingSessionLoadOutcome {
+        do {
+            guard let session = try load() else { return .noSession }
+            return .session(session)
+        } catch let decodingError as DecodingError {
+            do {
+                guard let archive = try quarantineCorruptFiles(at: quarantineDate) else {
+                    return .corruptFilesMissing
+                }
+                return .corruptFilesArchived(archive)
+            } catch {
+                return .corruptFilesCouldNotBeArchived(
+                    decodingError: decodingError.localizedDescription,
+                    archiveError: error.localizedDescription
+                )
+            }
+        } catch {
+            return .readFailed(error.localizedDescription)
+        }
+    }
+
+    /// Moves a confirmed decode-corrupt baseline and its journal into a unique
+    /// sibling archive. Callers must only invoke this after `load()` throws a
+    /// `DecodingError`; transient read or permission failures should leave the
+    /// original recovery files untouched for a later retry.
+    ///
+    /// The move is transactional on a best-effort basis: if either file cannot
+    /// be archived, every already-moved file is returned to its original path
+    /// before the error is rethrown.
+    public func quarantineCorruptFiles(at date: Date = Date()) throws -> URL? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let manager = FileManager.default
+        let sources = [fileURL, journalFileURL].filter {
+            manager.fileExists(atPath: $0.path)
+        }
+        guard !sources.isEmpty else { return nil }
+
+        let parent = fileURL.deletingLastPathComponent()
+        try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+        let timestamp = max(0, Int64(date.timeIntervalSince1970.rounded(.down)))
+        let archive = parent.appendingPathComponent(
+            "corrupt-recovery-\(timestamp)-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try manager.createDirectory(at: archive, withIntermediateDirectories: false)
+
+        var moved: [(source: URL, destination: URL)] = []
+        do {
+            for source in sources {
+                let destination = archive.appendingPathComponent(source.lastPathComponent)
+                try manager.moveItem(at: source, to: destination)
+                moved.append((source, destination))
+            }
+            return archive
+        } catch {
+            for item in moved.reversed()
+            where !manager.fileExists(atPath: item.source.path)
+                && manager.fileExists(atPath: item.destination.path) {
+                try? manager.moveItem(at: item.destination, to: item.source)
+            }
+            if (try? manager.contentsOfDirectory(atPath: archive.path).isEmpty) == true {
+                try? manager.removeItem(at: archive)
+            }
+            throw error
+        }
     }
 
     public func save(_ session: PendingProcessingSession) throws {

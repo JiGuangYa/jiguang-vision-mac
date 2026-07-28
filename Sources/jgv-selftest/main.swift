@@ -684,7 +684,12 @@ struct SelfTest {
         check(pendingSession.completedOutputs == [preferredOutput.standardizedFileURL], "恢复记录保存已完成输出", into: &failures)
         let recoveryStore = ProcessingSessionStore(fileURL: recoveryFixture.appendingPathComponent("pending-session.json"))
         try? recoveryStore.save(pendingSession)
-        check((try? recoveryStore.load()) == pendingSession, "恢复记录可原子持久化并读取", into: &failures)
+        check(
+            (try? recoveryStore.load()) == pendingSession
+                && recoveryStore.loadForLaunch() == .session(pendingSession),
+            "恢复记录可原子持久化并由启动路径读取",
+            into: &failures
+        )
 
         let journalInputA = recoveryFixture.appendingPathComponent("journal-a.png")
         let journalInputB = recoveryFixture.appendingPathComponent("journal-b.png")
@@ -767,6 +772,67 @@ struct SelfTest {
         check(
             journalBytes < fullSnapshotBytes / 20,
             "500 项恢复写入量 \(fullSnapshotBytes)→\(journalBytes) 字节，降低 95% 以上",
+            into: &failures
+        )
+
+        let corruptStore = ProcessingSessionStore(
+            fileURL: recoveryFixture.appendingPathComponent("corrupt-session.json")
+        )
+        let corruptBaseline = Data("{\"identifier\":\"truncated".utf8)
+        let corruptJournal = Data("{\"journal\":\"preserved\"}\n".utf8)
+        try? corruptBaseline.write(to: corruptStore.fileURL)
+        try? corruptJournal.write(to: corruptStore.journalFileURL)
+        let corruptOutcome = corruptStore.loadForLaunch(
+            quarantineDate: Date(timeIntervalSince1970: 1_234)
+        )
+        let corruptArchive: URL?
+        if case .corruptFilesArchived(let archive) = corruptOutcome {
+            corruptArchive = archive
+        } else {
+            corruptArchive = nil
+        }
+        let archivedBaseline = corruptArchive.flatMap {
+            try? Data(contentsOf: $0.appendingPathComponent(corruptStore.fileURL.lastPathComponent))
+        }
+        let archivedJournal = corruptArchive.flatMap {
+            try? Data(contentsOf: $0.appendingPathComponent(corruptStore.journalFileURL.lastPathComponent))
+        }
+        check(
+            corruptArchive?.lastPathComponent.hasPrefix("corrupt-recovery-1234-") == true
+                && archivedBaseline == corruptBaseline
+                && archivedJournal == corruptJournal
+                && !FileManager.default.fileExists(atPath: corruptStore.fileURL.path)
+                && !FileManager.default.fileExists(atPath: corruptStore.journalFileURL.path)
+                && corruptStore.loadForLaunch() == .noSession,
+            "启动时确认损坏后完整归档恢复基线与增量日志",
+            into: &failures
+        )
+
+        let readFailureParent = recoveryFixture.appendingPathComponent("read-failure", isDirectory: true)
+        let readFailureStore = ProcessingSessionStore(
+            fileURL: readFailureParent.appendingPathComponent("pending-session.json")
+        )
+        try? FileManager.default.createDirectory(
+            at: readFailureStore.fileURL,
+            withIntermediateDirectories: true
+        )
+        let readFailureOutcome = readFailureStore.loadForLaunch()
+        var readFailureIsReported = false
+        if case .readFailed = readFailureOutcome { readFailureIsReported = true }
+        var isStillDirectory: ObjCBool = false
+        let readFailureRecordStillExists = FileManager.default.fileExists(
+            atPath: readFailureStore.fileURL.path,
+            isDirectory: &isStillDirectory
+        )
+        let createdUnexpectedArchive = ((try? FileManager.default.contentsOfDirectory(
+            atPath: readFailureParent.path
+        )) ?? []).contains { $0.hasPrefix("corrupt-recovery-") }
+        check(
+            readFailureIsReported
+                && readFailureRecordStillExists
+                && isStillDirectory.boolValue
+                && !createdUnexpectedArchive,
+            "暂时读取失败保持原恢复记录不变且允许下次重试",
             into: &failures
         )
         recoveryStore.cleanupWorkDirectories(for: pendingSession)
