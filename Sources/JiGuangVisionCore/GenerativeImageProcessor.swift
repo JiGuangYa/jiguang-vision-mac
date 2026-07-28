@@ -251,8 +251,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
 
         let decoderInput = try Self.convert(generatedLatent, to: .float32, scale: 1 / Self.scalingFactor)
         let decoded = try Self.predict(model: models.decoder, inputs: ["z": decoderInput], output: "conv2d_33")
-        var rgb = Self.rgbValues(from: decoded)
-        for index in rgb.indices { rgb[index] = min(1, max(0, rgb[index] * 0.5 + 0.5)) }
+        var rgb = Self.normalizedRGBValues(from: decoded)
         if colorAlignment == .adaptive {
             Self.applyAdaptiveColorAlignment(target: &rgb, sourceRGBA: inputRGBA)
         }
@@ -363,47 +362,82 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         scale: Float = 1
     ) throws -> MLMultiArray {
         let output = try MLMultiArray(shape: source.shape, dataType: dataType)
-        let values = floatValues(from: source)
         switch dataType {
         case .float16:
-            let pointer = output.dataPointer.bindMemory(to: Float16.self, capacity: output.count)
-            for index in 0..<output.count { pointer[index] = Float16(values[index] * scale) }
+            let destination = output.dataPointer.bindMemory(to: Float16.self, capacity: output.count)
+            switch source.dataType {
+            case .float16:
+                let input = source.dataPointer.bindMemory(to: Float16.self, capacity: source.count)
+                for index in 0..<output.count { destination[index] = Float16(Float(input[index]) * scale) }
+            case .float32:
+                let input = source.dataPointer.bindMemory(to: Float.self, capacity: source.count)
+                for index in 0..<output.count { destination[index] = Float16(input[index] * scale) }
+            case .double:
+                let input = source.dataPointer.bindMemory(to: Double.self, capacity: source.count)
+                for index in 0..<output.count { destination[index] = Float16(Float(input[index]) * scale) }
+            default:
+                for index in 0..<output.count { destination[index] = Float16(source[index].floatValue * scale) }
+            }
         case .float32:
-            let pointer = output.dataPointer.bindMemory(to: Float.self, capacity: output.count)
-            for index in 0..<output.count { pointer[index] = values[index] * scale }
+            let destination = output.dataPointer.bindMemory(to: Float.self, capacity: output.count)
+            switch source.dataType {
+            case .float16:
+                let input = source.dataPointer.bindMemory(to: Float16.self, capacity: source.count)
+                for index in 0..<output.count { destination[index] = Float(input[index]) * scale }
+            case .float32:
+                let input = source.dataPointer.bindMemory(to: Float.self, capacity: source.count)
+                for index in 0..<output.count { destination[index] = input[index] * scale }
+            case .double:
+                let input = source.dataPointer.bindMemory(to: Double.self, capacity: source.count)
+                for index in 0..<output.count { destination[index] = Float(input[index]) * scale }
+            default:
+                for index in 0..<output.count { destination[index] = source[index].floatValue * scale }
+            }
         default:
             throw ProcessorError.invalidMedia("Core ML 张量转换类型不受支持")
         }
         return output
     }
 
-    private static func floatValues(from array: MLMultiArray) -> [Float] {
+    private static func normalizedRGBValues(from array: MLMultiArray) -> [Float] {
+        let plane = 512 * 512
+        guard array.count >= plane * 3 else { return [Float](repeating: 0.5, count: plane * 3) }
+        var interleaved = [Float](repeating: 0, count: plane * 3)
         switch array.dataType {
         case .float16:
-            let pointer = array.dataPointer.bindMemory(to: Float16.self, capacity: array.count)
-            return (0..<array.count).map { Float(pointer[$0]) }
+            let input = array.dataPointer.bindMemory(to: Float16.self, capacity: array.count)
+            for pixel in 0..<plane {
+                interleaved[pixel * 3] = normalizedDecodedValue(Float(input[pixel]))
+                interleaved[pixel * 3 + 1] = normalizedDecodedValue(Float(input[plane + pixel]))
+                interleaved[pixel * 3 + 2] = normalizedDecodedValue(Float(input[plane * 2 + pixel]))
+            }
         case .float32:
-            let pointer = array.dataPointer.bindMemory(to: Float.self, capacity: array.count)
-            return Array(UnsafeBufferPointer(start: pointer, count: array.count))
+            let input = array.dataPointer.bindMemory(to: Float.self, capacity: array.count)
+            for pixel in 0..<plane {
+                interleaved[pixel * 3] = normalizedDecodedValue(input[pixel])
+                interleaved[pixel * 3 + 1] = normalizedDecodedValue(input[plane + pixel])
+                interleaved[pixel * 3 + 2] = normalizedDecodedValue(input[plane * 2 + pixel])
+            }
         case .double:
-            let pointer = array.dataPointer.bindMemory(to: Double.self, capacity: array.count)
-            return (0..<array.count).map { Float(pointer[$0]) }
+            let input = array.dataPointer.bindMemory(to: Double.self, capacity: array.count)
+            for pixel in 0..<plane {
+                interleaved[pixel * 3] = normalizedDecodedValue(Float(input[pixel]))
+                interleaved[pixel * 3 + 1] = normalizedDecodedValue(Float(input[plane + pixel]))
+                interleaved[pixel * 3 + 2] = normalizedDecodedValue(Float(input[plane * 2 + pixel]))
+            }
         default:
-            return (0..<array.count).map { array[$0].floatValue }
-        }
-    }
-
-    private static func rgbValues(from array: MLMultiArray) -> [Float] {
-        let values = floatValues(from: array)
-        let plane = 512 * 512
-        guard values.count >= plane * 3 else { return [Float](repeating: 0, count: plane * 3) }
-        var interleaved = [Float](repeating: 0, count: plane * 3)
-        for pixel in 0..<plane {
-            interleaved[pixel * 3] = values[pixel]
-            interleaved[pixel * 3 + 1] = values[plane + pixel]
-            interleaved[pixel * 3 + 2] = values[plane * 2 + pixel]
+            for pixel in 0..<plane {
+                interleaved[pixel * 3] = normalizedDecodedValue(array[pixel].floatValue)
+                interleaved[pixel * 3 + 1] = normalizedDecodedValue(array[plane + pixel].floatValue)
+                interleaved[pixel * 3 + 2] = normalizedDecodedValue(array[plane * 2 + pixel].floatValue)
+            }
         }
         return interleaved
+    }
+
+    @inline(__always)
+    private static func normalizedDecodedValue(_ value: Float) -> Float {
+        min(1, max(0, value * 0.5 + 0.5))
     }
 
     private static func applyAdaptiveColorAlignment(target: inout [Float], sourceRGBA: [UInt8]) {
@@ -451,12 +485,15 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         accumulated: inout [Float],
         weights: inout [Float]
     ) {
+        let horizontalWeights = (0..<tileSize).map {
+            blendWeight(local: $0, origin: originX, length: canvasWidth)
+        }
         for localY in 0..<512 {
             let canvasY = originY + localY
             let yWeight = blendWeight(local: localY, origin: originY, length: canvasHeight)
             for localX in 0..<512 {
                 let canvasX = originX + localX
-                let weight = yWeight * blendWeight(local: localX, origin: originX, length: canvasWidth)
+                let weight = yWeight * horizontalWeights[localX]
                 let canvasPixel = canvasY * canvasWidth + canvasX
                 let tilePixel = localY * 512 + localX
                 weights[canvasPixel] += weight

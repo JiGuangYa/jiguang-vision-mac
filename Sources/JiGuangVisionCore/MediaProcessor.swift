@@ -36,6 +36,7 @@ public final class MediaProcessor: @unchecked Sendable {
         guard !inputs.isEmpty else { return [] }
 
         var outputs: [URL] = []
+        let encoderSelections = EncoderSelectionCache()
         for (index, input) in inputs.enumerated() {
             try checkCancellation()
             let mappedProgress = mappedProgressHandler(
@@ -49,6 +50,7 @@ public final class MediaProcessor: @unchecked Sendable {
                 mode: mode,
                 options: options,
                 tools: tools,
+                encoderSelections: encoderSelections,
                 encoderFallbackHandler: encoderFallbackHandler,
                 progress: mappedProgress
             )
@@ -75,6 +77,7 @@ public final class MediaProcessor: @unchecked Sendable {
 
         var outputs: [URL] = []
         var failures: [BatchProcessingFailure] = []
+        let encoderSelections = EncoderSelectionCache()
         for (index, input) in inputs.enumerated() {
             try checkCancellation()
             let mappedProgress = mappedProgressHandler(
@@ -89,6 +92,7 @@ public final class MediaProcessor: @unchecked Sendable {
                     mode: mode,
                     options: options,
                     tools: tools,
+                    encoderSelections: encoderSelections,
                     encoderFallbackHandler: encoderFallbackHandler,
                     progress: mappedProgress
                 )
@@ -165,6 +169,7 @@ public final class MediaProcessor: @unchecked Sendable {
         mode: TaskMode,
         options: ProcessingOptions,
         tools: ToolchainStatus,
+        encoderSelections: EncoderSelectionCache,
         encoderFallbackHandler: EncoderFallbackHandler?,
         progress: @escaping ProgressHandler
     ) async throws -> URL {
@@ -182,6 +187,7 @@ public final class MediaProcessor: @unchecked Sendable {
             mode: mode,
             options: options,
             tools: tools,
+            encoderSelections: encoderSelections,
             encoderFallbackHandler: encoderFallbackHandler,
             progress: progress
         )
@@ -418,6 +424,7 @@ public final class MediaProcessor: @unchecked Sendable {
         mode: TaskMode,
         options: ProcessingOptions,
         tools: ToolchainStatus,
+        encoderSelections: EncoderSelectionCache,
         encoderFallbackHandler: EncoderFallbackHandler?,
         progress: @escaping ProgressHandler
     ) async throws -> URL {
@@ -475,6 +482,7 @@ public final class MediaProcessor: @unchecked Sendable {
             workRoot: workRoot,
             requestedCodec: options.videoCodec,
             quality: options.videoQuality,
+            selections: encoderSelections,
             fallbackHandler: encoderFallbackHandler,
             progress: progress
         )
@@ -797,6 +805,21 @@ public final class MediaProcessor: @unchecked Sendable {
         }
     }
 
+    private struct EncoderSelectionKey: Hashable {
+        let width: Int
+        let height: Int
+        let codec: String
+        let quality: String
+    }
+
+    /// Scoped to one user-started operation. Reusing a successful selection
+    /// avoids launching one or two throwaway FFmpeg processes for every later
+    /// video with the same output size and settings, while a new operation still
+    /// revalidates current hardware availability.
+    private final class EncoderSelectionCache {
+        var values: [EncoderSelectionKey: VideoEncoder] = [:]
+    }
+
     private func selectEncoder(
         ffmpeg: URL,
         width: Int,
@@ -804,11 +827,27 @@ public final class MediaProcessor: @unchecked Sendable {
         workRoot: URL,
         requestedCodec: VideoCodec,
         quality: VideoQuality,
+        selections: EncoderSelectionCache,
         fallbackHandler: EncoderFallbackHandler?,
         progress: @escaping ProgressHandler
     ) async throws -> VideoEncoder {
         let testOutput = workRoot.appendingPathComponent("encoder-test.mp4")
         let targetSize = Self.evenEncoderSize(width: width, height: height)
+        let selectionKey = EncoderSelectionKey(
+            width: targetSize.width,
+            height: targetSize.height,
+            codec: requestedCodec.rawValue,
+            quality: quality.rawValue
+        )
+        if let selected = selections.values[selectionKey] {
+            progress(ProgressUpdate(
+                fraction: 0.018,
+                stage: "编码器检查",
+                detail: "复用已验证的 \(selected.title) · \(targetSize.description)",
+                kind: .log
+            ))
+            return selected
+        }
         let candidates: [VideoEncoder.Backend]
         switch requestedCodec {
         case .automatic:
@@ -874,6 +913,7 @@ public final class MediaProcessor: @unchecked Sendable {
                     }
                 }
                 progress(ProgressUpdate(fraction: 0.018, stage: "编码器检查", detail: "已选择 \(candidate.title)", kind: .log))
+                selections.values[selectionKey] = candidate
                 return candidate
             } catch ProcessorError.cancelled {
                 throw ProcessorError.cancelled
