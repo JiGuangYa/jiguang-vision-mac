@@ -756,7 +756,7 @@ struct ContentView: View {
                         Button("重试清理", action: model.retryRecoveryCleanup)
                             .buttonStyle(.bordered)
                             .tint(.orange)
-                            .accessibilityLabel("重试清理恢复记录")
+                            .accessibilityLabel("重试清理暂存目录与恢复记录")
                             .accessibilityIdentifier("recovery.retryCleanup")
                     }
                 }
@@ -769,16 +769,22 @@ struct ContentView: View {
                     if !model.completedOutputs.isEmpty {
                         Label("成功 \(model.completedOutputs.count) 个", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
+                            .accessibilityLabel("成功 \(model.completedOutputs.count) 个")
+                            .accessibilityIdentifier("processing.successCount")
                     }
                     if !model.failedItems.isEmpty {
                         Label("失败 \(model.failedItems.count) 个", systemImage: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
+                            .accessibilityLabel("失败 \(model.failedItems.count) 个")
+                            .accessibilityIdentifier("processing.failureCount")
                     }
                     Spacer()
                     if !model.failedItems.isEmpty && !model.isProcessing {
                         Button("仅重试失败项", action: model.retryFailed)
                             .buttonStyle(.borderedProminent)
                             .tint(.orange)
+                            .accessibilityLabel("仅重试失败项")
+                            .accessibilityHint("修复源文件或参数后重新处理失败项，已经完成的输出不会重复计算")
                             .accessibilityIdentifier("processing.retryFailures")
                     }
                     if !model.completedOutputs.isEmpty {
@@ -824,7 +830,7 @@ struct ContentView: View {
             if !model.failedItems.isEmpty {
                 DisclosureGroup("失败明细", isExpanded: $showsFailures) {
                     VStack(spacing: 0) {
-                        ForEach(model.failedItems, id: \.input) { failure in
+                        ForEach(Array(model.failedItems.enumerated()), id: \.offset) { index, failure in
                             HStack(alignment: .top, spacing: 9) {
                                 Image(systemName: "exclamationmark.octagon.fill")
                                     .foregroundStyle(.orange)
@@ -832,11 +838,13 @@ struct ContentView: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(failure.input.lastPathComponent)
                                         .font(.caption.weight(.semibold))
+                                        .accessibilityIdentifier("processing.failure.\(index).filename")
                                     Text(failure.message)
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
                                         .textSelection(.enabled)
+                                        .accessibilityIdentifier("processing.failure.\(index).message")
                                 }
                                 Spacer()
                             }

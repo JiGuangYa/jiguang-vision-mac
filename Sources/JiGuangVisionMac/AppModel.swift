@@ -70,7 +70,9 @@ final class AppModel: ObservableObject {
     private var recommendationDismissed = false
     private let settingsStore: AppSettingsStore?
     private let processingSessionStore: ProcessingSessionStore
+    private let processInstanceLease: ProcessLifetimeLease
     private var activeProcessingSession: PendingProcessingSession?
+    private var restoredSessionPendingTakeover: PendingProcessingSession?
     private var completedOutputPaths = Set<String>()
     private var processingActivity: NSObjectProtocol?
     private var preservesSessionForTermination = false
@@ -82,22 +84,32 @@ final class AppModel: ObservableObject {
 
     init(
         defaults: UserDefaults = .standard,
-        processingSessionStore: ProcessingSessionStore = ProcessingSessionStore()
+        processingSessionStore: @autoclosure () -> ProcessingSessionStore = ProcessingSessionStore()
     ) {
+        let processInstanceLease = JiGuangInstanceLease.shared
         let uiSmokeTestRoot = ProcessInfo.processInfo.environment["JGV_UI_SMOKE_TEST_ROOT"]
             .map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL }
         let settingsStore = uiSmokeTestRoot == nil ? AppSettingsStore(defaults: defaults) : nil
         let activeProcessingSessionStore: ProcessingSessionStore
-        if let uiSmokeTestRoot {
+        if !processInstanceLease.isHeld {
+            // Do not even evaluate the default store factory: resolving its
+            // legacy path probes the recovery directory. This inert instance
+            // exists only to finish stored-property initialization before the
+            // guarded early return below.
+            activeProcessingSessionStore = ProcessingSessionStore(
+                fileURL: URL(fileURLWithPath: "/dev/null/jgv-no-instance-lease")
+            )
+        } else if let uiSmokeTestRoot {
             let recoveryFile = uiSmokeTestRoot
                 .appendingPathComponent("Library/Application Support/JiGuang Vision Mac/recovery", isDirectory: true)
                 .appendingPathComponent("pending-session.json")
             activeProcessingSessionStore = ProcessingSessionStore(fileURL: recoveryFile)
         } else {
-            activeProcessingSessionStore = processingSessionStore
+            activeProcessingSessionStore = processingSessionStore()
         }
         self.settingsStore = settingsStore
         self.processingSessionStore = activeProcessingSessionStore
+        self.processInstanceLease = processInstanceLease
         if let saved = settingsStore?.load() {
             mode = saved.mode
             options = saved.options
@@ -105,6 +117,11 @@ final class AppModel: ObservableObject {
             mode = .imageUpscale
             options = ProcessingOptions()
         }
+        // A losing second process must not even read the recovery store: load
+        // can legitimately finish committed clear transactions or quarantine
+        // corrupt files. The shared lifetime lease makes this independent of
+        // whether SwiftUI initializes the model or delegate first.
+        guard processInstanceLease.isHeld else { return }
         switch activeProcessingSessionStore.loadForLaunch() {
         case .noSession:
             break
@@ -138,8 +155,11 @@ final class AppModel: ObservableObject {
     }
 
     var canStart: Bool {
-        !isProcessing && !isGeneratingPreview && !isInstallingGenerativeModels && !isScanningFiles &&
-            !recoveryCleanupPending &&
+        let interruptedSessionIsPrepared = interruptedSession == nil ||
+            restoredSessionPendingTakeover?.identifier == interruptedSession?.identifier
+        return processInstanceLease.isHeld &&
+            !isProcessing && !isGeneratingPreview && !isInstallingGenerativeModels && !isScanningFiles &&
+            interruptedSessionIsPrepared && !recoveryCleanupPending &&
             !selectedFiles.isEmpty && toolStatus.isReady(for: mode, options: options) &&
             options.validationIssue(for: mode) == nil
     }
@@ -210,14 +230,25 @@ final class AppModel: ObservableObject {
                         self?.modelInstallDetail = update.detail
                     }
                 }
-                try Task.checkCancellation()
+                // A successful return means the installer crossed its
+                // non-cancellable atomic replacement boundary and completed
+                // post-install validation. Do not relabel that durable success
+                // as cancelled merely because the UI task was cancelled late.
                 self.refreshTools()
+                let successMessage: String
                 if result.wasAlreadyInstalled {
-                    self.alertMessage = "VOSR Core ML 模型已经完整安装，无需重复复制。"
+                    successMessage = "VOSR Core ML 模型已经完整安装，无需重复复制。"
                 } else if let backup = result.backupURL {
-                    self.alertMessage = "VOSR Core ML 模型安装并复核完成。\n旧模型已安全备份到：\n\(backup.path)"
+                    successMessage = "VOSR Core ML 模型安装并复核完成。\n旧模型已安全备份到：\n\(backup.path)"
                 } else {
-                    self.alertMessage = "VOSR Core ML 模型安装并复核完成，现在可以使用生成式重绘和双引擎局部对比。"
+                    successMessage = "VOSR Core ML 模型安装并复核完成，现在可以使用生成式重绘和双引擎局部对比。"
+                }
+                if let warning = result.warning {
+                    self.modelInstallStage = "模型安装完成（有警告）"
+                    self.modelInstallDetail = "⚠️ \(warning)"
+                    self.alertMessage = "\(successMessage)\n\n⚠️ 安装警告\n\(warning)"
+                } else {
+                    self.alertMessage = successMessage
                 }
             } catch is CancellationError {
                 self.modelInstallStage = "模型安装已取消"
@@ -373,6 +404,7 @@ final class AppModel: ObservableObject {
         completedOutputPaths.removeAll(keepingCapacity: true)
         failedItems.removeAll()
         preservesRecoveredOutputsOnNextStart = false
+        restoredSessionPendingTakeover = nil
         progress = 0
         stage = "等待开始"
         stageDetail = ""
@@ -382,52 +414,100 @@ final class AppModel: ObservableObject {
 
     func restoreInterruptedSession() {
         guard !isProcessing, let session = interruptedSession else { return }
-        do {
-            try processingSessionStore.clear()
-        } catch {
-            reportRecoveryCleanupFailure(
-                "无法清除旧恢复记录，因此尚未恢复任务。记录与恢复卡片均保持不变，可稍后重试",
-                error: error
-            )
+        restoredSessionPendingTakeover = nil
+        preservesRecoveredOutputsOnNextStart = false
+        let mountedVolumes = FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: nil,
+            options: []
+        ) ?? []
+        let unavailableVolumes = ProcessingSessionStore.unmountedVolumeRoots(
+            for: session,
+            mountedVolumeURLs: mountedVolumes
+        )
+        guard unavailableVolumes.isEmpty else {
+            let paths = unavailableVolumes.map(\.path).joined(separator: "\n")
+            alertMessage = """
+            上次任务使用的外置磁盘尚未挂载，恢复记录和卡片已完整保留。请先重新连接磁盘后再恢复：
+
+            \(paths)
+            """
             return
         }
-        let remaining = session.remainingInputs.filter {
-            FileManager.default.fileExists(atPath: $0.path) && SupportedMedia.accepts($0, for: session.mode)
-        }
-        let outputs = session.completedOutputs.filter { FileManager.default.fileExists(atPath: $0.path) }
-        let missingCount = session.remainingInputs.count - remaining.count
 
-        let cleanupFailures = processingSessionStore.cleanupWorkDirectories(for: session)
-        interruptedSession = nil
+        var remaining: [URL] = []
+        var missingCount = 0
+        for input in session.remainingInputs {
+            do {
+                if try ProcessingSessionStore.readableRegularFileExists(at: input),
+                   SupportedMedia.accepts(input, for: session.mode) {
+                    remaining.append(input)
+                } else {
+                    missingCount += 1
+                }
+            } catch {
+                alertMessage = """
+                暂时无法读取待恢复素材，恢复记录和卡片已完整保留。请修复磁盘、权限或文件系统问题后重试：
+
+                \(input.path)
+                \(error.localizedDescription)
+                """
+                return
+            }
+        }
+        var outputs: [URL] = []
+        var missingOutputCount = 0
+        for output in session.completedOutputs {
+            do {
+                if try ProcessingSessionStore.readableRegularFileExists(at: output) {
+                    outputs.append(output)
+                } else {
+                    missingOutputCount += 1
+                }
+            } catch {
+                alertMessage = """
+                暂时无法读取上次任务的已完成输出，恢复记录和卡片已完整保留。请修复磁盘、权限或文件系统问题后重试：
+
+                \(output.path)
+                \(error.localizedDescription)
+                """
+                return
+            }
+        }
+
+        // Keep the on-disk session and its recovery card until Start has
+        // removed stale work directories and durably saved an owned takeover
+        // snapshot with this exact identifier.
+        restoredSessionPendingTakeover = session
         recoveryCleanupPending = false
         recoveryRecordCleanupWarning = nil
-        recoveryWorkDirectoryWarning = cleanupFailures.isEmpty
-            ? nil
-            : cleanupFailureMessage(cleanupFailures, prefix: "任务已恢复，但部分旧暂存目录无法清理")
+        recoveryWorkDirectoryWarning = nil
         closePreview()
         mode = session.mode
         options = session.options
         selectedFiles = remaining
         completedOutputs = outputs
         completedOutputPaths = Set(outputs.map { $0.standardizedFileURL.path })
-        preservesRecoveredOutputsOnNextStart = !outputs.isEmpty && !remaining.isEmpty
+        preservesRecoveredOutputsOnNextStart = !outputs.isEmpty
         failedItems.removeAll()
         progress = outputs.isEmpty ? 0 : Double(outputs.count) / Double(max(1, outputs.count + remaining.count))
         stage = remaining.isEmpty ? "已恢复完成结果" : "已恢复上次未完成任务"
         stageDetail = remaining.isEmpty
-            ? "找到 \(outputs.count) 个已完成文件"
-            : "待继续 \(remaining.count) 个，已完成 \(outputs.count) 个"
+            ? "找到 \(outputs.count) 个已完成文件；恢复点仍安全保留"
+            : "待继续 \(remaining.count) 个，已完成 \(outputs.count) 个；开始时安全接管恢复点"
         var notices: [String] = []
         if missingCount > 0 { notices.append("恢复时有 \(missingCount) 个源文件已移动或删除，未加入队列。") }
-        if let recoveryWorkDirectoryWarning { notices.append(recoveryWorkDirectoryWarning) }
+        if missingOutputCount > 0 {
+            notices.append("恢复时有 \(missingOutputCount) 个已完成输出已移动或删除，未加入结果列表。")
+        }
         if !notices.isEmpty { alertMessage = notices.joined(separator: "\n\n") }
         refreshModelRecommendation()
     }
 
     func dismissInterruptedSession() {
         guard let session = interruptedSession else { return }
+        let cleanupFailures: [URL]
         do {
-            try processingSessionStore.clear()
+            cleanupFailures = try processingSessionStore.clearSessionArtifacts(for: session)
         } catch {
             reportRecoveryCleanupFailure(
                 "无法清除旧恢复记录，因此尚未忽略该任务。记录与恢复卡片均保持不变，可稍后重试",
@@ -435,15 +515,19 @@ final class AppModel: ObservableObject {
             )
             return
         }
-        let cleanupFailures = processingSessionStore.cleanupWorkDirectories(for: session)
+        guard cleanupFailures.isEmpty else {
+            reportRecoveryWorkDirectoryCleanupFailure(
+                cleanupFailures,
+                context: "尚未忽略该任务；部分旧暂存目录无法清理，恢复记录与卡片均已保留"
+            )
+            return
+        }
         interruptedSession = nil
+        restoredSessionPendingTakeover = nil
         preservesRecoveredOutputsOnNextStart = false
         recoveryCleanupPending = false
         recoveryRecordCleanupWarning = nil
-        recoveryWorkDirectoryWarning = cleanupFailures.isEmpty
-            ? nil
-            : cleanupFailureMessage(cleanupFailures, prefix: "恢复记录已忽略，但部分旧暂存目录无法清理")
-        if let recoveryWorkDirectoryWarning { alertMessage = recoveryWorkDirectoryWarning }
+        recoveryWorkDirectoryWarning = nil
     }
 
     func applyModelRecommendation() {
@@ -600,11 +684,58 @@ final class AppModel: ObservableObject {
             return false
         }
         guard canStart, !inputs.isEmpty else { return false }
-        let existingOutputs = preservingCompletedOutputs ? completedOutputs : []
+        let resumedSession = restoredSessionPendingTakeover.flatMap { restored in
+            interruptedSession?.identifier == restored.identifier ? restored : nil
+        }
+        if let resumedSession {
+            for input in inputs {
+                do {
+                    guard try ProcessingSessionStore.readableRegularFileExists(at: input) else {
+                        alertMessage = "待恢复素材已不存在，任务尚未开始，原恢复记录仍保留。请重新点击“恢复任务”刷新队列：\n\(input.path)"
+                        return false
+                    }
+                } catch {
+                    alertMessage = "待恢复素材暂时不可读，任务尚未开始，原恢复记录仍保留：\n\(input.path)\n\(error.localizedDescription)"
+                    return false
+                }
+            }
+            for output in completedOutputs {
+                do {
+                    guard try ProcessingSessionStore.readableRegularFileExists(at: output) else {
+                        alertMessage = "已完成输出在接管前已不存在，任务尚未开始，原恢复记录仍保留。请重新点击“恢复任务”刷新结果：\n\(output.path)"
+                        return false
+                    }
+                } catch {
+                    alertMessage = "已完成输出在接管前暂时不可读，任务尚未开始，原恢复记录仍保留：\n\(output.path)\n\(error.localizedDescription)"
+                    return false
+                }
+            }
+            do {
+                let cleanupFailures = try processingSessionStore.prepareSessionForResume(resumedSession)
+                guard cleanupFailures.isEmpty else {
+                    reportRecoveryWorkDirectoryCleanupFailure(
+                        cleanupFailures,
+                        context: "恢复任务尚未开始；旧暂存目录无法安全清理，恢复记录与卡片均已保留"
+                    )
+                    return false
+                }
+            } catch {
+                reportRecoveryCleanupFailure(
+                    "恢复任务尚未开始；无法验证或准备原恢复记录，记录与卡片均已保留",
+                    error: error
+                )
+                return false
+            }
+        }
+
+        let existingOutputs = resumedSession == nil
+            ? (preservingCompletedOutputs ? completedOutputs : [])
+            : completedOutputs
         let selectedMode = mode
         let selectedOptions = options
-        let interruptedSessionToReplace = interruptedSession
         activeProcessingSession = PendingProcessingSession(
+            identifier: resumedSession?.identifier ?? UUID(),
+            startedAt: resumedSession?.startedAt ?? Date(),
             mode: selectedMode,
             options: selectedOptions,
             remainingInputs: inputs,
@@ -615,11 +746,15 @@ final class AppModel: ObservableObject {
         guard persistActiveProcessingSession(
             failureContext: "无法创建任务恢复记录，处理没有开始"
         ) else {
-            activeProcessingSession = nil
+            self.activeProcessingSession = nil
             recoverySnapshotNeedsRewrite = false
             stage = "无法开始处理"
             stageDetail = "请解决恢复记录写入问题后重试"
             return false
+        }
+        if resumedSession != nil {
+            interruptedSession = nil
+            restoredSessionPendingTakeover = nil
         }
         preservesSessionForTermination = false
         recoveryRecordCleanupWarning = nil
@@ -638,16 +773,6 @@ final class AppModel: ObservableObject {
         }
         failedItems.removeAll()
         softwareEncoderFallbackDecision = nil
-        if let interruptedSessionToReplace {
-            let cleanupFailures = processingSessionStore.cleanupWorkDirectories(for: interruptedSessionToReplace)
-            interruptedSession = nil
-            recoveryWorkDirectoryWarning = cleanupFailures.isEmpty
-                ? nil
-                : cleanupFailureMessage(cleanupFailures, prefix: "新任务已安全记录，但部分旧暂存目录无法清理")
-            if let recoveryWorkDirectoryWarning {
-                appendLog("[任务恢复] \(recoveryWorkDirectoryWarning)")
-            }
-        }
         let progressMailbox = ProgressUpdateMailbox()
         activeProgressMailbox = progressMailbox
 
@@ -688,7 +813,7 @@ final class AppModel: ObservableObject {
                 self.progress = 1
                 if report.failures.isEmpty {
                     self.stage = "全部完成"
-                    self.stageDetail = "已生成 \(report.outputs.count) 个文件"
+                    self.stageDetail = "累计完成 \(self.completedOutputs.count) 个文件"
                 } else if report.outputs.isEmpty {
                     self.stage = "本批文件均未完成"
                     self.stageDetail = "\(report.failedCount) 个失败；可展开原因后只重试失败项"
@@ -779,14 +904,32 @@ final class AppModel: ObservableObject {
 
     func retryRecoveryCleanup() {
         guard canRetryRecoveryCleanup else { return }
+        guard let activeProcessingSession else {
+            let message = "无法确认残留恢复记录的任务所有者，未执行无主清理；请重启应用重新读取记录。"
+            recoveryRecordCleanupWarning = message
+            alertMessage = message
+            appendLog("[任务恢复] \(message)")
+            return
+        }
         do {
-            try processingSessionStore.clear()
-            activeProcessingSession = nil
+            let cleanupFailures = try processingSessionStore.clearSessionArtifacts(
+                for: activeProcessingSession
+            )
+            guard cleanupFailures.isEmpty else {
+                reportRecoveryWorkDirectoryCleanupFailure(
+                    cleanupFailures,
+                    context: "仍有暂存目录无法清理；恢复记录继续保留，可修复权限或占用后重试"
+                )
+                return
+            }
+            self.activeProcessingSession = nil
             recoverySnapshotNeedsRewrite = false
             recoveryCleanupPending = false
             recoveryPersistenceWarning = nil
             recoveryRecordCleanupWarning = nil
-            appendLog("[任务恢复] 残留恢复记录已清除")
+            recoveryWorkDirectoryWarning = nil
+            stageDetail = "残留暂存目录与恢复记录已清理"
+            appendLog("[任务恢复] 残留暂存目录与恢复记录已清除")
         } catch {
             reportRecoveryCleanupFailure("仍无法清除残留恢复记录，可修复权限或磁盘问题后重试", error: error)
         }
@@ -909,13 +1052,28 @@ final class AppModel: ObservableObject {
 
     private func finishActiveProcessingSession() {
         guard !preservesSessionForTermination else { return }
+        guard let activeProcessingSession else { return }
         do {
-            try processingSessionStore.clear()
-            activeProcessingSession = nil
+            let cleanupFailures = try processingSessionStore.clearSessionArtifacts(
+                for: activeProcessingSession
+            )
+            guard cleanupFailures.isEmpty else {
+                recoveryCleanupPending = true
+                if stageDetail.contains("临时文件已清理") {
+                    stageDetail = "部分暂存目录尚未清理；恢复记录已保留，可重试清理"
+                }
+                reportRecoveryWorkDirectoryCleanupFailure(
+                    cleanupFailures,
+                    context: "任务已经结束，但部分暂存目录无法清理；恢复记录已保留，已完成输出不会受影响"
+                )
+                return
+            }
+            self.activeProcessingSession = nil
             recoverySnapshotNeedsRewrite = false
             recoveryCleanupPending = false
             recoveryPersistenceWarning = nil
             recoveryRecordCleanupWarning = nil
+            recoveryWorkDirectoryWarning = nil
         } catch {
             recoveryCleanupPending = true
             reportRecoveryCleanupFailure(
@@ -928,6 +1086,13 @@ final class AppModel: ObservableObject {
     private func reportRecoveryCleanupFailure(_ context: String, error: Error) {
         let message = "\(context)：\(error.localizedDescription)"
         recoveryRecordCleanupWarning = message
+        alertMessage = message
+        appendLog("[任务恢复] \(message)")
+    }
+
+    private func reportRecoveryWorkDirectoryCleanupFailure(_ failures: [URL], context: String) {
+        let message = cleanupFailureMessage(failures, prefix: context)
+        recoveryWorkDirectoryWarning = message
         alertMessage = message
         appendLog("[任务恢复] \(message)")
     }

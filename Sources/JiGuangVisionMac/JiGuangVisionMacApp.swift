@@ -1,12 +1,48 @@
 import AppKit
+import JiGuangVisionCore
 import SwiftUI
+
+enum JiGuangInstanceLease {
+    static let shared = ProcessLifetimeLease(fileURL: leaseURL())
+
+    private static func leaseURL() -> URL {
+        if let smokeRoot = ProcessInfo.processInfo.environment["JGV_UI_SMOKE_TEST_ROOT"],
+           !smokeRoot.isEmpty {
+            return URL(fileURLWithPath: smokeRoot, isDirectory: true)
+                .appendingPathComponent(
+                    "Library/Application Support/JiGuang Vision Mac/instance.lock"
+                )
+        }
+        let applicationSupport = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first ?? URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+        return applicationSupport
+            .appendingPathComponent("JiGuang Vision Mac", isDirectory: true)
+            .appendingPathComponent("instance.lock")
+    }
+}
 
 @MainActor
 final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
     private weak var model: AppModel?
     private var pendingURLs: [URL] = []
+    private let instanceLease = JiGuangInstanceLease.shared
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard let instanceLeaseError = instanceLease.acquisitionError else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "JiGuang Vision Mac 已在运行"
+        alert.informativeText = instanceLeaseError
+        alert.addButton(withTitle: "退出此实例")
+        alert.runModal()
+        NSApplication.shared.terminate(nil)
+    }
 
     func connect(to model: AppModel) {
+        guard instanceLease.isHeld else { return }
         self.model = model
         guard !pendingURLs.isEmpty else { return }
         let urls = pendingURLs
@@ -15,6 +51,7 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
+        guard instanceLease.isHeld else { return }
         if let model {
             model.openExternalURLs(urls)
         } else {
@@ -23,6 +60,7 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard instanceLease.isHeld else { return .terminateNow }
         guard let model else { return .terminateNow }
         if model.canRetryRecoveryCleanup {
             let alert = NSAlert()
@@ -44,6 +82,10 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
             return model.prepareForRecoveryTermination() ? .terminateNow : .terminateCancel
         }
         return .terminateCancel
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        instanceLease.release()
     }
 }
 

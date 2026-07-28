@@ -1,13 +1,88 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 import JiGuangVisionCore
 
+private final class ConcurrentCommitRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var outputs: [URL] = []
+    private var errorCount = 0
+
+    func record(_ result: Result<URL, Error>) {
+        lock.lock()
+        defer { lock.unlock() }
+        switch result {
+        case let .success(output): outputs.append(output)
+        case .failure: errorCount += 1
+        }
+    }
+
+    func snapshot() -> (outputs: [URL], errorCount: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (outputs, errorCount)
+    }
+}
+
+private final class InstallerTestSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private let releaseSemaphore = DispatchSemaphore(value: 0)
+    private var storage = false
+
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+
+    func signal() {
+        lock.lock()
+        storage = true
+        lock.unlock()
+    }
+
+    func signalAndWaitForRelease() {
+        signal()
+        releaseSemaphore.wait()
+    }
+
+    func release() {
+        releaseSemaphore.signal()
+    }
+}
+
 @main
+@MainActor
 struct SelfTest {
     private static var checkCount = 0
 
     static func main() async {
+        if CommandLine.arguments.count == 5,
+           CommandLine.arguments[1] == "--guarded-recovery-child" {
+            let lease = ProcessLifetimeLease(
+                fileURL: URL(fileURLWithPath: CommandLine.arguments[2])
+            )
+            let store = ProcessingSessionStore(
+                fileURL: URL(fileURLWithPath: CommandLine.arguments[3])
+            )
+            if lease.isHeld {
+                _ = store.loadForLaunch()
+            }
+            try? Data(lease.isHeld ? "held".utf8 : "blocked".utf8).write(
+                to: URL(fileURLWithPath: CommandLine.arguments[4])
+            )
+            return
+        }
+        if CommandLine.arguments.count == 3,
+           CommandLine.arguments[1] == "--clear-recovery-child" {
+            let store = ProcessingSessionStore(
+                fileURL: URL(fileURLWithPath: CommandLine.arguments[2])
+            )
+            try? store.clear()
+            return
+        }
+
         var failures: [String] = []
 
         let boundedOutput = try? await ProcessRunner().run(
@@ -593,6 +668,124 @@ struct SelfTest {
             into: &failures
         )
         try? FileManager.default.removeItem(at: installerFixture)
+        let installerCancellationBoundary = generativeInstallerCancellationBoundaryIsAtomic()
+        check(
+            installerCancellationBoundary.beforeCommitPreservedDestination,
+            "模型安装交换前取消保留原目的目录并清理暂存",
+            into: &failures
+        )
+        check(
+            installerCancellationBoundary.afterCommitReturnedSuccess,
+            "模型安装进入不可中断交换后完整提交并返回成功",
+            into: &failures
+        )
+        let installerActiveGate = await generativeInstallerActiveGateAndTaskCancellationWork()
+        check(
+            installerActiveGate.concurrentInstallWasRejected,
+            "模型安装器确定性拒绝同实例并发安装",
+            into: &failures
+        )
+        check(
+            installerActiveGate.taskCancellationPropagated,
+            "Task.cancel 通过安装器取消处理传播到准备阶段",
+            into: &failures
+        )
+        let installerTaskCancellationBoundary = await generativeInstallerTaskCancellationBoundaryIsAtomic()
+        check(
+            installerTaskCancellationBoundary.beforeCommitWasCancelled,
+            "Task.cancel 在交换前取消并保留旧模型",
+            into: &failures
+        )
+        check(
+            installerTaskCancellationBoundary.afterCommitReturnedSuccess,
+            "Task.cancel 在交换开始后不改写成功终态",
+            into: &failures
+        )
+        let alreadyInstalledBoundary = generativeInstallerAlreadyInstalledBoundaryIsLinearized()
+        check(
+            alreadyInstalledBoundary.beforeCompletionWasCancelled,
+            "已安装快速返回在成功边界前响应取消",
+            into: &failures
+        )
+        check(
+            alreadyInstalledBoundary.afterCompletionReturnedSuccess,
+            "已安装快速返回在成功边界后拒绝假取消",
+            into: &failures
+        )
+        let postValidationRecovery = generativeInstallerPostValidationFailureRecoversSafely()
+        check(
+            postValidationRecovery.backupWasRestored,
+            "模型安装后复核失败时恢复旧模型备份",
+            into: &failures
+        )
+        check(
+            postValidationRecovery.badDestinationWasQuarantined,
+            "无旧备份且安装后复核失败时隔离坏模型",
+            into: &failures
+        )
+        let destinationLock = await generativeInstallerDestinationLockExcludesOtherInstances()
+        check(
+            destinationLock.secondInstanceWasRejected,
+            "模型安装目标锁跨实例非阻塞拒绝并发安装",
+            into: &failures
+        )
+        check(
+            destinationLock.lockWasReleased,
+            "模型安装目标锁在任务终止后可重新获取",
+            into: &failures
+        )
+        check(
+            GenerativeModelInstaller.interruptedSystemCallAttemptCountForTest(interruptionCount: 3) == 4,
+            "模型安装锁、原子改名与目录同步共享 EINTR 重试语义",
+            into: &failures
+        )
+        let atomicExchangeRecovery = generativeInstallerAtomicExchangeResiduesRecover()
+        check(
+            atomicExchangeRecovery.archiveFailurePreservedSuccess,
+            "原子交换后备份归档失败不伪报且保留旧模型",
+            into: &failures
+        )
+        check(
+            atomicExchangeRecovery.crashResidueWasRecovered,
+            "原子交换后崩溃残留可归档恢复",
+            into: &failures
+        )
+        check(
+            atomicExchangeRecovery.firstInstallRaceWasExclusive,
+            "首次安装竞态不覆盖并发出现的目标",
+            into: &failures
+        )
+        check(
+            generativeInstallerAbandonedStagingRecoveryCleans(),
+            "目标锁恢复流程清理无交换标记的废弃暂存目录",
+            into: &failures
+        )
+        let recoverySyncOrdering = await generativeInstallerRecoverySyncOrderingIsDurable()
+        check(
+            recoverySyncOrdering.markerSurvivedFailedParentSync,
+            "恢复父目录持久化失败时保留交换标记供下次重试",
+            into: &failures
+        )
+        check(
+            recoverySyncOrdering.retrySyncedBeforeMarkerRemoval,
+            "暂存已归档的恢复重试先持久化父目录再删除标记",
+            into: &failures
+        )
+        check(
+            recoverySyncOrdering.entrySyncFailureBlockedRecovery,
+            "持锁入口父目录持久化失败时不恢复、不清标记且不快速成功",
+            into: &failures
+        )
+        check(
+            generativeInstallerBackupDurabilityFailureRestoresOldModel(),
+            "备份目录持久化失败时原子恢复旧模型并报告失败",
+            into: &failures
+        )
+        check(
+            generativeInstallerDurabilityRollbackFailureWarnsTruthfully(),
+            "持久化失败且原子回滚失败时保留新模型并显式警告",
+            into: &failures
+        )
         let legacyOptions = try? JSONDecoder().decode(
             ProcessingOptions.self,
             from: Data("{\"scale\":3,\"interpolationFactor\":2,\"model\":\"realesrgan-x4plus\",\"tileSize\":0,\"chunkStorageLimitGB\":6,\"useTTA\":false,\"videoCodec\":\"automatic\",\"videoQuality\":\"balanced\",\"preserveMetadata\":true}".utf8)
@@ -733,6 +926,41 @@ struct SelfTest {
             .appendingPathComponent("jgv-recovery-selftest-\(UUID().uuidString)", isDirectory: true)
         let recoveryOutputDirectory = recoveryFixture.appendingPathComponent("JiGuang Vision Output", isDirectory: true)
         try? FileManager.default.createDirectory(at: recoveryOutputDirectory, withIntermediateDirectories: true)
+
+        let leaseFixture = recoveryFixture.appendingPathComponent("lease", isDirectory: true)
+        let leaseURL = leaseFixture.appendingPathComponent("instance.lock")
+        let primaryLease = ProcessLifetimeLease(fileURL: leaseURL)
+        let guardedRecoveryStore = ProcessingSessionStore(
+            fileURL: leaseFixture.appendingPathComponent("pending-session.json")
+        )
+        let guardedCorruptRecord = Data("{\"identifier\":\"must-not-be-touched".utf8)
+        try? guardedCorruptRecord.write(to: guardedRecoveryStore.fileURL)
+        let losingLease = ProcessLifetimeLease(fileURL: leaseURL)
+        let losingProcessWasBlocked = guardedRecoveryChildWasBlocked(
+            leaseURL: leaseURL,
+            recoveryURL: guardedRecoveryStore.fileURL,
+            statusURL: leaseFixture.appendingPathComponent("child-status")
+        )
+        if losingLease.isHeld {
+            _ = guardedRecoveryStore.loadForLaunch()
+        }
+        let guardedArchives = ((try? FileManager.default.contentsOfDirectory(
+            atPath: leaseFixture.path
+        )) ?? []).filter { $0.hasPrefix("corrupt-recovery-") }
+        check(
+            primaryLease.isHeld
+                && !losingLease.isHeld
+                && losingProcessWasBlocked
+                && (try? Data(contentsOf: guardedRecoveryStore.fileURL)) == guardedCorruptRecord
+                && guardedArchives.isEmpty,
+            "未持有进程生命周期 lease 的真实第二进程完全不访问或改写恢复记录",
+            into: &failures
+        )
+        primaryLease.release()
+        let successorLease = ProcessLifetimeLease(fileURL: leaseURL)
+        check(successorLease.isHeld, "主实例释放后新进程可接管生命周期 lease", into: &failures)
+        successorLease.release()
+
         let preferredOutput = recoveryOutputDirectory.appendingPathComponent("result.png")
         let stagedOutput = recoveryOutputDirectory.appendingPathComponent(".staged-output.png")
         try? Data("existing".utf8).write(to: preferredOutput)
@@ -744,6 +972,57 @@ struct SelfTest {
         check(committedCollision?.lastPathComponent == "result-2.png", "原子提交遇到同名文件自动编号", into: &failures)
         check((try? Data(contentsOf: preferredOutput)) == Data("existing".utf8), "原子提交不覆盖既有输出", into: &failures)
         check(committedCollision.flatMap { try? Data(contentsOf: $0) } == Data("validated".utf8), "原子提交保留暂存文件内容", into: &failures)
+
+        let cancelledCommitStage = recoveryOutputDirectory.appendingPathComponent(".cancelled-stage.png")
+        let cancelledCommitDestination = recoveryOutputDirectory.appendingPathComponent("cancelled.png")
+        try? Data("cancel-before-rename".utf8).write(to: cancelledCommitStage)
+        var preCommitCheckCount = 0
+        let cancellationAfterFileSyncWasHonored: Bool
+        do {
+            _ = try AtomicOutputCommitter.commit(
+                stagedOutput: cancelledCommitStage,
+                preferredDestination: cancelledCommitDestination,
+                beforeCommit: {
+                    preCommitCheckCount += 1
+                    throw CancellationError()
+                }
+            )
+            cancellationAfterFileSyncWasHonored = false
+        } catch is CancellationError {
+            cancellationAfterFileSyncWasHonored = true
+        } catch {
+            cancellationAfterFileSyncWasHonored = false
+        }
+        check(
+            cancellationAfterFileSyncWasHonored
+                && preCommitCheckCount == 1
+                && FileManager.default.fileExists(atPath: cancelledCommitStage.path)
+                && !FileManager.default.fileExists(atPath: cancelledCommitDestination.path),
+            "暂存文件 fsync 后取消会在线性化 rename 前停止提交",
+            into: &failures
+        )
+
+        let syncFailureStage = recoveryOutputDirectory.appendingPathComponent(".sync-failure-stage")
+        let extensionlessPreferred = recoveryOutputDirectory.appendingPathComponent("extensionless")
+        try? Data("existing-extensionless".utf8).write(to: extensionlessPreferred)
+        try? Data("committed-despite-sync-warning".utf8).write(to: syncFailureStage)
+        let syncFailureCommit = try? AtomicOutputCommitter.commit(
+            stagedOutput: syncFailureStage,
+            preferredDestination: extensionlessPreferred,
+            directorySynchronizer: { _ in throw POSIXError(.EIO) }
+        )
+        check(
+            syncFailureCommit?.lastPathComponent == "extensionless-2"
+                && syncFailureCommit.flatMap { try? Data(contentsOf: $0) }
+                    == Data("committed-despite-sync-warning".utf8),
+            "rename 后目录同步失败仍返回已提交结果且无扩展名编号不产生尾点",
+            into: &failures
+        )
+        check(
+            concurrentAtomicCommitsPreserveEveryOutput(in: recoveryOutputDirectory, rounds: 256),
+            "256 轮并发原子提交均不覆盖同名成品",
+            into: &failures
+        )
 
         let pendingInputA = recoveryFixture.appendingPathComponent("a.png")
         let pendingInputB = recoveryFixture.appendingPathComponent("b.png")
@@ -765,6 +1044,100 @@ struct SelfTest {
             (try? recoveryStore.load()) == pendingSession
                 && recoveryStore.loadForLaunch() == .session(pendingSession),
             "恢复记录可原子持久化并由启动路径读取",
+            into: &failures
+        )
+
+        let readableFixture = recoveryFixture.appendingPathComponent("readable-recovery", isDirectory: true)
+        let readableFile = readableFixture.appendingPathComponent("readable.png")
+        let missingFile = readableFixture.appendingPathComponent("missing.png")
+        let deniedDirectory = readableFixture.appendingPathComponent("denied", isDirectory: true)
+        let deniedFile = deniedDirectory.appendingPathComponent("denied.png")
+        try? FileManager.default.createDirectory(at: deniedDirectory, withIntermediateDirectories: true)
+        try? Data("readable".utf8).write(to: readableFile)
+        try? Data("denied".utf8).write(to: deniedFile)
+        let readablePathWasAccepted = (try? ProcessingSessionStore.readableRegularFileExists(
+            at: readableFile
+        )) == true
+        let missingPathWasConfirmed = (try? ProcessingSessionStore.readableRegularFileExists(
+            at: missingFile
+        )) == false
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o000],
+            ofItemAtPath: deniedDirectory.path
+        )
+        let deniedPathThrew: Bool
+        do {
+            _ = try ProcessingSessionStore.readableRegularFileExists(at: deniedFile)
+            deniedPathThrew = false
+        } catch {
+            deniedPathThrew = true
+        }
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o700],
+            ofItemAtPath: deniedDirectory.path
+        )
+        check(
+            readablePathWasAccepted && missingPathWasConfirmed && deniedPathThrew,
+            "恢复素材校验只把 ENOENT 当缺失并将 EACCES 保留为可重试错误",
+            into: &failures
+        )
+
+        let resumeOutputDirectory = recoveryFixture.appendingPathComponent("resume-output", isDirectory: true)
+        let resumeWorkDirectory = resumeOutputDirectory.appendingPathComponent(".jgv-image-resume", isDirectory: true)
+        let resumeWorkSentinel = resumeWorkDirectory.appendingPathComponent("frame.png")
+        let resumeInput = readableFixture.appendingPathComponent("resume-input.png")
+        let resumeOutput = resumeOutputDirectory.appendingPathComponent("resume-output.png")
+        try? FileManager.default.createDirectory(at: resumeWorkDirectory, withIntermediateDirectories: true)
+        try? Data("input".utf8).write(to: resumeInput)
+        try? Data("output".utf8).write(to: resumeOutput)
+        try? Data("temporary".utf8).write(to: resumeWorkSentinel)
+        let resumeSession = PendingProcessingSession(
+            startedAt: Date(timeIntervalSince1970: 234),
+            mode: .imageUpscale,
+            options: ProcessingOptions(scale: 2, outputDirectory: resumeOutputDirectory),
+            remainingInputs: [resumeInput],
+            completedOutputs: [resumeOutput],
+            workDirectories: [resumeWorkDirectory]
+        )
+        let resumeStore = ProcessingSessionStore(
+            fileURL: recoveryFixture.appendingPathComponent("resume-session.json")
+        )
+        try? resumeStore.save(resumeSession)
+        let validationSucceeded = (try? ProcessingSessionStore.readableRegularFileExists(at: resumeInput)) == true
+            && (try? ProcessingSessionStore.readableRegularFileExists(at: resumeOutput)) == true
+        let freshStoreAfterRestoreClick = ProcessingSessionStore(fileURL: resumeStore.fileURL)
+        check(
+            validationSucceeded && (try? freshStoreAfterRestoreClick.load()) == resumeSession,
+            "点击恢复仅验证并载入内存，崩溃重启仍可读取原恢复点",
+            into: &failures
+        )
+        let resumeSentinelWasLocked = setUserImmutable(true, at: resumeWorkSentinel)
+        let blockedResumeCleanup = try? resumeStore.prepareSessionForResume(resumeSession)
+        check(
+            resumeSentinelWasLocked
+                && blockedResumeCleanup == [resumeWorkDirectory.standardizedFileURL]
+                && (try? resumeStore.load()) == resumeSession,
+            "恢复接管前旧暂存清理失败时不启动且保留原恢复点",
+            into: &failures
+        )
+        let resumeSentinelWasUnlocked = !resumeSentinelWasLocked
+            || setUserImmutable(false, at: resumeWorkSentinel)
+        let preparedForResume = try? resumeStore.prepareSessionForResume(resumeSession)
+        let takeoverSession = PendingProcessingSession(
+            identifier: resumeSession.identifier,
+            startedAt: resumeSession.startedAt,
+            mode: resumeSession.mode,
+            options: resumeSession.options,
+            remainingInputs: [resumeInput],
+            completedOutputs: [resumeOutput]
+        )
+        try? resumeStore.save(takeoverSession)
+        check(
+            resumeSentinelWasUnlocked
+                && preparedForResume?.isEmpty == true
+                && !FileManager.default.fileExists(atPath: resumeWorkDirectory.path)
+                && (try? ProcessingSessionStore(fileURL: resumeStore.fileURL).load()) == takeoverSession,
+            "旧暂存清理后以同 identifier 持久接管，任意后续崩溃均恢复新队列",
             into: &failures
         )
 
@@ -795,12 +1168,81 @@ struct SelfTest {
             "恢复增量日志不重写原子基线且可完整回放",
             into: &failures
         )
-        try? journalStore.append([
-            .completed(input: journalInputB, output: journalOutputB),
-        ], to: UUID())
+        let wrongOwnerIdentifier = UUID()
+        let journalBeforeWrongOwnerAppend = try? Data(contentsOf: journalStore.journalFileURL)
+        let wrongOwnerAppendWasRejected: Bool
+        do {
+            try journalStore.append([
+                .completed(input: journalInputB, output: journalOutputB),
+            ], to: wrongOwnerIdentifier)
+            wrongOwnerAppendWasRejected = false
+        } catch let error as ProcessingSessionStoreError {
+            wrongOwnerAppendWasRejected = error == .ownershipConflict(
+                expected: wrongOwnerIdentifier,
+                actual: expectedJournalSession.identifier
+            )
+        } catch {
+            wrongOwnerAppendWasRejected = false
+        }
         check(
-            (try? journalStore.load()) == expectedJournalSession,
-            "恢复日志忽略其他任务的残留记录",
+            wrongOwnerAppendWasRejected
+                && (try? Data(contentsOf: journalStore.journalFileURL)) == journalBeforeWrongOwnerAppend
+                && (try? journalStore.load()) == expectedJournalSession,
+            "恢复日志拒绝其他任务写入且逐字节保持原记录",
+            into: &failures
+        )
+        let wrongOwnerSession = PendingProcessingSession(
+            identifier: wrongOwnerIdentifier,
+            startedAt: Date(timeIntervalSince1970: 457),
+            mode: .imageUpscale,
+            options: ProcessingOptions(scale: 2, outputDirectory: recoveryOutputDirectory),
+            remainingInputs: [journalInputB],
+            workDirectories: [recoveryWorkDirectory]
+        )
+        let baselineBeforeWrongOwnerSave = try? Data(contentsOf: journalStore.fileURL)
+        let journalBeforeWrongOwnerSave = try? Data(contentsOf: journalStore.journalFileURL)
+        let wrongOwnerSaveWasRejected: Bool
+        do {
+            try journalStore.save(wrongOwnerSession)
+            wrongOwnerSaveWasRejected = false
+        } catch let error as ProcessingSessionStoreError {
+            wrongOwnerSaveWasRejected = error == .ownershipConflict(
+                expected: wrongOwnerIdentifier,
+                actual: expectedJournalSession.identifier
+            )
+        } catch {
+            wrongOwnerSaveWasRejected = false
+        }
+        check(
+            wrongOwnerSaveWasRejected
+                && (try? Data(contentsOf: journalStore.fileURL)) == baselineBeforeWrongOwnerSave
+                && (try? Data(contentsOf: journalStore.journalFileURL)) == journalBeforeWrongOwnerSave
+                && (try? journalStore.load()) == expectedJournalSession,
+            "恢复快照拒绝其他任务替换且逐字节保持原记录",
+            into: &failures
+        )
+        let wrongOwnerCleanupWasRejected: Bool
+        do {
+            _ = try journalStore.clearSessionArtifacts(
+                for: wrongOwnerSession,
+                mountedVolumeURLs: []
+            )
+            wrongOwnerCleanupWasRejected = false
+        } catch let error as ProcessingSessionStoreError {
+            wrongOwnerCleanupWasRejected = error == .ownershipConflict(
+                expected: wrongOwnerIdentifier,
+                actual: expectedJournalSession.identifier
+            )
+        } catch {
+            wrongOwnerCleanupWasRejected = false
+        }
+        check(
+            wrongOwnerCleanupWasRejected
+                && FileManager.default.fileExists(atPath: recoveryWorkDirectory.path)
+                && (try? Data(contentsOf: journalStore.fileURL)) == baselineBeforeWrongOwnerSave
+                && (try? Data(contentsOf: journalStore.journalFileURL)) == journalBeforeWrongOwnerSave
+                && (try? journalStore.load()) == expectedJournalSession,
+            "恢复清理拒绝其他任务且不删除其恢复证据或暂存目录",
             into: &failures
         )
         if let handle = try? FileHandle(forWritingTo: journalStore.journalFileURL) {
@@ -1051,6 +1493,41 @@ struct SelfTest {
             into: &failures
         )
 
+        let alreadyRemovedParent = recoveryFixture.appendingPathComponent(
+            "already-removed-work",
+            isDirectory: true
+        )
+        let alreadyRemovedOutput = alreadyRemovedParent.appendingPathComponent(
+            "JiGuang Vision Output",
+            isDirectory: true
+        )
+        let alreadyRemovedWork = alreadyRemovedOutput.appendingPathComponent(
+            ".jgv-image-already-removed",
+            isDirectory: true
+        )
+        try? FileManager.default.createDirectory(at: alreadyRemovedWork, withIntermediateDirectories: true)
+        let alreadyRemovedSession = PendingProcessingSession(
+            startedAt: Date(timeIntervalSince1970: 1_500),
+            mode: .imageUpscale,
+            options: ProcessingOptions(scale: 2, outputDirectory: alreadyRemovedOutput),
+            remainingInputs: [alreadyRemovedParent.appendingPathComponent("input.png")],
+            workDirectories: [alreadyRemovedWork]
+        )
+        let alreadyRemovedStore = ProcessingSessionStore(
+            fileURL: alreadyRemovedParent.appendingPathComponent("recovery/pending-session.json")
+        )
+        try? alreadyRemovedStore.save(alreadyRemovedSession)
+        try? FileManager.default.removeItem(at: alreadyRemovedWork)
+        let alreadyRemovedCleanup = try? alreadyRemovedStore.clearSessionArtifacts(
+            for: alreadyRemovedSession
+        )
+        check(
+            alreadyRemovedCleanup?.isEmpty == true
+                && alreadyRemovedStore.loadForLaunch() == .noSession,
+            "处理器已删除暂存目录时正常结束仍清除恢复基线与 journal",
+            into: &failures
+        )
+
         let blockedClearParent = recoveryFixture.appendingPathComponent("blocked-clear", isDirectory: true)
         let blockedClearStore = ProcessingSessionStore(
             fileURL: blockedClearParent.appendingPathComponent("pending-session.json")
@@ -1090,6 +1567,115 @@ struct SelfTest {
             into: &failures
         )
 
+        let secondStepClearParent = recoveryFixture.appendingPathComponent(
+            "blocked-journal-clear",
+            isDirectory: true
+        )
+        let secondStepClearStore = ProcessingSessionStore(
+            fileURL: secondStepClearParent.appendingPathComponent("pending-session.json")
+        )
+        var secondStepClearSession = PendingProcessingSession(
+            startedAt: Date(timeIntervalSince1970: 5_678),
+            mode: .imageUpscale,
+            options: ProcessingOptions(scale: 2),
+            remainingInputs: [journalInputA, journalInputB]
+        )
+        try? secondStepClearStore.save(secondStepClearSession)
+        try? secondStepClearStore.append([
+            .completed(input: journalInputA, output: journalOutputA),
+        ], to: secondStepClearSession.identifier)
+        secondStepClearSession.markCompleted(input: journalInputA, output: journalOutputA)
+        let secondStepBaseline = try? Data(contentsOf: secondStepClearStore.fileURL)
+        let secondStepJournal = try? Data(contentsOf: secondStepClearStore.journalFileURL)
+        let journalWasMadeImmutable = setUserImmutable(true, at: secondStepClearStore.journalFileURL)
+        check(journalWasMadeImmutable, "建立 journal 第二步清理失败条件", into: &failures)
+
+        let secondStepClearWasRejected: Bool
+        if journalWasMadeImmutable {
+            do {
+                try secondStepClearStore.clear()
+                secondStepClearWasRejected = false
+            } catch {
+                secondStepClearWasRejected = true
+            }
+        } else {
+            secondStepClearWasRejected = false
+        }
+        let clearTransactionResidue = ((try? FileManager.default.contentsOfDirectory(
+            atPath: secondStepClearParent.path
+        )) ?? []).filter { $0.hasPrefix(".jgv-recovery-clear-") }
+        check(
+            secondStepClearWasRejected
+                && secondStepBaseline != nil
+                && secondStepJournal != nil
+                && (try? Data(contentsOf: secondStepClearStore.fileURL)) == secondStepBaseline
+                && (try? Data(contentsOf: secondStepClearStore.journalFileURL)) == secondStepJournal
+                && (try? secondStepClearStore.load()) == secondStepClearSession
+                && clearTransactionResidue.isEmpty,
+            "journal 第二步失败时事务回滚并保留可加载的完整证据",
+            into: &failures
+        )
+
+        let journalWasUnlocked = !journalWasMadeImmutable
+            || setUserImmutable(false, at: secondStepClearStore.journalFileURL)
+        let secondStepClearSucceededAfterUnlock: Bool
+        do {
+            try secondStepClearStore.clear()
+            secondStepClearSucceededAfterUnlock = true
+        } catch {
+            secondStepClearSucceededAfterUnlock = false
+        }
+        check(
+            journalWasUnlocked
+                && secondStepClearSucceededAfterUnlock
+                && !FileManager.default.fileExists(atPath: secondStepClearStore.fileURL.path)
+                && !FileManager.default.fileExists(atPath: secondStepClearStore.journalFileURL.path)
+                && secondStepClearStore.loadForLaunch() == .noSession,
+            "journal 解锁后可重试并完整清除恢复记录",
+            into: &failures
+        )
+
+        let clearCrashRecovery = clearTransactionCrashRecoveryWorks(
+            in: recoveryFixture.appendingPathComponent("clear-crash-recovery", isDirectory: true)
+        )
+        check(
+            clearCrashRecovery.baselineOnlyMoveRecovered,
+            "清理事务仅移动基线后崩溃可自动回滚并完整回放 journal",
+            into: &failures
+        )
+        check(
+            clearCrashRecovery.bothMovedWhilePreparingRecovered,
+            "清理事务移动两份记录但未提交时崩溃可自动回滚",
+            into: &failures
+        )
+        check(
+            clearCrashRecovery.committedDirectoryFinishedClear,
+            "清理事务目录提交后崩溃可自动完成清理且不复活旧任务",
+            into: &failures
+        )
+        check(
+            clearCrashRecovery.partialCommittedDeletionNeverResurrected,
+            "committed 目录递归删除失败后始终保持提交身份且二次访问不复活任务",
+            into: &failures
+        )
+        check(
+            clearCrashRecovery.legacyPreparingRecovered,
+            "旧候选版本无 marker 清理目录按未提交事务安全回滚",
+            into: &failures
+        )
+        check(
+            clearCrashRecovery.legacyCommittedFinishedClear,
+            "旧候选版本内部 marker 先迁移稳定 committed 身份再完成清理",
+            into: &failures
+        )
+        check(
+            clearTransactionSurvivesActualProcessKill(
+                in: recoveryFixture.appendingPathComponent("clear-real-kill", isDirectory: true)
+            ),
+            "真实子进程在 committed 递归删除中被 SIGKILL 后旧任务不会复活",
+            into: &failures
+        )
+
         let blockedCleanupParent = recoveryFixture.appendingPathComponent("blocked-cleanup", isDirectory: true)
         let blockedWorkDirectory = blockedCleanupParent.appendingPathComponent(".jgv-image-blocked", isDirectory: true)
         try? FileManager.default.createDirectory(at: blockedWorkDirectory, withIntermediateDirectories: true)
@@ -1119,7 +1705,129 @@ struct SelfTest {
             "暂存目录清理失败返回精确路径且权限恢复后可重试",
             into: &failures
         )
+
+        let retainedCleanupParent = recoveryFixture.appendingPathComponent("retained-cleanup", isDirectory: true)
+        let retainedOutputDirectory = retainedCleanupParent.appendingPathComponent(
+            "JiGuang Vision Output",
+            isDirectory: true
+        )
+        let retainedWorkDirectory = retainedOutputDirectory.appendingPathComponent(
+            ".jgv-video-retained",
+            isDirectory: true
+        )
+        let retainedSentinel = retainedWorkDirectory.appendingPathComponent("locked-frame.png")
+        try? FileManager.default.createDirectory(at: retainedWorkDirectory, withIntermediateDirectories: true)
+        try? Data("temporary".utf8).write(to: retainedSentinel)
+        let retainedCleanupSession = PendingProcessingSession(
+            startedAt: Date(timeIntervalSince1970: 6_789),
+            mode: .videoUpscale,
+            options: ProcessingOptions(scale: 2, outputDirectory: retainedOutputDirectory),
+            remainingInputs: [retainedCleanupParent.appendingPathComponent("input.mov")],
+            workDirectories: [retainedWorkDirectory]
+        )
+        let retainedCleanupStore = ProcessingSessionStore(
+            fileURL: recoveryFixture.appendingPathComponent("retained-cleanup-session.json")
+        )
+        try? retainedCleanupStore.save(retainedCleanupSession)
+        let retainedSentinelWasLocked = setUserImmutable(true, at: retainedSentinel)
+        let retainedCleanupFailures = try? retainedCleanupStore.clearSessionArtifacts(
+            for: retainedCleanupSession
+        )
+        check(
+            retainedSentinelWasLocked
+                && retainedCleanupFailures == [retainedWorkDirectory.standardizedFileURL]
+                && (try? retainedCleanupStore.load()) == retainedCleanupSession
+                && FileManager.default.fileExists(atPath: retainedWorkDirectory.path),
+            "暂存目录残留时保留可重试的完整恢复记录",
+            into: &failures
+        )
+        let retainedSentinelWasUnlocked = !retainedSentinelWasLocked
+            || setUserImmutable(false, at: retainedSentinel)
+        let retainedCleanupRetry = try? retainedCleanupStore.clearSessionArtifacts(
+            for: retainedCleanupSession
+        )
+        check(
+            retainedSentinelWasUnlocked
+                && retainedCleanupRetry?.isEmpty == true
+                && !FileManager.default.fileExists(atPath: retainedWorkDirectory.path)
+                && retainedCleanupStore.loadForLaunch() == .noSession,
+            "暂存目录限制解除后同时清理目录与恢复记录",
+            into: &failures
+        )
+
+        let unavailableVolumeRoot = URL(
+            fileURLWithPath: "/Volumes/JGV-SelfTest-Unmounted-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        let mountedVolumeRoot = URL(
+            fileURLWithPath: "/Volumes/JGV-SelfTest-Mounted-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        let volumeGuardParent = recoveryFixture.appendingPathComponent("volume-guard", isDirectory: true)
+        let volumeGuardOutput = volumeGuardParent.appendingPathComponent("output", isDirectory: true)
+        let volumeGuardWork = volumeGuardOutput.appendingPathComponent(".jgv-image-volume", isDirectory: true)
+        try? FileManager.default.createDirectory(at: volumeGuardWork, withIntermediateDirectories: true)
+        var volumeGuardSession = PendingProcessingSession(
+            startedAt: Date(timeIntervalSince1970: 7_890),
+            mode: .imageUpscale,
+            options: ProcessingOptions(scale: 2, outputDirectory: volumeGuardOutput),
+            remainingInputs: [unavailableVolumeRoot.appendingPathComponent("input.png")],
+            completedOutputs: [mountedVolumeRoot.appendingPathComponent("finished.png")],
+            workDirectories: [volumeGuardWork]
+        )
+        let volumeGuardStore = ProcessingSessionStore(
+            fileURL: volumeGuardParent.appendingPathComponent("pending-session.json")
+        )
+        try? volumeGuardStore.save(volumeGuardSession)
+        let volumeGuardRecord = try? Data(contentsOf: volumeGuardStore.fileURL)
+        let unavailableVolumeWasRejected: Bool
+        do {
+            _ = try volumeGuardStore.clearSessionArtifacts(
+                for: volumeGuardSession,
+                mountedVolumeURLs: [mountedVolumeRoot]
+            )
+            unavailableVolumeWasRejected = false
+        } catch let error as ProcessingSessionStoreError {
+            unavailableVolumeWasRejected = error == .unmountedVolumes([
+                unavailableVolumeRoot.standardizedFileURL.path,
+            ])
+        } catch {
+            unavailableVolumeWasRejected = false
+        }
+        check(
+            unavailableVolumeWasRejected
+                && FileManager.default.fileExists(atPath: volumeGuardWork.path)
+                && (try? Data(contentsOf: volumeGuardStore.fileURL)) == volumeGuardRecord
+                && (try? volumeGuardStore.load()) == volumeGuardSession,
+            "外置卷离线时所有清理入口保留恢复记录和本地暂存目录",
+            into: &failures
+        )
+        volumeGuardSession.markCompleted(
+            input: unavailableVolumeRoot.appendingPathComponent("input.png"),
+            output: mountedVolumeRoot.appendingPathComponent("finished.png")
+        )
+        let outputOnlyMissingRoots = ProcessingSessionStore.unmountedVolumeRoots(
+            for: volumeGuardSession,
+            mountedVolumeURLs: [unavailableVolumeRoot]
+        )
+        check(
+            outputOnlyMissingRoots == [mountedVolumeRoot.standardizedFileURL],
+            "外置卷预检覆盖已完成输出而非只检查待处理源文件",
+            into: &failures
+        )
+        let volumeGuardCleanupRetry = try? volumeGuardStore.clearSessionArtifacts(
+            for: volumeGuardSession,
+            mountedVolumeURLs: [unavailableVolumeRoot, mountedVolumeRoot]
+        )
+        check(
+            volumeGuardCleanupRetry?.isEmpty == true
+                && !FileManager.default.fileExists(atPath: volumeGuardWork.path)
+                && volumeGuardStore.loadForLaunch() == .noSession,
+            "外置卷重新挂载后可安全重试清理",
+            into: &failures
+        )
         try? FileManager.default.removeItem(at: blockedCleanupParent)
+        try? FileManager.default.removeItem(at: retainedCleanupParent)
         try? recoveryStore.clear()
         try? journalStore.clear()
         try? validTailStore.clear()
@@ -1161,6 +1869,1065 @@ struct SelfTest {
             try? await Task.sleep(for: .milliseconds(10))
         }
         return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    private static func setUserImmutable(_ immutable: Bool, at url: URL) -> Bool {
+        url.path.withCString { path in
+            chflags(path, immutable ? UInt32(UF_IMMUTABLE) : 0) == 0
+        }
+    }
+
+    private static func guardedRecoveryChildWasBlocked(
+        leaseURL: URL,
+        recoveryURL: URL,
+        statusURL: URL
+    ) -> Bool {
+        guard let executable = Bundle.main.executableURL else { return false }
+        let child = Process()
+        child.executableURL = executable
+        child.arguments = [
+            "--guarded-recovery-child",
+            leaseURL.path,
+            recoveryURL.path,
+            statusURL.path,
+        ]
+        child.standardOutput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
+        do {
+            try child.run()
+            child.waitUntilExit()
+            return child.terminationReason == .exit
+                && child.terminationStatus == 0
+                && (try? String(contentsOf: statusURL, encoding: .utf8)) == "blocked"
+        } catch {
+            return false
+        }
+    }
+
+    private static func clearTransactionCrashRecoveryWorks(
+        in root: URL
+    ) -> (
+        baselineOnlyMoveRecovered: Bool,
+        bothMovedWhilePreparingRecovered: Bool,
+        committedDirectoryFinishedClear: Bool,
+        partialCommittedDeletionNeverResurrected: Bool,
+        legacyPreparingRecovered: Bool,
+        legacyCommittedFinishedClear: Bool
+    ) {
+        let manager = FileManager.default
+        try? manager.removeItem(at: root)
+        try? manager.createDirectory(at: root, withIntermediateDirectories: true)
+
+        func preparedStore(named name: String) throws -> (
+            store: ProcessingSessionStore,
+            expected: PendingProcessingSession
+        ) {
+            let parent = root.appendingPathComponent(name, isDirectory: true)
+            let store = ProcessingSessionStore(
+                fileURL: parent.appendingPathComponent("pending-session.json")
+            )
+            let input = parent.appendingPathComponent("input.png")
+            let output = parent.appendingPathComponent("output.png")
+            var expected = PendingProcessingSession(
+                startedAt: Date(timeIntervalSince1970: 8_901),
+                mode: .imageUpscale,
+                options: ProcessingOptions(scale: 2),
+                remainingInputs: [input]
+            )
+            try store.save(expected)
+            try store.append([.completed(input: input, output: output)], to: expected.identifier)
+            expected.markCompleted(input: input, output: output)
+            return (store, expected)
+        }
+
+        func transactionDirectory(
+            for store: ProcessingSessionStore,
+            state: String
+        ) throws -> URL {
+            let directory = store.fileURL.deletingLastPathComponent().appendingPathComponent(
+                ".jgv-recovery-clear-\(state)\(UUID().uuidString)",
+                isDirectory: true
+            )
+            try manager.createDirectory(at: directory, withIntermediateDirectories: false)
+            return directory
+        }
+
+        var baselineOnlyMoveRecovered = false
+        do {
+            let fixture = try preparedStore(named: "baseline-only")
+            let transaction = try transactionDirectory(for: fixture.store, state: "preparing-")
+            try manager.moveItem(
+                at: fixture.store.fileURL,
+                to: transaction.appendingPathComponent(fixture.store.fileURL.lastPathComponent)
+            )
+            baselineOnlyMoveRecovered = try fixture.store.load() == fixture.expected
+                && manager.fileExists(atPath: fixture.store.fileURL.path)
+                && manager.fileExists(atPath: fixture.store.journalFileURL.path)
+                && !manager.fileExists(atPath: transaction.path)
+        } catch {
+            baselineOnlyMoveRecovered = false
+        }
+
+        var bothMovedWhilePreparingRecovered = false
+        do {
+            let fixture = try preparedStore(named: "both-uncommitted")
+            let transaction = try transactionDirectory(for: fixture.store, state: "preparing-")
+            try manager.moveItem(
+                at: fixture.store.fileURL,
+                to: transaction.appendingPathComponent(fixture.store.fileURL.lastPathComponent)
+            )
+            try manager.moveItem(
+                at: fixture.store.journalFileURL,
+                to: transaction.appendingPathComponent(fixture.store.journalFileURL.lastPathComponent)
+            )
+            bothMovedWhilePreparingRecovered = try fixture.store.load() == fixture.expected
+                && manager.fileExists(atPath: fixture.store.fileURL.path)
+                && manager.fileExists(atPath: fixture.store.journalFileURL.path)
+                && !manager.fileExists(atPath: transaction.path)
+        } catch {
+            bothMovedWhilePreparingRecovered = false
+        }
+
+        var committedDirectoryFinishedClear = false
+        do {
+            let fixture = try preparedStore(named: "committed")
+            let transaction = try transactionDirectory(for: fixture.store, state: "committed-")
+            try manager.moveItem(
+                at: fixture.store.fileURL,
+                to: transaction.appendingPathComponent(fixture.store.fileURL.lastPathComponent)
+            )
+            try manager.moveItem(
+                at: fixture.store.journalFileURL,
+                to: transaction.appendingPathComponent(fixture.store.journalFileURL.lastPathComponent)
+            )
+            committedDirectoryFinishedClear = fixture.store.loadForLaunch() == .noSession
+                && !manager.fileExists(atPath: fixture.store.fileURL.path)
+                && !manager.fileExists(atPath: fixture.store.journalFileURL.path)
+                && !manager.fileExists(atPath: transaction.path)
+        } catch {
+            committedDirectoryFinishedClear = false
+        }
+
+        var partialCommittedDeletionNeverResurrected = false
+        do {
+            let fixture = try preparedStore(named: "committed-partial-delete")
+            let transaction = try transactionDirectory(for: fixture.store, state: "committed-")
+            let archivedBaseline = transaction.appendingPathComponent(fixture.store.fileURL.lastPathComponent)
+            let archivedJournal = transaction.appendingPathComponent(fixture.store.journalFileURL.lastPathComponent)
+            try manager.moveItem(at: fixture.store.fileURL, to: archivedBaseline)
+            try manager.moveItem(at: fixture.store.journalFileURL, to: archivedJournal)
+            let immutableWasSet = setUserImmutable(true, at: archivedJournal)
+            let firstOutcome = fixture.store.loadForLaunch()
+            var firstAccessReportedFailure = false
+            if case .readFailed = firstOutcome { firstAccessReportedFailure = true }
+            let stayedCommitted = immutableWasSet
+                && firstAccessReportedFailure
+                && manager.fileExists(atPath: transaction.path)
+                && !manager.fileExists(atPath: fixture.store.fileURL.path)
+                && !manager.fileExists(atPath: fixture.store.journalFileURL.path)
+            let immutableWasCleared = !immutableWasSet || setUserImmutable(false, at: archivedJournal)
+            partialCommittedDeletionNeverResurrected = stayedCommitted
+                && immutableWasCleared
+                && fixture.store.loadForLaunch() == .noSession
+                && !manager.fileExists(atPath: transaction.path)
+                && !manager.fileExists(atPath: fixture.store.fileURL.path)
+                && !manager.fileExists(atPath: fixture.store.journalFileURL.path)
+        } catch {
+            partialCommittedDeletionNeverResurrected = false
+        }
+
+        var legacyPreparingRecovered = false
+        do {
+            let fixture = try preparedStore(named: "legacy-preparing")
+            let transaction = try transactionDirectory(for: fixture.store, state: "")
+            try manager.moveItem(
+                at: fixture.store.fileURL,
+                to: transaction.appendingPathComponent(fixture.store.fileURL.lastPathComponent)
+            )
+            try manager.moveItem(
+                at: fixture.store.journalFileURL,
+                to: transaction.appendingPathComponent(fixture.store.journalFileURL.lastPathComponent)
+            )
+            legacyPreparingRecovered = try fixture.store.load() == fixture.expected
+                && !manager.fileExists(atPath: transaction.path)
+        } catch {
+            legacyPreparingRecovered = false
+        }
+
+        var legacyCommittedFinishedClear = false
+        do {
+            let fixture = try preparedStore(named: "legacy-committed")
+            let transaction = try transactionDirectory(for: fixture.store, state: "")
+            try manager.moveItem(
+                at: fixture.store.fileURL,
+                to: transaction.appendingPathComponent(fixture.store.fileURL.lastPathComponent)
+            )
+            try manager.moveItem(
+                at: fixture.store.journalFileURL,
+                to: transaction.appendingPathComponent(fixture.store.journalFileURL.lastPathComponent)
+            )
+            try Data("committed\n".utf8).write(
+                to: transaction.appendingPathComponent(".committed")
+            )
+            legacyCommittedFinishedClear = fixture.store.loadForLaunch() == .noSession
+                && !manager.fileExists(atPath: transaction.path)
+                && !manager.fileExists(atPath: fixture.store.fileURL.path)
+                && !manager.fileExists(atPath: fixture.store.journalFileURL.path)
+        } catch {
+            legacyCommittedFinishedClear = false
+        }
+
+        return (
+            baselineOnlyMoveRecovered,
+            bothMovedWhilePreparingRecovered,
+            committedDirectoryFinishedClear,
+            partialCommittedDeletionNeverResurrected,
+            legacyPreparingRecovered,
+            legacyCommittedFinishedClear
+        )
+    }
+
+    private static func clearTransactionSurvivesActualProcessKill(in root: URL) -> Bool {
+        let manager = FileManager.default
+        try? manager.removeItem(at: root)
+        defer { try? manager.removeItem(at: root) }
+
+        do {
+            try manager.createDirectory(at: root, withIntermediateDirectories: true)
+            let store = ProcessingSessionStore(
+                fileURL: root.appendingPathComponent("pending-session.json")
+            )
+            let session = PendingProcessingSession(
+                startedAt: Date(timeIntervalSince1970: 9_012),
+                mode: .imageUpscale,
+                options: ProcessingOptions(scale: 2),
+                remainingInputs: [root.appendingPathComponent("input.png")]
+            )
+            try store.save(session)
+
+            // A directory is accepted as a clear source but takes long enough
+            // to remove recursively for the parent to kill the child after the
+            // committed rename has become observable.
+            try manager.createDirectory(at: store.journalFileURL, withIntermediateDirectories: false)
+            for index in 0..<25_000 {
+                _ = manager.createFile(
+                    atPath: store.journalFileURL.appendingPathComponent("entry-\(index)").path,
+                    contents: nil
+                )
+            }
+
+            guard let executable = Bundle.main.executableURL else { return false }
+            let child = Process()
+            child.executableURL = executable
+            child.arguments = ["--clear-recovery-child", store.fileURL.path]
+            child.standardOutput = FileHandle.nullDevice
+            child.standardError = FileHandle.nullDevice
+            try child.run()
+
+            var observedCommittedDirectory = false
+            let deadline = Date().addingTimeInterval(8)
+            while child.isRunning, Date() < deadline {
+                let entries = (try? manager.contentsOfDirectory(atPath: root.path)) ?? []
+                if entries.contains(where: { $0.hasPrefix(".jgv-recovery-clear-committed-") }) {
+                    observedCommittedDirectory = true
+                    _ = Darwin.kill(child.processIdentifier, SIGKILL)
+                    break
+                }
+                usleep(200)
+            }
+            child.waitUntilExit()
+            guard observedCommittedDirectory,
+                  child.terminationReason == .uncaughtSignal,
+                  child.terminationStatus == SIGKILL else { return false }
+
+            let outcome = store.loadForLaunch()
+            let residue = ((try? manager.contentsOfDirectory(atPath: root.path)) ?? []).filter {
+                $0.hasPrefix(".jgv-recovery-clear-")
+            }
+            return outcome == .noSession
+                && residue.isEmpty
+                && !manager.fileExists(atPath: store.fileURL.path)
+                && !manager.fileExists(atPath: store.journalFileURL.path)
+        } catch {
+            return false
+        }
+    }
+
+    private static func concurrentAtomicCommitsPreserveEveryOutput(
+        in parentDirectory: URL,
+        rounds: Int
+    ) -> Bool {
+        let manager = FileManager.default
+        let firstPayload = Data("first-payload".utf8)
+        let secondPayload = Data("second-payload".utf8)
+
+        for round in 0..<rounds {
+            let roundDirectory = parentDirectory.appendingPathComponent(
+                ".atomic-race-\(round)",
+                isDirectory: true
+            )
+            do {
+                try manager.createDirectory(at: roundDirectory, withIntermediateDirectories: false)
+                let stagedOutputs = [
+                    roundDirectory.appendingPathComponent(".first.png"),
+                    roundDirectory.appendingPathComponent(".second.png"),
+                ]
+                try firstPayload.write(to: stagedOutputs[0])
+                try secondPayload.write(to: stagedOutputs[1])
+
+                let preferredDestination = roundDirectory.appendingPathComponent("result.png")
+                let recorder = ConcurrentCommitRecorder()
+                let ready = DispatchGroup()
+                let finished = DispatchGroup()
+                let start = DispatchSemaphore(value: 0)
+                for stagedOutput in stagedOutputs {
+                    ready.enter()
+                    finished.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        ready.leave()
+                        start.wait()
+                        recorder.record(Result {
+                            try AtomicOutputCommitter.commit(
+                                stagedOutput: stagedOutput,
+                                preferredDestination: preferredDestination
+                            )
+                        })
+                        finished.leave()
+                    }
+                }
+                ready.wait()
+                stagedOutputs.forEach { _ in start.signal() }
+                finished.wait()
+
+                let result = recorder.snapshot()
+                let outputPaths = Set(result.outputs.map { $0.standardizedFileURL.path })
+                let outputPayloads = Set(result.outputs.compactMap { try? Data(contentsOf: $0) })
+                guard result.errorCount == 0,
+                      outputPaths.count == 2,
+                      outputPayloads == Set([firstPayload, secondPayload]) else {
+                    return false
+                }
+                try manager.removeItem(at: roundDirectory)
+            } catch {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func generativeInstallerActiveGateAndTaskCancellationWork() async -> (
+        concurrentInstallWasRejected: Bool,
+        taskCancellationPropagated: Bool
+    ) {
+        let installer = GenerativeModelInstaller()
+        let started = InstallerTestSignal()
+        let holdingTask = Task {
+            try await installer.holdActiveInstallationUntilCancelledForTest {
+                started.signal()
+            }
+        }
+        let startDeadline = Date().addingTimeInterval(1)
+        while !started.isSet, Date() < startDeadline {
+            await Task.yield()
+        }
+        guard started.isSet else {
+            holdingTask.cancel()
+            _ = try? await holdingTask.value
+            return (false, false)
+        }
+
+        let missingSource = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jgv-installer-gate-missing-\(UUID().uuidString)")
+        let unusedDestination = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jgv-installer-gate-destination-\(UUID().uuidString)", isDirectory: true)
+        let concurrentInstallWasRejected: Bool
+        do {
+            _ = try await installer.install(
+                from: missingSource,
+                destination: unusedDestination,
+                progress: { _ in }
+            )
+            concurrentInstallWasRejected = false
+        } catch let error as GenerativeModelInstallError {
+            concurrentInstallWasRejected = error == .installationInProgress
+                && error.errorDescription?.contains("正在进行") == true
+                && !FileManager.default.fileExists(atPath: unusedDestination.path)
+        } catch {
+            concurrentInstallWasRejected = false
+        }
+
+        holdingTask.cancel()
+        let cancellationReachedPreparation: Bool
+        do {
+            try await holdingTask.value
+            cancellationReachedPreparation = false
+        } catch is CancellationError {
+            cancellationReachedPreparation = true
+        } catch {
+            cancellationReachedPreparation = false
+        }
+        let gateWasReleased: Bool
+        do {
+            _ = try await installer.install(
+                from: missingSource,
+                destination: unusedDestination,
+                progress: { _ in }
+            )
+            gateWasReleased = true
+        } catch GenerativeModelInstallError.installationInProgress {
+            gateWasReleased = false
+        } catch {
+            gateWasReleased = true
+        }
+        return (concurrentInstallWasRejected, cancellationReachedPreparation && gateWasReleased)
+    }
+
+    private static func generativeInstallerDestinationLockExcludesOtherInstances() async -> (
+        secondInstanceWasRejected: Bool,
+        lockWasReleased: Bool
+    ) {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory
+            .appendingPathComponent("jgv-installer-destination-lock-\(UUID().uuidString)", isDirectory: true)
+        let destination = root.appendingPathComponent("vosr-coreml", isDirectory: true)
+        let missingSource = root.appendingPathComponent("missing-source")
+        defer { try? manager.removeItem(at: root) }
+
+        let firstInstaller = GenerativeModelInstaller()
+        let secondInstaller = GenerativeModelInstaller()
+        let started = InstallerTestSignal()
+        let holdingTask = Task {
+            try await firstInstaller.holdDestinationInstallationLockUntilCancelledForTest(
+                at: destination,
+                onStarted: { started.signal() }
+            )
+        }
+        let lockWasAcquired = await waitForInstallerSignal(started, timeout: 1)
+        guard lockWasAcquired else {
+            holdingTask.cancel()
+            _ = try? await holdingTask.value
+            return (false, false)
+        }
+
+        let secondInstanceWasRejected: Bool
+        do {
+            _ = try await secondInstaller.install(
+                from: missingSource,
+                destination: destination,
+                progress: { _ in }
+            )
+            secondInstanceWasRejected = false
+        } catch GenerativeModelInstallError.installationInProgress {
+            secondInstanceWasRejected = !manager.fileExists(atPath: destination.path)
+        } catch {
+            secondInstanceWasRejected = false
+        }
+
+        holdingTask.cancel()
+        _ = try? await holdingTask.value
+        let lockWasReleased: Bool
+        do {
+            _ = try await secondInstaller.install(
+                from: missingSource,
+                destination: destination,
+                progress: { _ in }
+            )
+            lockWasReleased = true
+        } catch GenerativeModelInstallError.installationInProgress {
+            lockWasReleased = false
+        } catch {
+            lockWasReleased = true
+        }
+        return (secondInstanceWasRejected, lockWasReleased)
+    }
+
+    private static func generativeInstallerAtomicExchangeResiduesRecover() -> (
+        archiveFailurePreservedSuccess: Bool,
+        crashResidueWasRecovered: Bool,
+        firstInstallRaceWasExclusive: Bool
+    ) {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory
+            .appendingPathComponent("jgv-installer-atomic-exchange-\(UUID().uuidString)", isDirectory: true)
+        let oldPayload = Data("old-model".utf8)
+        let newPayload = Data("new-model".utf8)
+        defer { try? manager.removeItem(at: root) }
+
+        let archiveParent = root.appendingPathComponent("archive-failure", isDirectory: true)
+        let archiveSource = archiveParent.appendingPathComponent("source", isDirectory: true)
+        let archiveDestination = archiveParent.appendingPathComponent("destination", isDirectory: true)
+        do {
+            try manager.createDirectory(at: archiveSource, withIntermediateDirectories: true)
+            try manager.createDirectory(at: archiveDestination, withIntermediateDirectories: true)
+            try newPayload.write(to: archiveSource.appendingPathComponent("new-model.bin"))
+            try oldPayload.write(to: archiveDestination.appendingPathComponent("old-model.bin"))
+        } catch {
+            return (false, false, false)
+        }
+        let archiveResult = try? GenerativeModelInstaller.installPreparedBundleWithBackupArchiveFailureForTest(
+            from: archiveSource,
+            to: archiveDestination
+        )
+        let residualBackup = archiveResult?.backupURL
+        let markerBeforeRecovery = ((try? manager.contentsOfDirectory(atPath: archiveDestination.path)) ?? [])
+            .contains(where: { $0.hasPrefix(".jgv-vosr-swap-") })
+        let residueWasTruthfullyReturned = archiveResult?.installedURL.standardizedFileURL
+                == archiveDestination.standardizedFileURL
+            && (try? Data(contentsOf: archiveDestination.appendingPathComponent("new-model.bin"))) == newPayload
+            && archiveResult?.warning?.contains("旧模型暂时保留") == true
+            && residualBackup?.lastPathComponent.hasPrefix(".vosr-coreml-stage-") == true
+            && residualBackup.map {
+                (try? Data(contentsOf: $0.appendingPathComponent("old-model.bin"))) == oldPayload
+            } == true
+            && markerBeforeRecovery
+        let recoveredArchiveBackups = try? GenerativeModelInstaller.recoverInterruptedAtomicExchangeForTest(
+            at: archiveDestination
+        )
+        let recoveredArchive = recoveredArchiveBackups?.first
+        let markerAfterRecovery = ((try? manager.contentsOfDirectory(atPath: archiveDestination.path)) ?? [])
+            .contains(where: { $0.hasPrefix(".jgv-vosr-swap-") })
+        let archiveFailurePreservedSuccess = residueWasTruthfullyReturned
+            && recoveredArchiveBackups?.count == 1
+            && recoveredArchive.map {
+                (try? Data(contentsOf: $0.appendingPathComponent("old-model.bin"))) == oldPayload
+            } == true
+            && residualBackup.map { !manager.fileExists(atPath: $0.path) } == true
+            && !markerAfterRecovery
+
+        let crashParent = root.appendingPathComponent("crash", isDirectory: true)
+        let crashSource = crashParent.appendingPathComponent("source", isDirectory: true)
+        let crashDestination = crashParent.appendingPathComponent("destination", isDirectory: true)
+        do {
+            try manager.createDirectory(at: crashSource, withIntermediateDirectories: true)
+            try manager.createDirectory(at: crashDestination, withIntermediateDirectories: true)
+            try newPayload.write(to: crashSource.appendingPathComponent("new-model.bin"))
+            try oldPayload.write(to: crashDestination.appendingPathComponent("old-model.bin"))
+        } catch {
+            return (archiveFailurePreservedSuccess, false, false)
+        }
+        let simulatedCrashWasRaised: Bool
+        do {
+            try GenerativeModelInstaller.installPreparedBundleSimulatingCrashAfterExchangeForTest(
+                from: crashSource,
+                to: crashDestination
+            )
+            simulatedCrashWasRaised = false
+        } catch {
+            simulatedCrashWasRaised = true
+        }
+        let crashMarkerWasPresent = ((try? manager.contentsOfDirectory(atPath: crashDestination.path)) ?? [])
+            .contains(where: { $0.hasPrefix(".jgv-vosr-swap-") })
+        let recoveredCrashBackups = try? GenerativeModelInstaller.recoverInterruptedAtomicExchangeForTest(
+            at: crashDestination
+        )
+        let crashMarkerRemains = ((try? manager.contentsOfDirectory(atPath: crashDestination.path)) ?? [])
+            .contains(where: { $0.hasPrefix(".jgv-vosr-swap-") })
+        let crashResidueWasRecovered = simulatedCrashWasRaised
+            && crashMarkerWasPresent
+            && (try? Data(contentsOf: crashDestination.appendingPathComponent("new-model.bin"))) == newPayload
+            && recoveredCrashBackups?.count == 1
+            && recoveredCrashBackups?.first.map {
+                (try? Data(contentsOf: $0.appendingPathComponent("old-model.bin"))) == oldPayload
+            } == true
+            && !crashMarkerRemains
+
+        let raceParent = root.appendingPathComponent("first-race", isDirectory: true)
+        let raceSource = raceParent.appendingPathComponent("source", isDirectory: true)
+        let raceDestination = raceParent.appendingPathComponent("destination", isDirectory: true)
+        let competingPayload = Data("competing-model".utf8)
+        do {
+            try manager.createDirectory(at: raceSource, withIntermediateDirectories: true)
+            try newPayload.write(to: raceSource.appendingPathComponent("new-model.bin"))
+        } catch {
+            return (archiveFailurePreservedSuccess, crashResidueWasRecovered, false)
+        }
+        let raceWasRejected: Bool
+        do {
+            try GenerativeModelInstaller.installPreparedBundleWithFirstInstallRaceForTest(
+                from: raceSource,
+                to: raceDestination,
+                competingPayload: competingPayload
+            )
+            raceWasRejected = false
+        } catch {
+            raceWasRejected = true
+        }
+        let raceEntries = (try? manager.contentsOfDirectory(atPath: raceParent.path)) ?? []
+        let firstInstallRaceWasExclusive = raceWasRejected
+            && (try? Data(contentsOf: raceDestination.appendingPathComponent("competitor.bin"))) == competingPayload
+            && !manager.fileExists(atPath: raceDestination.appendingPathComponent("new-model.bin").path)
+            && !raceEntries.contains(where: { $0.hasPrefix(".vosr-coreml-stage-") })
+
+        return (archiveFailurePreservedSuccess, crashResidueWasRecovered, firstInstallRaceWasExclusive)
+    }
+
+    private static func generativeInstallerAbandonedStagingRecoveryCleans() -> Bool {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory
+            .appendingPathComponent("jgv-installer-abandoned-stage-\(UUID().uuidString)", isDirectory: true)
+        let destination = root.appendingPathComponent("destination", isDirectory: true)
+        let staging = root.appendingPathComponent(
+            ".vosr-coreml-stage-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        defer { try? manager.removeItem(at: root) }
+        do {
+            try manager.createDirectory(at: destination, withIntermediateDirectories: true)
+            try manager.createDirectory(at: staging, withIntermediateDirectories: true)
+            try Data("abandoned-new-model".utf8).write(to: staging.appendingPathComponent("payload.bin"))
+            let backups = try GenerativeModelInstaller.recoverInterruptedAtomicExchangeForTest(
+                at: destination
+            )
+            return backups.isEmpty && !manager.fileExists(atPath: staging.path)
+        } catch {
+            return false
+        }
+    }
+
+    private static func generativeInstallerRecoverySyncOrderingIsDurable() async -> (
+        markerSurvivedFailedParentSync: Bool,
+        retrySyncedBeforeMarkerRemoval: Bool,
+        entrySyncFailureBlockedRecovery: Bool
+    ) {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory
+            .appendingPathComponent("jgv-installer-recovery-sync-\(UUID().uuidString)", isDirectory: true)
+        defer { try? manager.removeItem(at: root) }
+        let oldPayload = Data("known-good-old-model".utf8)
+        let newPayload = Data("new-model".utf8)
+
+        let recoveryParent = root.appendingPathComponent("marker-retry", isDirectory: true)
+        let recoverySource = recoveryParent.appendingPathComponent("source", isDirectory: true)
+        let recoveryDestination = recoveryParent.appendingPathComponent("destination", isDirectory: true)
+        do {
+            try manager.createDirectory(at: recoverySource, withIntermediateDirectories: true)
+            try manager.createDirectory(at: recoveryDestination, withIntermediateDirectories: true)
+            try newPayload.write(to: recoverySource.appendingPathComponent("new-model.bin"))
+            try oldPayload.write(to: recoveryDestination.appendingPathComponent("old-model.bin"))
+            try GenerativeModelInstaller.installPreparedBundleSimulatingCrashAfterExchangeForTest(
+                from: recoverySource,
+                to: recoveryDestination
+            )
+            return (false, false, false)
+        } catch {
+            // The injected post-exchange crash is the fixture setup.
+        }
+        let markerNameBeforeFailure = ((try? manager.contentsOfDirectory(atPath: recoveryDestination.path)) ?? [])
+            .first(where: { $0.hasPrefix(".jgv-vosr-swap-") })
+        guard let markerNameBeforeFailure else { return (false, false, false) }
+        let failedRecoveryWasReported: Bool
+        do {
+            _ = try GenerativeModelInstaller.recoverInterruptedAtomicExchangeFailingParentSyncForTest(
+                at: recoveryDestination
+            )
+            failedRecoveryWasReported = false
+        } catch let error as GenerativeModelInstallError {
+            failedRecoveryWasReported = error.localizedDescription.contains("已保留恢复标记等待重试")
+        } catch {
+            failedRecoveryWasReported = false
+        }
+        let markerAfterFailure = recoveryDestination.appendingPathComponent(markerNameBeforeFailure)
+        let archivedOldModel = ((try? manager.contentsOfDirectory(
+            at: recoveryParent,
+            includingPropertiesForKeys: nil,
+            options: [.skipsSubdirectoryDescendants]
+        )) ?? []).first {
+            $0.lastPathComponent.hasPrefix("vosr-coreml.previous.")
+                && (try? Data(contentsOf: $0.appendingPathComponent("old-model.bin"))) == oldPayload
+        }
+        let markerSurvivedFailedParentSync = failedRecoveryWasReported
+            && manager.fileExists(atPath: markerAfterFailure.path)
+            && archivedOldModel != nil
+
+        let retryBackups = try? GenerativeModelInstaller.recoverInterruptedAtomicExchangeForTest(
+            at: recoveryDestination
+        )
+        let retrySyncedBeforeMarkerRemoval = markerSurvivedFailedParentSync
+            && retryBackups?.isEmpty == true
+            && !manager.fileExists(atPath: markerAfterFailure.path)
+            && archivedOldModel.map { manager.fileExists(atPath: $0.path) } == true
+
+        let entryParent = root.appendingPathComponent("entry", isDirectory: true)
+        let entryDestination = entryParent.appendingPathComponent("destination", isDirectory: true)
+        let entryMarker = entryDestination.appendingPathComponent(
+            ".jgv-vosr-swap-\(UUID().uuidString)"
+        )
+        do {
+            try manager.createDirectory(at: entryDestination, withIntermediateDirectories: true)
+            guard manager.createFile(atPath: entryMarker.path, contents: Data("marker".utf8)) else {
+                return (markerSurvivedFailedParentSync, retrySyncedBeforeMarkerRemoval, false)
+            }
+        } catch {
+            return (markerSurvivedFailedParentSync, retrySyncedBeforeMarkerRemoval, false)
+        }
+        let entryFailureWasReported: Bool
+        do {
+            _ = try await GenerativeModelInstaller().installWithEntryParentSyncFailureForTest(
+                from: entryDestination,
+                to: entryDestination
+            )
+            entryFailureWasReported = false
+        } catch let error as GenerativeModelInstallError {
+            entryFailureWasReported = error.localizedDescription.contains("未执行恢复或快速返回")
+        } catch {
+            entryFailureWasReported = false
+        }
+        let entrySyncFailureBlockedRecovery = entryFailureWasReported
+            && manager.fileExists(atPath: entryMarker.path)
+        return (
+            markerSurvivedFailedParentSync,
+            retrySyncedBeforeMarkerRemoval,
+            entrySyncFailureBlockedRecovery
+        )
+    }
+
+    private static func generativeInstallerBackupDurabilityFailureRestoresOldModel() -> Bool {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory
+            .appendingPathComponent("jgv-installer-backup-durability-\(UUID().uuidString)", isDirectory: true)
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        let destination = root.appendingPathComponent("destination", isDirectory: true)
+        let oldPayload = Data("known-good-old-model".utf8)
+        let newPayload = Data("new-model".utf8)
+        defer { try? manager.removeItem(at: root) }
+
+        do {
+            try manager.createDirectory(at: source, withIntermediateDirectories: true)
+            try manager.createDirectory(at: destination, withIntermediateDirectories: true)
+            try newPayload.write(to: source.appendingPathComponent("new-model.bin"))
+            try oldPayload.write(to: destination.appendingPathComponent("old-model.bin"))
+        } catch {
+            return false
+        }
+
+        let failureWasReported: Bool
+        do {
+            _ = try GenerativeModelInstaller.installPreparedBundleWithBackupDurabilityFailureForTest(
+                from: source,
+                to: destination
+            )
+            failureWasReported = false
+        } catch let error as GenerativeModelInstallError {
+            failureWasReported = error.localizedDescription.contains("备份目录持久化失败")
+                && error.localizedDescription.contains("已原子恢复旧模型")
+        } catch {
+            failureWasReported = false
+        }
+
+        let parentEntries = ((try? manager.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: nil,
+            options: [.skipsSubdirectoryDescendants]
+        )) ?? [])
+        let failedNewResidue = parentEntries.first {
+            $0.lastPathComponent.hasPrefix("vosr-coreml.previous.")
+        }
+        return failureWasReported
+            && (try? Data(contentsOf: destination.appendingPathComponent("old-model.bin"))) == oldPayload
+            && !manager.fileExists(atPath: destination.appendingPathComponent("new-model.bin").path)
+            && failedNewResidue.map {
+                (try? Data(contentsOf: $0.appendingPathComponent("new-model.bin"))) == newPayload
+            } == true
+            && !parentEntries.contains(where: { $0.lastPathComponent.hasPrefix(".vosr-coreml-stage-") })
+    }
+
+    private static func generativeInstallerDurabilityRollbackFailureWarnsTruthfully() -> Bool {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory
+            .appendingPathComponent("jgv-installer-rollback-warning-\(UUID().uuidString)", isDirectory: true)
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        let destination = root.appendingPathComponent("destination", isDirectory: true)
+        let oldPayload = Data("known-good-old-model".utf8)
+        let newPayload = Data("new-model".utf8)
+        defer { try? manager.removeItem(at: root) }
+
+        do {
+            try manager.createDirectory(at: source, withIntermediateDirectories: true)
+            try manager.createDirectory(at: destination, withIntermediateDirectories: true)
+            try newPayload.write(to: source.appendingPathComponent("new-model.bin"))
+            try oldPayload.write(to: destination.appendingPathComponent("old-model.bin"))
+            let result = try GenerativeModelInstaller.installPreparedBundleWithDurabilityRollbackFailureForTest(
+                from: source,
+                to: destination
+            )
+            return result.warning?.contains("无法原子恢复") == true
+                && (try? Data(contentsOf: destination.appendingPathComponent("new-model.bin"))) == newPayload
+                && !manager.fileExists(atPath: destination.appendingPathComponent("old-model.bin").path)
+                && result.backupURL.map {
+                    (try? Data(contentsOf: $0.appendingPathComponent("old-model.bin"))) == oldPayload
+                } == true
+        } catch {
+            return false
+        }
+    }
+
+    private static func generativeInstallerTaskCancellationBoundaryIsAtomic() async -> (
+        beforeCommitWasCancelled: Bool,
+        afterCommitReturnedSuccess: Bool
+    ) {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory
+            .appendingPathComponent("jgv-installer-task-cancellation-\(UUID().uuidString)", isDirectory: true)
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        let destination = root.appendingPathComponent("destination", isDirectory: true)
+        let sourceFile = source.appendingPathComponent("new-model.bin")
+        let destinationFile = destination.appendingPathComponent("old-model.bin")
+        let oldPayload = Data("old-model".utf8)
+        let newPayload = Data("new-model".utf8)
+        defer { try? manager.removeItem(at: root) }
+
+        do {
+            try manager.createDirectory(at: source, withIntermediateDirectories: true)
+            try manager.createDirectory(at: destination, withIntermediateDirectories: true)
+            try newPayload.write(to: sourceFile)
+            try oldPayload.write(to: destinationFile)
+        } catch {
+            return (false, false)
+        }
+
+        let installer = GenerativeModelInstaller()
+        let earlyBarrier = InstallerTestSignal()
+        let earlyTask = Task {
+            try await installer.installPreparedBundleForTaskCancellationTest(
+                from: source,
+                to: destination,
+                cancellingAt: .beforeCommit,
+                onCancellationPoint: { earlyBarrier.signalAndWaitForRelease() }
+            )
+        }
+        let earlyReached = await waitForInstallerSignal(earlyBarrier, timeout: 1)
+        earlyTask.cancel()
+        earlyBarrier.release()
+        let earlyThrewCancellation: Bool
+        do {
+            _ = try await earlyTask.value
+            earlyThrewCancellation = false
+        } catch is CancellationError {
+            earlyThrewCancellation = true
+        } catch {
+            earlyThrewCancellation = false
+        }
+        let entriesAfterEarlyCancellation = (try? manager.contentsOfDirectory(atPath: root.path)) ?? []
+        let beforeCommitWasCancelled = earlyReached
+            && earlyThrewCancellation
+            && (try? Data(contentsOf: destinationFile)) == oldPayload
+            && !manager.fileExists(atPath: destination.appendingPathComponent("new-model.bin").path)
+            && !entriesAfterEarlyCancellation.contains(where: {
+                $0.hasPrefix(".vosr-coreml-stage-") || $0.hasPrefix("vosr-coreml.previous.")
+            })
+
+        let lateBarrier = InstallerTestSignal()
+        let lateTask = Task {
+            try await installer.installPreparedBundleForTaskCancellationTest(
+                from: source,
+                to: destination,
+                cancellingAt: .afterCommitStarted,
+                onCancellationPoint: { lateBarrier.signalAndWaitForRelease() }
+            )
+        }
+        let lateReached = await waitForInstallerSignal(lateBarrier, timeout: 1)
+        lateTask.cancel()
+        lateBarrier.release()
+        let lateResult = try? await lateTask.value
+        let installedFile = destination.appendingPathComponent("new-model.bin")
+        let backupContainsOldModel = lateResult?.backupURL.map {
+            (try? Data(contentsOf: $0.appendingPathComponent("old-model.bin"))) == oldPayload
+        } ?? false
+        let remainingEntries = (try? manager.contentsOfDirectory(atPath: root.path)) ?? []
+        let afterCommitReturnedSuccess = lateReached
+            && lateResult?.installedURL.standardizedFileURL == destination.standardizedFileURL
+            && (try? Data(contentsOf: installedFile)) == newPayload
+            && backupContainsOldModel
+            && !remainingEntries.contains(where: { $0.hasPrefix(".vosr-coreml-stage-") })
+
+        return (beforeCommitWasCancelled, afterCommitReturnedSuccess)
+    }
+
+    private static func waitForInstallerSignal(
+        _ signal: InstallerTestSignal,
+        timeout: TimeInterval
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !signal.isSet, Date() < deadline {
+            await Task.yield()
+        }
+        return signal.isSet
+    }
+
+    private static func generativeInstallerAlreadyInstalledBoundaryIsLinearized() -> (
+        beforeCompletionWasCancelled: Bool,
+        afterCompletionReturnedSuccess: Bool
+    ) {
+        let destination = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jgv-already-installed-\(UUID().uuidString)", isDirectory: true)
+        let beforeCompletionWasCancelled: Bool
+        do {
+            _ = try GenerativeModelInstaller.completeAlreadyInstalledForCancellationTest(
+                at: destination,
+                cancelBeforeCompletion: true
+            )
+            beforeCompletionWasCancelled = false
+        } catch is CancellationError {
+            beforeCompletionWasCancelled = true
+        } catch {
+            beforeCompletionWasCancelled = false
+        }
+        let lateOutcome = try? GenerativeModelInstaller.completeAlreadyInstalledForCancellationTest(
+            at: destination,
+            cancelBeforeCompletion: false
+        )
+        let afterCompletionReturnedSuccess = lateOutcome?.result.wasAlreadyInstalled == true
+            && lateOutcome?.result.installedURL.standardizedFileURL == destination.standardizedFileURL
+            && lateOutcome?.cancellationWasAccepted == false
+        return (beforeCompletionWasCancelled, afterCompletionReturnedSuccess)
+    }
+
+    private static func generativeInstallerPostValidationFailureRecoversSafely() -> (
+        backupWasRestored: Bool,
+        badDestinationWasQuarantined: Bool
+    ) {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory
+            .appendingPathComponent("jgv-installer-post-validation-\(UUID().uuidString)", isDirectory: true)
+        defer { try? manager.removeItem(at: root) }
+
+        let restoreParent = root.appendingPathComponent("restore", isDirectory: true)
+        let restoreDestination = restoreParent.appendingPathComponent("vosr-coreml", isDirectory: true)
+        let restoreBackup = restoreParent.appendingPathComponent("vosr-coreml.previous", isDirectory: true)
+        let newPayload = Data("invalid-new-model".utf8)
+        let oldPayload = Data("known-good-old-model".utf8)
+        do {
+            try manager.createDirectory(at: restoreDestination, withIntermediateDirectories: true)
+            try manager.createDirectory(at: restoreBackup, withIntermediateDirectories: true)
+            try newPayload.write(to: restoreDestination.appendingPathComponent("new-model.bin"))
+            try oldPayload.write(to: restoreBackup.appendingPathComponent("old-model.bin"))
+        } catch {
+            return (false, false)
+        }
+        let restoreFailureWasReported: Bool
+        do {
+            try GenerativeModelInstaller.failCommittedInstallationValidationForTest(
+                at: restoreDestination,
+                backup: restoreBackup
+            )
+            restoreFailureWasReported = false
+        } catch let error as GenerativeModelInstallError {
+            if case .installationFailed = error {
+                restoreFailureWasReported = error.localizedDescription.contains("恢复旧模型")
+            } else {
+                restoreFailureWasReported = false
+            }
+        } catch {
+            restoreFailureWasReported = false
+        }
+        let restoreEntries = (try? manager.contentsOfDirectory(atPath: restoreParent.path)) ?? []
+        let backupWasRestored = restoreFailureWasReported
+            && (try? Data(contentsOf: restoreDestination.appendingPathComponent("old-model.bin"))) == oldPayload
+            && !manager.fileExists(atPath: restoreDestination.appendingPathComponent("new-model.bin").path)
+            && !manager.fileExists(atPath: restoreBackup.path)
+            && !restoreEntries.contains(where: { $0.hasPrefix(".vosr-coreml-failed-") })
+
+        let quarantineParent = root.appendingPathComponent("quarantine", isDirectory: true)
+        let quarantineDestination = quarantineParent.appendingPathComponent("vosr-coreml", isDirectory: true)
+        do {
+            try manager.createDirectory(at: quarantineDestination, withIntermediateDirectories: true)
+            try newPayload.write(to: quarantineDestination.appendingPathComponent("new-model.bin"))
+        } catch {
+            return (backupWasRestored, false)
+        }
+        let quarantineFailureWasReported: Bool
+        do {
+            try GenerativeModelInstaller.failCommittedInstallationValidationForTest(
+                at: quarantineDestination,
+                backup: nil
+            )
+            quarantineFailureWasReported = false
+        } catch let error as GenerativeModelInstallError {
+            if case .installationFailed = error {
+                quarantineFailureWasReported = error.localizedDescription.contains("已隔离")
+            } else {
+                quarantineFailureWasReported = false
+            }
+        } catch {
+            quarantineFailureWasReported = false
+        }
+        let quarantineEntries = ((try? manager.contentsOfDirectory(
+            at: quarantineParent,
+            includingPropertiesForKeys: nil
+        )) ?? []).filter { $0.lastPathComponent.hasPrefix(".vosr-coreml-failed-") }
+        let quarantinedPayload = quarantineEntries.first.flatMap {
+            try? Data(contentsOf: $0.appendingPathComponent("new-model.bin"))
+        }
+        let badDestinationWasQuarantined = quarantineFailureWasReported
+            && !manager.fileExists(atPath: quarantineDestination.path)
+            && quarantineEntries.count == 1
+            && quarantinedPayload == newPayload
+
+        return (backupWasRestored, badDestinationWasQuarantined)
+    }
+
+    private static func generativeInstallerCancellationBoundaryIsAtomic() -> (
+        beforeCommitPreservedDestination: Bool,
+        afterCommitReturnedSuccess: Bool
+    ) {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory
+            .appendingPathComponent("jgv-installer-cancellation-selftest-\(UUID().uuidString)", isDirectory: true)
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        let destination = root.appendingPathComponent("destination", isDirectory: true)
+        let sourceFile = source.appendingPathComponent("new-model.bin")
+        let destinationFile = destination.appendingPathComponent("old-model.bin")
+        let oldPayload = Data("old-model".utf8)
+        let newPayload = Data("new-model".utf8)
+        defer { try? manager.removeItem(at: root) }
+
+        do {
+            try manager.createDirectory(at: source, withIntermediateDirectories: true)
+            try manager.createDirectory(at: destination, withIntermediateDirectories: true)
+            try newPayload.write(to: sourceFile)
+            try oldPayload.write(to: destinationFile)
+        } catch {
+            return (false, false)
+        }
+
+        let cancelledBeforeCommit: Bool
+        do {
+            _ = try GenerativeModelInstaller.installPreparedBundleForCancellationTest(
+                from: source,
+                to: destination,
+                cancellingAt: .beforeCommit
+            )
+            cancelledBeforeCommit = false
+        } catch is CancellationError {
+            cancelledBeforeCommit = true
+        } catch {
+            cancelledBeforeCommit = false
+        }
+        let entriesAfterEarlyCancellation = (try? manager.contentsOfDirectory(atPath: root.path)) ?? []
+        let beforeCommitPreservedDestination = cancelledBeforeCommit
+            && (try? Data(contentsOf: destinationFile)) == oldPayload
+            && !manager.fileExists(atPath: destination.appendingPathComponent("new-model.bin").path)
+            && !entriesAfterEarlyCancellation.contains(where: {
+                $0.hasPrefix(".vosr-coreml-stage-") || $0.hasPrefix("vosr-coreml.previous.")
+            })
+
+        let lateOutcome = try? GenerativeModelInstaller.installPreparedBundleForCancellationTest(
+            from: source,
+            to: destination,
+            cancellingAt: .afterCommitStarted
+        )
+        let installedFile = destination.appendingPathComponent("new-model.bin")
+        let backupContainsOldModel = lateOutcome?.result.backupURL.map {
+            (try? Data(contentsOf: $0.appendingPathComponent("old-model.bin"))) == oldPayload
+        } ?? false
+        let remainingEntries = (try? manager.contentsOfDirectory(atPath: root.path)) ?? []
+        let afterCommitReturnedSuccess = lateOutcome?.cancellationWasAccepted == false
+            && lateOutcome?.result.installedURL.standardizedFileURL == destination.standardizedFileURL
+            && (try? Data(contentsOf: installedFile)) == newPayload
+            && backupContainsOldModel
+            && !remainingEntries.contains(where: { $0.hasPrefix(".vosr-coreml-stage-") })
+
+        return (beforeCommitPreservedDestination, afterCommitReturnedSuccess)
     }
 
     private static func qualityMetrics(
