@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 private let outputTruncationPrefix = "[已省略此前 "
@@ -69,8 +70,11 @@ final class CompletionGate: @unchecked Sendable {
     }
 }
 
+private final class ProcessRunToken: @unchecked Sendable {}
+
 public final class ProcessRunner: @unchecked Sendable {
     public static let maximumDiagnosticOutputBytes = 1_048_576
+    public static let defaultCancellationEscalationDelay: TimeInterval = 2
 
     /// Bounded captures begin with an omission notice when earlier bytes were
     /// discarded. Streaming callbacks still receive every chunk.
@@ -79,19 +83,28 @@ public final class ProcessRunner: @unchecked Sendable {
     }
 
     private let stateLock = NSLock()
+    private let cancellationEscalationDelay: TimeInterval
     private var activeProcess: Process?
+    private var activeProcessToken: ProcessRunToken?
     private var activeProcessWasCancelled = false
+    private var activeProcessHasScheduledEscalation = false
 
-    public init() {}
+    public init(cancellationEscalationDelay: TimeInterval = ProcessRunner.defaultCancellationEscalationDelay) {
+        self.cancellationEscalationDelay = cancellationEscalationDelay.isFinite
+            ? max(0, cancellationEscalationDelay)
+            : ProcessRunner.defaultCancellationEscalationDelay
+    }
 
     public func cancel() {
         stateLock.lock()
-        let process = activeProcess
-        if process != nil { activeProcessWasCancelled = true }
-        stateLock.unlock()
-        if let process, process.isRunning {
-            process.terminate()
+        guard let process = activeProcess,
+              let token = activeProcessToken else {
+            stateLock.unlock()
+            return
         }
+        activeProcessWasCancelled = true
+        stateLock.unlock()
+        terminateCancelledProcess(process, token: token)
     }
 
     /// Runs one child process. A nil limit preserves complete output for small
@@ -113,6 +126,7 @@ public final class ProcessRunner: @unchecked Sendable {
                 let output = LockedOutput(maximumBytes: maximumCapturedOutputBytes)
                 let gate = CompletionGate()
                 let readLock = NSLock()
+                let runToken = ProcessRunToken()
                 let consume: @Sendable (Data) -> Void = { data in
                     output.append(data)
                     if let onOutput {
@@ -151,9 +165,15 @@ public final class ProcessRunner: @unchecked Sendable {
                     }
                     readLock.unlock()
                     self?.stateLock.lock()
-                    let wasCancelled = self?.activeProcessWasCancelled ?? false
-                    if self?.activeProcess === finished { self?.activeProcess = nil }
-                    self?.activeProcessWasCancelled = false
+                    let isActiveRun = self?.activeProcess === finished
+                        && self?.activeProcessToken === runToken
+                    let wasCancelled = isActiveRun && (self?.activeProcessWasCancelled ?? false)
+                    if isActiveRun {
+                        self?.activeProcess = nil
+                        self?.activeProcessToken = nil
+                        self?.activeProcessWasCancelled = false
+                        self?.activeProcessHasScheduledEscalation = false
+                    }
                     self?.stateLock.unlock()
 
                     guard gate.claim() else { return }
@@ -174,14 +194,30 @@ public final class ProcessRunner: @unchecked Sendable {
                 do {
                     stateLock.lock()
                     activeProcess = process
+                    activeProcessToken = runToken
                     activeProcessWasCancelled = false
+                    activeProcessHasScheduledEscalation = false
                     stateLock.unlock()
                     try Task.checkCancellation()
                     try process.run()
-                    if Task.isCancelled { cancel() }
+                    stateLock.lock()
+                    let cancellationRequested = activeProcess === process
+                        && activeProcessToken === runToken
+                        && activeProcessWasCancelled
+                    stateLock.unlock()
+                    if Task.isCancelled {
+                        cancel()
+                    } else if cancellationRequested {
+                        terminateCancelledProcess(process, token: runToken)
+                    }
                 } catch {
                     stateLock.lock()
-                    if activeProcess === process { activeProcess = nil }
+                    if activeProcess === process, activeProcessToken === runToken {
+                        activeProcess = nil
+                        activeProcessToken = nil
+                        activeProcessWasCancelled = false
+                        activeProcessHasScheduledEscalation = false
+                    }
                     stateLock.unlock()
                     pipe.fileHandleForReading.readabilityHandler = nil
                     if gate.claim() { continuation.resume(throwing: error) }
@@ -190,6 +226,46 @@ public final class ProcessRunner: @unchecked Sendable {
         }, onCancel: { [weak self] in
             self?.cancel()
         })
+    }
+
+    private func terminateCancelledProcess(_ process: Process, token: ProcessRunToken) {
+        stateLock.lock()
+        guard activeProcess === process,
+              activeProcessToken === token,
+              activeProcessWasCancelled,
+              process.isRunning else {
+            stateLock.unlock()
+            return
+        }
+
+        let processIdentifier = process.processIdentifier
+        process.terminate()
+        let shouldScheduleEscalation = processIdentifier > 0 && !activeProcessHasScheduledEscalation
+        if shouldScheduleEscalation { activeProcessHasScheduledEscalation = true }
+        stateLock.unlock()
+
+        guard shouldScheduleEscalation else { return }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(
+            deadline: .now() + cancellationEscalationDelay
+        ) { [weak self, weak process] in
+            guard let self, let process else { return }
+            self.forceTerminateIfStillActive(process, token: token, processIdentifier: processIdentifier)
+        }
+    }
+
+    private func forceTerminateIfStillActive(
+        _ process: Process,
+        token: ProcessRunToken,
+        processIdentifier: pid_t
+    ) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard activeProcess === process,
+              activeProcessToken === token,
+              activeProcessWasCancelled,
+              process.isRunning,
+              process.processIdentifier == processIdentifier else { return }
+        _ = Darwin.kill(processIdentifier, SIGKILL)
     }
 
     private func processEnvironment() -> [String: String] {
