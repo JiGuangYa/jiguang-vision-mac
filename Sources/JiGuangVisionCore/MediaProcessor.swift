@@ -51,6 +51,11 @@ public final class MediaProcessor: @unchecked Sendable {
     public typealias ProgressHandler = @Sendable (ProgressUpdate) -> Void
     public typealias EncoderFallbackHandler = @Sendable (EncoderFallbackRequest) async -> Bool
 
+    /// Temporary video frames favor fast, lossless PNG encoding. Level 1 keeps
+    /// decoded pixels identical while avoiding the much heavier default zlib
+    /// work; final user-facing PNGs retain their existing compression policy.
+    public static let intermediatePNGCompressionLevel = 1
+
     private let runner: ProcessRunner
     private let generativeProcessor: GenerativeImageProcessor
     private let cancellationLock = NSLock()
@@ -1023,6 +1028,7 @@ public final class MediaProcessor: @unchecked Sendable {
                     "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
                     "-ss", formatDecimal(startTime), "-i", input.path,
                     "-t", formatDecimal(duration), "-map", "0:v:0", "-fps_mode", "passthrough",
+                    "-compression_level", String(Self.intermediatePNGCompressionLevel),
                     sourceFrames.appendingPathComponent("%08d.png").path,
                 ],
                 maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
@@ -1094,6 +1100,7 @@ public final class MediaProcessor: @unchecked Sendable {
                             "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
                             "-i", upscaledFrames.appendingPathComponent("%08d.png").path,
                             "-vf", resizeFilter(from: inferenceScale, to: options.scale),
+                            "-compression_level", String(Self.intermediatePNGCompressionLevel),
                             resizedFrames.appendingPathComponent("%08d.png").path,
                         ],
                         maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,

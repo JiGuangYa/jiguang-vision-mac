@@ -139,6 +139,11 @@ struct SelfTest {
             "Real-ESRGAN 正常设备与进度日志不会被误判",
             into: &failures
         )
+        check(
+            MediaProcessor.intermediatePNGCompressionLevel == 1,
+            "视频中间 PNG 使用快速无损压缩且不影响最终图片策略",
+            into: &failures
+        )
 
         let placeholderTool = URL(fileURLWithPath: "/tmp/jgv-tool")
         let placeholderModels = URL(fileURLWithPath: "/tmp/jgv-models", isDirectory: true)
