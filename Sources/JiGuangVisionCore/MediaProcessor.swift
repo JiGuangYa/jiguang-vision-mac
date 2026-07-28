@@ -1198,84 +1198,104 @@ public final class MediaProcessor: @unchecked Sendable {
         try checkCancellation()
         let outputDuration = Double(totalOutputFrames) / targetFPS
         let needsMux = probe.hasAudio || options.preserveMetadata
-        let silentVideo: URL
+        let finalTemporary = workRoot.appendingPathComponent("final.mp4")
+        let audioPlan = Self.audioMuxPlan(for: probe, bitrate: options.videoQuality.audioBitrate)
+        let muxStage = probe.hasAudio ? "合并原始音轨" : "保留媒体信息"
+        let muxDetail: String
+        if probe.hasAudio {
+            let copied = audioPlan.filter(\.copiesSource).count
+            let converted = audioPlan.count - copied
+            switch (copied, converted) {
+            case (_, 0): muxDetail = "原样保留全部 \(copied) 条兼容音轨"
+            case (0, _): muxDetail = "\(converted) 条音轨按需转换为 AAC"
+            default: muxDetail = "\(copied) 条兼容音轨原样保留，\(converted) 条转换为 AAC"
+            }
+        } else {
+            muxDetail = "复制来源元数据与章节"
+        }
+
         if segmentURLs.count == 1, let onlySegment = segmentURLs.first {
-            silentVideo = onlySegment
             progress(ProgressUpdate(
                 fraction: needsMux ? 0.96 : 0.98,
                 stage: "准备视频成品",
                 detail: "单分段直接复用，跳过无损合并",
                 kind: .log
             ))
+            if needsMux {
+                progress(ProgressUpdate(fraction: 0.965, stage: muxStage, detail: muxDetail))
+                _ = try await runner.run(
+                    executable: ffmpeg,
+                    arguments: videoMuxArguments(
+                        videoInputArguments: ["-i", onlySegment.path],
+                        originalInput: input,
+                        outputDuration: outputDuration,
+                        audioPlan: audioPlan,
+                        preserveMetadata: options.preserveMetadata,
+                        output: finalTemporary
+                    ),
+                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                    onOutput: ffmpegProgressForwarder(
+                        start: 0.965,
+                        end: 0.98,
+                        stage: muxStage,
+                        expectedDuration: outputDuration,
+                        progress: progress
+                    )
+                )
+            } else {
+                try FileManager.default.moveItem(at: onlySegment, to: finalTemporary)
+            }
         } else {
-            progress(ProgressUpdate(fraction: 0.93, stage: "合并视频分段", detail: "共 \(segmentURLs.count) 段"))
             let manifest = segmentsDirectory.appendingPathComponent("segments.txt")
             let manifestText = segmentURLs.map { "file '\($0.lastPathComponent)'" }.joined(separator: "\n") + "\n"
             try manifestText.write(to: manifest, atomically: true, encoding: .utf8)
-            silentVideo = workRoot.appendingPathComponent("video.mp4")
-            _ = try await runner.run(
-                executable: ffmpeg,
-                arguments: ["-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y", "-f", "concat", "-safe", "0", "-i", manifest.path, "-c", "copy", silentVideo.path],
-                currentDirectory: segmentsDirectory,
-                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                onOutput: ffmpegProgressForwarder(
-                    start: 0.93,
-                    end: needsMux ? 0.96 : 0.98,
-                    stage: "合并视频分段",
-                    expectedDuration: outputDuration,
-                    progress: progress
+            if needsMux {
+                let combinedStage = probe.hasAudio ? "合并分段与原始音轨" : "合并分段并保留媒体信息"
+                progress(ProgressUpdate(
+                    fraction: 0.93,
+                    stage: combinedStage,
+                    detail: "共 \(segmentURLs.count) 段 · \(muxDetail)"
+                ))
+                _ = try await runner.run(
+                    executable: ffmpeg,
+                    arguments: videoMuxArguments(
+                        videoInputArguments: ["-f", "concat", "-safe", "0", "-i", manifest.path],
+                        originalInput: input,
+                        outputDuration: outputDuration,
+                        audioPlan: audioPlan,
+                        preserveMetadata: options.preserveMetadata,
+                        output: finalTemporary
+                    ),
+                    currentDirectory: segmentsDirectory,
+                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                    onOutput: ffmpegProgressForwarder(
+                        start: 0.93,
+                        end: 0.98,
+                        stage: combinedStage,
+                        expectedDuration: outputDuration,
+                        progress: progress
+                    )
                 )
-            )
-        }
-
-        let finalTemporary = workRoot.appendingPathComponent("final.mp4")
-        if needsMux {
-            let muxStage = probe.hasAudio ? "合并原始音轨" : "保留媒体信息"
-            let audioPlan = Self.audioMuxPlan(for: probe, bitrate: options.videoQuality.audioBitrate)
-            let muxDetail: String
-            if probe.hasAudio {
-                let copied = audioPlan.filter(\.copiesSource).count
-                let converted = audioPlan.count - copied
-                switch (copied, converted) {
-                case (_, 0): muxDetail = "原样保留全部 \(copied) 条兼容音轨"
-                case (0, _): muxDetail = "\(converted) 条音轨按需转换为 AAC"
-                default: muxDetail = "\(copied) 条兼容音轨原样保留，\(converted) 条转换为 AAC"
-                }
             } else {
-                muxDetail = "复制来源元数据与章节"
-            }
-            progress(ProgressUpdate(fraction: 0.965, stage: muxStage, detail: muxDetail))
-            var muxArguments = [
-                "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
-                "-i", silentVideo.path, "-i", input.path,
-                "-map", "0:v:0", "-map", "1:a?",
-                "-c:v", "copy",
-                "-t", formatDecimal(outputDuration), "-movflags", "+faststart",
-            ]
-            for (index, item) in audioPlan.enumerated() {
-                muxArguments += ["-c:a:\(index)", item.copiesSource ? "copy" : item.outputCodec]
-                if !item.copiesSource {
-                    muxArguments += ["-b:a:\(index)", item.bitrate]
-                }
-            }
-            if options.preserveMetadata {
-                muxArguments += ["-map_metadata", "1", "-map_chapters", "1"]
-            }
-            muxArguments.append(finalTemporary.path)
-            _ = try await runner.run(
-                executable: ffmpeg,
-                arguments: muxArguments,
-                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                onOutput: ffmpegProgressForwarder(
-                    start: 0.965,
-                    end: 0.98,
-                    stage: muxStage,
-                    expectedDuration: outputDuration,
-                    progress: progress
+                progress(ProgressUpdate(fraction: 0.93, stage: "合并视频分段", detail: "共 \(segmentURLs.count) 段"))
+                _ = try await runner.run(
+                    executable: ffmpeg,
+                    arguments: [
+                        "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
+                        "-f", "concat", "-safe", "0", "-i", manifest.path,
+                        "-c", "copy", finalTemporary.path,
+                    ],
+                    currentDirectory: segmentsDirectory,
+                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                    onOutput: ffmpegProgressForwarder(
+                        start: 0.93,
+                        end: 0.98,
+                        stage: "合并视频分段",
+                        expectedDuration: outputDuration,
+                        progress: progress
+                    )
                 )
-            )
-        } else {
-            try FileManager.default.moveItem(at: silentVideo, to: finalTemporary)
+            }
         }
         progress(ProgressUpdate(fraction: 0.985, stage: "校验输出", detail: "检查分辨率、帧数、音画时序、黑帧和冻结"))
         try await validateVideoOutput(
@@ -1289,6 +1309,35 @@ public final class MediaProcessor: @unchecked Sendable {
             ffprobe: ffprobe
         )
         return try AtomicOutputCommitter.commit(stagedOutput: finalTemporary, preferredDestination: output)
+    }
+
+    private func videoMuxArguments(
+        videoInputArguments: [String],
+        originalInput: URL,
+        outputDuration: Double,
+        audioPlan: [AudioMuxItem],
+        preserveMetadata: Bool,
+        output: URL
+    ) -> [String] {
+        var arguments = [
+            "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
+        ] + videoInputArguments + [
+            "-i", originalInput.path,
+            "-map", "0:v:0", "-map", "1:a?",
+            "-c:v", "copy",
+            "-t", formatDecimal(outputDuration), "-movflags", "+faststart",
+        ]
+        for (index, item) in audioPlan.enumerated() {
+            arguments += ["-c:a:\(index)", item.copiesSource ? "copy" : item.outputCodec]
+            if !item.copiesSource {
+                arguments += ["-b:a:\(index)", item.bitrate]
+            }
+        }
+        if preserveMetadata {
+            arguments += ["-map_metadata", "1", "-map_chapters", "1"]
+        }
+        arguments.append(output.path)
+        return arguments
     }
 
     private struct ChunkPlan {
