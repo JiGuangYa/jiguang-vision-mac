@@ -427,11 +427,11 @@ assert_equal \
   "128x96" \
   "快速中间 PNG 后的视频输出尺寸"
 
-# 38 秒、8 FPS 会按 300 帧上限拆成两个分段；分段和音轨必须一次封装为成品。
+# 76 秒、8 FPS 会超过 600 帧上限并拆成两个分段；分段和音轨必须一次封装为成品。
 ffmpeg -hide_banner -loglevel error -y \
-  -f lavfi -i "testsrc2=size=64x48:rate=8:duration=38" \
-  -f lavfi -i "sine=frequency=660:duration=38" \
-  -f lavfi -i "sine=frequency=880:duration=38" \
+  -f lavfi -i "testsrc2=size=64x48:rate=8:duration=76" \
+  -f lavfi -i "sine=frequency=660:duration=76" \
+  -f lavfi -i "sine=frequency=880:duration=76" \
   -map 0:v:0 -map 1:a:0 -map 2:a:0 -shortest \
   -metadata title="JGV Multi Segment" \
   -metadata:s:a:0 language=eng -metadata:s:a:1 language=zho \
@@ -448,7 +448,7 @@ rg -q '1 条兼容音轨原样保留，1 条转换为 AAC' "$test_dir/multi-segm
 multi_segment_json="$(ffprobe -v error -show_streams -show_format -of json "$test_dir/multi-segment-RIFE-2xFPS.mp4")"
 assert_equal \
   "$(jq -r '.streams[] | select(.codec_type == "video") | .nb_frames' <<<"$multi_segment_json")" \
-  "608" \
+  "1216" \
   "多分段视频合并帧数"
 assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio")] | length' <<<"$multi_segment_json")" "2" "多分段音轨数量"
 assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio") | .codec_name] | join(",")' <<<"$multi_segment_json")" "aac,aac" "多分段音轨无损复制与按需转码"
@@ -536,4 +536,4 @@ if "$cli" image "$test_dir/input.png" --scale 5 --output "$test_dir" >/dev/null 
 fi
 
 elapsed="$(( $(date +%s) - started_at ))"
-echo "回归测试通过：版本查询、原子输出/同名编号/暂存清理、后台文件发现过滤、批量模型单次加载/数量与像素预算分组/合并缩放与解码/逐文件回退隔离/并行质量审计/全部失败、目标优先编码预检/720p 失败诊断/CPU 回退、单分段直接复用/多分段合并/临时帧即时释放、FFmpeg 结构化进度、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/交替黑帧/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"
+echo "回归测试通过：版本查询、原子输出/同名编号/暂存清理、后台文件发现过滤、批量模型单次加载/数量与像素预算分组/合并缩放与解码/逐文件回退隔离/并行质量审计/全部失败、目标优先编码预检/720p 失败诊断/CPU 回退、600 帧空间自适应分段/单分段直接复用/多分段合并/临时帧即时释放、FFmpeg 结构化进度、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/交替黑帧/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"

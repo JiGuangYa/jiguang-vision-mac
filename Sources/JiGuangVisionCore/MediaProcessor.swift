@@ -56,6 +56,30 @@ public final class MediaProcessor: @unchecked Sendable {
     /// work; final user-facing PNGs retain their existing compression policy.
     public static let intermediatePNGCompressionLevel = 1
 
+    /// The storage budget remains the primary chunk limit. This ceiling keeps
+    /// directory sizes bounded while avoiding needless model/process restarts
+    /// for low-resolution and interpolation-only videos.
+    public static let maximumVideoChunkFrames = 600
+
+    /// Converts the usable storage budget into a bounded source-frame count.
+    /// The minimum guarantees forward progress; the maximum prevents tiny
+    /// media from creating directories with an excessive number of entries.
+    public static func videoChunkFrameCount(
+        storageBudgetBytes: Double,
+        estimatedBytesPerSourceFrame: Double,
+        minimumFrames: Int = 8
+    ) -> Int {
+        let minimum = max(1, minimumFrames)
+        guard storageBudgetBytes.isFinite,
+              estimatedBytesPerSourceFrame.isFinite,
+              storageBudgetBytes >= 0,
+              estimatedBytesPerSourceFrame > 0 else {
+            return minimum
+        }
+        let budgetFrames = storageBudgetBytes / max(1, estimatedBytesPerSourceFrame)
+        return max(minimum, Int(min(Double(Self.maximumVideoChunkFrames), budgetFrames)))
+    }
+
     private let runner: ProcessRunner
     private let generativeProcessor: GenerativeImageProcessor
     private let cancellationLock = NSLock()
@@ -1385,7 +1409,11 @@ public final class MediaProcessor: @unchecked Sendable {
                 availableGB: Double(availableBytes) / 1_000_000_000
             )
         }
-        let framesPerChunk = max(minimumFrames, min(300, Int(safeBudget / max(1, bytesPerSourceFrame))))
+        let framesPerChunk = Self.videoChunkFrameCount(
+            storageBudgetBytes: safeBudget,
+            estimatedBytesPerSourceFrame: bytesPerSourceFrame,
+            minimumFrames: minimumFrames
+        )
         let chunkDuration = max(0.25, Double(framesPerChunk) / probe.fps)
         let chunkCount = max(1, Int(ceil(probe.duration / chunkDuration)))
         let estimateGB = bytesPerSourceFrame * Double(framesPerChunk) / 1_000_000_000
