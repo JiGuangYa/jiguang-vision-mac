@@ -103,6 +103,46 @@ rg -q "批量生成目标倍率.*合并处理 2 张" "$test_dir/batch-partial.lo
 rg -q "批量解码验收.*一次完整解码 2 张" "$test_dir/batch-partial.log" || fail "批量图片没有合并完整解码验收"
 assert_equal "$(find "$test_dir/batch-output" -maxdepth 1 -type d -name '.jgv-image-batch-*' | wc -l | tr -d ' ')" "0" "批量部分成功后清理暂存目录"
 
+# 未指定统一输出目录时，相邻同源目录图片仍应按目录复用模型；
+# 目录之间和目录内的失败都不能打乱输入顺序或阻断后续组。
+mkdir -p "$test_dir/multi-folder-a" "$test_dir/multi-folder-b"
+ln "$test_dir/batch-a.png" "$test_dir/multi-folder-a/a-1.png"
+ln "$test_dir/batch-broken.png" "$test_dir/multi-folder-a/a-broken.png"
+ln "$test_dir/batch-c.png" "$test_dir/multi-folder-a/a-2.png"
+ln "$test_dir/batch-a.png" "$test_dir/multi-folder-b/b-1.png"
+ln "$test_dir/batch-c.png" "$test_dir/multi-folder-b/b-2.png"
+set +e
+"$cli" batch-image \
+  "$test_dir/multi-folder-a/a-1.png" \
+  "$test_dir/multi-folder-a/a-broken.png" \
+  "$test_dir/multi-folder-a/a-2.png" \
+  "$test_dir/multi-folder-b/b-1.png" \
+  "$test_dir/multi-folder-b/b-2.png" -- \
+  --scale 4 --model realesrgan-x4plus-anime \
+  >"$test_dir/multi-folder.log" 2>&1
+multi_folder_status=$?
+set -e
+assert_equal "$multi_folder_status" "2" "跨文件夹部分成功退出码"
+assert_equal \
+  "$(find "$test_dir/multi-folder-a/JiGuang Vision Output" "$test_dir/multi-folder-b/JiGuang Vision Output" -type f -name '*-AI-4x.png' | wc -l | tr -d ' ')" \
+  "4" \
+  "跨文件夹分组失败隔离后的成功输出数"
+assert_equal \
+  "$(rg -c '\[[0-9]+ .+\].*queueC=' "$test_dir/multi-folder.log" || true)" \
+  "2" \
+  "跨文件夹图片每个相邻目录组只初始化一次模型"
+rg -q '批量图片分组 1/2.*3 张' "$test_dir/multi-folder.log" \
+  || fail "跨文件夹首组没有保持三个输入"
+rg -q '批量图片分组 2/2.*2 张' "$test_dir/multi-folder.log" \
+  || fail "跨文件夹第二组没有保持两个输入"
+rg -o '^\[[0-9]+%' "$test_dir/multi-folder.log" | tr -d '[%' \
+  | awk 'NR > 1 && $1 < previous { exit 1 } { previous = $1 }' \
+  || fail "跨文件夹批量进度发生倒退"
+assert_equal \
+  "$(find "$test_dir/multi-folder-a/JiGuang Vision Output" "$test_dir/multi-folder-b/JiGuang Vision Output" -maxdepth 1 -type d -name '.jgv-image-batch-*' | wc -l | tr -d ' ')" \
+  "0" \
+  "跨文件夹批量完成后清理全部暂存目录"
+
 # 合并的缩放或解码进程失败时，必须回退逐文件检查并保住全部正常输出。
 tool_check="$($cli check)"
 actual_ffmpeg="$(awk -F ': ' '$1 == "FFmpeg" { print $2 }' <<<"$tool_check")"
@@ -536,4 +576,4 @@ if "$cli" image "$test_dir/input.png" --scale 5 --output "$test_dir" >/dev/null 
 fi
 
 elapsed="$(( $(date +%s) - started_at ))"
-echo "回归测试通过：版本查询、原子输出/同名编号/暂存清理、后台文件发现过滤、批量模型单次加载/数量与像素预算分组/合并缩放与解码/逐文件回退隔离/并行质量审计/全部失败、目标优先编码预检/720p 失败诊断/CPU 回退、600 帧空间自适应分段/单分段直接复用/多分段合并/临时帧即时释放、FFmpeg 结构化进度、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/交替黑帧/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"
+echo "回归测试通过：版本查询、原子输出/同名编号/暂存清理、后台文件发现过滤、批量模型单次加载/跨文件夹相邻目录组复用/数量与像素预算分组/合并缩放与解码/逐文件回退隔离/并行质量审计/全部失败、目标优先编码预检/720p 失败诊断/CPU 回退、600 帧空间自适应分段/单分段直接复用/多分段合并/临时帧即时释放、FFmpeg 结构化进度、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/交替黑帧/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"

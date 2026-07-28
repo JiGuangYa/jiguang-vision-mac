@@ -258,6 +258,27 @@ struct SelfTest {
             "图片质量审计并发度按 CPU 自适应且严格限制为四路",
             into: &failures
         )
+        let crossFolderInputs = [
+            URL(fileURLWithPath: "/tmp/jgv-group-a/01.png"),
+            URL(fileURLWithPath: "/tmp/jgv-group-a/02.png"),
+            URL(fileURLWithPath: "/tmp/jgv-group-b/03.png"),
+            URL(fileURLWithPath: "/tmp/jgv-group-b/04.png"),
+            URL(fileURLWithPath: "/tmp/jgv-group-a/05.png"),
+        ]
+        let crossFolderGroups = MediaProcessor.faithfulImageBatchRanges(
+            inputs: crossFolderInputs,
+            outputDirectory: nil
+        )
+        let overriddenGroups = MediaProcessor.faithfulImageBatchRanges(
+            inputs: crossFolderInputs,
+            outputDirectory: URL(fileURLWithPath: "/tmp/jgv-shared-output", isDirectory: true)
+        )
+        check(
+            crossFolderGroups.map(\.count) == [2, 2, 1]
+                && overriddenGroups.map(\.count) == [5],
+            "跨文件夹图片按相邻输出目录稳定分组且显式目录保持单组",
+            into: &failures
+        )
         let smallImageGroups = MediaProcessor.imageSubprocessBatchRanges(
             pixelCounts: Array(repeating: 2_000_000, count: 33)
         )
