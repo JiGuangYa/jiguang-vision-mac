@@ -9,6 +9,14 @@ current_uid="$(id -u)"
 test_home=""
 test_token=""
 pid_file=""
+fixture_good=""
+fixture_broken=""
+fixture_repair=""
+isolated_home=""
+isolated_tmp=""
+isolated_cache=""
+isolated_config=""
+isolated_data=""
 
 fail() {
   echo "界面冒烟测试失败：$1" >&2
@@ -29,34 +37,65 @@ owns_test_process() {
   [[ "$process_command" == *"--jgv-ui-smoke-token=$test_token"* ]]
 }
 
+terminate_test_process() {
+  local candidate_pid="$1"
+
+  owns_test_process "$candidate_pid" || return 0
+  kill -TERM "$candidate_pid" 2>/dev/null || true
+  for _ in {1..30}; do
+    owns_test_process "$candidate_pid" || return 0
+    sleep 0.1
+  done
+  if owns_test_process "$candidate_pid"; then
+    kill -KILL "$candidate_pid" 2>/dev/null || true
+  fi
+  for _ in {1..20}; do
+    owns_test_process "$candidate_pid" || return 0
+    sleep 0.05
+  done
+  return 1
+}
+
 cleanup() {
+  local exit_status="$?"
   local candidate_pid=""
+  local scan_attempts=3
   local scanned_pid=""
 
   if [[ -n "$pid_file" && -f "$pid_file" ]]; then
     candidate_pid="$(tr -d '[:space:]' < "$pid_file")"
   fi
-  if [[ -z "$candidate_pid" && -n "$test_token" ]]; then
-    for _ in {1..30}; do
+  if [[ -n "$candidate_pid" ]] && owns_test_process "$candidate_pid"; then
+    terminate_test_process "$candidate_pid" || true
+  else
+    # No live recorded PID means a replacement process may still be crossing
+    # the LaunchServices boundary. Preserve the original bounded discovery
+    # window instead of treating a stale PID file as proof that cleanup ended.
+    scan_attempts=30
+  fi
+
+  # The recorded process may already have exited while a LaunchServices retry
+  # is still starting. Always scan by the UID + executable + random token
+  # triple so a dead original PID never suppresses cleanup of a test-owned
+  # replacement instance.
+  if [[ -n "$test_token" ]]; then
+    for ((attempt = 1; attempt <= scan_attempts; attempt += 1)); do
+      candidate_pid=""
       while read -r scanned_pid; do
         if owns_test_process "$scanned_pid"; then
           candidate_pid="$scanned_pid"
-          break
+          terminate_test_process "$scanned_pid" || true
         fi
       done < <(pgrep -x -U "$current_uid" JiGuangVisionMac || true)
-      [[ -n "$candidate_pid" ]] && break
-      sleep 0.1
+      if [[ -z "$candidate_pid" && "$attempt" -lt "$scan_attempts" ]]; then
+        sleep 0.1
+      fi
     done
   fi
-  if [[ -n "$candidate_pid" ]] && owns_test_process "$candidate_pid"; then
-    kill -TERM "$candidate_pid" 2>/dev/null || true
-    for _ in {1..30}; do
-      owns_test_process "$candidate_pid" || break
-      sleep 0.1
-    done
-    if owns_test_process "$candidate_pid"; then
-      kill -KILL "$candidate_pid" 2>/dev/null || true
-    fi
+
+  if [[ "$exit_status" != "0" && "${JGV_UI_SMOKE_KEEP_FAILURE:-0}" == "1" ]]; then
+    echo "已保留失败现场：$test_home" >&2
+    return
   fi
 
   case "$test_home" in
@@ -79,15 +118,59 @@ fi
 test_home="$(mktemp -d /tmp/jgv-ui-smoke-home.XXXXXX)"
 test_token="$(uuidgen)"
 pid_file="$test_home/test-app.pid"
+fixture_dir="$test_home/fixtures"
+fixture_good="$fixture_dir/good.png"
+fixture_broken="$fixture_dir/broken.png"
+fixture_repair="$fixture_dir/repaired-source.png"
+fixture_ffmpeg="$app_path/Contents/Resources/tools/ffmpeg"
+isolated_home="$test_home/home"
+isolated_tmp="$test_home/tmp"
+isolated_cache="$test_home/cache"
+isolated_config="$test_home/config"
+isolated_data="$test_home/data"
 
+[[ -x "$fixture_ffmpeg" ]] || fail "打包应用缺少可执行 FFmpeg，无法创建隔离 GUI 回归夹具"
+mkdir -p \
+  "$fixture_dir" \
+  "$isolated_home" \
+  "$isolated_tmp" \
+  "$isolated_cache" \
+  "$isolated_config" \
+  "$isolated_data"
+HOME="$isolated_home" \
+TMPDIR="$isolated_tmp/" \
+XDG_CACHE_HOME="$isolated_cache" \
+XDG_CONFIG_HOME="$isolated_config" \
+XDG_DATA_HOME="$isolated_data" \
+CFFIXED_USER_HOME="$isolated_home" \
+"$fixture_ffmpeg" -hide_banner -loglevel error -y \
+  -f lavfi -i "testsrc2=size=24x20:rate=1" -frames:v 1 "$fixture_good"
+cp "$fixture_good" "$fixture_repair"
+printf 'not a png' > "$fixture_broken"
+
+HOME="$isolated_home" \
+TMPDIR="$isolated_tmp/" \
+XDG_CACHE_HOME="$isolated_cache" \
+XDG_CONFIG_HOME="$isolated_config" \
+XDG_DATA_HOME="$isolated_data" \
+CFFIXED_USER_HOME="$isolated_home" \
 JGV_UI_TEST_APP_PATH="$app_path" \
 JGV_UI_TEST_HOME="$test_home" \
 JGV_UI_TEST_TOKEN="$test_token" \
 JGV_UI_TEST_PID_FILE="$pid_file" \
+JGV_UI_TEST_GOOD_INPUT="$fixture_good" \
+JGV_UI_TEST_BROKEN_INPUT="$fixture_broken" \
+JGV_UI_TEST_REPAIR_INPUT="$fixture_repair" \
+JGV_UI_TEST_ISOLATED_HOME="$isolated_home" \
+JGV_UI_TEST_TMP_DIR="$isolated_tmp" \
+JGV_UI_TEST_CACHE_DIR="$isolated_cache" \
+JGV_UI_TEST_CONFIG_DIR="$isolated_config" \
+JGV_UI_TEST_DATA_DIR="$isolated_data" \
 swift - <<'SWIFT'
 import AppKit
 import ApplicationServices
 import Darwin
+import ImageIO
 
 enum SmokeFailure: Error, CustomStringConvertible {
     case message(String)
@@ -125,6 +208,20 @@ func attribute(_ element: AXUIElement, _ name: CFString) -> AnyObject? {
 func accessibleName(_ element: AXUIElement) -> String? {
     (attribute(element, kAXDescriptionAttribute as CFString) as? String)
         ?? (attribute(element, kAXTitleAttribute as CFString) as? String)
+        ?? (attribute(element, kAXValueAttribute as CFString) as? String)
+}
+
+func containsAccessibleText(_ element: AXUIElement, _ expected: String) -> Bool {
+    let values = [
+        attribute(element, kAXDescriptionAttribute as CFString) as? String,
+        attribute(element, kAXTitleAttribute as CFString) as? String,
+        attribute(element, kAXValueAttribute as CFString) as? String,
+    ].compactMap { $0 }
+    if values.contains(where: { $0.contains(expected) }) { return true }
+    guard let children = attribute(element, kAXChildrenAttribute as CFString) as? [AXUIElement] else {
+        return false
+    }
+    return children.contains { containsAccessibleText($0, expected) }
 }
 
 func find(_ element: AXUIElement, identifier: String) -> AXUIElement? {
@@ -187,6 +284,18 @@ func waitFor(
     throw SmokeFailure.message("等待\(description)超时")
 }
 
+func imageHasPixelSize(_ url: URL, width: Int, height: Int) -> Bool {
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let image = CGImageSourceCreateImageAtIndex(
+            source,
+            0,
+            [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+          ) else {
+        return false
+    }
+    return image.width == width && image.height == height
+}
+
 func runSmokeTest() -> Int32 {
     guard AXIsProcessTrusted() else {
         fputs("界面冒烟测试失败：当前终端没有“辅助功能”权限，请在系统设置 → 隐私与安全性 → 辅助功能中授权后重试\n", stderr)
@@ -197,18 +306,32 @@ func runSmokeTest() -> Int32 {
     guard let appPath = environment["JGV_UI_TEST_APP_PATH"],
           let testHome = environment["JGV_UI_TEST_HOME"],
           let testToken = environment["JGV_UI_TEST_TOKEN"],
-          let pidFile = environment["JGV_UI_TEST_PID_FILE"] else {
+          let pidFile = environment["JGV_UI_TEST_PID_FILE"],
+          let goodInputPath = environment["JGV_UI_TEST_GOOD_INPUT"],
+          let brokenInputPath = environment["JGV_UI_TEST_BROKEN_INPUT"],
+          let repairInputPath = environment["JGV_UI_TEST_REPAIR_INPUT"],
+          let isolatedHome = environment["JGV_UI_TEST_ISOLATED_HOME"],
+          let isolatedTmp = environment["JGV_UI_TEST_TMP_DIR"],
+          let isolatedCache = environment["JGV_UI_TEST_CACHE_DIR"],
+          let isolatedConfig = environment["JGV_UI_TEST_CONFIG_DIR"],
+          let isolatedData = environment["JGV_UI_TEST_DATA_DIR"] else {
         fputs("界面冒烟测试失败：缺少隔离启动参数\n", stderr)
         return 1
     }
 
-    let configuration = NSWorkspace.OpenConfiguration()
-    configuration.createsNewApplicationInstance = true
-    configuration.environment = [
-        "CFFIXED_USER_HOME": testHome,
+    let isolatedEnvironment = [
+        "HOME": isolatedHome,
+        "TMPDIR": isolatedTmp + "/",
+        "XDG_CACHE_HOME": isolatedCache,
+        "XDG_CONFIG_HOME": isolatedConfig,
+        "XDG_DATA_HOME": isolatedData,
+        "CFFIXED_USER_HOME": isolatedHome,
         "CFPREFERENCES_AVOID_DAEMON": "1",
         "JGV_UI_SMOKE_TEST_ROOT": testHome,
     ]
+    let configuration = NSWorkspace.OpenConfiguration()
+    configuration.createsNewApplicationInstance = true
+    configuration.environment = isolatedEnvironment
     configuration.arguments = ["--jgv-ui-smoke-token=\(testToken)"]
 
     var launchedApplication: NSRunningApplication?
@@ -267,6 +390,17 @@ func runSmokeTest() -> Int32 {
     ]
     var initialMode: String?
     var failure: String?
+    let goodInput = URL(fileURLWithPath: goodInputPath).standardizedFileURL
+    let brokenInput = URL(fileURLWithPath: brokenInputPath).standardizedFileURL
+    let repairInput = URL(fileURLWithPath: repairInputPath).standardizedFileURL
+    let outputDirectory = goodInput.deletingLastPathComponent()
+        .appendingPathComponent("JiGuang Vision Output", isDirectory: true)
+    let goodOutput = outputDirectory.appendingPathComponent("good-AI-2x.png")
+    let repairedOutput = outputDirectory.appendingPathComponent("broken-AI-2x.png")
+    let recoveryFile = URL(fileURLWithPath: testHome, isDirectory: true)
+        .appendingPathComponent("Library/Application Support/JiGuang Vision Mac/recovery", isDirectory: true)
+        .appendingPathComponent("pending-session.json")
+    let recoveryDirectory = recoveryFile.deletingLastPathComponent()
 
     func element(_ identifier: String) throws -> AXUIElement {
         guard let element = find(root, identifier: identifier) else {
@@ -337,6 +471,79 @@ func runSmokeTest() -> Int32 {
         return (attribute(target, kAXSelectedAttribute as CFString) as? NSNumber)?.boolValue == true
     }
 
+    func openDocuments(_ urls: [URL]) throws {
+        let openConfiguration = NSWorkspace.OpenConfiguration()
+        openConfiguration.createsNewApplicationInstance = false
+        openConfiguration.environment = isolatedEnvironment
+        openConfiguration.arguments = ["--jgv-ui-smoke-token=\(testToken)"]
+        var openedApplication: NSRunningApplication?
+        var openError: Error?
+        var openFinished = false
+        NSWorkspace.shared.open(
+            urls,
+            withApplicationAt: URL(fileURLWithPath: appPath),
+            configuration: openConfiguration
+        ) { result, error in
+            openedApplication = result
+            openError = error
+            openFinished = true
+        }
+        let deadline = Date().addingTimeInterval(10)
+        while !openFinished && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        guard openFinished else {
+            throw SmokeFailure.message("无法向测试实例发送素材：打开文稿超时")
+        }
+        if let openedApplication,
+           openedApplication.processIdentifier != application.processIdentifier {
+            let terminated = terminate(openedApplication)
+            throw SmokeFailure.message(
+                terminated
+                    ? "素材被发送到意外的新实例，已安全终止该实例"
+                    : "素材被发送到意外的新实例，且该实例无法安全终止"
+            )
+        }
+        guard openError == nil else {
+            throw SmokeFailure.message("无法向测试实例发送素材：\(openError.map(String.init(describing:)) ?? "打开文稿超时")")
+        }
+        guard openedApplication?.processIdentifier == application.processIdentifier else {
+            throw SmokeFailure.message("素材没有发送到令牌绑定的测试实例")
+        }
+    }
+
+    func outputDirectoryEntries() throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(
+            at: outputDirectory,
+            includingPropertiesForKeys: nil
+        )
+    }
+
+    func hiddenWorkDirectories() throws -> [URL] {
+        try outputDirectoryEntries().filter {
+            $0.lastPathComponent.hasPrefix(".jgv-image-") ||
+                $0.lastPathComponent.hasPrefix(".slv-image-")
+        }
+    }
+
+    func outputPNGNames() throws -> Set<String> {
+        Set(try outputDirectoryEntries().filter {
+            $0.pathExtension.lowercased() == "png"
+        }.map(\.lastPathComponent))
+    }
+
+    func recoveryResidue() throws -> [URL] {
+        guard FileManager.default.fileExists(atPath: recoveryDirectory.path) else { return [] }
+        return try FileManager.default.contentsOfDirectory(
+            at: recoveryDirectory,
+            includingPropertiesForKeys: nil
+        ).filter {
+            $0.lastPathComponent == recoveryFile.lastPathComponent ||
+                $0.lastPathComponent == recoveryFile.appendingPathExtension("journal").lastPathComponent ||
+                $0.lastPathComponent.hasPrefix(".jgv-recovery-clear-")
+        }
+    }
+
     do {
         try waitFor("主窗口可访问", application: application) {
             find(root, identifier: "mode.imageUpscale") != nil
@@ -394,6 +601,81 @@ func runSmokeTest() -> Int32 {
         }
         try require("settings.useTTA", label: "TTA 自集成增强", role: kAXCheckBoxRole as String)
         try pressAdvancedDisclosure()
+
+        try openDocuments([goodInput, brokenInput])
+        try waitFor("隔离图片进入任务列表", application: application) {
+            containsAccessibleText(root, "good.png") &&
+                containsAccessibleText(root, "broken.png") &&
+                (find(root, identifier: "processing.start").flatMap {
+                    (attribute($0, kAXEnabledAttribute as CFString) as? NSNumber)?.boolValue
+                } == true)
+        }
+        try require("processing.start", label: "应用设置后开始", enabled: true)
+        try press("processing.start")
+        try waitFor("批量部分失败结果", application: application, timeout: 180) {
+            description("processing.stage") == "批量处理完成，部分文件失败" &&
+                find(root, identifier: "processing.retryFailures") != nil
+        }
+        try require("processing.stageDetail", label: "成功 1 个，失败 1 个")
+        try require("processing.successCount", label: "成功 1 个")
+        try require("processing.failureCount", label: "失败 1 个")
+        try require("processing.retryFailures", label: "仅重试失败项", enabled: true)
+        try require("processing.failure.0.filename", label: "broken.png")
+        try require(
+            "processing.failure.0.message",
+            label: "无法解码质量审计图片：broken.png"
+        )
+        guard FileManager.default.fileExists(atPath: goodOutput.path),
+              !FileManager.default.fileExists(atPath: repairedOutput.path) else {
+            throw SmokeFailure.message("部分失败阶段的输出隔离不正确")
+        }
+        guard try outputPNGNames() == ["good-AI-2x.png"] else {
+            throw SmokeFailure.message("部分失败阶段出现重复、编号碰撞或意外图片输出")
+        }
+        guard imageHasPixelSize(goodOutput, width: 48, height: 40) else {
+            throw SmokeFailure.message("首个成功输出无法完整解码或尺寸不正确")
+        }
+        guard try hiddenWorkDirectories().isEmpty else {
+            throw SmokeFailure.message("部分失败后遗留图片暂存目录")
+        }
+        let firstPassRecoveryResidue = try recoveryResidue()
+        guard firstPassRecoveryResidue.isEmpty else {
+            throw SmokeFailure.message(
+                "部分失败正常结束后遗留任务恢复记录或清理事务目录：" +
+                    firstPassRecoveryResidue.map(\.lastPathComponent).joined(separator: "、")
+            )
+        }
+
+        let firstOutputData = try Data(contentsOf: goodOutput)
+        try Data(contentsOf: repairInput).write(to: brokenInput, options: .atomic)
+        try press("processing.retryFailures")
+        try waitFor("失败项修复后累计成功", application: application, timeout: 180) {
+            description("processing.stage") == "全部完成" &&
+                description("processing.stageDetail") == "累计完成 2 个文件" &&
+                description("processing.successCount") == "成功 2 个" &&
+                find(root, identifier: "processing.failureCount") == nil &&
+                find(root, identifier: "processing.retryFailures") == nil
+        }
+        guard FileManager.default.fileExists(atPath: repairedOutput.path),
+              imageHasPixelSize(repairedOutput, width: 48, height: 40) else {
+            throw SmokeFailure.message("修复后的失败项没有生成可完整解码的 2x 输出")
+        }
+        guard try outputPNGNames() == ["broken-AI-2x.png", "good-AI-2x.png"] else {
+            throw SmokeFailure.message("重试后出现重复、编号碰撞或意外图片输出")
+        }
+        guard try Data(contentsOf: goodOutput) == firstOutputData else {
+            throw SmokeFailure.message("仅重试失败项时改写了此前成功输出")
+        }
+        guard try hiddenWorkDirectories().isEmpty else {
+            throw SmokeFailure.message("重试成功后遗留图片暂存目录")
+        }
+        let retryRecoveryResidue = try recoveryResidue()
+        guard retryRecoveryResidue.isEmpty else {
+            throw SmokeFailure.message(
+                "重试成功后遗留任务恢复记录或清理事务目录：" +
+                    retryRecoveryResidue.map(\.lastPathComponent).joined(separator: "、")
+            )
+        }
     } catch {
         failure = String(describing: error)
     }
@@ -419,7 +701,7 @@ func runSmokeTest() -> Int32 {
         fputs("界面冒烟测试失败：\(failure)\n", stderr)
         return 1
     }
-    print("界面冒烟测试通过：隔离用户状态，关键控件可访问，任务与高级设置切换正确")
+    print("界面冒烟测试通过：隔离用户状态，关键控件可访问，任务与高级设置切换正确，部分失败可原路径修复并仅重试至累计成功")
     return 0
 }
 

@@ -1,4 +1,8 @@
+import Darwin
 import Foundation
+
+@_silgen_name("flock")
+private func jgvSystemFlock(_ descriptor: Int32, _ operation: Int32) -> Int32
 
 /// A durable description of work that had started but did not reach a normal
 /// terminal state. The app updates it after every committed output so a crash
@@ -157,19 +161,113 @@ public enum ProcessingSessionLoadOutcome: Sendable, Equatable {
     case readFailed(String)
 }
 
+public enum ProcessingSessionStoreError: LocalizedError, Equatable {
+    case ownershipConflict(expected: UUID, actual: UUID)
+    case unmountedVolumes([String])
+    case transactionRecoveryFailed(String)
+    case advisoryLockFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .ownershipConflict(let expected, let actual):
+            return "恢复记录已由其他任务更新（期望 \(expected.uuidString)，实际 \(actual.uuidString)）"
+        case .unmountedVolumes(let paths):
+            return "恢复记录使用的外置磁盘尚未挂载，已保留全部记录：\n" + paths.joined(separator: "\n")
+        case .transactionRecoveryFailed(let detail):
+            return "无法恢复中断的恢复记录清理事务：\(detail)"
+        case .advisoryLockFailed(let detail):
+            return "无法锁定恢复记录：\(detail)"
+        }
+    }
+}
+
+/// A non-blocking advisory lease held for the lifetime of the GUI process.
+/// Both application initialization and recovery-store access share this exact
+/// object, eliminating any dependency on SwiftUI delegate/model init order.
+public final class ProcessLifetimeLease: @unchecked Sendable {
+    public let fileURL: URL
+    public let acquisitionError: String?
+    private let stateLock = NSLock()
+    private var descriptor: Int32
+
+    public init(fileURL: URL) {
+        self.fileURL = fileURL
+        let result = Self.acquire(fileURL: fileURL)
+        descriptor = result.descriptor
+        acquisitionError = result.error
+    }
+
+    deinit {
+        release()
+    }
+
+    public var isHeld: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return descriptor >= 0
+    }
+
+    public func release() {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard descriptor >= 0 else { return }
+        _ = jgvSystemFlock(descriptor, LOCK_UN)
+        _ = Darwin.close(descriptor)
+        descriptor = -1
+    }
+
+    private static func acquire(fileURL: URL) -> (descriptor: Int32, error: String?) {
+        do {
+            try FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+        } catch {
+            return (-1, "无法创建单实例锁目录：\(error.localizedDescription)")
+        }
+
+        let descriptor = fileURL.path.withCString { path in
+            Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        }
+        guard descriptor >= 0 else {
+            return (-1, "无法打开单实例锁：\(String(cString: strerror(errno)))")
+        }
+        while jgvSystemFlock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            let code = errno
+            if code == EINTR { continue }
+            _ = Darwin.close(descriptor)
+            if code == EWOULDBLOCK {
+                return (-1, "另一个实例正在使用任务恢复记录。为避免两个实例互相覆盖或清除任务，此实例将退出。")
+            }
+            return (-1, "无法获取单实例锁：\(String(cString: strerror(code)))")
+        }
+        return (descriptor, nil)
+    }
+}
+
 public final class ProcessingSessionStore: @unchecked Sendable {
     public let fileURL: URL
     public let journalFileURL: URL
+    public let lockFileURL: URL
     private let lock = NSLock()
+    private static let clearTransactionPrefix = ".jgv-recovery-clear-"
+    private static let clearPreparingPrefix = ".jgv-recovery-clear-preparing-"
+    private static let clearCommittedPrefix = ".jgv-recovery-clear-committed-"
+    private static let legacyClearCommitMarkerName = ".committed"
 
     public init(fileURL: URL = ProcessingSessionStore.defaultFileURL()) {
         self.fileURL = fileURL
         journalFileURL = fileURL.appendingPathExtension("journal")
+        lockFileURL = fileURL.appendingPathExtension("lock")
     }
 
     public func load() throws -> PendingProcessingSession? {
-        lock.lock()
-        defer { lock.unlock() }
+        try withExclusiveAccess {
+            try loadUnlocked()
+        }
+    }
+
+    private func loadUnlocked() throws -> PendingProcessingSession? {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
         var session = try JSONDecoder().decode(
             PendingProcessingSession.self,
@@ -201,19 +299,25 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     /// records are quarantined; unreadable files remain in place for retry.
     public func loadForLaunch(quarantineDate: Date = Date()) -> ProcessingSessionLoadOutcome {
         do {
-            guard let session = try load() else { return .noSession }
-            return .session(session)
-        } catch let decodingError as DecodingError {
-            do {
-                guard let archive = try quarantineCorruptFiles(at: quarantineDate) else {
-                    return .corruptFilesMissing
+            return try withExclusiveAccess {
+                do {
+                    guard let session = try loadUnlocked() else { return .noSession }
+                    return .session(session)
+                } catch let decodingError as DecodingError {
+                    do {
+                        guard let archive = try quarantineCorruptFilesUnlocked(at: quarantineDate) else {
+                            return .corruptFilesMissing
+                        }
+                        return .corruptFilesArchived(archive)
+                    } catch {
+                        return .corruptFilesCouldNotBeArchived(
+                            decodingError: decodingError.localizedDescription,
+                            archiveError: error.localizedDescription
+                        )
+                    }
+                } catch {
+                    return .readFailed(error.localizedDescription)
                 }
-                return .corruptFilesArchived(archive)
-            } catch {
-                return .corruptFilesCouldNotBeArchived(
-                    decodingError: decodingError.localizedDescription,
-                    archiveError: error.localizedDescription
-                )
             }
         } catch {
             return .readFailed(error.localizedDescription)
@@ -229,9 +333,12 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     /// be archived, every already-moved file is returned to its original path
     /// before the error is rethrown.
     public func quarantineCorruptFiles(at date: Date = Date()) throws -> URL? {
-        lock.lock()
-        defer { lock.unlock() }
+        try withExclusiveAccess {
+            try quarantineCorruptFilesUnlocked(at: date)
+        }
+    }
 
+    private func quarantineCorruptFilesUnlocked(at date: Date) throws -> URL? {
         let manager = FileManager.default
         let sources = [fileURL, journalFileURL].filter {
             manager.fileExists(atPath: $0.path)
@@ -269,14 +376,29 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     }
 
     public func save(_ session: PendingProcessingSession) throws {
-        lock.lock()
-        defer { lock.unlock() }
+        try withExclusiveAccess {
+            if let actual = try baselineIdentifierUnlocked(), actual != session.identifier {
+                throw ProcessingSessionStoreError.ownershipConflict(
+                    expected: session.identifier,
+                    actual: actual
+                )
+            }
+            try saveUnlocked(session)
+        }
+    }
+
+    private func saveUnlocked(_ session: PendingProcessingSession) throws {
         let parent = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         try encoder.encode(session).write(to: fileURL, options: [.atomic])
-        try? FileManager.default.removeItem(at: journalFileURL)
+        try synchronizeFile(at: fileURL)
+        try synchronizeDirectory(at: parent)
+        if FileManager.default.fileExists(atPath: journalFileURL.path) {
+            try FileManager.default.removeItem(at: journalFileURL)
+            try synchronizeDirectory(at: parent)
+        }
     }
 
     /// Appends durable, newline-delimited changes instead of rewriting the
@@ -287,12 +409,24 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     /// remain visible as corruption instead of silently losing state.
     public func append(_ changes: [ProcessingSessionChange], to sessionIdentifier: UUID) throws {
         guard !changes.isEmpty else { return }
-        lock.lock()
-        defer { lock.unlock() }
-
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            throw CocoaError(.fileNoSuchFile)
+        try withExclusiveAccess {
+            guard let actual = try baselineIdentifierUnlocked() else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            guard actual == sessionIdentifier else {
+                throw ProcessingSessionStoreError.ownershipConflict(
+                    expected: sessionIdentifier,
+                    actual: actual
+                )
+            }
+            try appendUnlocked(changes, to: sessionIdentifier)
         }
+    }
+
+    private func appendUnlocked(
+        _ changes: [ProcessingSessionChange],
+        to sessionIdentifier: UUID
+    ) throws {
         let parent = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
@@ -337,6 +471,7 @@ public final class ProcessingSessionStore: @unchecked Sendable {
         }
         try handle.write(contentsOf: data)
         try handle.synchronize()
+        try synchronizeDirectory(at: parent)
     }
 
     private static func isSyntacticallyCompleteJSON(_ data: Data) -> Bool {
@@ -344,18 +479,70 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     }
 
     public func clear() throws {
-        lock.lock()
-        defer { lock.unlock() }
+        try withExclusiveAccess {
+            try clearUnlocked()
+        }
+    }
+
+    private func clearUnlocked() throws {
         let manager = FileManager.default
-        // The baseline is the active-session marker. If it cannot be removed,
-        // retain the journal as well so a failed clear never degrades a
-        // recoverable session into a silently older baseline.
-        if manager.fileExists(atPath: fileURL.path) {
-            try manager.removeItem(at: fileURL)
+        let sources = [fileURL, journalFileURL].filter {
+            manager.fileExists(atPath: $0.path)
         }
-        if manager.fileExists(atPath: journalFileURL.path) {
-            try manager.removeItem(at: journalFileURL)
+        guard !sources.isEmpty else { return }
+
+        let parent = fileURL.deletingLastPathComponent()
+        try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+        let identifier = UUID().uuidString
+        let preparingDirectory = parent.appendingPathComponent(
+            "\(Self.clearPreparingPrefix)\(identifier)",
+            isDirectory: true
+        )
+        let committedDirectory = parent.appendingPathComponent(
+            "\(Self.clearCommittedPrefix)\(identifier)",
+            isDirectory: true
+        )
+        try manager.createDirectory(at: preparingDirectory, withIntermediateDirectories: false)
+        try synchronizeDirectory(at: parent)
+
+        do {
+            for source in sources {
+                let destination = preparingDirectory.appendingPathComponent(source.lastPathComponent)
+                try manager.moveItem(at: source, to: destination)
+            }
+            // Persist both sides of the moves before publishing the committed
+            // directory name. If power is lost before the rename, recovery
+            // always treats this directory as preparing and restores it.
+            try synchronizeDirectory(at: preparingDirectory)
+            try synchronizeDirectory(at: parent)
+        } catch {
+            do {
+                try rollbackPreparingTransactionUnlocked(preparingDirectory)
+            } catch let rollbackError {
+                throw ProcessingSessionStoreError.transactionRecoveryFailed(
+                    "清理准备失败（\(error.localizedDescription)），回滚也失败（\(rollbackError.localizedDescription)）"
+                )
+            }
+            throw error
         }
+
+        do {
+            try manager.moveItem(at: preparingDirectory, to: committedDirectory)
+        } catch {
+            do {
+                try rollbackPreparingTransactionUnlocked(preparingDirectory)
+            } catch let rollbackError {
+                throw ProcessingSessionStoreError.transactionRecoveryFailed(
+                    "无法提交清理事务（\(error.localizedDescription)），回滚也失败（\(rollbackError.localizedDescription)）"
+                )
+            }
+            throw error
+        }
+
+        // The atomic directory rename is the commit point. Never roll back
+        // after it succeeds. The committed name remains visible throughout a
+        // recursive deletion because the outer directory is removed last.
+        try finalizeCommittedTransactionUnlocked(committedDirectory)
     }
 
     /// Removes only the exact hidden work directories recorded by this
@@ -363,7 +550,9 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     /// This prevents a corrupt recovery file from widening deletion scope.
     @discardableResult
     public func cleanupWorkDirectories(for session: PendingProcessingSession) -> [URL] {
-        let allowedParents = Set(session.remainingInputs.map {
+        let explicitOutputParents = [session.options.outputDirectory]
+            .compactMap { $0?.standardizedFileURL.path }
+        let allowedParents = Set(explicitOutputParents + session.remainingInputs.map {
             (session.options.outputDirectory ?? $0.deletingLastPathComponent()
                 .appendingPathComponent("JiGuang Vision Output", isDirectory: true)).standardizedFileURL.path
         } + session.completedOutputs.map { $0.deletingLastPathComponent().standardizedFileURL.path })
@@ -377,14 +566,347 @@ public final class ProcessingSessionStore: @unchecked Sendable {
                 name.hasPrefix(".slv-image-") || name.hasPrefix(".slv-video-")
             guard isKnownKind,
                   allowedParents.contains(normalized.deletingLastPathComponent().path) else { continue }
-            guard manager.fileExists(atPath: normalized.path) else { continue }
+            do {
+                _ = try manager.attributesOfItem(atPath: normalized.path)
+            } catch {
+                if Self.isConfirmedMissingFileError(error) { continue }
+                // Permission and I/O failures are retryable cleanup failures,
+                // never evidence that the directory is already absent.
+                failures.append(normalized)
+                continue
+            }
             do {
                 try manager.removeItem(at: normalized)
             } catch {
+                if Self.isConfirmedMissingFileError(error) { continue }
                 failures.append(normalized)
             }
         }
         return failures
+    }
+
+    /// FileManager reports a missing path as either Cocoa 4 or Cocoa 260,
+    /// depending on which API discovered it. POSIX-backed implementations may
+    /// instead surface ENOENT/ENOTDIR directly. Only those confirmed absence
+    /// codes are success; permission and I/O failures remain retryable.
+    private static func isConfirmedMissingFileError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain {
+            return nsError.code == CocoaError.Code.fileNoSuchFile.rawValue
+                || nsError.code == CocoaError.Code.fileReadNoSuchFile.rawValue
+        }
+        if nsError.domain == NSPOSIXErrorDomain {
+            return nsError.code == Int(ENOENT) || nsError.code == Int(ENOTDIR)
+        }
+        return false
+    }
+
+    /// Finishes a session without discarding the only durable list of its
+    /// temporary directories. The recovery record is cleared only after every
+    /// recorded work directory is gone; callers can retain the session and
+    /// retry when this method returns failures.
+    @discardableResult
+    public func clearSessionArtifacts(
+        for session: PendingProcessingSession,
+        mountedVolumeURLs: [URL]? = nil
+    ) throws -> [URL] {
+        try withExclusiveAccess {
+            if let actual = try baselineIdentifierUnlocked(), actual != session.identifier {
+                throw ProcessingSessionStoreError.ownershipConflict(
+                    expected: session.identifier,
+                    actual: actual
+                )
+            }
+            let mountedVolumes = mountedVolumeURLs ?? FileManager.default.mountedVolumeURLs(
+                includingResourceValuesForKeys: nil,
+                options: []
+            ) ?? []
+            let unavailableVolumes = Self.unmountedVolumeRoots(
+                for: session,
+                mountedVolumeURLs: mountedVolumes
+            )
+            guard unavailableVolumes.isEmpty else {
+                throw ProcessingSessionStoreError.unmountedVolumes(unavailableVolumes.map(\.path))
+            }
+            let failures = cleanupWorkDirectories(for: session)
+            guard failures.isEmpty else { return failures }
+            try clearUnlocked()
+            return []
+        }
+    }
+
+    /// Removes stale work directories before a recovered queue is resumed,
+    /// while deliberately retaining its baseline and journal. The caller may
+    /// only replace that record with an owned takeover snapshot after this
+    /// method succeeds.
+    @discardableResult
+    public func prepareSessionForResume(
+        _ session: PendingProcessingSession,
+        mountedVolumeURLs: [URL]? = nil
+    ) throws -> [URL] {
+        try withExclusiveAccess {
+            guard let actual = try baselineIdentifierUnlocked() else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            guard actual == session.identifier else {
+                throw ProcessingSessionStoreError.ownershipConflict(
+                    expected: session.identifier,
+                    actual: actual
+                )
+            }
+            let mountedVolumes = mountedVolumeURLs ?? FileManager.default.mountedVolumeURLs(
+                includingResourceValuesForKeys: nil,
+                options: []
+            ) ?? []
+            let unavailableVolumes = Self.unmountedVolumeRoots(
+                for: session,
+                mountedVolumeURLs: mountedVolumes
+            )
+            guard unavailableVolumes.isEmpty else {
+                throw ProcessingSessionStoreError.unmountedVolumes(unavailableVolumes.map(\.path))
+            }
+            return cleanupWorkDirectories(for: session)
+        }
+    }
+
+    /// Returns recorded `/Volumes/<name>` roots that are not in the current
+    /// mounted-volume snapshot. A missing file on a mounted volume is a normal
+    /// per-file condition; a missing volume is transient and must not cause its
+    /// recovery paths to be discarded.
+    public static func unmountedVolumeRoots(
+        for session: PendingProcessingSession,
+        mountedVolumeURLs: [URL]
+    ) -> [URL] {
+        let recordedURLs = session.remainingInputs
+            + session.completedOutputs
+            + session.workDirectories
+            + [session.options.outputDirectory].compactMap { $0 }
+        let mountedPaths = Set(mountedVolumeURLs.map { $0.standardizedFileURL.path })
+        let roots = recordedURLs.compactMap { url -> URL? in
+            let components = url.standardizedFileURL.pathComponents
+            guard components.count >= 3,
+                  components[0] == "/",
+                  components[1] == "Volumes" else { return nil }
+            return URL(fileURLWithPath: "/Volumes/\(components[2])", isDirectory: true)
+                .standardizedFileURL
+        }
+        return Array(Set(roots.filter { !mountedPaths.contains($0.path) }))
+            .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+    }
+
+    /// Returns `false` only for a confirmed missing/non-regular path. Access
+    /// denial and I/O failures are thrown so recovery callers never mistake a
+    /// temporarily unreadable file for one the user intentionally removed.
+    public static func readableRegularFileExists(at url: URL) throws -> Bool {
+        let descriptor: Int32
+        while true {
+            let result = url.path.withCString { path in
+                Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+            }
+            if result >= 0 {
+                descriptor = result
+                break
+            }
+            let code = errno
+            if code == EINTR { continue }
+            if code == ENOENT || code == ENOTDIR { return false }
+            throw POSIXError(POSIXError.Code(rawValue: code) ?? .EIO)
+        }
+        defer { _ = Darwin.close(descriptor) }
+
+        var status = stat()
+        while Darwin.fstat(descriptor, &status) != 0 {
+            if errno == EINTR { continue }
+            throw POSIXError(POSIXError.Code(rawValue: errno) ?? .EIO)
+        }
+        guard (status.st_mode & S_IFMT) == S_IFREG else { return false }
+
+        var byte: UInt8 = 0
+        while Darwin.pread(descriptor, &byte, 1, 0) < 0 {
+            if errno == EINTR { continue }
+            throw POSIXError(POSIXError.Code(rawValue: errno) ?? .EIO)
+        }
+        return true
+    }
+
+    private func baselineIdentifierUnlocked() throws -> UUID? {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+        return try JSONDecoder().decode(
+            PendingProcessingSession.self,
+            from: Data(contentsOf: fileURL)
+        ).identifier
+    }
+
+    private func withExclusiveAccess<T>(_ operation: () throws -> T) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let parent = lockFileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let descriptor = lockFileURL.path.withCString { path in
+            Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        }
+        guard descriptor >= 0 else {
+            throw ProcessingSessionStoreError.advisoryLockFailed(Self.posixMessage(errno))
+        }
+        defer { _ = Darwin.close(descriptor) }
+
+        while jgvSystemFlock(descriptor, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw ProcessingSessionStoreError.advisoryLockFailed(Self.posixMessage(errno))
+        }
+        defer { _ = jgvSystemFlock(descriptor, LOCK_UN) }
+
+        try recoverClearTransactionsUnlocked()
+        return try operation()
+    }
+
+    private func recoverClearTransactionsUnlocked() throws {
+        let manager = FileManager.default
+        let parent = fileURL.deletingLastPathComponent()
+        guard manager.fileExists(atPath: parent.path) else { return }
+        let candidates = try manager.contentsOfDirectory(
+            at: parent,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsSubdirectoryDescendants]
+        ).filter { candidate in
+            var isDirectory: ObjCBool = false
+            return manager.fileExists(atPath: candidate.path, isDirectory: &isDirectory)
+                && isDirectory.boolValue
+                && candidate.lastPathComponent.hasPrefix(Self.clearTransactionPrefix)
+        }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+
+        // Finish committed transactions first. No later operation is allowed
+        // to observe or replace recovery state while one remains incomplete.
+        for directory in candidates where Self.transactionIdentifier(
+            in: directory.lastPathComponent,
+            prefix: Self.clearCommittedPrefix
+        ) != nil {
+            try finalizeCommittedTransactionUnlocked(directory)
+        }
+
+        for legacyDirectory in candidates where Self.legacyTransactionIdentifier(
+            in: legacyDirectory.lastPathComponent
+        ) != nil {
+            let marker = legacyDirectory.appendingPathComponent(Self.legacyClearCommitMarkerName)
+            if manager.fileExists(atPath: marker.path) {
+                // Compatibility with the previous release candidate: first
+                // publish the stable committed directory name, then remove it.
+                let committedDirectory = parent.appendingPathComponent(
+                    "\(Self.clearCommittedPrefix)\(UUID().uuidString)",
+                    isDirectory: true
+                )
+                do {
+                    try manager.moveItem(at: legacyDirectory, to: committedDirectory)
+                } catch {
+                    throw ProcessingSessionStoreError.transactionRecoveryFailed(
+                        "无法迁移旧清理事务：\(error.localizedDescription)"
+                    )
+                }
+                try finalizeCommittedTransactionUnlocked(committedDirectory)
+            } else {
+                try rollbackPreparingTransactionUnlocked(legacyDirectory)
+            }
+        }
+
+        for directory in candidates where Self.transactionIdentifier(
+            in: directory.lastPathComponent,
+            prefix: Self.clearPreparingPrefix
+        ) != nil {
+            try rollbackPreparingTransactionUnlocked(directory)
+        }
+    }
+
+    private func rollbackPreparingTransactionUnlocked(_ transactionDirectory: URL) throws {
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: transactionDirectory.path) else { return }
+        let mappings = [fileURL, journalFileURL].map { source in
+            (source: source, archived: transactionDirectory.appendingPathComponent(source.lastPathComponent))
+        }
+        for mapping in mappings {
+            guard manager.fileExists(atPath: mapping.archived.path) else { continue }
+            guard !manager.fileExists(atPath: mapping.source.path) else {
+                throw ProcessingSessionStoreError.transactionRecoveryFailed(
+                    "\(mapping.source.path) 与未提交事务中的同名记录同时存在"
+                )
+            }
+            do {
+                try manager.moveItem(at: mapping.archived, to: mapping.source)
+            } catch {
+                throw ProcessingSessionStoreError.transactionRecoveryFailed(
+                    "\(mapping.source.path)：\(error.localizedDescription)"
+                )
+            }
+        }
+
+        try synchronizeDirectory(at: transactionDirectory)
+        try synchronizeDirectory(at: fileURL.deletingLastPathComponent())
+        let remaining = (try? manager.contentsOfDirectory(atPath: transactionDirectory.path)) ?? []
+        guard remaining.isEmpty else {
+            throw ProcessingSessionStoreError.transactionRecoveryFailed(
+                "\(transactionDirectory.path) 含有未识别的事务文件"
+            )
+        }
+        try manager.removeItem(at: transactionDirectory)
+        try synchronizeDirectory(at: fileURL.deletingLastPathComponent())
+    }
+
+    private func finalizeCommittedTransactionUnlocked(_ transactionDirectory: URL) throws {
+        let manager = FileManager.default
+        let parent = transactionDirectory.deletingLastPathComponent()
+
+        // Make the committed identity durable before deleting any child. If
+        // this sync fails, leave the archive untouched for the next access.
+        try synchronizeDirectory(at: parent)
+        guard manager.fileExists(atPath: transactionDirectory.path) else { return }
+        do {
+            try manager.removeItem(at: transactionDirectory)
+        } catch {
+            throw ProcessingSessionStoreError.transactionRecoveryFailed(
+                "无法完成已提交的恢复记录清理：\(error.localizedDescription)"
+            )
+        }
+        try synchronizeDirectory(at: parent)
+    }
+
+    private static func transactionIdentifier(in name: String, prefix: String) -> UUID? {
+        guard name.hasPrefix(prefix) else { return nil }
+        return UUID(uuidString: String(name.dropFirst(prefix.count)))
+    }
+
+    private static func legacyTransactionIdentifier(in name: String) -> UUID? {
+        guard name.hasPrefix(clearTransactionPrefix),
+              !name.hasPrefix(clearPreparingPrefix),
+              !name.hasPrefix(clearCommittedPrefix) else { return nil }
+        return UUID(uuidString: String(name.dropFirst(clearTransactionPrefix.count)))
+    }
+
+    private func synchronizeFile(at url: URL) throws {
+        let handle = try FileHandle(forUpdating: url)
+        defer { try? handle.close() }
+        try handle.synchronize()
+    }
+
+    private func synchronizeDirectory(at url: URL) throws {
+        try Self.synchronizeDirectory(at: url)
+    }
+
+    private static func synchronizeDirectory(at url: URL) throws {
+        let descriptor = url.path.withCString { path in
+            Darwin.open(path, O_RDONLY | O_CLOEXEC)
+        }
+        guard descriptor >= 0 else {
+            throw POSIXError(POSIXError.Code(rawValue: errno) ?? .EIO)
+        }
+        defer { _ = Darwin.close(descriptor) }
+        while Darwin.fsync(descriptor) != 0 {
+            if errno == EINTR { continue }
+            throw POSIXError(POSIXError.Code(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    private static func posixMessage(_ code: Int32) -> String {
+        String(cString: strerror(code))
     }
 
     public static func defaultFileURL() -> URL {
@@ -410,7 +932,12 @@ public final class ProcessingSessionStore: @unchecked Sendable {
 /// stays hidden until complete, and an output created concurrently is never
 /// overwritten or deleted; a numbered destination is selected instead.
 public enum AtomicOutputCommitter {
-    public static func commit(stagedOutput: URL, preferredDestination: URL) throws -> URL {
+    public static func commit(
+        stagedOutput: URL,
+        preferredDestination: URL,
+        beforeCommit: () throws -> Void = {},
+        directorySynchronizer: ((URL) throws -> Void)? = nil
+    ) throws -> URL {
         let manager = FileManager.default
         guard manager.fileExists(atPath: stagedOutput.path) else {
             throw ProcessorError.invalidMedia("暂存输出不存在，无法提交")
@@ -424,18 +951,71 @@ public enum AtomicOutputCommitter {
         let baseName = preferredDestination.deletingPathExtension().lastPathComponent
         let extensionName = preferredDestination.pathExtension
         for attempt in 1...100_000 {
-            let destination = attempt == 1
-                ? preferredDestination
-                : directory.appendingPathComponent("\(baseName)-\(attempt)")
-                    .appendingPathExtension(extensionName)
-            do {
-                try manager.moveItem(at: stagedOutput, to: destination)
+            let destination: URL
+            if attempt == 1 {
+                destination = preferredDestination
+            } else {
+                let numbered = directory.appendingPathComponent("\(baseName)-\(attempt)")
+                destination = extensionName.isEmpty
+                    ? numbered
+                    : numbered.appendingPathExtension(extensionName)
+            }
+            // This is the final cancellable boundary. The potentially long
+            // staged-file fsync has completed, but no destination exists yet.
+            try beforeCommit()
+            if try renameExclusively(stagedOutput, to: destination) {
+                // Once rename succeeds the output is committed. Persist the
+                // directory entry without invoking cancellation again, so a
+                // late cancellation can never relabel a published output.
+                do {
+                    try (directorySynchronizer ?? synchronizeDirectory)(directory)
+                } catch {
+                    // The rename is the irreversible linearization point. A
+                    // durability-sync error must not turn an already published
+                    // output into a reported failure and trigger duplicates.
+                }
                 return destination
-            } catch {
-                if manager.fileExists(atPath: destination.path) { continue }
-                throw error
             }
         }
         throw ProcessorError.invalidMedia("输出目录中的同名文件过多，无法选择安全文件名")
+    }
+
+    /// `FileManager.moveItem` eventually calls `rename(2)`, which is allowed to
+    /// replace a destination created between its existence check and the move.
+    /// `RENAME_EXCL` makes the no-overwrite guarantee a single kernel operation.
+    private static func renameExclusively(_ source: URL, to destination: URL) throws -> Bool {
+        while true {
+            let result = source.path.withCString { sourcePath in
+                destination.path.withCString { destinationPath in
+                    renameatx_np(
+                        AT_FDCWD,
+                        sourcePath,
+                        AT_FDCWD,
+                        destinationPath,
+                        UInt32(RENAME_EXCL)
+                    )
+                }
+            }
+            if result == 0 { return true }
+
+            let errorCode = errno
+            if errorCode == EEXIST { return false }
+            if errorCode == EINTR { continue }
+            throw POSIXError(POSIXError.Code(rawValue: errorCode) ?? .EIO)
+        }
+    }
+
+    private static func synchronizeDirectory(at directory: URL) throws {
+        let descriptor = directory.path.withCString { path in
+            Darwin.open(path, O_RDONLY | O_CLOEXEC)
+        }
+        guard descriptor >= 0 else {
+            throw POSIXError(POSIXError.Code(rawValue: errno) ?? .EIO)
+        }
+        defer { _ = Darwin.close(descriptor) }
+        while Darwin.fsync(descriptor) != 0 {
+            if errno == EINTR { continue }
+            throw POSIXError(POSIXError.Code(rawValue: errno) ?? .EIO)
+        }
     }
 }

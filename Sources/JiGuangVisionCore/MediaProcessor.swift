@@ -749,7 +749,7 @@ public final class MediaProcessor: @unchecked Sendable {
                                     kind: .log,
                                     input: item.input
                                 ))
-                                let output = try AtomicOutputCommitter.commit(
+                                let output = try commitValidatedOutput(
                                     stagedOutput: item.stagedOutput,
                                     preferredDestination: item.preferredOutput
                                 )
@@ -917,7 +917,7 @@ public final class MediaProcessor: @unchecked Sendable {
         } catch {
             throw error
         }
-        return try AtomicOutputCommitter.commit(stagedOutput: stagedOutput, preferredDestination: output)
+        return try commitValidatedOutput(stagedOutput: stagedOutput, preferredDestination: output)
     }
 
     public func probe(_ input: URL) async throws -> MediaProbe {
@@ -1088,7 +1088,7 @@ public final class MediaProcessor: @unchecked Sendable {
         } catch {
             throw error
         }
-        return try AtomicOutputCommitter.commit(stagedOutput: stagedOutput, preferredDestination: output)
+        return try commitValidatedOutput(stagedOutput: stagedOutput, preferredDestination: output)
     }
 
     private func processVideo(
@@ -1524,7 +1524,7 @@ public final class MediaProcessor: @unchecked Sendable {
             ffmpeg: ffmpeg,
             ffprobe: ffprobe
         )
-        return try AtomicOutputCommitter.commit(stagedOutput: finalTemporary, preferredDestination: output)
+        return try commitValidatedOutput(stagedOutput: finalTemporary, preferredDestination: output)
     }
 
     private func videoMuxArguments(
@@ -2731,6 +2731,18 @@ public final class MediaProcessor: @unchecked Sendable {
         cancellationLock.lock()
         cancellationRequested = false
         cancellationLock.unlock()
+    }
+
+    /// The quality audit can be the slowest step after the staged file is
+    /// complete. Re-check at the commit boundary so a cancellation observed
+    /// during that audit never publishes the staged result as a success.
+    private func commitValidatedOutput(stagedOutput: URL, preferredDestination: URL) throws -> URL {
+        try checkCancellation()
+        return try AtomicOutputCommitter.commit(
+            stagedOutput: stagedOutput,
+            preferredDestination: preferredDestination,
+            beforeCommit: { try self.checkCancellation() }
+        )
     }
 
     private func checkCancellation() throws {

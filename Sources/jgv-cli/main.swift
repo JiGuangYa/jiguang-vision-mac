@@ -42,6 +42,9 @@ struct JiGuangVisionCLI {
                 print("模型安装完成：\(result.installedURL.path)")
                 if let backup = result.backupURL { print("旧模型备份：\(backup.path)") }
             }
+            if let warning = result.warning {
+                FileHandle.standardError.write(Data(("警告：模型虽已安装，但需要注意：\(warning)\n").utf8))
+            }
 
         case "check":
             let status = ToolLocator.discover()
