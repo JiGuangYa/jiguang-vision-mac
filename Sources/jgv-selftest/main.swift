@@ -144,6 +144,35 @@ struct SelfTest {
             "视频中间 PNG 使用快速无损压缩且不影响最终图片策略",
             into: &failures
         )
+        check(
+            MediaProcessor.maximumVideoChunkFrames == 600,
+            "视频分段上限减少低分辨率重复初始化且保持目录有界",
+            into: &failures
+        )
+        check(
+            MediaProcessor.videoChunkFrameCount(
+                storageBudgetBytes: 1_000_000,
+                estimatedBytesPerSourceFrame: 1_000
+            ) == 600,
+            "视频空间充足时使用 600 帧分段上限",
+            into: &failures
+        )
+        check(
+            MediaProcessor.videoChunkFrameCount(
+                storageBudgetBytes: 37_000,
+                estimatedBytesPerSourceFrame: 1_000
+            ) == 37,
+            "视频分段继续服从可用空间预算",
+            into: &failures
+        )
+        check(
+            MediaProcessor.videoChunkFrameCount(
+                storageBudgetBytes: 1_000,
+                estimatedBytesPerSourceFrame: 1_000
+            ) == 8,
+            "极低视频分段预算仍保持最小前进量",
+            into: &failures
+        )
 
         let placeholderTool = URL(fileURLWithPath: "/tmp/jgv-tool")
         let placeholderModels = URL(fileURLWithPath: "/tmp/jgv-models", isDirectory: true)
