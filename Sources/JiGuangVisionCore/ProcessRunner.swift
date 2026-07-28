@@ -70,7 +70,37 @@ final class CompletionGate: @unchecked Sendable {
     }
 }
 
-private final class ProcessRunToken: @unchecked Sendable {}
+private final class ProcessRunToken: @unchecked Sendable {
+    private let completionLock = NSLock()
+    private var didExit = false
+    private var exitWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func waitForExit() async {
+        await withCheckedContinuation { continuation in
+            completionLock.lock()
+            if didExit {
+                completionLock.unlock()
+                continuation.resume()
+            } else {
+                exitWaiters.append(continuation)
+                completionLock.unlock()
+            }
+        }
+    }
+
+    func signalExit() {
+        completionLock.lock()
+        guard !didExit else {
+            completionLock.unlock()
+            return
+        }
+        didExit = true
+        let waiters = exitWaiters
+        exitWaiters.removeAll(keepingCapacity: false)
+        completionLock.unlock()
+        waiters.forEach { $0.resume() }
+    }
+}
 
 public final class ProcessRunner: @unchecked Sendable {
     public static let maximumDiagnosticOutputBytes = 1_048_576
@@ -96,15 +126,21 @@ public final class ProcessRunner: @unchecked Sendable {
     }
 
     public func cancel() {
-        stateLock.lock()
-        guard let process = activeProcess,
-              let token = activeProcessToken else {
-            stateLock.unlock()
-            return
-        }
-        activeProcessWasCancelled = true
-        stateLock.unlock()
+        guard let (process, token) = requestCancellation() else { return }
         terminateCancelledProcess(process, token: token)
+    }
+
+    /// Requests cancellation and keeps the caller alive through the bounded
+    /// graceful-termination window. If SIGTERM is ignored, the existing
+    /// escalation path sends SIGKILL; this method returns only after the exact
+    /// run token's termination handler (or launch-failure path) confirms that
+    /// the child is no longer active. Waiting is intentionally not shortened by
+    /// cancellation of the calling task, because application shutdown must not
+    /// leave the external tool orphaned.
+    public func cancelAndWait() async {
+        guard let (process, token) = requestCancellation() else { return }
+        terminateCancelledProcess(process, token: token)
+        await token.waitForExit()
     }
 
     /// Runs one child process. A nil limit preserves complete output for small
@@ -139,6 +175,10 @@ public final class ProcessRunner: @unchecked Sendable {
                 process.currentDirectoryURL = currentDirectory
                 process.standardOutput = pipe
                 process.standardError = pipe
+                // Media tools are never interactive. Inheriting a controlling
+                // terminal can stop a background child with SIGTTIN when it
+                // probes stdin, leaving the GUI apparently frozen until kill.
+                process.standardInput = FileHandle.nullDevice
                 process.environment = processEnvironment()
 
                 pipe.fileHandleForReading.readabilityHandler = { handle in
@@ -175,6 +215,7 @@ public final class ProcessRunner: @unchecked Sendable {
                         self?.activeProcessHasScheduledEscalation = false
                     }
                     self?.stateLock.unlock()
+                    runToken.signalExit()
 
                     guard gate.claim() else { return }
                     if wasCancelled {
@@ -220,12 +261,25 @@ public final class ProcessRunner: @unchecked Sendable {
                     }
                     stateLock.unlock()
                     pipe.fileHandleForReading.readabilityHandler = nil
+                    runToken.signalExit()
                     if gate.claim() { continuation.resume(throwing: error) }
                 }
             }
         }, onCancel: { [weak self] in
             self?.cancel()
         })
+    }
+
+    private func requestCancellation() -> (Process, ProcessRunToken)? {
+        stateLock.lock()
+        guard let process = activeProcess,
+              let token = activeProcessToken else {
+            stateLock.unlock()
+            return nil
+        }
+        activeProcessWasCancelled = true
+        stateLock.unlock()
+        return (process, token)
     }
 
     private func terminateCancelledProcess(_ process: Process, token: ProcessRunToken) {

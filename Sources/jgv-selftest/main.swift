@@ -96,6 +96,15 @@ struct SelfTest {
             "外部进程诊断输出有界并保留末尾",
             into: &failures
         )
+        let detachedStandardInput = try? await ProcessRunner().run(
+            executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "if IFS= read -r _; then exit 9; else printf closed; fi"]
+        )
+        check(
+            detachedStandardInput == "closed",
+            "外部媒体工具使用关闭的标准输入且不会被控制终端挂起",
+            into: &failures
+        )
         let cancellationStarted = Date()
         let cancellationTask = Task {
             try await ProcessRunner().run(
@@ -147,6 +156,51 @@ struct SelfTest {
             into: &failures
         )
         try? FileManager.default.removeItem(at: stubbornReady)
+
+        let shutdownRunner = ProcessRunner(cancellationEscalationDelay: 0.1)
+        let shutdownPIDFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jgv-shutdown-pid-\(UUID().uuidString)")
+        let shutdownTask = Task {
+            try await shutdownRunner.run(
+                executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: [
+                    "-c",
+                    "trap '' TERM; printf '%d' \"$$\" > \"$1\"; exec /bin/sleep 30",
+                    "jgv-selftest",
+                    shutdownPIDFile.path,
+                ]
+            )
+        }
+        let shutdownProcessStarted = await waitForFile(at: shutdownPIDFile, timeout: 2)
+        let shutdownPID = (try? String(contentsOf: shutdownPIDFile, encoding: .utf8))
+            .flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let shutdownStarted = Date()
+        await shutdownRunner.cancelAndWait()
+        let shutdownProcessIsGone: Bool
+        if let shutdownPID, shutdownPID > 1 {
+            errno = 0
+            shutdownProcessIsGone = Darwin.kill(shutdownPID, 0) == -1 && errno == ESRCH
+        } else {
+            shutdownProcessIsGone = false
+        }
+        let shutdownTaskWasCancelled: Bool
+        do {
+            _ = try await shutdownTask.value
+            shutdownTaskWasCancelled = false
+        } catch ProcessorError.cancelled {
+            shutdownTaskWasCancelled = true
+        } catch {
+            shutdownTaskWasCancelled = false
+        }
+        check(
+            shutdownProcessStarted
+                && shutdownProcessIsGone
+                && shutdownTaskWasCancelled
+                && Date().timeIntervalSince(shutdownStarted) < 1.5,
+            "可等待取消在返回前确认忽略 SIGTERM 的子进程已经退出",
+            into: &failures
+        )
+        try? FileManager.default.removeItem(at: shutdownPIDFile)
 
         let reuseRunner = ProcessRunner(cancellationEscalationDelay: 0.15)
         let firstProcessReady = FileManager.default.temporaryDirectory
@@ -1038,6 +1092,32 @@ struct SelfTest {
         pendingSession.markCompleted(input: pendingInputA, output: preferredOutput)
         check(pendingSession.remainingInputs == [pendingInputB], "恢复记录只保留未完成输入", into: &failures)
         check(pendingSession.completedOutputs == [preferredOutput.standardizedFileURL], "恢复记录保存已完成输出", into: &failures)
+        var changedResumeOptions = ProcessingOptions(scale: 2)
+        changedResumeOptions.useTTA = true
+        check(
+            pendingSession.matchesPreparedResume(
+                mode: .imageUpscale,
+                options: ProcessingOptions(scale: 2),
+                remainingInputs: [pendingInputB]
+            )
+                && !pendingSession.matchesPreparedResume(
+                    mode: .videoUpscale,
+                    options: ProcessingOptions(scale: 2),
+                    remainingInputs: [pendingInputB]
+                )
+                && !pendingSession.matchesPreparedResume(
+                    mode: .imageUpscale,
+                    options: changedResumeOptions,
+                    remainingInputs: [pendingInputB]
+                )
+                && !pendingSession.matchesPreparedResume(
+                    mode: .imageUpscale,
+                    options: ProcessingOptions(scale: 2),
+                    remainingInputs: [pendingInputB, pendingInputA]
+                ),
+            "安全续跑只接受原模式、原参数与精确剩余队列",
+            into: &failures
+        )
         let recoveryStore = ProcessingSessionStore(fileURL: recoveryFixture.appendingPathComponent("pending-session.json"))
         try? recoveryStore.save(pendingSession)
         check(

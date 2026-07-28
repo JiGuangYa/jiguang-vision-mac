@@ -50,13 +50,19 @@ struct ContentView: View {
                         settings
                         environment
                         if model.isProcessing || model.progress > 0 || !model.completedOutputs.isEmpty || !model.failedItems.isEmpty || model.recoveryWarning != nil { progressPanel }
-                        actionBar
                         attribution
                     }
                     .padding(24)
                     .frame(maxWidth: 1120)
                     .frame(maxWidth: .infinity)
                 }
+                Divider()
+                actionBar
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 14)
+                    .frame(maxWidth: 1120)
+                    .frame(maxWidth: .infinity)
+                    .background(.bar)
             }
         }
         .alert("JiGuang Vision Mac", isPresented: Binding(
@@ -96,6 +102,7 @@ struct ContentView: View {
                 Image(systemName: "sparkles.rectangle.stack.fill")
                     .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(.white)
+                    .accessibilityHidden(true)
             }
             .frame(width: 44, height: 44)
 
@@ -154,7 +161,7 @@ struct ContentView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(model.isProcessing || model.isScanningFiles)
+                    .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen)
                     .accessibilityLabel(mode.title)
                     .accessibilityValue(model.mode == mode ? "已选择" : "未选择")
                     .accessibilityHint(mode.shortDescription)
@@ -185,6 +192,7 @@ struct ContentView: View {
                 Image(systemName: model.mode.expectsImages ? "photo.on.rectangle.angled" : "film.stack")
                     .font(.system(size: 34, weight: .light))
                     .foregroundStyle(isDropTarget ? .green : .secondary)
+                    .accessibilityHidden(true)
                 Text(model.mode.expectsImages ? "拖放图片到这里" : "拖放视频到这里")
                     .font(.headline)
                 Text(model.fileScanDetail.isEmpty ? "支持多选，也可以扫描整个文件夹" : model.fileScanDetail)
@@ -198,11 +206,13 @@ struct ContentView: View {
                         .accessibilityLabel(model.mode.expectsImages ? "选择图片" : "选择视频")
                         .accessibilityHint("打开文件选择窗口，可一次选择多个素材")
                         .accessibilityIdentifier("input.chooseFiles")
+                        .disabled(model.isTaskConfigurationFrozen)
                     Button("选择文件夹", action: model.chooseFolder)
                         .buttonStyle(.bordered)
                         .accessibilityLabel("选择素材文件夹")
                         .accessibilityHint("递归扫描文件夹中的兼容素材")
                         .accessibilityIdentifier("input.chooseFolder")
+                        .disabled(model.isTaskConfigurationFrozen)
                 }
             }
         }
@@ -217,7 +227,7 @@ struct ContentView: View {
                 .foregroundStyle(isDropTarget ? Color.green : Color.secondary.opacity(0.35))
         }
         .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isDropTarget) { providers in
-            guard !model.isProcessing, !model.isScanningFiles else { return false }
+            guard !model.isProcessing, !model.isScanningFiles, !model.isTaskConfigurationFrozen else { return false }
             return handleDrop(providers)
         }
         .accessibilityElement(children: .contain)
@@ -236,38 +246,51 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                 Button("清空", action: model.clearFiles)
                     .font(.caption)
-                    .disabled(model.isProcessing || model.isScanningFiles)
+                    .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen)
                     .accessibilityLabel("清空任务列表")
                     .accessibilityIdentifier("queue.clear")
             }
-            LazyVStack(spacing: 0) {
-                ForEach(model.selectedFiles, id: \.self) { url in
-                    HStack(spacing: 10) {
-                        Image(systemName: model.mode.expectsImages ? "photo" : "film")
-                            .frame(width: 24)
-                            .foregroundStyle(.green)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(url.lastPathComponent).lineLimit(1)
-                            Text(url.deletingLastPathComponent().path)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer()
-                        Button { model.remove(url) } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(model.isProcessing || model.isScanningFiles)
-                        .accessibilityLabel("移除 \(url.lastPathComponent)")
-                        .accessibilityHint("从任务列表中移除，不会删除原文件")
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    if url != model.selectedFiles.last { Divider().padding(.leading, 46) }
+            Group {
+                if model.selectedFiles.count > 8 {
+                    ScrollView { fileQueueRows }
+                        .frame(height: 330)
+                } else {
+                    fileQueueRows
                 }
             }
             .background(Color(nsColor: .controlBackgroundColor).opacity(0.62), in: RoundedRectangle(cornerRadius: 12))
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("queue.list")
+    }
+
+    private var fileQueueRows: some View {
+        LazyVStack(spacing: 0) {
+            ForEach(model.selectedFiles, id: \.self) { url in
+                HStack(spacing: 10) {
+                    Image(systemName: model.mode.expectsImages ? "photo" : "film")
+                        .frame(width: 24)
+                        .foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(url.lastPathComponent).lineLimit(1)
+                        Text(url.deletingLastPathComponent().path)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Button { model.remove(url) } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen)
+                    .accessibilityLabel("移除 \(url.lastPathComponent)")
+                    .accessibilityHint("从任务列表中移除，不会删除原文件")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                if url != model.selectedFiles.last { Divider().padding(.leading, 46) }
+            }
         }
     }
 
@@ -279,8 +302,9 @@ struct ContentView: View {
                         .font(.title2)
                         .foregroundStyle(.orange)
                         .frame(width: 30)
+                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("发现上次未正常结束的任务")
+                        Text(model.isTaskConfigurationLocked ? "任务已安全暂停" : "发现上次未正常结束的任务")
                             .font(.headline)
                         Text("剩余 \(session.remainingInputs.count) 个素材；已完成 \(session.completedOutputs.count) 个结果会保留，不会重复计算。")
                             .font(.caption)
@@ -290,15 +314,17 @@ struct ContentView: View {
                             .foregroundStyle(.tertiary)
                     }
                     Spacer()
-                    Button("忽略", action: model.dismissInterruptedSession)
+                    Button(model.isTaskConfigurationLocked ? "放弃剩余任务" : "忽略", action: model.requestDismissInterruptedSession)
                         .buttonStyle(.bordered)
-                        .accessibilityLabel("忽略上次任务")
+                        .accessibilityLabel(model.isTaskConfigurationLocked ? "放弃剩余任务并保留已完成输出" : "忽略上次任务")
                         .accessibilityIdentifier("recovery.dismiss")
-                    Button("恢复任务", action: model.restoreInterruptedSession)
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .accessibilityLabel("恢复上次未完成任务")
-                        .accessibilityIdentifier("recovery.restore")
+                    if !model.isTaskConfigurationLocked {
+                        Button("恢复任务", action: model.restoreInterruptedSession)
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .accessibilityLabel("恢复上次未完成任务")
+                            .accessibilityIdentifier("recovery.restore")
+                    }
                 }
                 .padding(15)
                 .background(Color.orange.opacity(0.075), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -316,6 +342,7 @@ struct ContentView: View {
                 .font(.title3)
                 .foregroundStyle(.green)
                 .frame(width: 28, height: 28)
+                .accessibilityHidden(true)
 
             if model.isAnalyzingRecommendation {
                 VStack(alignment: .leading, spacing: 4) {
@@ -389,6 +416,12 @@ struct ContentView: View {
                 Label("自动保存", systemImage: "checkmark.icloud")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if model.isTaskConfigurationFrozen {
+                    Label("续跑配置已锁定", systemImage: "lock.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("settings.lockedState")
+                }
                 Button("恢复默认", action: model.restoreDefaultSettings)
                     .font(.caption)
                     .accessibilityLabel("恢复默认处理设置")
@@ -639,7 +672,7 @@ struct ContentView: View {
             }
             .font(.subheadline)
         }
-        .disabled(model.isProcessing || model.isInstallingGenerativeModels)
+        .disabled(model.isProcessing || model.isInstallingGenerativeModels || model.isTaskConfigurationFrozen)
         .padding(16)
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
@@ -702,10 +735,15 @@ struct ContentView: View {
                 }
             } else {
                 HStack {
-                    Text("VOSR 模型独立分发；应用会在安装前后进行完整性校验。")
+                    Text("VOSR 模型独立分发；同版本 Release 提供模型包，安装前后会完整校验。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer()
+                    Button("从 Release 获取模型包…", action: model.openReleaseDownloads)
+                        .font(.caption)
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel("从 GitHub Release 获取 VOSR 模型包")
+                        .accessibilityIdentifier("environment.downloadVOSR")
                     Button(model.toolStatus.generativeImageReady ? "重新校验或安装 VOSR…" : "安装 VOSR 模型包…") {
                         model.chooseAndInstallGenerativeModels()
                     }
@@ -758,6 +796,12 @@ struct ContentView: View {
                             .tint(.orange)
                             .accessibilityLabel("重试清理暂存目录与恢复记录")
                             .accessibilityIdentifier("recovery.retryCleanup")
+                    } else if model.canRetryContinuationSave {
+                        Button("重试保存续跑点", action: model.retryContinuationSave)
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .accessibilityLabel("重试保存安全续跑点")
+                            .accessibilityIdentifier("recovery.retryContinuationSave")
                     }
                 }
                 .padding(10)
@@ -899,17 +943,22 @@ struct ContentView: View {
                     .foregroundStyle(.green)
             } else if !model.environmentReady {
                 Label(
-                    model.usesGenerativeImageEngine ? "请先安装独立的 VOSR Core ML 模型包" : "请先运行项目中的 setup-macos.sh 准备工具",
+                    model.usesGenerativeImageEngine
+                        ? "请从同版本 Release 获取并安装 VOSR Core ML 模型包"
+                        : "应用组件不完整，请重新下载同版本完整应用",
                     systemImage: "exclamationmark.triangle.fill"
                 )
                     .font(.subheadline)
                     .foregroundStyle(.orange)
+                Button(model.usesGenerativeImageEngine ? "获取模型包" : "重新下载", action: model.openReleaseDownloads)
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("environment.openRelease")
             } else if model.isGeneratingPreview {
                 Label(model.previewStage, systemImage: "square.split.2x1")
                     .font(.subheadline)
                     .foregroundStyle(.green)
             } else {
-                Text(model.selectedFiles.isEmpty ? "添加素材后即可开始" : "输出文件名将自动生成")
+                Text(actionBarStatusText)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -921,29 +970,47 @@ struct ContentView: View {
                     .accessibilityIdentifier("processing.cancel")
             } else {
                 Button(action: model.start) {
-                    Label("应用设置后开始", systemImage: "play.fill")
+                    Label(model.startActionTitle, systemImage: "play.fill")
                         .frame(minWidth: 150)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .tint(.green)
                 .disabled(!model.canStart)
-                .accessibilityLabel("应用设置后开始")
-                .accessibilityHint(model.canStart ? "开始处理任务列表中的素材" : "请先添加兼容素材并确认本机环境可用")
+                .accessibilityLabel(model.startActionTitle)
+                .accessibilityHint(model.startActionHint)
                 .accessibilityIdentifier("processing.start")
             }
         }
+    }
+
+    private var actionBarStatusText: String {
+        if model.isTaskConfigurationLocked {
+            return "续跑点已保存，只会处理剩余素材"
+        }
+        if !model.failedItems.isEmpty {
+            return "已完成结果会保留，只重试失败项"
+        }
+        return model.selectedFiles.isEmpty ? "添加素材后即可开始" : "输出文件名将自动生成"
     }
 
     private var attribution: some View {
         VStack(spacing: 4) {
             Text("JiGuang 开发 · 为 Apple Silicon 打造的本地图片与视频增强工具")
             Text("技术组件：FFmpeg · Real-ESRGAN · RIFE / ncnn · VOSR · Core ML · Metal")
+            Text(versionDescription)
+                .accessibilityIdentifier("app.version")
         }
         .font(.caption2)
         .foregroundStyle(.tertiary)
         .multilineTextAlignment(.center)
         .padding(.top, 4)
+    }
+
+    private var versionDescription: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未知"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知"
+        return "版本 \(version)（构建 \(build)）"
     }
 
     private func settingField<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {

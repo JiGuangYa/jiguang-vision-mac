@@ -144,10 +144,22 @@ public final class MediaProcessor: @unchecked Sendable {
     }
 
     public func cancel() {
+        markCancellationRequested()
+        runner.cancel()
+    }
+
+    /// Cancels the active external tool and does not return until that child
+    /// has actually exited. App termination uses this stronger boundary so a
+    /// delayed SIGKILL cannot be lost when the parent process disappears.
+    public func cancelAndWait() async {
+        markCancellationRequested()
+        await runner.cancelAndWait()
+    }
+
+    private func markCancellationRequested() {
         cancellationLock.lock()
         cancellationRequested = true
         cancellationLock.unlock()
-        runner.cancel()
     }
 
     public func process(

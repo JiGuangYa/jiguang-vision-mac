@@ -4,6 +4,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 project_dir="$(cd "$script_dir/.." && pwd)"
 app_path="${JGV_UI_TEST_APP:-${1:-$project_dir/dist/JiGuang Vision Mac.app}}"
+source_app_path=""
 app_executable=""
 current_uid="$(id -u)"
 test_home=""
@@ -12,6 +13,12 @@ pid_file=""
 fixture_good=""
 fixture_broken=""
 fixture_repair=""
+fixture_cancel_fast=""
+fixture_cancel_slow=""
+fixture_shutdown_stubborn=""
+slow_ready_file=""
+slow_release_file=""
+stubborn_pid_file=""
 isolated_home=""
 isolated_tmp=""
 isolated_cache=""
@@ -107,9 +114,9 @@ cleanup() {
 trap cleanup EXIT
 
 [[ -d "$app_path" ]] || fail "找不到应用：$app_path（请先运行 ./scripts/build-app.sh）"
-app_path="$(cd "$app_path" && pwd -P)"
-app_executable="$app_path/Contents/MacOS/JiGuangVisionMac"
-[[ -x "$app_executable" ]] || fail "应用主程序不可执行：$app_path"
+source_app_path="$(cd "$app_path" && pwd -P)"
+app_executable="$source_app_path/Contents/MacOS/JiGuangVisionMac"
+[[ -x "$app_executable" ]] || fail "应用主程序不可执行：$source_app_path"
 
 if pgrep -x -U "$current_uid" JiGuangVisionMac >/dev/null; then
   fail "检测到 JiGuang Vision Mac 已在运行；为避免干扰当前任务，请退出应用后重试"
@@ -118,10 +125,28 @@ fi
 test_home="$(mktemp -d /tmp/jgv-ui-smoke-home.XXXXXX)"
 test_token="$(uuidgen)"
 pid_file="$test_home/test-app.pid"
+app_path="$test_home/JiGuang Vision Mac.app"
+ditto --noextattr "$source_app_path" "$app_path"
+mv \
+  "$app_path/Contents/Resources/tools/realesrgan-ncnn-vulkan" \
+  "$app_path/Contents/Resources/tools/realesrgan-ncnn-vulkan.real"
+install -m 755 \
+  "$project_dir/scripts/fixtures/realesrgan-ui-smoke-wrapper.sh" \
+  "$app_path/Contents/Resources/tools/realesrgan-ncnn-vulkan"
+xattr -cr "$app_path"
+codesign --force --deep --sign - "$app_path" >/dev/null
+codesign --verify --deep --strict "$app_path"
+app_executable="$app_path/Contents/MacOS/JiGuangVisionMac"
 fixture_dir="$test_home/fixtures"
 fixture_good="$fixture_dir/good.png"
 fixture_broken="$fixture_dir/broken.png"
 fixture_repair="$fixture_dir/repaired-source.png"
+fixture_cancel_fast="$fixture_dir/cancel-fast/fast.png"
+fixture_cancel_slow="$fixture_dir/cancel-slow/slow.png"
+fixture_shutdown_stubborn="$fixture_dir/shutdown-stubborn/stubborn.png"
+slow_ready_file="$test_home/cancel-slow.ready"
+slow_release_file="$test_home/cancel-slow.release"
+stubborn_pid_file="$test_home/shutdown-stubborn.pid"
 fixture_ffmpeg="$app_path/Contents/Resources/tools/ffmpeg"
 isolated_home="$test_home/home"
 isolated_tmp="$test_home/tmp"
@@ -132,6 +157,9 @@ isolated_data="$test_home/data"
 [[ -x "$fixture_ffmpeg" ]] || fail "打包应用缺少可执行 FFmpeg，无法创建隔离 GUI 回归夹具"
 mkdir -p \
   "$fixture_dir" \
+  "$(dirname "$fixture_cancel_fast")" \
+  "$(dirname "$fixture_cancel_slow")" \
+  "$(dirname "$fixture_shutdown_stubborn")" \
   "$isolated_home" \
   "$isolated_tmp" \
   "$isolated_cache" \
@@ -146,6 +174,9 @@ CFFIXED_USER_HOME="$isolated_home" \
 "$fixture_ffmpeg" -hide_banner -loglevel error -y \
   -f lavfi -i "testsrc2=size=24x20:rate=1" -frames:v 1 "$fixture_good"
 cp "$fixture_good" "$fixture_repair"
+cp "$fixture_good" "$fixture_cancel_fast"
+cp "$fixture_good" "$fixture_cancel_slow"
+cp "$fixture_good" "$fixture_shutdown_stubborn"
 printf 'not a png' > "$fixture_broken"
 
 HOME="$isolated_home" \
@@ -161,6 +192,12 @@ JGV_UI_TEST_PID_FILE="$pid_file" \
 JGV_UI_TEST_GOOD_INPUT="$fixture_good" \
 JGV_UI_TEST_BROKEN_INPUT="$fixture_broken" \
 JGV_UI_TEST_REPAIR_INPUT="$fixture_repair" \
+JGV_UI_TEST_CANCEL_FAST_INPUT="$fixture_cancel_fast" \
+JGV_UI_TEST_CANCEL_SLOW_INPUT="$fixture_cancel_slow" \
+JGV_UI_TEST_SHUTDOWN_STUBBORN_INPUT="$fixture_shutdown_stubborn" \
+JGV_UI_TEST_SLOW_READY="$slow_ready_file" \
+JGV_UI_TEST_SLOW_RELEASE="$slow_release_file" \
+JGV_UI_TEST_STUBBORN_PID="$stubborn_pid_file" \
 JGV_UI_TEST_ISOLATED_HOME="$isolated_home" \
 JGV_UI_TEST_TMP_DIR="$isolated_tmp" \
 JGV_UI_TEST_CACHE_DIR="$isolated_cache" \
@@ -267,6 +304,21 @@ func find(_ element: AXUIElement, role: String, name: String) -> AXUIElement? {
     return nil
 }
 
+func firstVerticalScrollBar(_ element: AXUIElement) -> AXUIElement? {
+    if let actualRole = attribute(element, kAXRoleAttribute as CFString) as? String,
+       actualRole == kAXScrollAreaRole as String,
+       let value = attribute(element, kAXVerticalScrollBarAttribute as CFString) {
+        return (value as! AXUIElement)
+    }
+    guard let children = attribute(element, kAXChildrenAttribute as CFString) as? [AXUIElement] else {
+        return nil
+    }
+    for child in children {
+        if let match = firstVerticalScrollBar(child) { return match }
+    }
+    return nil
+}
+
 func waitFor(
     _ description: String,
     application: NSRunningApplication,
@@ -310,6 +362,12 @@ func runSmokeTest() -> Int32 {
           let goodInputPath = environment["JGV_UI_TEST_GOOD_INPUT"],
           let brokenInputPath = environment["JGV_UI_TEST_BROKEN_INPUT"],
           let repairInputPath = environment["JGV_UI_TEST_REPAIR_INPUT"],
+          let cancelFastInputPath = environment["JGV_UI_TEST_CANCEL_FAST_INPUT"],
+          let cancelSlowInputPath = environment["JGV_UI_TEST_CANCEL_SLOW_INPUT"],
+          let shutdownStubbornInputPath = environment["JGV_UI_TEST_SHUTDOWN_STUBBORN_INPUT"],
+          let slowReadyPath = environment["JGV_UI_TEST_SLOW_READY"],
+          let slowReleasePath = environment["JGV_UI_TEST_SLOW_RELEASE"],
+          let stubbornPIDPath = environment["JGV_UI_TEST_STUBBORN_PID"],
           let isolatedHome = environment["JGV_UI_TEST_ISOLATED_HOME"],
           let isolatedTmp = environment["JGV_UI_TEST_TMP_DIR"],
           let isolatedCache = environment["JGV_UI_TEST_CACHE_DIR"],
@@ -328,6 +386,9 @@ func runSmokeTest() -> Int32 {
         "CFFIXED_USER_HOME": isolatedHome,
         "CFPREFERENCES_AVOID_DAEMON": "1",
         "JGV_UI_SMOKE_TEST_ROOT": testHome,
+        "JGV_UI_SMOKE_SLOW_READY": slowReadyPath,
+        "JGV_UI_SMOKE_SLOW_RELEASE": slowReleasePath,
+        "JGV_UI_SMOKE_STUBBORN_PID": stubbornPIDPath,
     ]
     let configuration = NSWorkspace.OpenConfiguration()
     configuration.createsNewApplicationInstance = true
@@ -390,13 +451,24 @@ func runSmokeTest() -> Int32 {
     ]
     var initialMode: String?
     var failure: String?
+    var applicationTerminatedByRecoveryTest = false
     let goodInput = URL(fileURLWithPath: goodInputPath).standardizedFileURL
     let brokenInput = URL(fileURLWithPath: brokenInputPath).standardizedFileURL
     let repairInput = URL(fileURLWithPath: repairInputPath).standardizedFileURL
+    let cancelFastInput = URL(fileURLWithPath: cancelFastInputPath).standardizedFileURL
+    let cancelSlowInput = URL(fileURLWithPath: cancelSlowInputPath).standardizedFileURL
+    let shutdownStubbornInput = URL(fileURLWithPath: shutdownStubbornInputPath).standardizedFileURL
+    let slowReadyFile = URL(fileURLWithPath: slowReadyPath).standardizedFileURL
+    let slowReleaseFile = URL(fileURLWithPath: slowReleasePath).standardizedFileURL
+    let stubbornPIDFile = URL(fileURLWithPath: stubbornPIDPath).standardizedFileURL
     let outputDirectory = goodInput.deletingLastPathComponent()
         .appendingPathComponent("JiGuang Vision Output", isDirectory: true)
     let goodOutput = outputDirectory.appendingPathComponent("good-AI-2x.png")
     let repairedOutput = outputDirectory.appendingPathComponent("broken-AI-2x.png")
+    let cancelFastOutput = cancelFastInput.deletingLastPathComponent()
+        .appendingPathComponent("JiGuang Vision Output/fast-AI-2x.png")
+    let cancelSlowOutput = cancelSlowInput.deletingLastPathComponent()
+        .appendingPathComponent("JiGuang Vision Output/slow-AI-2x.png")
     let recoveryFile = URL(fileURLWithPath: testHome, isDirectory: true)
         .appendingPathComponent("Library/Application Support/JiGuang Vision Mac/recovery", isDirectory: true)
         .appendingPathComponent("pending-session.json")
@@ -446,7 +518,8 @@ func runSmokeTest() -> Int32 {
     }
 
     func press(_ target: AXUIElement, description: String) throws {
-        guard AXUIElementPerformAction(target, kAXPressAction as CFString) == .success else {
+        let result = AXUIElementPerformAction(target, kAXPressAction as CFString)
+        guard result == .success || result == .cannotComplete else {
             throw SmokeFailure.message("无法点击\(description)")
         }
     }
@@ -464,6 +537,20 @@ func runSmokeTest() -> Int32 {
             throw SmokeFailure.message("找不到高级质量与保真设置折叠按钮")
         }
         try press(disclosure, description: "高级质量与保真设置")
+    }
+
+    func scrollMainContentToTop() throws {
+        guard let scrollBar = firstVerticalScrollBar(root) else {
+            throw SmokeFailure.message("找不到主内容滚动条")
+        }
+        guard AXUIElementSetAttributeValue(
+            scrollBar,
+            kAXValueAttribute as CFString,
+            NSNumber(value: 0)
+        ) == .success else {
+            throw SmokeFailure.message("无法把主内容滚动到顶部")
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
     }
 
     func isSelected(_ identifier: String) -> Bool {
@@ -625,6 +712,7 @@ func runSmokeTest() -> Int32 {
             "processing.failure.0.message",
             label: "无法解码质量审计图片：broken.png"
         )
+        try require("processing.start", label: "仅重试失败 1 项", enabled: true)
         guard FileManager.default.fileExists(atPath: goodOutput.path),
               !FileManager.default.fileExists(atPath: repairedOutput.path) else {
             throw SmokeFailure.message("部分失败阶段的输出隔离不正确")
@@ -676,11 +764,152 @@ func runSmokeTest() -> Int32 {
                     retryRecoveryResidue.map(\.lastPathComponent).joined(separator: "、")
             )
         }
+        try require("processing.start", label: "应用设置后开始", enabled: false)
+
+        try openDocuments([cancelFastInput, cancelSlowInput])
+        try waitFor("取消续跑素材进入任务列表", application: application) {
+            containsAccessibleText(root, "fast.png") &&
+                containsAccessibleText(root, "slow.png") &&
+                description("processing.start") == "应用设置后开始"
+        }
+        try press("processing.start")
+        try waitFor("首项提交且次项进入可控阻塞", application: application, timeout: 180) {
+            FileManager.default.fileExists(atPath: cancelFastOutput.path) &&
+                FileManager.default.fileExists(atPath: slowReadyFile.path) &&
+                find(root, identifier: "processing.cancel") != nil
+        }
+        let cancelFastOutputData = try Data(contentsOf: cancelFastOutput)
+        try press("processing.cancel")
+        try waitFor("取消后生成安全续跑点", application: application, timeout: 30) {
+            description("processing.stage") == "任务已取消" &&
+                description("processing.start") == "继续处理剩余 1 项" &&
+                find(root, identifier: "recovery.dismiss") != nil
+        }
+        try require("processing.stageDetail", label: "已完成 1 个，剩余 1 个已安全保存；继续时不会重复处理")
+        try require("processing.successCount", label: "成功 1 个")
+        try require("processing.start", label: "继续处理剩余 1 项", enabled: true)
+        try require("mode.videoInterpolate", enabled: false)
+        try require("input.chooseFiles", enabled: false)
+        try require("settings.lockedState", label: "续跑配置已锁定")
+        try require("settings.restoreDefaults", enabled: false)
+        try require("queue.clear", enabled: false)
+        try require(
+            "recovery.dismiss",
+            label: "放弃剩余任务并保留已完成输出",
+            enabled: true
+        )
+        let continuationQueue = try element("queue.list")
+        guard !containsAccessibleText(continuationQueue, "fast.png"),
+              containsAccessibleText(continuationQueue, "slow.png") else {
+            throw SmokeFailure.message("取消后的队列没有精确缩减到未完成素材")
+        }
+        guard !(try recoveryResidue()).isEmpty else {
+            throw SmokeFailure.message("取消后没有保留可跨启动恢复的安全续跑点")
+        }
+
+        try scrollMainContentToTop()
+        try press("recovery.dismiss")
+        try waitFor("放弃续跑二次确认", application: application) {
+            find(root, role: kAXButtonRole as String, name: "继续保留") != nil &&
+                find(root, role: kAXButtonRole as String, name: "放弃剩余任务") != nil
+        }
+        guard let keepContinuation = find(
+            root,
+            role: kAXButtonRole as String,
+            name: "继续保留"
+        ) else {
+            throw SmokeFailure.message("找不到续跑放弃确认的保留按钮")
+        }
+        try press(keepContinuation, description: "继续保留安全续跑点")
+        try waitFor("取消放弃后续跑点保持不变", application: application) {
+            description("processing.start") == "继续处理剩余 1 项" &&
+                find(root, identifier: "recovery.dismiss") != nil
+        }
+        guard !(try recoveryResidue()).isEmpty else {
+            throw SmokeFailure.message("取消放弃操作意外删除了续跑恢复记录")
+        }
+
+        try Data().write(to: slowReleaseFile, options: .atomic)
+        try press("processing.start")
+        try waitFor("续跑只完成剩余素材", application: application, timeout: 180) {
+            description("processing.stage") == "全部完成" &&
+                description("processing.stageDetail") == "累计完成 2 个文件" &&
+                description("processing.successCount") == "成功 2 个" &&
+                find(root, identifier: "recovery.dismiss") == nil
+        }
+        guard try Data(contentsOf: cancelFastOutput) == cancelFastOutputData else {
+            throw SmokeFailure.message("续跑改写了取消前已经提交的输出")
+        }
+        guard FileManager.default.fileExists(atPath: cancelSlowOutput.path),
+              imageHasPixelSize(cancelSlowOutput, width: 48, height: 40) else {
+            throw SmokeFailure.message("续跑没有生成可完整解码的剩余输出")
+        }
+        let duplicateFastOutput = cancelFastOutput.deletingLastPathComponent()
+            .appendingPathComponent("fast-AI-2x-2.png")
+        let duplicateSlowOutput = cancelSlowOutput.deletingLastPathComponent()
+            .appendingPathComponent("slow-AI-2x-2.png")
+        guard !FileManager.default.fileExists(atPath: duplicateFastOutput.path),
+              !FileManager.default.fileExists(atPath: duplicateSlowOutput.path) else {
+            throw SmokeFailure.message("安全续跑仍生成了 -2 重复输出")
+        }
+        guard try recoveryResidue().isEmpty else {
+            throw SmokeFailure.message("安全续跑完成后遗留恢复记录或清理事务")
+        }
+        try require("processing.start", label: "应用设置后开始", enabled: false)
+
+        try openDocuments([shutdownStubbornInput])
+        try waitFor("退出等待夹具进入任务列表", application: application) {
+            containsAccessibleText(root, "stubborn.png") &&
+                description("processing.start") == "应用设置后开始"
+        }
+        try press("processing.start")
+        try waitFor("忽略 TERM 的外部进程已启动", application: application, timeout: 30) {
+            FileManager.default.fileExists(atPath: stubbornPIDFile.path) &&
+                find(root, identifier: "processing.cancel") != nil
+        }
+        guard let stubbornPID = try? String(contentsOf: stubbornPIDFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              let stubbornProcessIdentifier = pid_t(stubbornPID),
+              stubbornProcessIdentifier > 1 else {
+            throw SmokeFailure.message("无法读取退出等待夹具的外部进程 PID")
+        }
+
+        _ = application.terminate()
+        try waitFor("处理期间退出确认", application: application) {
+            find(root, role: kAXButtonRole as String, name: "退出并稍后恢复") != nil
+        }
+        guard let terminateAndRecover = find(
+            root,
+            role: kAXButtonRole as String,
+            name: "退出并稍后恢复"
+        ) else {
+            throw SmokeFailure.message("找不到退出并稍后恢复按钮")
+        }
+        let shutdownStarted = Date()
+        try press(terminateAndRecover, description: "退出并稍后恢复")
+        let shutdownDeadline = Date().addingTimeInterval(10)
+        while !application.isTerminated && Date() < shutdownDeadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        guard application.isTerminated else {
+            throw SmokeFailure.message("应用没有在有界时间内完成外部进程清理并退出")
+        }
+        applicationTerminatedByRecoveryTest = true
+        errno = 0
+        guard Darwin.kill(stubbornProcessIdentifier, 0) == -1, errno == ESRCH else {
+            throw SmokeFailure.message("应用退出后仍残留忽略 TERM 的外部孤儿进程")
+        }
+        guard Date().timeIntervalSince(shutdownStarted) < 8 else {
+            throw SmokeFailure.message("等待外部进程确认退出超过有界宽限期")
+        }
+        guard !(try recoveryResidue()).isEmpty else {
+            throw SmokeFailure.message("处理期间退出没有保留剩余队列恢复点")
+        }
     } catch {
         failure = String(describing: error)
     }
 
-    if let initialMode, !isSelected(initialMode) {
+    if !applicationTerminatedByRecoveryTest, let initialMode, !isSelected(initialMode) {
         do {
             try press(initialMode)
             try waitFor("恢复测试前任务模式", application: application) {
@@ -692,7 +921,7 @@ func runSmokeTest() -> Int32 {
         }
     }
 
-    if !terminate(application) {
+    if !applicationTerminatedByRecoveryTest, !terminate(application) {
         let terminationFailure = "测试实例无法安全退出"
         failure = failure.map { "\($0)；\(terminationFailure)" } ?? terminationFailure
     }
@@ -701,7 +930,7 @@ func runSmokeTest() -> Int32 {
         fputs("界面冒烟测试失败：\(failure)\n", stderr)
         return 1
     }
-    print("界面冒烟测试通过：隔离用户状态，关键控件可访问，任务与高级设置切换正确，部分失败可原路径修复并仅重试至累计成功")
+    print("界面冒烟测试通过：隔离用户状态，失败项与取消队列不会重复处理，续跑配置锁定且放弃需确认，退出前会确认忽略 TERM 的外部进程已结束")
     return 0
 }
 

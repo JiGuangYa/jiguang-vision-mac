@@ -7,6 +7,15 @@ import UniformTypeIdentifiers
 final class AppModel: ObservableObject {
     @Published var mode: TaskMode {
         didSet {
+            if !isRevertingFrozenConfiguration,
+               mode != oldValue,
+               isTaskConfigurationFrozen {
+                isRevertingFrozenConfiguration = true
+                mode = oldValue
+                isRevertingFrozenConfiguration = false
+                alertMessage = "已暂停任务的处理方式已锁定。请直接继续，或先放弃剩余任务。"
+                return
+            }
             cancelFileScan(resetStatus: true)
             selectedFiles.removeAll { !SupportedMedia.accepts($0, for: mode) }
             closePreview()
@@ -14,9 +23,18 @@ final class AppModel: ObservableObject {
             refreshModelRecommendation()
         }
     }
-    @Published var selectedFiles: [URL] = []
+    @Published private(set) var selectedFiles: [URL] = []
     @Published var options: ProcessingOptions {
         didSet {
+            if !isRevertingFrozenConfiguration,
+               options != oldValue,
+               isTaskConfigurationFrozen {
+                isRevertingFrozenConfiguration = true
+                options = oldValue
+                isRevertingFrozenConfiguration = false
+                alertMessage = "已暂停任务的处理设置已锁定。请直接继续，或先放弃剩余任务。"
+                return
+            }
             if oldValue.model != options.model && !isChangingModelFromRecommendation {
                 recommendationWasApplied = false
                 previousModelBeforeRecommendation = nil
@@ -54,6 +72,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var recoveryPersistenceWarning: String?
     @Published private(set) var recoveryRecordCleanupWarning: String?
     @Published private(set) var recoveryWorkDirectoryWarning: String?
+    @Published private(set) var continuationSavePending = false
 
     private let processor = MediaProcessor()
     private let previewProcessor = MediaProcessor()
@@ -81,6 +100,7 @@ final class AppModel: ObservableObject {
     private var recoverySnapshotNeedsRewrite = false
     private var recoveryCleanupPending = false
     private var activeProgressMailbox: ProgressUpdateMailbox?
+    private var isRevertingFrozenConfiguration = false
 
     init(
         defaults: UserDefaults = .standard,
@@ -155,13 +175,54 @@ final class AppModel: ObservableObject {
     }
 
     var canStart: Bool {
-        let interruptedSessionIsPrepared = interruptedSession == nil ||
-            restoredSessionPendingTakeover?.identifier == interruptedSession?.identifier
+        let interruptedSessionIsPrepared = interruptedSession == nil || isTaskConfigurationLocked
         return processInstanceLease.isHeld &&
             !isProcessing && !isGeneratingPreview && !isInstallingGenerativeModels && !isScanningFiles &&
-            interruptedSessionIsPrepared && !recoveryCleanupPending &&
+            interruptedSessionIsPrepared && !recoveryCleanupPending && !continuationSavePending &&
             !selectedFiles.isEmpty && toolStatus.isReady(for: mode, options: options) &&
             options.validationIssue(for: mode) == nil
+    }
+
+    var isTaskConfigurationLocked: Bool {
+        guard hasPreparedSessionIdentity, let interruptedSession else { return false }
+        return interruptedSession.matchesPreparedResume(
+            mode: mode,
+            options: options,
+            remainingInputs: selectedFiles
+        )
+    }
+
+    var isTaskConfigurationFrozen: Bool {
+        hasPreparedSessionIdentity || continuationSavePending
+    }
+
+    private var hasPreparedSessionIdentity: Bool {
+        guard let interruptedSession else { return false }
+        return restoredSessionPendingTakeover?.identifier == interruptedSession.identifier
+    }
+
+    var canRetryContinuationSave: Bool {
+        !isProcessing && continuationSavePending && activeProcessingSession != nil
+    }
+
+    var startActionTitle: String {
+        if isTaskConfigurationLocked {
+            return "继续处理剩余 \(selectedFiles.count) 项"
+        }
+        if isRetryingFailedQueue {
+            return "仅重试失败 \(failedItems.count) 项"
+        }
+        return "应用设置后开始"
+    }
+
+    var startActionHint: String {
+        if isTaskConfigurationLocked {
+            return "继续原任务，仅处理尚未完成的素材；已完成输出不会重复计算"
+        }
+        if isRetryingFailedQueue {
+            return "仅重新处理失败项；已完成输出不会重复计算"
+        }
+        return canStart ? "开始处理任务列表中的素材" : "请先添加兼容素材并确认本机环境可用"
     }
 
     var environmentReady: Bool { toolStatus.isReady(for: mode, options: options) }
@@ -178,6 +239,12 @@ final class AppModel: ObservableObject {
         return warning.isEmpty ? nil : warning
     }
     var canRetryRecoveryCleanup: Bool { !isProcessing && recoveryCleanupPending }
+
+    private var isRetryingFailedQueue: Bool {
+        guard !failedItems.isEmpty else { return false }
+        return failedItems.map { $0.input.standardizedFileURL.path }
+            == selectedFiles.map { $0.standardizedFileURL.path }
+    }
 
     var showsModelRecommendation: Bool {
         !recommendationDismissed && (isAnalyzingRecommendation || modelRecommendation != nil)
@@ -197,6 +264,11 @@ final class AppModel: ObservableObject {
 
     func refreshTools() {
         toolStatus = ToolLocator.discover()
+    }
+
+    func openReleaseDownloads() {
+        guard let url = URL(string: "https://github.com/JiGuangYa/jiguang-vision-mac/releases/latest") else { return }
+        NSWorkspace.shared.open(url)
     }
 
     func chooseAndInstallGenerativeModels() {
@@ -274,7 +346,7 @@ final class AppModel: ObservableObject {
     }
 
     func chooseFiles() {
-        guard !isProcessing, !isScanningFiles else { return }
+        guard !isProcessing, !isScanningFiles, allowTaskConfigurationEditing() else { return }
         let panel = NSOpenPanel()
         panel.title = mode.expectsImages ? "选择要超分的图片" : "选择要处理的视频"
         panel.prompt = "添加"
@@ -290,6 +362,7 @@ final class AppModel: ObservableObject {
             alertMessage = "当前任务正在处理，请完成或取消后再添加素材。"
             return
         }
+        guard allowTaskConfigurationEditing() else { return }
         guard let firstSupported = urls.first(where: {
             SupportedMedia.accepts($0, for: .imageUpscale) || SupportedMedia.accepts($0, for: .videoUpscale)
         }) else {
@@ -316,7 +389,7 @@ final class AppModel: ObservableObject {
     }
 
     func chooseFolder() {
-        guard !isProcessing, !isScanningFiles else { return }
+        guard !isProcessing, !isScanningFiles, allowTaskConfigurationEditing() else { return }
         let panel = NSOpenPanel()
         panel.title = "选择素材文件夹"
         panel.prompt = "扫描文件夹"
@@ -327,6 +400,7 @@ final class AppModel: ObservableObject {
     }
 
     func chooseOutputDirectory() {
+        guard allowTaskConfigurationEditing() else { return }
         let panel = NSOpenPanel()
         panel.title = "选择输出目录"
         panel.prompt = "选择"
@@ -338,11 +412,12 @@ final class AppModel: ObservableObject {
     }
 
     func useDefaultOutputDirectory() {
+        guard allowTaskConfigurationEditing() else { return }
         options.outputDirectory = nil
     }
 
     func restoreDefaultSettings() {
-        guard !isProcessing else { return }
+        guard !isProcessing, allowTaskConfigurationEditing() else { return }
         mode = .imageUpscale
         options = ProcessingOptions()
         settingsStore?.reset()
@@ -358,6 +433,7 @@ final class AppModel: ObservableObject {
             alertMessage = "正在扫描素材文件夹；可等待完成或先取消扫描。"
             return
         }
+        guard allowTaskConfigurationEditing() else { return }
         var existing = Set(selectedFiles.map(\.standardizedFileURL))
         var filesToAdd: [URL] = []
         var directories: [URL] = []
@@ -381,7 +457,7 @@ final class AppModel: ObservableObject {
     }
 
     func addDirectory(_ directory: URL) {
-        guard !isProcessing, !isScanningFiles else { return }
+        guard !isProcessing, !isScanningFiles, allowTaskConfigurationEditing() else { return }
         scanDirectories([directory])
     }
 
@@ -391,13 +467,14 @@ final class AppModel: ObservableObject {
     }
 
     func remove(_ url: URL) {
+        guard allowTaskConfigurationEditing() else { return }
         selectedFiles.removeAll { $0 == url }
         closePreview()
         refreshModelRecommendation()
     }
 
     func clearFiles() {
-        guard !isProcessing else { return }
+        guard !isProcessing, allowTaskConfigurationEditing() else { return }
         cancelFileScan(resetStatus: true)
         selectedFiles.removeAll()
         completedOutputs.removeAll()
@@ -405,6 +482,7 @@ final class AppModel: ObservableObject {
         failedItems.removeAll()
         preservesRecoveredOutputsOnNextStart = false
         restoredSessionPendingTakeover = nil
+        continuationSavePending = false
         progress = 0
         stage = "等待开始"
         stageDetail = ""
@@ -416,6 +494,7 @@ final class AppModel: ObservableObject {
         guard !isProcessing, let session = interruptedSession else { return }
         restoredSessionPendingTakeover = nil
         preservesRecoveredOutputsOnNextStart = false
+        continuationSavePending = false
         let mountedVolumes = FileManager.default.mountedVolumeURLs(
             includingResourceValuesForKeys: nil,
             options: []
@@ -474,10 +553,19 @@ final class AppModel: ObservableObject {
             }
         }
 
+        let preparedSession = PendingProcessingSession(
+            identifier: session.identifier,
+            startedAt: session.startedAt,
+            mode: session.mode,
+            options: session.options,
+            remainingInputs: remaining,
+            completedOutputs: outputs,
+            workDirectories: session.workDirectories
+        )
+
         // Keep the on-disk session and its recovery card until Start has
         // removed stale work directories and durably saved an owned takeover
         // snapshot with this exact identifier.
-        restoredSessionPendingTakeover = session
         recoveryCleanupPending = false
         recoveryRecordCleanupWarning = nil
         recoveryWorkDirectoryWarning = nil
@@ -487,6 +575,8 @@ final class AppModel: ObservableObject {
         selectedFiles = remaining
         completedOutputs = outputs
         completedOutputPaths = Set(outputs.map { $0.standardizedFileURL.path })
+        interruptedSession = preparedSession
+        restoredSessionPendingTakeover = preparedSession
         preservesRecoveredOutputsOnNextStart = !outputs.isEmpty
         failedItems.removeAll()
         progress = outputs.isEmpty ? 0 : Double(outputs.count) / Double(max(1, outputs.count + remaining.count))
@@ -503,8 +593,29 @@ final class AppModel: ObservableObject {
         refreshModelRecommendation()
     }
 
-    func dismissInterruptedSession() {
+    func requestDismissInterruptedSession() {
         guard let session = interruptedSession else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        if hasPreparedSessionIdentity {
+            alert.messageText = "放弃剩余 \(session.remainingInputs.count) 个任务？"
+            alert.informativeText = "已完成的 \(session.completedOutputs.count) 个输出不会被删除，但安全续跑点和剩余队列会被清除。此操作无法撤销。"
+            alert.addButton(withTitle: "继续保留")
+            alert.addButton(withTitle: "放弃剩余任务")
+        } else {
+            alert.messageText = "忽略这份任务恢复记录？"
+            alert.informativeText = "已完成输出不会被删除，但剩余队列和恢复点会被清除。此操作无法撤销。"
+            alert.addButton(withTitle: "继续保留")
+            alert.addButton(withTitle: "忽略恢复记录")
+        }
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        dismissInterruptedSession()
+    }
+
+    private func dismissInterruptedSession() {
+        guard let session = interruptedSession else { return }
+        let discardingPreparedContinuation = hasPreparedSessionIdentity
+        let retainedOutputCount = completedOutputs.count
         let cleanupFailures: [URL]
         do {
             cleanupFailures = try processingSessionStore.clearSessionArtifacts(for: session)
@@ -525,13 +636,28 @@ final class AppModel: ObservableObject {
         interruptedSession = nil
         restoredSessionPendingTakeover = nil
         preservesRecoveredOutputsOnNextStart = false
+        continuationSavePending = false
+        if activeProcessingSession?.identifier == session.identifier {
+            activeProcessingSession = nil
+            recoverySnapshotNeedsRewrite = false
+        }
         recoveryCleanupPending = false
         recoveryRecordCleanupWarning = nil
         recoveryWorkDirectoryWarning = nil
+        if discardingPreparedContinuation {
+            selectedFiles.removeAll()
+            progress = retainedOutputCount > 0 ? 1 : 0
+            stage = "剩余任务已放弃"
+            stageDetail = retainedOutputCount > 0
+                ? "已完成的 \(retainedOutputCount) 个输出仍然保留"
+                : "没有输出文件被删除"
+            refreshModelRecommendation()
+        }
     }
 
     func applyModelRecommendation() {
-        guard let recommendation = modelRecommendation,
+        guard allowTaskConfigurationEditing(),
+              let recommendation = modelRecommendation,
               options.model != recommendation.recommendedModel else { return }
         previousModelBeforeRecommendation = options.model
         isChangingModelFromRecommendation = true
@@ -541,7 +667,9 @@ final class AppModel: ObservableObject {
     }
 
     func undoModelRecommendation() {
-        guard recommendationWasApplied, let previousModelBeforeRecommendation else { return }
+        guard allowTaskConfigurationEditing(),
+              recommendationWasApplied,
+              let previousModelBeforeRecommendation else { return }
         isChangingModelFromRecommendation = true
         options.model = previousModelBeforeRecommendation
         isChangingModelFromRecommendation = false
@@ -640,11 +768,13 @@ final class AppModel: ObservableObject {
     }
 
     func choosePreviewModel(_ selectedModel: UpscaleModel) {
+        guard allowTaskConfigurationEditing() else { return }
         options.model = selectedModel
         closePreview()
     }
 
     func choosePreviewEngine(_ engine: ImageProcessingEngine) {
+        guard allowTaskConfigurationEditing() else { return }
         options.imageEngine = engine
         closePreview()
     }
@@ -662,6 +792,10 @@ final class AppModel: ObservableObject {
     }
 
     func start() {
+        if isRetryingFailedQueue {
+            retryFailed()
+            return
+        }
         let preserveRecoveredOutputs = preservesRecoveredOutputsOnNextStart
         if beginProcessing(inputs: selectedFiles, preservingCompletedOutputs: preserveRecoveredOutputs) {
             preservesRecoveredOutputsOnNextStart = false
@@ -756,6 +890,7 @@ final class AppModel: ObservableObject {
             interruptedSession = nil
             restoredSessionPendingTakeover = nil
         }
+        continuationSavePending = false
         preservesSessionForTermination = false
         recoveryRecordCleanupWarning = nil
         isProcessing = true
@@ -810,6 +945,7 @@ final class AppModel: ObservableObject {
                 }
                 self.completedOutputPaths = Set(self.completedOutputs.map { $0.standardizedFileURL.path })
                 self.failedItems = report.failures
+                self.selectedFiles = report.failures.map(\.input)
                 self.progress = 1
                 if report.failures.isEmpty {
                     self.stage = "全部完成"
@@ -822,37 +958,136 @@ final class AppModel: ObservableObject {
                     self.stageDetail = "成功 \(report.succeededCount) 个，失败 \(report.failedCount) 个"
                 }
                 self.appendLog("[批量汇总] 尝试 \(report.attemptedCount) 个，成功 \(report.succeededCount) 个，失败 \(report.failedCount) 个")
+                if !self.preservesSessionForTermination { self.announceTerminalState() }
                 self.finishActiveProcessingSession()
             } catch is CancellationError {
                 self.drainProgressUpdates(from: progressMailbox)
-                self.stage = "任务已取消"
-                self.stageDetail = self.completedOutputs.isEmpty ? "临时文件已清理" : "已完成的文件仍然保留"
-                self.finishActiveProcessingSession()
+                self.applyInterruptedSessionState(terminalStage: "任务已取消")
             } catch ProcessorError.cancelled {
                 self.drainProgressUpdates(from: progressMailbox)
-                self.stage = "任务已取消"
-                self.stageDetail = self.completedOutputs.isEmpty ? "临时文件已清理" : "已完成的文件仍然保留"
-                self.finishActiveProcessingSession()
+                self.applyInterruptedSessionState(terminalStage: "任务已取消")
             } catch ProcessorError.encoderFallbackDeclined {
                 self.drainProgressUpdates(from: progressMailbox)
-                self.stage = "任务已取消"
-                self.stageDetail = "未启用 CPU 编码；临时文件已清理"
                 self.appendLog("硬件视频编码不可用，用户取消了本次 CPU 编码回退")
-                self.finishActiveProcessingSession()
+                self.applyInterruptedSessionState(terminalStage: "任务已取消")
             } catch {
                 self.drainProgressUpdates(from: progressMailbox)
-                self.stage = "处理失败"
-                self.stageDetail = error.localizedDescription
                 self.alertMessage = error.localizedDescription
                 self.appendLog(error.localizedDescription)
-                self.finishActiveProcessingSession()
+                self.applyInterruptedSessionState(
+                    terminalStage: "处理已暂停",
+                    failureDetail: error.localizedDescription
+                )
             }
             self.isProcessing = false
             self.processingTask = nil
             self.activeProgressMailbox = nil
             self.endProcessingActivity()
+            if !self.isTaskConfigurationFrozen && !self.selectedFiles.isEmpty {
+                self.refreshModelRecommendation()
+            }
         }
         return true
+    }
+
+    private func applyInterruptedSessionState(
+        terminalStage: String,
+        failureDetail: String? = nil
+    ) {
+        guard let session = activeProcessingSession else {
+            selectedFiles.removeAll()
+            preservesRecoveredOutputsOnNextStart = false
+            continuationSavePending = false
+            stage = terminalStage
+            stageDetail = "无法确认剩余队列；为避免重复处理，请重新添加仍需处理的素材"
+            appendLog("[任务续跑] 活动任务缺少恢复状态，已阻止原队列直接重跑")
+            announceTerminalState()
+            return
+        }
+
+        var outputsByPath: [String: URL] = [:]
+        for output in completedOutputs + session.completedOutputs {
+            let normalized = output.standardizedFileURL
+            outputsByPath[normalized.path] = normalized
+        }
+        completedOutputs = outputsByPath.values.sorted {
+            $0.path.localizedStandardCompare($1.path) == .orderedAscending
+        }
+        completedOutputPaths = Set(completedOutputs.map { $0.path })
+        failedItems.removeAll()
+
+        let remaining = session.remainingInputs
+        let completedCount = completedOutputs.count
+        if remaining.isEmpty {
+            selectedFiles.removeAll()
+            preservesRecoveredOutputsOnNextStart = false
+            continuationSavePending = false
+            progress = 1
+            stage = "全部完成"
+            stageDetail = "取消生效前，\(completedCount) 个文件均已完成并提交"
+            appendLog("[任务续跑] 取消边界前所有输出均已提交，无剩余队列")
+            if !preservesSessionForTermination { announceTerminalState() }
+            preservesSessionForTermination = false
+            finishActiveProcessingSession()
+            return
+        }
+
+        guard persistActiveProcessingSession(
+            failureContext: "任务已停止，但无法保存最新续跑点；为避免重复处理，已阻止再次开始"
+        ) else {
+            restoredSessionPendingTakeover = nil
+            preservesRecoveredOutputsOnNextStart = false
+            continuationSavePending = true
+            stage = "续跑点尚未保存"
+            stageDetail = "已完成 \(completedCount) 个，仍有 \(remaining.count) 个；请重试保存后再继续"
+            if !preservesSessionForTermination { announceTerminalState() }
+            return
+        }
+
+        continuationSavePending = false
+        interruptedSession = session
+        restoredSessionPendingTakeover = session
+        selectedFiles = remaining
+        preservesRecoveredOutputsOnNextStart = !completedOutputs.isEmpty
+        progress = completedOutputs.isEmpty
+            ? 0
+            : Double(completedOutputs.count) / Double(max(1, completedOutputs.count + remaining.count))
+        stage = terminalStage
+        let continuationDetail = "已完成 \(completedCount) 个，剩余 \(remaining.count) 个已安全保存；继续时不会重复处理"
+        stageDetail = failureDetail.map { "\($0)；\(continuationDetail)" } ?? continuationDetail
+        recommendationTask?.cancel()
+        recommendationTask = nil
+        isAnalyzingRecommendation = false
+        modelRecommendation = nil
+        appendLog("[任务续跑] \(continuationDetail)")
+        if !preservesSessionForTermination { announceTerminalState() }
+    }
+
+    func retryContinuationSave() {
+        guard canRetryContinuationSave else { return }
+        applyInterruptedSessionState(terminalStage: "任务已暂停")
+    }
+
+    private func allowTaskConfigurationEditing() -> Bool {
+        guard !isTaskConfigurationFrozen else {
+            alertMessage = continuationSavePending
+                ? "最新续跑点尚未保存。请先点击“重试保存续跑点”，避免已完成素材被重复处理。"
+                : "当前队列是已暂停任务的安全续跑点。请直接继续，或先选择“放弃剩余任务”再创建新任务。"
+            return false
+        }
+        return true
+    }
+
+    private func announceTerminalState() {
+        let message = stageDetail.isEmpty ? stage : "\(stage)。\(stageDetail)"
+        NSAccessibility.post(
+            element: NSApp as Any,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: message,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ]
+        )
     }
 
     private func confirmSoftwareEncoderFallback(_ request: EncoderFallbackRequest) -> Bool {
@@ -886,8 +1121,8 @@ final class AppModel: ObservableObject {
         stage = "正在取消…"
     }
 
-    func prepareForRecoveryTermination() -> Bool {
-        guard isProcessing else { return true }
+    func prepareForRecoveryTermination() async -> Bool {
+        guard isProcessing else { return !continuationSavePending }
         if let activeProgressMailbox { drainProgressUpdates(from: activeProgressMailbox) }
         guard persistActiveProcessingSession(
             failureContext: "无法保存退出恢复点，已取消退出"
@@ -896,9 +1131,23 @@ final class AppModel: ObservableObject {
             return false
         }
         preservesSessionForTermination = true
+        let task = processingTask
         processor.cancel()
-        processingTask?.cancel()
-        endProcessingActivity()
+        task?.cancel()
+        await processor.cancelAndWait()
+        await task?.value
+        if let remainingInputs = activeProcessingSession?.remainingInputs {
+            if remainingInputs.isEmpty {
+                preservesSessionForTermination = false
+                finishActiveProcessingSession()
+            } else {
+                applyInterruptedSessionState(terminalStage: "任务已暂停")
+            }
+        }
+        guard !continuationSavePending, !recoveryCleanupPending else {
+            preservesSessionForTermination = false
+            return false
+        }
         return true
     }
 
@@ -925,6 +1174,7 @@ final class AppModel: ObservableObject {
             self.activeProcessingSession = nil
             recoverySnapshotNeedsRewrite = false
             recoveryCleanupPending = false
+            continuationSavePending = false
             recoveryPersistenceWarning = nil
             recoveryRecordCleanupWarning = nil
             recoveryWorkDirectoryWarning = nil
@@ -1071,6 +1321,7 @@ final class AppModel: ObservableObject {
             self.activeProcessingSession = nil
             recoverySnapshotNeedsRewrite = false
             recoveryCleanupPending = false
+            continuationSavePending = false
             recoveryPersistenceWarning = nil
             recoveryRecordCleanupWarning = nil
             recoveryWorkDirectoryWarning = nil
@@ -1216,6 +1467,12 @@ final class AppModel: ObservableObject {
         recommendationDismissed = false
         recommendationWasApplied = false
         previousModelBeforeRecommendation = nil
+
+        guard !isTaskConfigurationFrozen else {
+            isAnalyzingRecommendation = false
+            modelRecommendation = nil
+            return
+        }
 
         guard mode.performsUpscale,
               !options.usesGenerativeImageEngine(for: mode),

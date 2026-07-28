@@ -24,6 +24,19 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
         return pendingInputs.filter { !completedInputPaths.contains($0.standardizedFileURL.path) }
     }
 
+    /// A prepared takeover is only safe while the original task contract and
+    /// exact remaining queue are unchanged. Reusing the same recovery identity
+    /// with different settings or inputs would mix old outputs into a new job.
+    public func matchesPreparedResume(
+        mode: TaskMode,
+        options: ProcessingOptions,
+        remainingInputs inputs: [URL]
+    ) -> Bool {
+        guard self.mode == mode, self.options == options else { return false }
+        return remainingInputs.map { $0.standardizedFileURL.path }
+            == inputs.map { $0.standardizedFileURL.path }
+    }
+
     public init(
         identifier: UUID = UUID(),
         startedAt: Date = Date(),
