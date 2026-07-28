@@ -346,26 +346,30 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     public func clear() throws {
         lock.lock()
         defer { lock.unlock() }
-        var firstError: Error?
-        for url in [fileURL, journalFileURL] where FileManager.default.fileExists(atPath: url.path) {
-            do {
-                try FileManager.default.removeItem(at: url)
-            } catch {
-                if firstError == nil { firstError = error }
-            }
+        let manager = FileManager.default
+        // The baseline is the active-session marker. If it cannot be removed,
+        // retain the journal as well so a failed clear never degrades a
+        // recoverable session into a silently older baseline.
+        if manager.fileExists(atPath: fileURL.path) {
+            try manager.removeItem(at: fileURL)
         }
-        if let firstError { throw firstError }
+        if manager.fileExists(atPath: journalFileURL.path) {
+            try manager.removeItem(at: journalFileURL)
+        }
     }
 
     /// Removes only the exact hidden work directories recorded by this
     /// session, and only when they are children of one of its output folders.
     /// This prevents a corrupt recovery file from widening deletion scope.
-    public func cleanupWorkDirectories(for session: PendingProcessingSession) {
+    @discardableResult
+    public func cleanupWorkDirectories(for session: PendingProcessingSession) -> [URL] {
         let allowedParents = Set(session.remainingInputs.map {
             (session.options.outputDirectory ?? $0.deletingLastPathComponent()
                 .appendingPathComponent("JiGuang Vision Output", isDirectory: true)).standardizedFileURL.path
         } + session.completedOutputs.map { $0.deletingLastPathComponent().standardizedFileURL.path })
 
+        let manager = FileManager.default
+        var failures: [URL] = []
         for directory in session.workDirectories {
             let normalized = directory.standardizedFileURL
             let name = normalized.lastPathComponent
@@ -373,8 +377,14 @@ public final class ProcessingSessionStore: @unchecked Sendable {
                 name.hasPrefix(".slv-image-") || name.hasPrefix(".slv-video-")
             guard isKnownKind,
                   allowedParents.contains(normalized.deletingLastPathComponent().path) else { continue }
-            try? FileManager.default.removeItem(at: normalized)
+            guard manager.fileExists(atPath: normalized.path) else { continue }
+            do {
+                try manager.removeItem(at: normalized)
+            } catch {
+                failures.append(normalized)
+            }
         }
+        return failures
     }
 
     public static func defaultFileURL() -> URL {
