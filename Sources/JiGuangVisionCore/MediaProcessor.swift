@@ -1196,26 +1196,37 @@ public final class MediaProcessor: @unchecked Sendable {
         }
 
         try checkCancellation()
-        progress(ProgressUpdate(fraction: 0.93, stage: "合并视频分段", detail: "共 \(segmentURLs.count) 段"))
-        let manifest = segmentsDirectory.appendingPathComponent("segments.txt")
-        let manifestText = segmentURLs.map { "file '\($0.lastPathComponent)'" }.joined(separator: "\n") + "\n"
-        try manifestText.write(to: manifest, atomically: true, encoding: .utf8)
-        let silentVideo = workRoot.appendingPathComponent("video.mp4")
         let outputDuration = Double(totalOutputFrames) / targetFPS
         let needsMux = probe.hasAudio || options.preserveMetadata
-        _ = try await runner.run(
-            executable: ffmpeg,
-            arguments: ["-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y", "-f", "concat", "-safe", "0", "-i", manifest.path, "-c", "copy", silentVideo.path],
-            currentDirectory: segmentsDirectory,
-            maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-            onOutput: ffmpegProgressForwarder(
-                start: 0.93,
-                end: needsMux ? 0.96 : 0.98,
-                stage: "合并视频分段",
-                expectedDuration: outputDuration,
-                progress: progress
+        let silentVideo: URL
+        if segmentURLs.count == 1, let onlySegment = segmentURLs.first {
+            silentVideo = onlySegment
+            progress(ProgressUpdate(
+                fraction: needsMux ? 0.96 : 0.98,
+                stage: "准备视频成品",
+                detail: "单分段直接复用，跳过无损合并",
+                kind: .log
+            ))
+        } else {
+            progress(ProgressUpdate(fraction: 0.93, stage: "合并视频分段", detail: "共 \(segmentURLs.count) 段"))
+            let manifest = segmentsDirectory.appendingPathComponent("segments.txt")
+            let manifestText = segmentURLs.map { "file '\($0.lastPathComponent)'" }.joined(separator: "\n") + "\n"
+            try manifestText.write(to: manifest, atomically: true, encoding: .utf8)
+            silentVideo = workRoot.appendingPathComponent("video.mp4")
+            _ = try await runner.run(
+                executable: ffmpeg,
+                arguments: ["-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y", "-f", "concat", "-safe", "0", "-i", manifest.path, "-c", "copy", silentVideo.path],
+                currentDirectory: segmentsDirectory,
+                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                onOutput: ffmpegProgressForwarder(
+                    start: 0.93,
+                    end: needsMux ? 0.96 : 0.98,
+                    stage: "合并视频分段",
+                    expectedDuration: outputDuration,
+                    progress: progress
+                )
             )
-        )
+        }
 
         let finalTemporary = workRoot.appendingPathComponent("final.mp4")
         if needsMux {
