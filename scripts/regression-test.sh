@@ -53,6 +53,7 @@ cd "$project_dir"
 build_product jgv-cli
 build_product jgv-selftest
 "$selftest" >/dev/null
+assert_equal "$("$cli" version)" "JiGuang Vision Mac $(cat VERSION)" "CLI 版本与发布清单一致"
 
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i "testsrc2=size=24x20:rate=1" -frames:v 1 "$test_dir/input.png"
@@ -190,6 +191,96 @@ assert_equal "$(rg -c '批量解码验收 第 .*一次完整解码' "$test_dir/b
 rg -o '^\[[0-9]+%' "$test_dir/batch-chunk.log" | tr -d '[%' \
   | awk 'NR > 1 && $1 < previous { exit 1 } { previous = $1 }' \
   || fail "批量图片跨组进度发生倒退"
+
+# 小于 32 张的超大图也必须按解码像素预算拆组，避免一次加载全部输出。
+pixel_resources="$test_dir/pixel-budget-resources"
+mkdir -p "$pixel_resources/tools" "$pixel_resources/models" \
+  "$test_dir/pixel-budget-input" "$test_dir/pixel-budget-output"
+ln -s "$actual_ffmpeg" "$pixel_resources/tools/ffmpeg"
+ln -s "$actual_realesrgan_models" "$pixel_resources/models/realesrgan"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "testsrc2=size=1000x1000:rate=1" -frames:v 1 "$test_dir/pixel-budget-source.png"
+ffmpeg -hide_banner -loglevel error -y \
+  -i "$test_dir/pixel-budget-source.png" -vf "scale=iw*4:ih*4:flags=lanczos" \
+  -frames:v 1 "$test_dir/pixel-budget-template.png"
+for index in 0 1 2 3 4 5 6; do
+  ln "$test_dir/pixel-budget-source.png" "$test_dir/pixel-budget-input/image-$index.png"
+done
+printf '%s\n' \
+  '#!/bin/bash' \
+  'set -euo pipefail' \
+  'input_dir=""' \
+  'output_dir=""' \
+  'while [[ $# -gt 0 ]]; do' \
+  '  case "$1" in' \
+  '    -i) input_dir="$2"; shift 2 ;;' \
+  '    -o) output_dir="$2"; shift 2 ;;' \
+  '    *) shift ;;' \
+  '  esac' \
+  'done' \
+  'for input in "$input_dir"/*; do' \
+  '  name="$(basename "${input%.*}")"' \
+  "  ln '$test_dir/pixel-budget-template.png' \"\$output_dir/\$name.png\"" \
+  '  echo "100.00%"' \
+  'done' \
+  > "$pixel_resources/tools/realesrgan-ncnn-vulkan"
+chmod +x "$pixel_resources/tools/realesrgan-ncnn-vulkan"
+JGV_RESOURCES_DIR="$pixel_resources" "$cli" batch-image \
+  "$test_dir"/pixel-budget-input/*.png -- \
+  --scale 4 --model realesrgan-x4plus --output "$test_dir/pixel-budget-output" \
+  >"$test_dir/pixel-budget.log" 2>&1
+assert_equal "$(find "$test_dir/pixel-budget-output" -type f -name '*-AI-4x.png' | wc -l | tr -d ' ')" "7" "像素预算批量输出数"
+assert_equal "$(rg -c '批量解码验收 第 .*一次完整解码' "$test_dir/pixel-budget.log")" "2" "96 MP 解码预算自动拆组"
+rg -q "并行结构质量闸门.*最多 4 路 · 共 7 张 · 保持原顺序提交" "$test_dir/pixel-budget.log" \
+  || fail "批量图片没有启用有界并行结构审计"
+
+# 并行审计中的质量失败必须只淘汰对应文件，并按原输入顺序提交正常项。
+quality_resources="$test_dir/parallel-quality-resources"
+mkdir -p "$quality_resources/tools" "$quality_resources/models" "$test_dir/parallel-quality-output"
+ln -s "$actual_ffmpeg" "$quality_resources/tools/ffmpeg"
+ln -s "$actual_realesrgan_models" "$quality_resources/models/realesrgan"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "color=c=black:size=112x80" -frames:v 1 "$test_dir/parallel-quality-blank.png"
+ffmpeg -hide_banner -loglevel error -y \
+  -i "$test_dir/batch-c.png" -vf "scale=iw*4:ih*4:flags=lanczos" \
+  -frames:v 1 "$test_dir/parallel-quality-valid.png"
+printf '%s\n' \
+  '#!/bin/bash' \
+  'set -euo pipefail' \
+  'input_dir=""' \
+  'output_dir=""' \
+  'while [[ $# -gt 0 ]]; do' \
+  '  case "$1" in' \
+  '    -i) input_dir="$2"; shift 2 ;;' \
+  '    -o) output_dir="$2"; shift 2 ;;' \
+  '    *) shift ;;' \
+  '  esac' \
+  'done' \
+  'for input in "$input_dir"/*; do' \
+  '  name="$(basename "${input%.*}")"' \
+  '  if [[ "$name" == "00000000" ]]; then' \
+  "    template='$test_dir/parallel-quality-blank.png'" \
+  '  else' \
+  "    template='$test_dir/parallel-quality-valid.png'" \
+  '  fi' \
+  '  ln "$template" "$output_dir/$name.png"' \
+  '  echo "100.00%"' \
+  'done' \
+  > "$quality_resources/tools/realesrgan-ncnn-vulkan"
+chmod +x "$quality_resources/tools/realesrgan-ncnn-vulkan"
+set +e
+JGV_RESOURCES_DIR="$quality_resources" "$cli" batch-image \
+  "$test_dir/batch-a.png" "$test_dir/batch-c.png" -- \
+  --scale 4 --model realesrgan-x4plus --output "$test_dir/parallel-quality-output" \
+  >"$test_dir/parallel-quality.log" 2>&1
+parallel_quality_status=$?
+set -e
+assert_equal "$parallel_quality_status" "2" "并行质量闸门部分成功退出码"
+assert_equal "$(find "$test_dir/parallel-quality-output" -type f -name '*-AI-4x.png' | wc -l | tr -d ' ')" "1" "并行质量闸门坏图隔离输出数"
+[[ ! -e "$test_dir/parallel-quality-output/batch-a-AI-4x.png" ]] || fail "并行审计错误交付了空白输出"
+[[ -f "$test_dir/parallel-quality-output/batch-c-AI-4x.png" ]] || fail "并行审计没有交付正常输出"
+rg -q "并行结构质量闸门.*最多 2 路" "$test_dir/parallel-quality.log" || fail "双图质量审计没有并行执行"
+rg -q "纯色或空白" "$test_dir/parallel-quality.log" || fail "并行质量失败缺少明确原因"
 
 # 全部输入都损坏时必须返回普通失败码 1，且不能生成伪成功文件。
 printf 'broken one' > "$test_dir/batch-broken-1.png"
@@ -355,4 +446,4 @@ if "$cli" image "$test_dir/input.png" --scale 5 --output "$test_dir" >/dev/null 
 fi
 
 elapsed="$(( $(date +%s) - started_at ))"
-echo "回归测试通过：原子输出/同名编号/暂存清理、后台文件发现过滤、批量模型单次加载/合并缩放与解码/逐文件回退隔离/全部失败、视频分段即时释放、FFmpeg 结构化进度、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/交替黑帧/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"
+echo "回归测试通过：版本查询、原子输出/同名编号/暂存清理、后台文件发现过滤、批量模型单次加载/数量与像素预算分组/合并缩放与解码/逐文件回退隔离/并行质量审计/全部失败、视频分段即时释放、FFmpeg 结构化进度、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/交替黑帧/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"

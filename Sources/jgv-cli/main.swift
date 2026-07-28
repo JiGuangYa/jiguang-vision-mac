@@ -24,6 +24,9 @@ struct JiGuangVisionCLI {
         arguments.removeFirst()
 
         switch command {
+        case "version", "--version", "-V":
+            print("JiGuang Vision Mac \(versionString())")
+
         case "install-generative-models":
             guard arguments.count == 1 else {
                 throw CLIError("install-generative-models 需要一个 VOSR ZIP 或目录")
@@ -361,6 +364,7 @@ struct JiGuangVisionCLI {
         print("""
         JiGuang Vision Mac 命令行工具
 
+          jgv-cli version
           jgv-cli check
           jgv-cli install-generative-models <VOSR ZIP 或目录>
           jgv-cli probe <视频>
@@ -386,6 +390,36 @@ struct JiGuangVisionCLI {
           --video-quality compact|balanced|high
           --strip-metadata
         """)
+    }
+
+    private static func versionString() -> String {
+        let executableDirectory = URL(fileURLWithPath: CommandLine.arguments[0])
+            .standardizedFileURL
+            .deletingLastPathComponent()
+        let packagedInfo = executableDirectory
+            .deletingLastPathComponent()
+            .appendingPathComponent("Info.plist")
+        if let data = try? Data(contentsOf: packagedInfo),
+           let properties = try? PropertyListSerialization.propertyList(
+            from: data,
+            options: [],
+            format: nil
+           ) as? [String: Any],
+           let version = properties["CFBundleShortVersionString"] as? String,
+           !version.isEmpty {
+            return version
+        }
+
+        let sourceVersion = URL(
+            fileURLWithPath: FileManager.default.currentDirectoryPath,
+            isDirectory: true
+        ).appendingPathComponent("VERSION")
+        if let version = try? String(contentsOf: sourceVersion, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !version.isEmpty {
+            return version
+        }
+        return "开发版"
     }
 }
 
