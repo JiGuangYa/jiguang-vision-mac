@@ -3,6 +3,23 @@ import JiGuangVisionCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+private final class DropURLCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var indexedURLs: [(index: Int, url: URL)] = []
+
+    func append(_ url: URL, at index: Int) {
+        lock.lock()
+        indexedURLs.append((index, url))
+        lock.unlock()
+    }
+
+    func orderedURLs() -> [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return indexedURLs.sorted { $0.index < $1.index }.map(\.url)
+    }
+}
+
 struct ContentView: View {
     @ObservedObject var model: AppModel
     @State private var isDropTarget = false
@@ -830,11 +847,26 @@ struct ContentView: View {
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+        let candidates = providers.enumerated().filter {
+            $0.element.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+        }
+        guard !candidates.isEmpty else { return false }
+
+        let group = DispatchGroup()
+        let collector = DropURLCollector()
+        for (index, provider) in candidates {
+            group.enter()
             provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
+                defer { group.leave() }
                 guard let data, let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
-                Task { @MainActor in model.addURLs([url]) }
+                collector.append(url, at: index)
             }
+        }
+
+        group.notify(queue: .main) {
+            let urls = collector.orderedURLs()
+            guard !urls.isEmpty else { return }
+            Task { @MainActor in model.addURLs(urls) }
         }
         return true
     }

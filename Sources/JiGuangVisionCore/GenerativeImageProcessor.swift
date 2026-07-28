@@ -531,19 +531,35 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         width: Int,
         height: Int
     ) -> CGImage? {
-        var rgba = [UInt8](repeating: 255, count: width * height * 4)
-        for pixel in 0..<(width * height) {
+        guard width > 0,
+              height > 0,
+              width <= Int.max / height else { return nil }
+        let pixelCount = width * height
+        guard pixelCount <= Int.max / 4,
+              pixelCount <= Int.max / 3,
+              accumulated.count >= pixelCount * 3,
+              weights.count >= pixelCount else { return nil }
+
+        let byteCount = pixelCount * 4
+        let storage = UnsafeMutableRawPointer.allocate(
+            byteCount: byteCount,
+            alignment: MemoryLayout<UInt8>.alignment
+        )
+        let rgba = storage.bindMemory(to: UInt8.self, capacity: byteCount)
+        rgba.initialize(repeating: 255, count: byteCount)
+        for pixel in 0..<pixelCount {
             let weight = max(weights[pixel], 1e-6)
             for channel in 0..<3 {
                 let value = min(1, max(0, accumulated[pixel * 3 + channel] / weight))
                 rgba[pixel * 4 + channel] = UInt8((value * 255).rounded())
             }
         }
-        return imageFromRGBA(rgba, width: width, height: height)
-    }
 
-    private static func imageFromRGBA(_ bytes: [UInt8], width: Int, height: Int) -> CGImage? {
-        let data = Data(bytes)
+        let data = Data(
+            bytesNoCopy: storage,
+            count: byteCount,
+            deallocator: .custom { pointer, _ in pointer.deallocate() }
+        )
         guard let provider = CGDataProvider(data: data as CFData) else { return nil }
         return CGImage(
             width: width,

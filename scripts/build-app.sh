@@ -130,20 +130,24 @@ mv "$stage_app" "$app_bundle"
 mv -f "$stage_zip" "$zip_bundle"
 rmdir "$stage_dir"
 
-# 文稿/iCloud 等文件提供器可能在任何时刻给松散 app 重新附加 FinderInfo。
-# 先确保刚落盘的便利副本有效；可分发物的持久签名保证来自上面已在 /tmp
-# 解压并严格验证过的 ZIP。setup-macos.sh --install 还会用 --noextattr 复制
-# 到 /Applications、清理扩展属性并重新签名。
+# 文稿/iCloud 等文件提供器可能在任何时刻给松散 app 重新附加 FinderInfo，
+# 直接验证该路径会产生竞态。以 --noextattr 复制回 /tmp 后严格验证，既检查
+# dist 中便利副本的实际代码内容，也不让文件提供器元数据污染签名检查。
 xattr -cr "$app_bundle"
 xattr -d com.apple.FinderInfo "$app_bundle" 2>/dev/null || true
-if ! codesign --verify --deep --strict "$app_bundle"; then
-  echo "发布目录中的松散应用严格签名验证失败" >&2
+loose_verify_dir="$(mktemp -d /tmp/jgv-loose-app-verify.XXXXXX)"
+ditto --noextattr "$app_bundle" "$loose_verify_dir/$app_name"
+xattr -cr "$loose_verify_dir/$app_name"
+if ! codesign --verify --deep --strict "$loose_verify_dir/$app_name"; then
+  rm -rf "$loose_verify_dir"
+  echo "发布目录中的松散应用内容签名验证失败" >&2
   exit 1
 fi
+rm -rf "$loose_verify_dir"
 
 echo "构建完成：$app_bundle"
 echo "版本：$declared_version"
 echo "可分发压缩包：$zip_bundle"
-echo "ZIP 已在隔离 PATH 下通过签名与包内工具验证。"
+echo "ZIP 已在隔离 PATH 下通过签名与包内工具验证，松散应用也已通过无扩展属性副本复核。"
 echo "提示：若项目位于 iCloud/文稿，文件提供器稍后可能给松散 app 添加 FinderInfo；分发请使用 ZIP，安装脚本会清理后重新签名。"
 echo "命令行工具：$project_dir/.build/release/jgv-cli"
