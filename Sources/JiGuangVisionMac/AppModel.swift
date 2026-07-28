@@ -68,6 +68,7 @@ final class AppModel: ObservableObject {
     private let settingsStore: AppSettingsStore
     private let processingSessionStore: ProcessingSessionStore
     private var activeProcessingSession: PendingProcessingSession?
+    private var completedOutputPaths = Set<String>()
     private var processingActivity: NSObjectProtocol?
     private var preservesSessionForTermination = false
     private var preservesRecoveredOutputsOnNextStart = false
@@ -311,6 +312,7 @@ final class AppModel: ObservableObject {
         cancelFileScan(resetStatus: true)
         selectedFiles.removeAll()
         completedOutputs.removeAll()
+        completedOutputPaths.removeAll(keepingCapacity: true)
         failedItems.removeAll()
         preservesRecoveredOutputsOnNextStart = false
         progress = 0
@@ -336,6 +338,7 @@ final class AppModel: ObservableObject {
         options = session.options
         selectedFiles = remaining
         completedOutputs = outputs
+        completedOutputPaths = Set(outputs.map { $0.standardizedFileURL.path })
         preservesRecoveredOutputsOnNextStart = !outputs.isEmpty && !remaining.isEmpty
         failedItems.removeAll()
         progress = outputs.isEmpty ? 0 : Double(outputs.count) / Double(max(1, outputs.count + remaining.count))
@@ -519,7 +522,10 @@ final class AppModel: ObservableObject {
         stage = "准备处理"
         stageDetail = inputs.first?.lastPathComponent ?? ""
         logLines.removeAll()
-        if !preservingCompletedOutputs { completedOutputs.removeAll() }
+        if !preservingCompletedOutputs {
+            completedOutputs.removeAll()
+            completedOutputPaths.removeAll(keepingCapacity: true)
+        }
         failedItems.removeAll()
         let existingOutputs = completedOutputs
         let selectedMode = mode
@@ -536,6 +542,7 @@ final class AppModel: ObservableObject {
             completedOutputs: existingOutputs
         )
         persistActiveProcessingSession()
+        let progressMailbox = ProgressUpdateMailbox()
 
         processingTask = Task { [weak self] in
             guard let self else { return }
@@ -549,11 +556,27 @@ final class AppModel: ObservableObject {
                         return await self.confirmSoftwareEncoderFallback(request)
                     }
                 ) { [weak self] update in
-                    Task { @MainActor in self?.receive(update) }
+                    let shouldScheduleDrain = progressMailbox.submit(update)
+                    let requiresImmediateDrain: Bool
+                    switch update.kind {
+                    case .completedFile, .failedFile, .workingDirectory:
+                        requiresImmediateDrain = true
+                    case .stage, .log:
+                        requiresImmediateDrain = false
+                    }
+                    guard shouldScheduleDrain || requiresImmediateDrain else { return }
+                    Task { [weak self] in
+                        if !requiresImmediateDrain {
+                            try? await Task.sleep(for: .milliseconds(33))
+                        }
+                        await self?.drainProgressUpdates(from: progressMailbox)
+                    }
                 }
+                self.drainProgressUpdates(from: progressMailbox)
                 self.completedOutputs = Array(Set(existingOutputs + self.completedOutputs + report.outputs)).sorted {
                     $0.path.localizedStandardCompare($1.path) == .orderedAscending
                 }
+                self.completedOutputPaths = Set(self.completedOutputs.map { $0.standardizedFileURL.path })
                 self.failedItems = report.failures
                 self.progress = 1
                 if report.failures.isEmpty {
@@ -569,19 +592,23 @@ final class AppModel: ObservableObject {
                 self.appendLog("[批量汇总] 尝试 \(report.attemptedCount) 个，成功 \(report.succeededCount) 个，失败 \(report.failedCount) 个")
                 self.finishActiveProcessingSession()
             } catch is CancellationError {
+                self.drainProgressUpdates(from: progressMailbox)
                 self.stage = "任务已取消"
                 self.stageDetail = self.completedOutputs.isEmpty ? "临时文件已清理" : "已完成的文件仍然保留"
                 self.finishActiveProcessingSession()
             } catch let error as ProcessorError where error.errorDescription == ProcessorError.cancelled.errorDescription {
+                self.drainProgressUpdates(from: progressMailbox)
                 self.stage = "任务已取消"
                 self.stageDetail = self.completedOutputs.isEmpty ? "临时文件已清理" : "已完成的文件仍然保留"
                 self.finishActiveProcessingSession()
             } catch ProcessorError.encoderFallbackDeclined {
+                self.drainProgressUpdates(from: progressMailbox)
                 self.stage = "任务已取消"
                 self.stageDetail = "未启用 CPU 编码；临时文件已清理"
                 self.appendLog("硬件视频编码不可用，用户取消了本次 CPU 编码回退")
                 self.finishActiveProcessingSession()
             } catch {
+                self.drainProgressUpdates(from: progressMailbox)
                 self.stage = "处理失败"
                 self.stageDetail = error.localizedDescription
                 self.alertMessage = error.localizedDescription
@@ -669,30 +696,60 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func receive(_ update: ProgressUpdate) {
-        switch update.kind {
-        case .stage:
-            if update.fraction > 0 { progress = max(progress, update.fraction) }
-            stage = update.stage
-            if !update.detail.isEmpty { stageDetail = update.detail }
-        case .log:
-            appendLog("[\(update.stage)] \(update.detail)")
-        case .completedFile:
-            appendLog("[完成] \(update.detail)")
-            let output = URL(fileURLWithPath: update.detail)
-            if FileManager.default.fileExists(atPath: output.path), !completedOutputs.contains(output) {
-                completedOutputs.append(output)
+    private func drainProgressUpdates(from mailbox: ProgressUpdateMailbox) {
+        receive(mailbox.drain())
+    }
+
+    private func receive(_ updates: [ProgressUpdate]) {
+        guard !updates.isEmpty else { return }
+        var newLogEntries: [String] = []
+        let recoveryChanges: [ProcessingSessionChange] = updates.compactMap { update in
+            switch update.kind {
+            case .completedFile:
+                guard let input = update.input else { return nil }
+                return .completed(input: input, output: URL(fileURLWithPath: update.detail))
+            case .workingDirectory:
+                return .workDirectory(URL(fileURLWithPath: update.detail))
+            case .stage, .log, .failedFile:
+                return nil
             }
-            if let input = update.input {
-                activeProcessingSession?.markCompleted(input: input, output: output)
-                persistActiveProcessingSession()
-            }
-        case .failedFile:
-            appendLog("[失败] \(update.detail)")
-        case .workingDirectory:
-            activeProcessingSession?.registerWorkDirectory(URL(fileURLWithPath: update.detail))
-            persistActiveProcessingSession()
         }
+        var recoveryJournalFailed = false
+        if let sessionIdentifier = activeProcessingSession?.identifier, !recoveryChanges.isEmpty {
+            do {
+                try processingSessionStore.append(recoveryChanges, to: sessionIdentifier)
+            } catch {
+                recoveryJournalFailed = true
+                newLogEntries.append("[任务恢复] 无法追加恢复记录，将改写完整快照：\(error.localizedDescription)")
+            }
+        }
+
+        for update in updates {
+            switch update.kind {
+            case .stage:
+                if update.fraction > 0 { progress = max(progress, update.fraction) }
+                stage = update.stage
+                if !update.detail.isEmpty { stageDetail = update.detail }
+            case .log:
+                newLogEntries.append("[\(update.stage)] \(update.detail)")
+            case .completedFile:
+                newLogEntries.append("[完成] \(update.detail)")
+                let output = URL(fileURLWithPath: update.detail).standardizedFileURL
+                if FileManager.default.fileExists(atPath: output.path),
+                   completedOutputPaths.insert(output.path).inserted {
+                    completedOutputs.append(output)
+                }
+                if let input = update.input {
+                    activeProcessingSession?.markCompleted(input: input, output: output)
+                }
+            case .failedFile:
+                newLogEntries.append("[失败] \(update.detail)")
+            case .workingDirectory:
+                activeProcessingSession?.registerWorkDirectory(URL(fileURLWithPath: update.detail))
+            }
+        }
+        appendLogs(newLogEntries)
+        if recoveryJournalFailed { persistActiveProcessingSession() }
     }
 
     private func persistActiveProcessingSession() {
@@ -718,10 +775,21 @@ final class AppModel: ObservableObject {
     }
 
     private func appendLog(_ text: String) {
-        for line in text.split(whereSeparator: \Character.isNewline) where !line.isEmpty {
-            logLines.append(String(line))
+        appendLogs([text])
+    }
+
+    private func appendLogs(_ entries: [String]) {
+        let newLines = entries.flatMap { text in
+            text.split(whereSeparator: \Character.isNewline).map(String.init)
         }
-        if logLines.count > 800 { logLines.removeFirst(logLines.count - 800) }
+        guard !newLines.isEmpty else { return }
+        if newLines.count >= 800 {
+            logLines = Array(newLines.suffix(800))
+            return
+        }
+        let overflow = max(0, logLines.count + newLines.count - 800)
+        if overflow > 0 { logLines.removeFirst(overflow) }
+        logLines.append(contentsOf: newLines)
     }
 
     private func saveSettings() {

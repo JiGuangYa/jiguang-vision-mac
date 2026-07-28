@@ -8,9 +8,17 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
     public let startedAt: Date
     public let mode: TaskMode
     public let options: ProcessingOptions
-    public private(set) var remainingInputs: [URL]
+    private var pendingInputs: [URL]
+    private var completedInputPaths: Set<String>
     public private(set) var completedOutputs: [URL]
+    private var completedOutputPaths: Set<String>
     public private(set) var workDirectories: [URL]
+    private var workDirectoryPaths: Set<String>
+
+    public var remainingInputs: [URL] {
+        guard !completedInputPaths.isEmpty else { return pendingInputs }
+        return pendingInputs.filter { !completedInputPaths.contains($0.standardizedFileURL.path) }
+    }
 
     public init(
         identifier: UUID = UUID(),
@@ -25,44 +33,149 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
         self.startedAt = startedAt
         self.mode = mode
         self.options = options
-        self.remainingInputs = remainingInputs
+        pendingInputs = remainingInputs
+        completedInputPaths = []
         self.completedOutputs = completedOutputs
+        completedOutputPaths = Set(completedOutputs.map { $0.standardizedFileURL.path })
         self.workDirectories = workDirectories
+        workDirectoryPaths = Set(workDirectories.map { $0.standardizedFileURL.path })
     }
 
     public mutating func registerWorkDirectory(_ directory: URL) {
         let normalized = directory.standardizedFileURL
-        if !workDirectories.contains(where: { $0.standardizedFileURL == normalized }) {
+        if workDirectoryPaths.insert(normalized.path).inserted {
             workDirectories.append(normalized)
         }
     }
 
     public mutating func markCompleted(input: URL, output: URL) {
-        let normalizedInput = input.standardizedFileURL
-        remainingInputs.removeAll { $0.standardizedFileURL == normalizedInput }
+        completedInputPaths.insert(input.standardizedFileURL.path)
         let normalizedOutput = output.standardizedFileURL
-        if !completedOutputs.contains(where: { $0.standardizedFileURL == normalizedOutput }) {
+        if completedOutputPaths.insert(normalizedOutput.path).inserted {
             completedOutputs.append(normalizedOutput)
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case identifier
+        case startedAt
+        case mode
+        case options
+        case remainingInputs
+        case completedOutputs
+        case workDirectories
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        identifier = try container.decode(UUID.self, forKey: .identifier)
+        startedAt = try container.decode(Date.self, forKey: .startedAt)
+        mode = try container.decode(TaskMode.self, forKey: .mode)
+        options = try container.decode(ProcessingOptions.self, forKey: .options)
+        pendingInputs = try container.decode([URL].self, forKey: .remainingInputs)
+        completedInputPaths = []
+        completedOutputs = try container.decode([URL].self, forKey: .completedOutputs)
+        completedOutputPaths = Set(completedOutputs.map { $0.standardizedFileURL.path })
+        workDirectories = try container.decode([URL].self, forKey: .workDirectories)
+        workDirectoryPaths = Set(workDirectories.map { $0.standardizedFileURL.path })
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(identifier, forKey: .identifier)
+        try container.encode(startedAt, forKey: .startedAt)
+        try container.encode(mode, forKey: .mode)
+        try container.encode(options, forKey: .options)
+        try container.encode(remainingInputs, forKey: .remainingInputs)
+        try container.encode(completedOutputs, forKey: .completedOutputs)
+        try container.encode(workDirectories, forKey: .workDirectories)
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.identifier == rhs.identifier
+            && lhs.startedAt == rhs.startedAt
+            && lhs.mode == rhs.mode
+            && lhs.options == rhs.options
+            && lhs.remainingInputs == rhs.remainingInputs
+            && lhs.completedOutputs == rhs.completedOutputs
+            && lhs.workDirectories == rhs.workDirectories
+    }
+}
+
+public enum ProcessingSessionChange: Sendable, Equatable {
+    case completed(input: URL, output: URL)
+    case workDirectory(URL)
+}
+
+private struct ProcessingSessionJournalEntry: Codable {
+    enum Kind: String, Codable {
+        case completed
+        case workDirectory
+    }
+
+    let sessionIdentifier: UUID
+    let kind: Kind
+    let input: URL?
+    let output: URL?
+    let directory: URL?
+
+    init(sessionIdentifier: UUID, change: ProcessingSessionChange) {
+        self.sessionIdentifier = sessionIdentifier
+        switch change {
+        case .completed(let input, let output):
+            kind = .completed
+            self.input = input.standardizedFileURL
+            self.output = output.standardizedFileURL
+            directory = nil
+        case .workDirectory(let directory):
+            kind = .workDirectory
+            input = nil
+            output = nil
+            self.directory = directory.standardizedFileURL
+        }
+    }
+
+    func apply(to session: inout PendingProcessingSession) {
+        guard session.identifier == sessionIdentifier else { return }
+        switch kind {
+        case .completed:
+            guard let input, let output else { return }
+            session.markCompleted(input: input, output: output)
+        case .workDirectory:
+            guard let directory else { return }
+            session.registerWorkDirectory(directory)
         }
     }
 }
 
 public final class ProcessingSessionStore: @unchecked Sendable {
     public let fileURL: URL
+    public let journalFileURL: URL
     private let lock = NSLock()
 
     public init(fileURL: URL = ProcessingSessionStore.defaultFileURL()) {
         self.fileURL = fileURL
+        journalFileURL = fileURL.appendingPathExtension("journal")
     }
 
     public func load() throws -> PendingProcessingSession? {
         lock.lock()
         defer { lock.unlock() }
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
-        return try JSONDecoder().decode(
+        var session = try JSONDecoder().decode(
             PendingProcessingSession.self,
             from: Data(contentsOf: fileURL)
         )
+        guard FileManager.default.fileExists(atPath: journalFileURL.path) else { return session }
+        let decoder = JSONDecoder()
+        let journalData = try Data(contentsOf: journalFileURL, options: [.mappedIfSafe])
+        for line in journalData.split(separator: 0x0A) {
+            guard let entry = try? decoder.decode(ProcessingSessionJournalEntry.self, from: Data(line)) else {
+                continue
+            }
+            entry.apply(to: &session)
+        }
+        return session
     }
 
     public func save(_ session: PendingProcessingSession) throws {
@@ -73,14 +186,63 @@ public final class ProcessingSessionStore: @unchecked Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         try encoder.encode(session).write(to: fileURL, options: [.atomic])
+        try? FileManager.default.removeItem(at: journalFileURL)
+    }
+
+    /// Appends durable, newline-delimited changes instead of rewriting the
+    /// complete session after every file. A truncated final line is ignored on
+    /// recovery, while every earlier synchronized entry remains usable.
+    public func append(_ changes: [ProcessingSessionChange], to sessionIdentifier: UUID) throws {
+        guard !changes.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        let parent = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        var data = Data()
+        for change in changes {
+            data.append(try encoder.encode(ProcessingSessionJournalEntry(
+                sessionIdentifier: sessionIdentifier,
+                change: change
+            )))
+            data.append(0x0A)
+        }
+
+        if !FileManager.default.fileExists(atPath: journalFileURL.path) {
+            guard FileManager.default.createFile(atPath: journalFileURL.path, contents: nil) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+        }
+        let handle = try FileHandle(forUpdating: journalFileURL)
+        defer { try? handle.close() }
+        let endOffset = try handle.seekToEnd()
+        if endOffset > 0 {
+            try handle.seek(toOffset: endOffset - 1)
+            let lastByte = try handle.read(upToCount: 1)?.first
+            try handle.seekToEnd()
+            if lastByte != 0x0A { try handle.write(contentsOf: Data([0x0A])) }
+        }
+        try handle.write(contentsOf: data)
+        try handle.synchronize()
     }
 
     public func clear() throws {
         lock.lock()
         defer { lock.unlock() }
-        if FileManager.default.fileExists(atPath: fileURL.path) {
-            try FileManager.default.removeItem(at: fileURL)
+        var firstError: Error?
+        for url in [fileURL, journalFileURL] where FileManager.default.fileExists(atPath: url.path) {
+            do {
+                try FileManager.default.removeItem(at: url)
+            } catch {
+                if firstError == nil { firstError = error }
+            }
         }
+        if let firstError { throw firstError }
     }
 
     /// Removes only the exact hidden work directories recorded by this

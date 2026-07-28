@@ -55,6 +55,40 @@ struct SelfTest {
         }
         check(coalescedReportedPercents == [0, 25, 50, 100], "重复工具百分比不会重复刷新", into: &failures)
 
+        let progressMailbox = ProgressUpdateMailbox()
+        let scheduledDrainCount = (0..<10_000).reduce(into: 0) { count, index in
+            if progressMailbox.submit(ProgressUpdate(
+                fraction: Double(index) / 10_000,
+                stage: "高频进度",
+                detail: "\(index)"
+            )) {
+                count += 1
+            }
+        }
+        let coalescedUpdates = progressMailbox.drain()
+        check(
+            scheduledDrainCount == 1
+                && coalescedUpdates.count == 1
+                && coalescedUpdates[0].detail == "9999",
+            "高频阶段回调只调度一次并保留最新状态",
+            into: &failures
+        )
+        let orderedMailbox = ProgressUpdateMailbox()
+        _ = orderedMailbox.submit(ProgressUpdate(fraction: 0.1, stage: "阶段", detail: "旧"))
+        _ = orderedMailbox.submit(ProgressUpdate(fraction: 0.2, stage: "阶段", detail: "新"))
+        _ = orderedMailbox.submit(ProgressUpdate(fraction: 0, stage: "工具", detail: "日志", kind: .log))
+        _ = orderedMailbox.submit(ProgressUpdate(fraction: 0.3, stage: "下一阶段", detail: "旧"))
+        _ = orderedMailbox.submit(ProgressUpdate(fraction: 0.4, stage: "下一阶段", detail: "新"))
+        let orderedUpdates = orderedMailbox.drain()
+        check(
+            orderedUpdates.count == 3
+                && orderedUpdates[0].detail == "新"
+                && orderedUpdates[1].kind.isLogForSelfTest
+                && orderedUpdates[2].detail == "新",
+            "日志与生命周期边界保持顺序且只合并相邻阶段",
+            into: &failures
+        )
+
         check(abs(MediaProcessor.parseRate("24000/1001") - 23.976023976) < 0.000001, "解析 24000/1001 帧率", into: &failures)
         check(MediaProcessor.parseRate("60/1") == 60, "解析整数帧率", into: &failures)
         check(MediaProcessor.parseRate("0/0") == 0, "处理无效帧率", into: &failures)
@@ -395,10 +429,102 @@ struct SelfTest {
         let recoveryStore = ProcessingSessionStore(fileURL: recoveryFixture.appendingPathComponent("pending-session.json"))
         try? recoveryStore.save(pendingSession)
         check((try? recoveryStore.load()) == pendingSession, "恢复记录可原子持久化并读取", into: &failures)
+
+        let journalInputA = recoveryFixture.appendingPathComponent("journal-a.png")
+        let journalInputB = recoveryFixture.appendingPathComponent("journal-b.png")
+        let journalOutputA = recoveryOutputDirectory.appendingPathComponent("journal-a-output.png")
+        let journalOutputB = recoveryOutputDirectory.appendingPathComponent("journal-b-output.png")
+        var expectedJournalSession = PendingProcessingSession(
+            startedAt: Date(timeIntervalSince1970: 456),
+            mode: .imageUpscale,
+            options: ProcessingOptions(scale: 2),
+            remainingInputs: [journalInputA, journalInputB]
+        )
+        let journalStore = ProcessingSessionStore(
+            fileURL: recoveryFixture.appendingPathComponent("journal-session.json")
+        )
+        try? journalStore.save(expectedJournalSession)
+        let journalBaseline = try? Data(contentsOf: journalStore.fileURL)
+        try? journalStore.append([
+            .workDirectory(recoveryWorkDirectory),
+            .completed(input: journalInputA, output: journalOutputA),
+        ], to: expectedJournalSession.identifier)
+        expectedJournalSession.registerWorkDirectory(recoveryWorkDirectory)
+        expectedJournalSession.markCompleted(input: journalInputA, output: journalOutputA)
+        check(
+            (try? Data(contentsOf: journalStore.fileURL)) == journalBaseline
+                && (try? journalStore.load()) == expectedJournalSession,
+            "恢复增量日志不重写原子基线且可完整回放",
+            into: &failures
+        )
+        try? journalStore.append([
+            .completed(input: journalInputB, output: journalOutputB),
+        ], to: UUID())
+        check(
+            (try? journalStore.load()) == expectedJournalSession,
+            "恢复日志忽略其他任务的残留记录",
+            into: &failures
+        )
+        if let handle = try? FileHandle(forWritingTo: journalStore.journalFileURL) {
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: Data("{\"truncated\"".utf8))
+            try? handle.close()
+        }
+        try? journalStore.append([
+            .completed(input: journalInputB, output: journalOutputB),
+        ], to: expectedJournalSession.identifier)
+        expectedJournalSession.markCompleted(input: journalInputB, output: journalOutputB)
+        check(
+            (try? journalStore.load()) == expectedJournalSession,
+            "恢复日志忽略截断尾行并继续接受后续有效记录",
+            into: &failures
+        )
+
+        let scaleInputs = (0..<500).map {
+            recoveryFixture.appendingPathComponent(String(format: "scale-input-%04d.png", $0))
+        }
+        let scaleOutputs = (0..<500).map {
+            recoveryOutputDirectory.appendingPathComponent(String(format: "scale-output-%04d.png", $0))
+        }
+        let scaleSession = PendingProcessingSession(
+            startedAt: Date(timeIntervalSince1970: 789),
+            mode: .imageUpscale,
+            options: ProcessingOptions(scale: 2),
+            remainingInputs: scaleInputs
+        )
+        var rewriteSimulation = scaleSession
+        var fullSnapshotBytes = 0
+        for index in scaleInputs.indices {
+            rewriteSimulation.markCompleted(input: scaleInputs[index], output: scaleOutputs[index])
+            fullSnapshotBytes += (try? JSONEncoder().encode(rewriteSimulation).count) ?? 0
+        }
+        let scaleStore = ProcessingSessionStore(
+            fileURL: recoveryFixture.appendingPathComponent("scale-session.json")
+        )
+        try? scaleStore.save(scaleSession)
+        try? scaleStore.append(zip(scaleInputs, scaleOutputs).map {
+            .completed(input: $0.0, output: $0.1)
+        }, to: scaleSession.identifier)
+        let journalBytes = ((try? FileManager.default.attributesOfItem(
+            atPath: scaleStore.journalFileURL.path
+        )[.size]) as? NSNumber)?.intValue ?? Int.max
+        check(
+            journalBytes < fullSnapshotBytes / 20,
+            "500 项恢复写入量 \(fullSnapshotBytes)→\(journalBytes) 字节，降低 95% 以上",
+            into: &failures
+        )
         recoveryStore.cleanupWorkDirectories(for: pendingSession)
         check(!FileManager.default.fileExists(atPath: recoveryWorkDirectory.path), "恢复时只清理记录内的隐藏暂存目录", into: &failures)
         try? recoveryStore.clear()
-        check((try? recoveryStore.load()) == nil, "恢复记录正常结束后清除", into: &failures)
+        try? journalStore.clear()
+        try? scaleStore.clear()
+        check(
+            (try? recoveryStore.load()) == nil
+                && !FileManager.default.fileExists(atPath: journalStore.journalFileURL.path)
+                && !FileManager.default.fileExists(atPath: scaleStore.journalFileURL.path),
+            "恢复记录正常结束后清除基线与增量日志",
+            into: &failures
+        )
         try? FileManager.default.removeItem(at: recoveryFixture)
 
         let batchReport = BatchProcessingReport(
@@ -479,5 +605,12 @@ struct SelfTest {
         ]
         CGImageDestinationAddImage(destination, image, properties as CFDictionary)
         return CGImageDestinationFinalize(destination)
+    }
+}
+
+private extension ProgressUpdate.Kind {
+    var isLogForSelfTest: Bool {
+        if case .log = self { return true }
+        return false
     }
 }
