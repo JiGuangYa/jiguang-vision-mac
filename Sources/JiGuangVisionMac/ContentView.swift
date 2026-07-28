@@ -155,6 +155,11 @@ struct ContentView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(model.isProcessing || model.isScanningFiles)
+                    .accessibilityLabel(mode.title)
+                    .accessibilityValue(model.mode == mode ? "已选择" : "未选择")
+                    .accessibilityHint(mode.shortDescription)
+                    .accessibilityAddTraits(model.mode == mode ? .isSelected : [])
+                    .accessibilityIdentifier("mode.\(mode.rawValue)")
                 }
             }
         }
@@ -174,6 +179,8 @@ struct ContentView: View {
                 Button("取消扫描", action: model.cancelFileScan)
                     .buttonStyle(.bordered)
                     .foregroundStyle(.red)
+                    .accessibilityLabel("取消文件夹扫描")
+                    .accessibilityIdentifier("input.cancelFolderScan")
             } else {
                 Image(systemName: model.mode.expectsImages ? "photo.on.rectangle.angled" : "film.stack")
                     .font(.system(size: 34, weight: .light))
@@ -188,8 +195,14 @@ struct ContentView: View {
                     Button("选择文件", action: model.chooseFiles)
                         .buttonStyle(.borderedProminent)
                         .tint(.green)
+                        .accessibilityLabel(model.mode.expectsImages ? "选择图片" : "选择视频")
+                        .accessibilityHint("打开文件选择窗口，可一次选择多个素材")
+                        .accessibilityIdentifier("input.chooseFiles")
                     Button("选择文件夹", action: model.chooseFolder)
                         .buttonStyle(.bordered)
+                        .accessibilityLabel("选择素材文件夹")
+                        .accessibilityHint("递归扫描文件夹中的兼容素材")
+                        .accessibilityIdentifier("input.chooseFolder")
                 }
             }
         }
@@ -207,6 +220,10 @@ struct ContentView: View {
             guard !model.isProcessing, !model.isScanningFiles else { return false }
             return handleDrop(providers)
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(model.mode.expectsImages ? "图片导入区" : "视频导入区")
+        .accessibilityHint("可拖入多个文件，也可使用选择文件或选择文件夹按钮")
+        .accessibilityIdentifier("input.dropZone")
     }
 
     private var fileQueue: some View {
@@ -220,6 +237,8 @@ struct ContentView: View {
                 Button("清空", action: model.clearFiles)
                     .font(.caption)
                     .disabled(model.isProcessing || model.isScanningFiles)
+                    .accessibilityLabel("清空任务列表")
+                    .accessibilityIdentifier("queue.clear")
             }
             LazyVStack(spacing: 0) {
                 ForEach(model.selectedFiles, id: \.self) { url in
@@ -240,6 +259,8 @@ struct ContentView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(model.isProcessing || model.isScanningFiles)
+                        .accessibilityLabel("移除 \(url.lastPathComponent)")
+                        .accessibilityHint("从任务列表中移除，不会删除原文件")
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
@@ -271,9 +292,13 @@ struct ContentView: View {
                     Spacer()
                     Button("忽略", action: model.dismissInterruptedSession)
                         .buttonStyle(.bordered)
+                        .accessibilityLabel("忽略上次任务")
+                        .accessibilityIdentifier("recovery.dismiss")
                     Button("恢复任务", action: model.restoreInterruptedSession)
                         .buttonStyle(.borderedProminent)
                         .tint(.orange)
+                        .accessibilityLabel("恢复上次未完成任务")
+                        .accessibilityIdentifier("recovery.restore")
                 }
                 .padding(15)
                 .background(Color.orange.opacity(0.075), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -325,6 +350,8 @@ struct ContentView: View {
                         .foregroundStyle(.green)
                     Button("撤销", action: model.undoModelRecommendation)
                         .font(.caption)
+                        .accessibilityLabel("撤销模型建议")
+                        .accessibilityIdentifier("recommendation.undo")
                 } else if recommendation.isCompatible(with: model.options.model) {
                     Label("当前模型类别合适", systemImage: "checkmark.circle.fill")
                         .font(.caption.weight(.medium))
@@ -334,6 +361,7 @@ struct ContentView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(.green)
                         .controlSize(.small)
+                        .accessibilityIdentifier("recommendation.apply")
                 }
 
                 Button(action: model.dismissModelRecommendation) {
@@ -341,6 +369,8 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
                 .help("关闭本次建议")
+                .accessibilityLabel("关闭素材建议")
+                .accessibilityIdentifier("recommendation.dismiss")
             }
         }
         .padding(14)
@@ -361,6 +391,8 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                 Button("恢复默认", action: model.restoreDefaultSettings)
                     .font(.caption)
+                    .accessibilityLabel("恢复默认处理设置")
+                    .accessibilityIdentifier("settings.restoreDefaults")
             }
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 14) {
                 if model.mode == .imageUpscale {
@@ -373,6 +405,7 @@ struct ContentView: View {
                             }
                             .labelsHidden()
                             .pickerStyle(.segmented)
+                            .accessibilityIdentifier("settings.imageEngine")
                             Text(model.options.imageEngine.summary)
                                 .font(.caption2)
                                 .foregroundStyle(model.usesGenerativeImageEngine ? Color.orange : Color.secondary)
@@ -389,6 +422,8 @@ struct ContentView: View {
                                             .font(.caption2)
                                             .buttonStyle(.plain)
                                             .foregroundStyle(.red)
+                                            .accessibilityLabel("取消局部对比")
+                                            .accessibilityIdentifier("preview.cancel")
                                     }
                                 } else {
                                     Button(action: model.generateEnginePreview) {
@@ -401,6 +436,8 @@ struct ContentView: View {
                                     .help(model.toolStatus.generativeImageReady
                                           ? "对同一个 128×128 主体局部同时执行两种 4x 引擎，直接判断哪个结果更合适"
                                           : "请先安装 VOSR Core ML 模型包")
+                                    .accessibilityLabel("忠实与生成式局部对比")
+                                    .accessibilityIdentifier("preview.compareEngines")
                                 }
                             }
                         }
@@ -415,6 +452,7 @@ struct ContentView: View {
                             .labelsHidden()
                             .pickerStyle(.menu)
                             .help("真实照片选照片模型；漫画、AI 插画选“动漫插画（细节）”；动画视频选“动漫视频（快速）”")
+                            .accessibilityIdentifier("settings.upscaleModel")
                             Text(model.options.model.summary)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -428,6 +466,8 @@ struct ContentView: View {
                                 .foregroundStyle(.green)
                                 .disabled(!model.canGeneratePreview)
                                 .help("自动寻找人脸或主体，只处理一个 320×320 局部来比较忠实模型")
+                                .accessibilityLabel("比较忠实超分模型")
+                                .accessibilityIdentifier("preview.compareModels")
                             }
                         }
                     }
@@ -450,6 +490,7 @@ struct ContentView: View {
                             }
                             .labelsHidden()
                             .pickerStyle(.segmented)
+                            .accessibilityIdentifier("settings.upscaleFactor")
                         }
                     }
                 }
@@ -463,6 +504,7 @@ struct ContentView: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.menu)
+                        .accessibilityIdentifier("settings.tileSize")
                     }
                 }
                 if model.usesGenerativeImageEngine {
@@ -471,6 +513,8 @@ struct ContentView: View {
                             Text("\(model.options.generativeSeed)").monospacedDigit()
                         }
                         .help("相同输入、模型和种子会得到可复现结果；更换种子会生成另一组细节")
+                        .accessibilityLabel("生成式随机种子")
+                        .accessibilityIdentifier("settings.generativeSeed")
                     }
                     settingField("生成后校色") {
                         Picker("生成后校色", selection: $model.options.generativeColorAlignment) {
@@ -480,6 +524,7 @@ struct ContentView: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.menu)
+                        .accessibilityIdentifier("settings.colorAlignment")
                     }
                 }
                 if model.mode.performsInterpolation {
@@ -490,6 +535,7 @@ struct ContentView: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.segmented)
+                        .accessibilityIdentifier("settings.interpolationFactor")
                     }
                 }
                 if !model.mode.expectsImages {
@@ -499,6 +545,7 @@ struct ContentView: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.menu)
+                        .accessibilityIdentifier("settings.videoCodec")
                     }
                     settingField("视频质量") {
                         Picker("视频质量", selection: $model.options.videoQuality) {
@@ -506,10 +553,14 @@ struct ContentView: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.segmented)
+                        .accessibilityIdentifier("settings.videoQuality")
                     }
                     settingField("每段临时空间上限") {
                         HStack {
                             Slider(value: $model.options.chunkStorageLimitGB, in: 2...16, step: 1)
+                                .accessibilityLabel("每段临时空间上限")
+                                .accessibilityValue("\(Int(model.options.chunkStorageLimitGB)) GB")
+                                .accessibilityIdentifier("settings.chunkStorageLimit")
                             Text("\(Int(model.options.chunkStorageLimitGB)) GB")
                                 .monospacedDigit()
                                 .frame(width: 42, alignment: .trailing)
@@ -529,8 +580,12 @@ struct ContentView: View {
                             }
                             .buttonStyle(.plain)
                             .help("恢复为素材旁的默认输出目录")
+                            .accessibilityLabel("恢复默认输出目录")
+                            .accessibilityIdentifier("settings.useDefaultOutputDirectory")
                         }
                         Button("选择…", action: model.chooseOutputDirectory)
+                            .accessibilityLabel("选择输出目录")
+                            .accessibilityIdentifier("settings.chooseOutputDirectory")
                     }
                 }
             }
@@ -562,6 +617,9 @@ struct ContentView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
+                        .accessibilityLabel("TTA 自集成增强")
+                        .accessibilityHint("多方向推理后融合，可能改善边缘和细节，但会显著增加处理时间")
+                        .accessibilityIdentifier("settings.useTTA")
                     }
                     if !model.mode.expectsImages {
                         Toggle(isOn: $model.options.preserveMetadata) {
@@ -572,6 +630,9 @@ struct ContentView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
+                        .accessibilityLabel("保留媒体元数据与章节")
+                        .accessibilityHint("输出会保留来源文件可兼容的标题、日期、章节和全部音轨")
+                        .accessibilityIdentifier("settings.preserveMetadata")
                     }
                 }
                 .padding(.top, 10)
@@ -588,18 +649,35 @@ struct ContentView: View {
             HStack {
                 sectionTitle("本机环境", systemImage: "cpu")
                 Spacer()
-                Button("导出诊断", action: model.exportDiagnostics).font(.caption)
-                Button("重新检查", action: model.refreshTools).font(.caption)
+                Button("导出诊断", action: model.exportDiagnostics)
+                    .font(.caption)
+                    .accessibilityLabel("导出环境诊断")
+                    .accessibilityIdentifier("environment.exportDiagnostics")
+                Button("重新检查", action: model.refreshTools)
+                    .font(.caption)
+                    .accessibilityLabel("重新检查本机环境")
+                    .accessibilityIdentifier("environment.refresh")
             }
             HStack(spacing: 16) {
-                statusPill("FFmpeg", ready: model.toolStatus.ffmpeg != nil)
-                statusPill("Real-ESRGAN", ready: model.toolStatus.realESRGAN != nil && model.toolStatus.realESRGANModels != nil)
-                statusPill("RIFE 4.6", ready: model.toolStatus.rife != nil && model.toolStatus.rifeModel != nil)
-                statusPill("VOSR Core ML", ready: model.toolStatus.generativeImageReady)
+                statusPill("FFmpeg", identifier: "environment.ffmpeg", ready: model.toolStatus.ffmpeg != nil)
+                statusPill(
+                    "Real-ESRGAN",
+                    identifier: "environment.realESRGAN",
+                    ready: model.toolStatus.realESRGAN != nil && model.toolStatus.realESRGANModels != nil
+                )
+                statusPill(
+                    "RIFE 4.6",
+                    identifier: "environment.rife",
+                    ready: model.toolStatus.rife != nil && model.toolStatus.rifeModel != nil
+                )
+                statusPill("VOSR Core ML", identifier: "environment.vosr", ready: model.toolStatus.generativeImageReady)
                 Spacer()
                 Text(model.environmentSummary)
                     .font(.caption)
                     .foregroundStyle(model.environmentReady ? Color.secondary : Color.orange)
+                    .accessibilityLabel("本机环境状态")
+                    .accessibilityValue(model.environmentSummary)
+                    .accessibilityIdentifier("environment.summary")
             }
             if model.isInstallingGenerativeModels {
                 VStack(alignment: .leading, spacing: 7) {
@@ -617,6 +695,8 @@ struct ContentView: View {
                         Button("取消", action: model.cancelGenerativeModelInstall)
                             .font(.caption)
                             .foregroundStyle(.red)
+                            .accessibilityLabel("取消 VOSR 模型安装")
+                            .accessibilityIdentifier("environment.cancelModelInstall")
                     }
                     ProgressView(value: model.modelInstallProgress).tint(.green)
                 }
@@ -632,6 +712,7 @@ struct ContentView: View {
                     .font(.caption)
                     .buttonStyle(.bordered)
                     .tint(.green)
+                    .accessibilityIdentifier("environment.installVOSR")
                 }
             }
         }
@@ -643,8 +724,14 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(model.stage).font(.headline)
-                    Text(model.stageDetail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    Text(model.stage)
+                        .font(.headline)
+                        .accessibilityIdentifier("processing.stage")
+                    Text(model.stageDetail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .accessibilityIdentifier("processing.stageDetail")
                 }
                 Spacer()
                 Text(model.progress, format: .percent.precision(.fractionLength(0)))
@@ -652,6 +739,9 @@ struct ContentView: View {
             }
             ProgressView(value: model.progress)
                 .tint(model.failedItems.isEmpty ? .green : .orange)
+                .accessibilityLabel("任务进度")
+                .accessibilityValue(Text(String(format: "%.0f%%", model.progress * 100)))
+                .accessibilityIdentifier("processing.progress")
 
             if let recoveryWarning = model.recoveryWarning {
                 HStack(alignment: .top, spacing: 9) {
@@ -666,6 +756,8 @@ struct ContentView: View {
                         Button("重试清理", action: model.retryRecoveryCleanup)
                             .buttonStyle(.bordered)
                             .tint(.orange)
+                            .accessibilityLabel("重试清理恢复记录")
+                            .accessibilityIdentifier("recovery.retryCleanup")
                     }
                 }
                 .padding(10)
@@ -687,9 +779,12 @@ struct ContentView: View {
                         Button("仅重试失败项", action: model.retryFailed)
                             .buttonStyle(.borderedProminent)
                             .tint(.orange)
+                            .accessibilityIdentifier("processing.retryFailures")
                     }
                     if !model.completedOutputs.isEmpty {
                         Button("在 Finder 中显示全部", action: model.openOutputFolder)
+                            .accessibilityLabel("在 Finder 中显示全部输出")
+                            .accessibilityIdentifier("outputs.revealAll")
                     }
                 }
                 .font(.subheadline)
@@ -713,6 +808,7 @@ struct ContentView: View {
                                 Spacer()
                                 Button("显示") { model.revealOutput(output) }
                                     .font(.caption)
+                                    .accessibilityLabel("在 Finder 中显示 \(output.lastPathComponent)")
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
@@ -768,8 +864,13 @@ struct ContentView: View {
                 .foregroundStyle(.white.opacity(0.88))
                 HStack {
                     Spacer()
-                    Button("导出诊断", action: model.exportDiagnostics).font(.caption)
-                    Button("复制日志", action: model.copyLog).font(.caption)
+                    Button("导出诊断", action: model.exportDiagnostics)
+                        .font(.caption)
+                        .accessibilityLabel("导出处理诊断")
+                        .accessibilityIdentifier("processing.exportDiagnostics")
+                    Button("复制日志", action: model.copyLog)
+                        .font(.caption)
+                        .accessibilityIdentifier("processing.copyLog")
                 }
             }
             .font(.caption)
@@ -809,6 +910,7 @@ struct ContentView: View {
                 Button("取消任务", action: model.cancel)
                     .buttonStyle(.bordered)
                     .tint(.red)
+                    .accessibilityIdentifier("processing.cancel")
             } else {
                 Button(action: model.start) {
                     Label("应用设置后开始", systemImage: "play.fill")
@@ -818,6 +920,9 @@ struct ContentView: View {
                 .controlSize(.large)
                 .tint(.green)
                 .disabled(!model.canStart)
+                .accessibilityLabel("应用设置后开始")
+                .accessibilityHint(model.canStart ? "开始处理任务列表中的素材" : "请先添加兼容素材并确认本机环境可用")
+                .accessibilityIdentifier("processing.start")
             }
         }
     }
@@ -845,7 +950,7 @@ struct ContentView: View {
         Label(title, systemImage: systemImage).font(.headline)
     }
 
-    private func statusPill(_ title: String, ready: Bool) -> some View {
+    private func statusPill(_ title: String, identifier: String, ready: Bool) -> some View {
         HStack(spacing: 6) {
             Circle().fill(ready ? Color.green : Color.orange).frame(width: 7, height: 7)
             Text(title)
@@ -854,6 +959,11 @@ struct ContentView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background((ready ? Color.green : Color.orange).opacity(0.1), in: Capsule())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(ready ? "已就绪" : "缺失")
+        .accessibilityAddTraits(.isStaticText)
+        .accessibilityIdentifier(identifier)
     }
 
     private func icon(for mode: TaskMode) -> String {
@@ -907,6 +1017,8 @@ private struct EnginePreviewComparisonSheet: View {
                 }
                 Spacer()
                 Button("关闭", action: close)
+                    .accessibilityLabel("关闭忠实与生成式局部对比")
+                    .accessibilityIdentifier("preview.engineSheet.close")
             }
 
             HStack(alignment: .top, spacing: 14) {
@@ -971,6 +1083,8 @@ private struct EnginePreviewComparisonSheet: View {
                     .buttonStyle(.borderedProminent)
                     .tint(engine == .faithful ? .green : .orange)
                     .frame(maxWidth: .infinity)
+                    .accessibilityLabel("使用\(engine.title)")
+                    .accessibilityIdentifier("preview.chooseEngine.\(engine.rawValue)")
             }
         }
         .padding(13)
@@ -995,6 +1109,8 @@ private struct PreviewComparisonSheet: View {
                 }
                 Spacer()
                 Button("关闭", action: close)
+                    .accessibilityLabel("关闭智能局部对比")
+                    .accessibilityIdentifier("preview.modelSheet.close")
             }
 
             HStack(alignment: .top, spacing: 14) {
@@ -1062,6 +1178,8 @@ private struct PreviewComparisonSheet: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.green)
                     .frame(maxWidth: .infinity)
+                    .accessibilityLabel("使用\(model.title)")
+                    .accessibilityIdentifier("preview.chooseModel.\(model.rawValue)")
             }
         }
         .padding(13)
