@@ -1,5 +1,52 @@
 import Foundation
 
+public struct PercentProgressCoalescer: Sendable {
+    public let expectedItemCount: Int?
+    public let minimumStep: Double
+    public private(set) var observedItemCount = 0
+    public private(set) var lastEmittedPercent: Double?
+
+    public init(expectedItemCount: Int? = nil, minimumStep: Double = 1) {
+        self.expectedItemCount = expectedItemCount.flatMap { $0 > 0 ? $0 : nil }
+        self.minimumStep = max(0.01, minimumStep)
+    }
+
+    public mutating func consume(reportedPercent: Double) -> Double? {
+        guard reportedPercent.isFinite else { return nil }
+        if expectedItemCount != nil { observedItemCount += 1 }
+
+        let inferredPercent = expectedItemCount.map {
+            min(100, Double(observedItemCount) / Double($0) * 100)
+        } ?? 0
+        var effectivePercent = min(100, max(0, max(reportedPercent, inferredPercent)))
+        if let lastEmittedPercent {
+            effectivePercent = max(lastEmittedPercent, effectivePercent)
+            guard lastEmittedPercent < 100 else { return nil }
+            guard effectivePercent >= 100 || effectivePercent - lastEmittedPercent >= minimumStep else {
+                return nil
+            }
+        }
+        lastEmittedPercent = effectivePercent
+        return effectivePercent
+    }
+}
+
+private final class LockedPercentProgressCoalescer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var coalescer: PercentProgressCoalescer
+
+    init(expectedItemCount: Int?) {
+        coalescer = PercentProgressCoalescer(expectedItemCount: expectedItemCount)
+    }
+
+    func consume(reportedPercent: Double) -> (percent: Double, completed: Int, expected: Int?)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let percent = coalescer.consume(reportedPercent: reportedPercent) else { return nil }
+        return (percent, coalescer.observedItemCount, coalescer.expectedItemCount)
+    }
+}
+
 public final class MediaProcessor: @unchecked Sendable {
     public typealias ProgressHandler = @Sendable (ProgressUpdate) -> Void
     public typealias EncoderFallbackHandler = @Sendable (EncoderFallbackRequest) async -> Bool
@@ -529,6 +576,7 @@ public final class MediaProcessor: @unchecked Sendable {
             guard sourceCount > 0 else { throw ProcessorError.noFrames }
 
             var processedFrames = sourceFrames
+            var processedFrameCount = sourceCount
             if mode.performsUpscale {
                 guard let realESRGAN = tools.realESRGAN, let realESRGANModels = tools.realESRGANModels else { throw ProcessorError.missingTools("缺少 Real-ESRGAN") }
                 let inferenceScale = options.model.inferenceScale(for: options.scale)
@@ -553,10 +601,18 @@ public final class MediaProcessor: @unchecked Sendable {
                         start: chunkBase + chunkSpan * 0.16,
                         end: chunkBase + chunkSpan * (requiresResize ? (mode.performsInterpolation ? 0.52 : 0.70) : (mode.performsInterpolation ? 0.58 : 0.78)),
                         stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                        expectedItemCount: sourceCount,
                         progress: progress
                     )
                 )
+                let upscaledCount = countFrames(in: upscaledFrames)
+                guard upscaledCount == sourceCount else {
+                    throw ProcessorError.outputValidationFailed(
+                        "AI 超分帧数不完整：应为 \(sourceCount)，实际为 \(upscaledCount)"
+                    )
+                }
                 processedFrames = upscaledFrames
+                processedFrameCount = upscaledCount
                 try? FileManager.default.removeItem(at: sourceFrames)
 
                 if requiresResize {
@@ -578,16 +634,22 @@ public final class MediaProcessor: @unchecked Sendable {
                         maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                         onOutput: logForwarder(stage: "生成目标倍率", progress: progress)
                     )
+                    let resizedCount = countFrames(in: resizedFrames)
+                    guard resizedCount == sourceCount else {
+                        throw ProcessorError.outputValidationFailed(
+                            "目标倍率帧数不完整：应为 \(sourceCount)，实际为 \(resizedCount)"
+                        )
+                    }
                     try? FileManager.default.removeItem(at: upscaledFrames)
                     processedFrames = resizedFrames
+                    processedFrameCount = resizedCount
                 }
             }
 
             if mode.performsInterpolation {
                 guard let rife = tools.rife, let rifeModel = tools.rifeModel else { throw ProcessorError.missingTools("缺少 RIFE") }
                 try FileManager.default.createDirectory(at: interpolatedFrames, withIntermediateDirectories: true)
-                let inputCount = countFrames(in: processedFrames)
-                let targetCount = max(2, inputCount * options.interpolationFactor)
+                let targetCount = max(2, processedFrameCount * options.interpolationFactor)
                 progress(ProgressUpdate(
                     fraction: chunkBase + chunkSpan * (mode.performsUpscale ? 0.6 : 0.22),
                     stage: "RIFE 补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
@@ -611,11 +673,18 @@ public final class MediaProcessor: @unchecked Sendable {
                         progress: progress
                     )
                 )
+                let interpolatedCount = countFrames(in: interpolatedFrames)
+                guard interpolatedCount == targetCount else {
+                    throw ProcessorError.outputValidationFailed(
+                        "RIFE 补帧数量不完整：应为 \(targetCount)，实际为 \(interpolatedCount)"
+                    )
+                }
                 if processedFrames != sourceFrames { try? FileManager.default.removeItem(at: processedFrames) }
                 processedFrames = interpolatedFrames
+                processedFrameCount = interpolatedCount
             }
 
-            let outputFrameCount = countFrames(in: processedFrames)
+            let outputFrameCount = processedFrameCount
             guard outputFrameCount > 0 else { throw ProcessorError.noFrames }
             totalOutputFrames += outputFrameCount
             let segmentURL = segmentsDirectory.appendingPathComponent(String(format: "segment_%05d.mp4", chunkIndex))
@@ -1425,11 +1494,9 @@ public final class MediaProcessor: @unchecked Sendable {
     }
 
     private func countFrames(in directory: URL) -> Int {
-        let keys: [URLResourceKey] = [.isRegularFileKey]
-        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])) ?? []
-        return files.reduce(into: 0) { count, url in
-            let ext = url.pathExtension.lowercased()
-            if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" { count += 1 }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return 0 }
+        return names.reduce(into: 0) { count, name in
+            if name.hasSuffix(".png") { count += 1 }
         }
     }
 
@@ -1455,18 +1522,32 @@ public final class MediaProcessor: @unchecked Sendable {
         start: Double,
         end: Double,
         stage: String,
+        expectedItemCount: Int? = nil,
         progress: @escaping ProgressHandler
     ) -> @Sendable (String) -> Void {
-        { text in
+        let coalescer = LockedPercentProgressCoalescer(expectedItemCount: expectedItemCount)
+        return { text in
             let lines = text.split(whereSeparator: \Character.isNewline)
             var foundPercent = false
             for lineSlice in lines {
                 let line = String(lineSlice)
                 if line.contains("dlopen failed dlopen(libvulkan.1.dylib") { continue }
-                if let percent = Self.lastPercent(in: line) {
+                if let reportedPercent = Self.lastPercent(in: line) {
                     foundPercent = true
-                    let fraction = start + (end - start) * percent / 100
-                    progress(ProgressUpdate(fraction: fraction, stage: stage, detail: line))
+                    guard let update = coalescer.consume(reportedPercent: reportedPercent) else { continue }
+                    let fraction = start + (end - start) * update.percent / 100
+                    let detail: String
+                    if let expected = update.expected {
+                        detail = String(
+                            format: "%.1f%% · 已处理 %d/%d 帧",
+                            update.percent,
+                            min(update.completed, expected),
+                            expected
+                        )
+                    } else {
+                        detail = line
+                    }
+                    progress(ProgressUpdate(fraction: fraction, stage: stage, detail: detail))
                 } else if !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     progress(ProgressUpdate(fraction: start, stage: stage, detail: line, kind: .log))
                 }

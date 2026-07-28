@@ -38,6 +38,23 @@ struct SelfTest {
         }
         check(cancellationWasImmediate, "启动窗口取消不会继续运行子进程", into: &failures)
 
+        var frameProgress = PercentProgressCoalescer(expectedItemCount: 240)
+        let coalescedFramePercents = (0..<240).compactMap { _ in
+            frameProgress.consume(reportedPercent: 0)
+        }
+        check(
+            coalescedFramePercents.count < 100
+                && coalescedFramePercents.last == 100
+                && zip(coalescedFramePercents, coalescedFramePercents.dropFirst()).allSatisfy { $0.0 < $0.1 },
+            "逐帧零百分比合并为单调有界进度",
+            into: &failures
+        )
+        var reportedProgress = PercentProgressCoalescer()
+        let coalescedReportedPercents = [0.0, 0, 25, 25, 50, 100, 100].compactMap {
+            reportedProgress.consume(reportedPercent: $0)
+        }
+        check(coalescedReportedPercents == [0, 25, 50, 100], "重复工具百分比不会重复刷新", into: &failures)
+
         check(abs(MediaProcessor.parseRate("24000/1001") - 23.976023976) < 0.000001, "解析 24000/1001 帧率", into: &failures)
         check(MediaProcessor.parseRate("60/1") == 60, "解析整数帧率", into: &failures)
         check(MediaProcessor.parseRate("0/0") == 0, "处理无效帧率", into: &failures)
