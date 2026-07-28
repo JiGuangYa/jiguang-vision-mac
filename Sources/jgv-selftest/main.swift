@@ -145,6 +145,30 @@ struct SelfTest {
             "FFmpeg 帧进度单调合并且保留非结构化警告",
             into: &failures
         )
+        check(
+            MediaProcessor.imageQualityAuditConcurrency(activeProcessorCount: 1) == 1
+                && MediaProcessor.imageQualityAuditConcurrency(activeProcessorCount: 4) == 2
+                && MediaProcessor.imageQualityAuditConcurrency(activeProcessorCount: 8) == 4
+                && MediaProcessor.imageQualityAuditConcurrency(activeProcessorCount: 64) == 4,
+            "图片质量审计并发度按 CPU 自适应且严格限制为四路",
+            into: &failures
+        )
+        let smallImageGroups = MediaProcessor.imageSubprocessBatchRanges(
+            pixelCounts: Array(repeating: 2_000_000, count: 33)
+        )
+        let largeImageGroups = MediaProcessor.imageSubprocessBatchRanges(
+            pixelCounts: Array(repeating: 25_200_000, count: 8)
+        )
+        let oversizedImageGroups = MediaProcessor.imageSubprocessBatchRanges(
+            pixelCounts: [200_000_000, 1]
+        )
+        check(
+            smallImageGroups.map(\.count) == [32, 1]
+                && largeImageGroups.map(\.count) == [3, 3, 2]
+                && oversizedImageGroups.map(\.count) == [1, 1],
+            "图片子进程按数量与 96 MP 像素预算稳定分组",
+            into: &failures
+        )
 
         let progressMailbox = ProgressUpdateMailbox()
         let scheduledDrainCount = (0..<10_000).reduce(into: 0) { count, index in

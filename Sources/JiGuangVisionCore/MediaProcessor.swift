@@ -205,7 +205,7 @@ public final class MediaProcessor: @unchecked Sendable {
         return BatchProcessingReport(outputs: outputs, failures: failures)
     }
 
-    private struct FaithfulImageBatchItem {
+    private struct FaithfulImageBatchItem: Sendable {
         let index: Int
         let input: URL
         let preparedInput: URL
@@ -216,7 +216,53 @@ public final class MediaProcessor: @unchecked Sendable {
         let stagedOutput: URL
     }
 
-    private static let imageSubprocessBatchLimit = 32
+    private struct FaithfulImageAuditOutcome: Sendable {
+        let position: Int
+        let metrics: ImageQualityMetrics?
+        let failure: String?
+    }
+
+    /// ImageIO may internally parallelize decoding, so quality audits use at
+    /// most half of the active CPUs and never more than four workers. This
+    /// removes the serial batch tail without allowing large PNGs to create an
+    /// unbounded decompression or memory spike.
+    public static func imageQualityAuditConcurrency(activeProcessorCount: Int) -> Int {
+        min(4, max(1, activeProcessorCount / 2))
+    }
+
+    /// Builds stable, contiguous subprocess groups constrained by both item
+    /// count and decoded pixel volume. A single oversized image is still
+    /// admitted so callers always make progress.
+    public static func imageSubprocessBatchRanges(
+        pixelCounts: [Int64],
+        maximumItems: Int = 32,
+        maximumPixels: Int64 = 96_000_000
+    ) -> [Range<Int>] {
+        guard !pixelCounts.isEmpty else { return [] }
+        let itemLimit = max(1, maximumItems)
+        let pixelLimit = max(1, maximumPixels)
+        var ranges: [Range<Int>] = []
+        var start = 0
+        var accumulatedPixels: Int64 = 0
+
+        for index in pixelCounts.indices {
+            let pixels = max(1, pixelCounts[index])
+            let wouldOverflow = accumulatedPixels > Int64.max - pixels
+            let exceedsItemLimit = index - start >= itemLimit
+            let exceedsPixelLimit = accumulatedPixels > 0
+                && (wouldOverflow || accumulatedPixels + pixels > pixelLimit)
+            if exceedsItemLimit || exceedsPixelLimit {
+                ranges.append(start..<index)
+                start = index
+                accumulatedPixels = 0
+            }
+            accumulatedPixels = accumulatedPixels > Int64.max - pixels
+                ? Int64.max
+                : accumulatedPixels + pixels
+        }
+        ranges.append(start..<pixelCounts.count)
+        return ranges
+    }
 
     /// Real-ESRGAN can consume a directory, so images that share an output
     /// volume reuse one model/GPU initialization. Preparation and validation
@@ -445,6 +491,7 @@ public final class MediaProcessor: @unchecked Sendable {
         if !validationItems.isEmpty {
             let decodeFailures = try await batchImageDecodeFailures(
                 items: validationItems,
+                requestedScale: options.scale,
                 ffmpeg: ffmpeg,
                 progress: progress
             )
@@ -461,53 +508,118 @@ public final class MediaProcessor: @unchecked Sendable {
             }
         }
 
-        for item in validationItems where failuresByIndex[item.index] == nil {
-            try checkCancellation()
-            let base = 0.92 + 0.08 * Double(item.index) / Double(inputs.count)
-            let end = 0.92 + 0.08 * Double(item.index + 1) / Double(inputs.count)
-            do {
-                progress(ProgressUpdate(
-                    fraction: base,
-                    stage: "结构质量闸门 · \(item.index + 1)/\(inputs.count)",
-                    detail: "检查空白、透明、结构失配与重复拼块",
-                    input: item.input
-                ))
-                let quality = try await Task.detached(priority: .utility) {
-                    try ImageQualityAuditor.audit(
-                        input: item.preparedInput,
-                        output: item.stagedOutput,
-                        profile: .faithful
-                    )
-                }.value
-                progress(ProgressUpdate(
-                    fraction: max(base, end - 0.005),
-                    stage: "结构质量闸门 · \(item.index + 1)/\(inputs.count)",
-                    detail: quality.summary,
-                    kind: .log,
-                    input: item.input
-                ))
-                let output = try AtomicOutputCommitter.commit(
-                    stagedOutput: item.stagedOutput,
-                    preferredDestination: item.preferredOutput
+        let qualityItems = validationItems.filter { failuresByIndex[$0.index] == nil }
+        if !qualityItems.isEmpty {
+            let concurrency = min(
+                qualityItems.count,
+                Self.imageQualityAuditConcurrency(
+                    activeProcessorCount: ProcessInfo.processInfo.activeProcessorCount
                 )
-                outputsByIndex[item.index] = output
-                progress(ProgressUpdate(
-                    fraction: end,
-                    stage: "已完成",
-                    detail: output.path,
-                    kind: .completedFile,
-                    input: item.input
-                ))
-            } catch {
-                try rethrowIfCancelled(error)
-                failuresByIndex[item.index] = error.localizedDescription
-                progress(ProgressUpdate(
-                    fraction: end,
-                    stage: "文件处理失败",
-                    detail: "\(item.input.lastPathComponent)：\(error.localizedDescription)",
-                    kind: .failedFile,
-                    input: item.input
-                ))
+            )
+            progress(ProgressUpdate(
+                fraction: 0.92,
+                stage: "并行结构质量闸门",
+                detail: "最多 \(concurrency) 路 · 共 \(qualityItems.count) 张 · 保持原顺序提交"
+            ))
+
+            try await withThrowingTaskGroup(of: FaithfulImageAuditOutcome.self) { group in
+                var nextToSchedule = 0
+                var nextToCommit = 0
+                var pending: [Int: FaithfulImageAuditOutcome] = [:]
+
+                func schedule(_ position: Int) {
+                    let item = qualityItems[position]
+                    group.addTask(priority: .utility) {
+                        do {
+                            try Task.checkCancellation()
+                            let metrics = try ImageQualityAuditor.audit(
+                                input: item.preparedInput,
+                                output: item.stagedOutput,
+                                profile: .faithful
+                            )
+                            try Task.checkCancellation()
+                            return FaithfulImageAuditOutcome(
+                                position: position,
+                                metrics: metrics,
+                                failure: nil
+                            )
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            return FaithfulImageAuditOutcome(
+                                position: position,
+                                metrics: nil,
+                                failure: error.localizedDescription
+                            )
+                        }
+                    }
+                }
+
+                while nextToSchedule < concurrency {
+                    schedule(nextToSchedule)
+                    nextToSchedule += 1
+                }
+
+                while let outcome = try await group.next() {
+                    try checkCancellation()
+                    pending[outcome.position] = outcome
+                    if nextToSchedule < qualityItems.count {
+                        schedule(nextToSchedule)
+                        nextToSchedule += 1
+                    }
+
+                    while let ready = pending.removeValue(forKey: nextToCommit) {
+                        try checkCancellation()
+                        let item = qualityItems[nextToCommit]
+                        let base = 0.92 + 0.08 * Double(nextToCommit) / Double(qualityItems.count)
+                        let end = 0.92 + 0.08 * Double(nextToCommit + 1) / Double(qualityItems.count)
+
+                        if let quality = ready.metrics {
+                            do {
+                                progress(ProgressUpdate(
+                                    fraction: max(base, end - 0.005),
+                                    stage: "结构质量闸门 · \(nextToCommit + 1)/\(qualityItems.count)",
+                                    detail: quality.summary,
+                                    kind: .log,
+                                    input: item.input
+                                ))
+                                let output = try AtomicOutputCommitter.commit(
+                                    stagedOutput: item.stagedOutput,
+                                    preferredDestination: item.preferredOutput
+                                )
+                                outputsByIndex[item.index] = output
+                                progress(ProgressUpdate(
+                                    fraction: end,
+                                    stage: "已完成",
+                                    detail: output.path,
+                                    kind: .completedFile,
+                                    input: item.input
+                                ))
+                            } catch {
+                                try rethrowIfCancelled(error)
+                                failuresByIndex[item.index] = error.localizedDescription
+                                progress(ProgressUpdate(
+                                    fraction: end,
+                                    stage: "文件处理失败",
+                                    detail: "\(item.input.lastPathComponent)：\(error.localizedDescription)",
+                                    kind: .failedFile,
+                                    input: item.input
+                                ))
+                            }
+                        } else {
+                            let message = ready.failure ?? "图片质量审计失败"
+                            failuresByIndex[item.index] = message
+                            progress(ProgressUpdate(
+                                fraction: end,
+                                stage: "文件处理失败",
+                                detail: "\(item.input.lastPathComponent)：\(message)",
+                                kind: .failedFile,
+                                input: item.input
+                            ))
+                        }
+                        nextToCommit += 1
+                    }
+                }
             }
         }
 
@@ -1481,13 +1593,14 @@ public final class MediaProcessor: @unchecked Sendable {
         progress: @escaping ProgressHandler
     ) async throws -> [Int: String] {
         var failures: [Int: String] = [:]
-        let batchLimit = Self.imageSubprocessBatchLimit
-        let batchCount = (items.count + batchLimit - 1) / batchLimit
-        for start in stride(from: 0, to: items.count, by: batchLimit) {
+        let groups = Self.imageSubprocessBatchRanges(pixelCounts: items.map {
+            Self.scaledPixelCount(for: $0, scale: max(inferenceScale, requestedScale))
+        })
+        let batchCount = groups.count
+        for (groupOffset, range) in groups.enumerated() {
             try checkCancellation()
-            let end = min(items.count, start + batchLimit)
-            let chunk = Array(items[start..<end])
-            let batchIndex = start / batchLimit + 1
+            let chunk = Array(items[range])
+            let batchIndex = groupOffset + 1
             let groupStart = 0.82 + 0.06 * Double(batchIndex - 1) / Double(max(1, batchCount))
             let groupEnd = 0.82 + 0.06 * Double(batchIndex) / Double(max(1, batchCount))
             progress(ProgressUpdate(
@@ -1563,17 +1676,19 @@ public final class MediaProcessor: @unchecked Sendable {
 
     private func batchImageDecodeFailures(
         items: [FaithfulImageBatchItem],
+        requestedScale: Int,
         ffmpeg: URL,
         progress: @escaping ProgressHandler
     ) async throws -> [Int: String] {
         var failures: [Int: String] = [:]
-        let batchLimit = Self.imageSubprocessBatchLimit
-        let batchCount = (items.count + batchLimit - 1) / batchLimit
-        for start in stride(from: 0, to: items.count, by: batchLimit) {
+        let groups = Self.imageSubprocessBatchRanges(pixelCounts: items.map {
+            Self.scaledPixelCount(for: $0, scale: requestedScale)
+        })
+        let batchCount = groups.count
+        for (groupOffset, range) in groups.enumerated() {
             try checkCancellation()
-            let end = min(items.count, start + batchLimit)
-            let chunk = Array(items[start..<end])
-            let batchIndex = start / batchLimit + 1
+            let chunk = Array(items[range])
+            let batchIndex = groupOffset + 1
             let groupStart = 0.9 + 0.02 * Double(batchIndex - 1) / Double(max(1, batchCount))
             let groupEnd = 0.9 + 0.02 * Double(batchIndex) / Double(max(1, batchCount))
             progress(ProgressUpdate(
@@ -1612,6 +1727,17 @@ public final class MediaProcessor: @unchecked Sendable {
             }
         }
         return failures
+    }
+
+    private static func scaledPixelCount(for item: FaithfulImageBatchItem, scale: Int) -> Int64 {
+        let width = Int64(max(1, item.inputWidth))
+        let height = Int64(max(1, item.inputHeight))
+        let scale = Int64(max(1, scale))
+        let (basePixels, baseOverflow) = width.multipliedReportingOverflow(by: height)
+        let (scaleSquared, scaleOverflow) = scale.multipliedReportingOverflow(by: scale)
+        guard !baseOverflow, !scaleOverflow else { return Int64.max }
+        let (scaledPixels, scaledOverflow) = basePixels.multipliedReportingOverflow(by: scaleSquared)
+        return scaledOverflow ? Int64.max : scaledPixels
     }
 
     private func batchImageDecodeArguments(items: [FaithfulImageBatchItem]) -> [String] {
