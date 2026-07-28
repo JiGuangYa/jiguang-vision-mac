@@ -469,17 +469,17 @@ struct SelfTest {
         check(VideoQuality.high.audioBitrate == "256k", "高质量音频码率", into: &failures)
         check(
             MediaProcessor.hardwareEncoderPreflightSizes(targetWidth: 3840, targetHeight: 2160) == [
-                EncoderPreflightSize(width: 1280, height: 720),
                 EncoderPreflightSize(width: 3840, height: 2160),
+                EncoderPreflightSize(width: 1280, height: 720),
             ],
-            "硬件编码先检查 720p 再检查目标分辨率",
+            "硬件编码先检查目标分辨率，失败时才准备 720p 诊断",
             into: &failures
         )
         check(
             MediaProcessor.hardwareEncoderPreflightSizes(targetWidth: 1281, targetHeight: 721) == [
                 EncoderPreflightSize(width: 1280, height: 720),
             ],
-            "硬件编码预检合并重复的偶数分辨率",
+            "目标分辨率等于 720p 时合并重复诊断",
             into: &failures
         )
 

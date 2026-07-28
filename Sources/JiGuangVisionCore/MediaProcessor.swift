@@ -1517,7 +1517,7 @@ public final class MediaProcessor: @unchecked Sendable {
                 progress(ProgressUpdate(
                     fraction: 0.018,
                     stage: "等待编码回退确认",
-                    detail: "Apple 硬件编码不可用；是否仅本次改用 \(candidate.title)"
+                    detail: "Apple 硬件编码未通过目标预检；是否仅本次改用 \(candidate.title)"
                 ))
                 guard await fallbackHandler(request) else {
                     throw ProcessorError.encoderFallbackDeclined
@@ -1534,29 +1534,21 @@ public final class MediaProcessor: @unchecked Sendable {
             let preflightSizes = candidate.usesHardware
                 ? Self.hardwareEncoderPreflightSizes(targetWidth: targetSize.width, targetHeight: targetSize.height)
                 : [targetSize]
-            var currentSize = targetSize
+            let primarySize = preflightSizes[0]
             do {
-                for size in preflightSizes {
-                    currentSize = size
-                    try checkCancellation()
-                    _ = try await runner.run(
-                        executable: ffmpeg,
-                        arguments: [
-                            "-hide_banner", "-loglevel", "error", "-y",
-                            "-f", "lavfi", "-i", "color=black:size=\(size.width)x\(size.height):rate=1",
-                            "-frames:v", "1",
-                        ] + candidate.arguments + ["-pix_fmt", "yuv420p", testOutput.path],
-                        maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
-                    )
-                    try? FileManager.default.removeItem(at: testOutput)
-                    if candidate.usesHardware {
-                        progress(ProgressUpdate(
-                            fraction: 0.018,
-                            stage: "编码器检查",
-                            detail: "\(candidate.title) · \(size.description) 预检通过",
-                            kind: .log
-                        ))
-                    }
+                try await runEncoderPreflight(
+                    ffmpeg: ffmpeg,
+                    encoder: candidate,
+                    size: primarySize,
+                    output: testOutput
+                )
+                if candidate.usesHardware {
+                    progress(ProgressUpdate(
+                        fraction: 0.018,
+                        stage: "编码器检查",
+                        detail: "\(candidate.title) · \(primarySize.description) 目标预检通过",
+                        kind: .log
+                    ))
                 }
                 progress(ProgressUpdate(fraction: 0.018, stage: "编码器检查", detail: "已选择 \(candidate.title)", kind: .log))
                 selections.values[selectionKey] = candidate
@@ -1565,14 +1557,42 @@ public final class MediaProcessor: @unchecked Sendable {
                 throw ProcessorError.cancelled
             } catch {
                 lastError = error
-                try? FileManager.default.removeItem(at: testOutput)
                 if candidate.usesHardware {
-                    failedHardwareChecks.append("\(candidate.title) · \(currentSize.description)")
+                    var failedCheck = "\(candidate.title) · \(primarySize.description)"
+                    if preflightSizes.count > 1 {
+                        let diagnosticSize = preflightSizes[1]
+                        do {
+                            try await runEncoderPreflight(
+                                ffmpeg: ffmpeg,
+                                encoder: candidate,
+                                size: diagnosticSize,
+                                output: testOutput
+                            )
+                            failedCheck += "（\(diagnosticSize.description) 可用，仅目标尺寸失败）"
+                            progress(ProgressUpdate(
+                                fraction: 0.018,
+                                stage: "编码器检查",
+                                detail: "\(candidate.title) · \(diagnosticSize.description) 诊断通过，仅目标尺寸不可用",
+                                kind: .log
+                            ))
+                        } catch ProcessorError.cancelled {
+                            throw ProcessorError.cancelled
+                        } catch {
+                            failedCheck += "（\(diagnosticSize.description) 同样不可用）"
+                            progress(ProgressUpdate(
+                                fraction: 0.018,
+                                stage: "编码器检查",
+                                detail: "\(candidate.title) · \(diagnosticSize.description) 诊断同样失败",
+                                kind: .log
+                            ))
+                        }
+                    }
+                    failedHardwareChecks.append(failedCheck)
                 }
                 progress(ProgressUpdate(
                     fraction: 0.018,
                     stage: "编码器检查",
-                    detail: "\(candidate.title) · \(currentSize.description) 不可用，尝试后备方案",
+                    detail: "\(candidate.title) · \(primarySize.description) 不可用，尝试后备方案",
                     kind: .log
                 ))
             }
@@ -1580,13 +1600,35 @@ public final class MediaProcessor: @unchecked Sendable {
         throw lastError ?? ProcessorError.invalidMedia("没有可用的视频编码器")
     }
 
+    private func runEncoderPreflight(
+        ffmpeg: URL,
+        encoder: VideoEncoder,
+        size: EncoderPreflightSize,
+        output: URL
+    ) async throws {
+        try checkCancellation()
+        defer { try? FileManager.default.removeItem(at: output) }
+        _ = try await runner.run(
+            executable: ffmpeg,
+            arguments: [
+                "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "color=black:size=\(size.width)x\(size.height):rate=1",
+                "-frames:v", "1",
+            ] + encoder.arguments + ["-pix_fmt", "yuv420p", output.path],
+            maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
+        )
+    }
+
+    /// The first size is the only check on the normal path. A distinct 720p
+    /// size follows only as a failure diagnostic, allowing the UI to distinguish
+    /// an unsupported target resolution from a generally unavailable encoder.
     public static func hardwareEncoderPreflightSizes(
         targetWidth: Int,
         targetHeight: Int
     ) -> [EncoderPreflightSize] {
         let baseline = EncoderPreflightSize(width: 1280, height: 720)
         let target = evenEncoderSize(width: targetWidth, height: targetHeight)
-        return target == baseline ? [baseline] : [baseline, target]
+        return target == baseline ? [target] : [target, baseline]
     }
 
     private static func evenEncoderSize(width: Int, height: Int) -> EncoderPreflightSize {

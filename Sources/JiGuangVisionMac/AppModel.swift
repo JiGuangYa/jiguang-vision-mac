@@ -629,7 +629,7 @@ final class AppModel: ObservableObject {
             .joined(separator: "\n")
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Apple 硬件编码不可用"
+        alert.messageText = "Apple 硬件编码未通过预检"
         alert.informativeText = """
         目标视频：\(request.targetSize.description)（\(request.requestedCodec.title)）
 

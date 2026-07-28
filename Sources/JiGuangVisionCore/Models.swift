@@ -490,7 +490,7 @@ public enum ProcessorError: LocalizedError {
         case .noFrames: return "没有从视频中提取到可处理的画面"
         case .invalidOptions(let detail): return "处理参数无效：\(detail)"
         case .outputValidationFailed(let detail): return "输出文件校验失败：\(detail)"
-        case .encoderFallbackDeclined: return "硬件视频编码不可用，已取消本次任务"
+        case .encoderFallbackDeclined: return "硬件视频编码未通过预检，已取消本次任务"
         }
     }
 }
