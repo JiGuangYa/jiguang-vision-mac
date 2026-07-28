@@ -173,6 +173,83 @@ struct SelfTest {
             "极低视频分段预算仍保持最小前进量",
             into: &failures
         )
+        let uninterruptedInterpolation = MediaProcessor.interpolationChunkFramePlan(
+            sourceFrameCount: 608,
+            interpolationFactor: 2,
+            hasLeadingContext: false,
+            hasFollowingChunk: false
+        )
+        check(
+            uninterruptedInterpolation?.inputFrameCount == 608
+                && uninterruptedInterpolation?.generatedFrameCount == 1_216
+                && uninterruptedInterpolation?.discardedTrailingFrameCount == 0
+                && uninterruptedInterpolation?.retainedFrameCount == 1_216,
+            "单分段 RIFE 保持原有目标帧数",
+            into: &failures
+        )
+        let firstInterpolationChunk = MediaProcessor.interpolationChunkFramePlan(
+            sourceFrameCount: 600,
+            interpolationFactor: 2,
+            hasLeadingContext: false,
+            hasFollowingChunk: true
+        )
+        let finalInterpolationChunk = MediaProcessor.interpolationChunkFramePlan(
+            sourceFrameCount: 8,
+            interpolationFactor: 2,
+            hasLeadingContext: true,
+            hasFollowingChunk: false
+        )
+        check(
+            firstInterpolationChunk?.generatedFrameCount == 1_200
+                && firstInterpolationChunk?.discardedTrailingFrameCount == 2
+                && firstInterpolationChunk?.retainedFrameCount == 1_198
+                && finalInterpolationChunk?.inputFrameCount == 9
+                && finalInterpolationChunk?.retainedFrameCount == 18,
+            "相邻 RIFE 分段用上一段末帧替换填充停顿",
+            into: &failures
+        )
+        check(
+            (firstInterpolationChunk?.retainedFrameCount ?? 0)
+                + (finalInterpolationChunk?.retainedFrameCount ?? 0) == 608 * 2,
+            "跨分段 RIFE 连续性不改变总帧数",
+            into: &failures
+        )
+        let fourTimesPlans = [
+            MediaProcessor.interpolationChunkFramePlan(
+                sourceFrameCount: 600,
+                interpolationFactor: 4,
+                hasLeadingContext: false,
+                hasFollowingChunk: true
+            ),
+            MediaProcessor.interpolationChunkFramePlan(
+                sourceFrameCount: 600,
+                interpolationFactor: 4,
+                hasLeadingContext: true,
+                hasFollowingChunk: true
+            ),
+            MediaProcessor.interpolationChunkFramePlan(
+                sourceFrameCount: 20,
+                interpolationFactor: 4,
+                hasLeadingContext: true,
+                hasFollowingChunk: false
+            ),
+        ]
+        check(
+            fourTimesPlans.allSatisfy { $0 != nil }
+                && fourTimesPlans.compactMap { $0?.retainedFrameCount }.reduce(0, +) == 1_220 * 4,
+            "多段 4x RIFE 也保持完整连续时间轴",
+            into: &failures
+        )
+        check(
+            MediaProcessor.interpolationChunkFramePlan(
+                sourceFrameCount: 0,
+                interpolationFactor: 2,
+                hasLeadingContext: false,
+                hasFollowingChunk: true
+            ) == nil,
+            "空分段不会生成无效 RIFE 连续性计划",
+            into: &failures
+        )
 
         let placeholderTool = URL(fileURLWithPath: "/tmp/jgv-tool")
         let placeholderModels = URL(fileURLWithPath: "/tmp/jgv-models", isDirectory: true)
