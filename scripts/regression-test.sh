@@ -481,6 +481,10 @@ ffmpeg -hide_banner -loglevel error -y \
   >"$test_dir/multi-segment.log"
 rg -q '编码视频 · 分段 2/2' "$test_dir/multi-segment.log" \
   || fail "长视频没有生成第二个编码分段"
+assert_equal \
+  "$(rg -c 'RIFE 分段连续性 保留相邻帧上下文' "$test_dir/multi-segment.log")" \
+  "2" \
+  "两个 RIFE 分段都启用边界上下文"
 rg -q '合并分段与原始音轨 已处理 .* · 100%' "$test_dir/multi-segment.log" \
   || fail "多分段视频没有一次完成分段与音轨封装"
 rg -q '1 条兼容音轨原样保留，1 条转换为 AAC' "$test_dir/multi-segment.log" \
@@ -490,6 +494,19 @@ assert_equal \
   "$(jq -r '.streams[] | select(.codec_type == "video") | .nb_frames' <<<"$multi_segment_json")" \
   "1216" \
   "多分段视频合并帧数"
+mkdir -p "$test_dir/multi-segment-boundary"
+ffmpeg -hide_banner -loglevel error -i "$test_dir/multi-segment-RIFE-2xFPS.mp4" \
+  -vf "select='eq(n,1198)+eq(n,1199)'" -fps_mode passthrough \
+  "$test_dir/multi-segment-boundary/%02d.png"
+boundary_ssim="$(
+  ffmpeg -hide_banner \
+    -i "$test_dir/multi-segment-boundary/01.png" \
+    -i "$test_dir/multi-segment-boundary/02.png" \
+    -lavfi ssim -f null - 2>&1 \
+    | rg -o 'All:[0-9.]+' | tail -1 | cut -d: -f2
+)"
+awk -v value="$boundary_ssim" 'BEGIN { exit !(value < 0.995) }' \
+  || fail "RIFE 分段切点仍包含末帧填充停顿（SSIM ${boundary_ssim}）"
 assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio")] | length' <<<"$multi_segment_json")" "2" "多分段音轨数量"
 assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio") | .codec_name] | join(",")' <<<"$multi_segment_json")" "aac,aac" "多分段音轨无损复制与按需转码"
 assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio") | .tags.language] | join(",")' <<<"$multi_segment_json")" "eng,zho" "多分段音轨语言保留"
@@ -576,4 +593,4 @@ if "$cli" image "$test_dir/input.png" --scale 5 --output "$test_dir" >/dev/null 
 fi
 
 elapsed="$(( $(date +%s) - started_at ))"
-echo "回归测试通过：版本查询、恢复启动闸门/基线/增量日志/尾行修复/完整坏行归档/清理失败保全/暂存失败路径/暂时读取失败、原子输出/同名编号/暂存清理、后台文件发现过滤、批量模型单次加载/跨文件夹相邻目录组复用/数量与像素预算分组/合并缩放与解码/逐文件回退隔离/并行质量审计/全部失败、目标优先编码预检/720p 失败诊断/CPU 回退、600 帧空间自适应分段/单分段直接复用/多分段合并/临时帧即时释放、FFmpeg 结构化进度、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/交替黑帧/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"
+echo "回归测试通过：版本查询、恢复启动闸门/基线/增量日志/尾行修复/完整坏行归档/清理失败保全/暂存失败路径/暂时读取失败、原子输出/同名编号/暂存清理、后台文件发现过滤、批量模型单次加载/跨文件夹相邻目录组复用/数量与像素预算分组/合并缩放与解码/逐文件回退隔离/并行质量审计/全部失败、目标优先编码预检/720p 失败诊断/CPU 回退、600 帧空间自适应分段/RIFE 边界连续性/单分段直接复用/多分段合并/临时帧即时释放、FFmpeg 结构化进度、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/交替黑帧/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"
