@@ -344,15 +344,16 @@ ffmpeg -hide_banner -loglevel error -y \
   --codec hevc --video-quality high --output "$test_dir" >"$test_dir/enhance.log"
 
 cleanup_line="$(rg -n '分段 1/1 临时帧已释放' "$test_dir/enhance.log" | head -1 | cut -d: -f1)"
-merge_line="$(rg -n '合并视频分段' "$test_dir/enhance.log" | head -1 | cut -d: -f1)"
-[[ -n "$cleanup_line" && -n "$merge_line" && "$cleanup_line" -lt "$merge_line" ]] \
-  || fail "视频分段临时帧没有在最终合并前释放"
+reuse_line="$(rg -n '准备视频成品 单分段直接复用，跳过无损合并' "$test_dir/enhance.log" | head -1 | cut -d: -f1)"
+[[ -n "$cleanup_line" && -n "$reuse_line" && "$cleanup_line" -lt "$reuse_line" ]] \
+  || fail "单分段视频没有在释放临时帧后直接复用编码段"
 rg -q '提取画面 · 分段 1/1 已处理 .* · 100%' "$test_dir/enhance.log" \
   || fail "FFmpeg 提取阶段没有报告结构化时长进度"
 rg -q '编码视频 · 分段 1/1 已处理 [0-9]+/[0-9]+ 帧 · 100%' "$test_dir/enhance.log" \
   || fail "FFmpeg 编码阶段没有报告结构化帧进度"
-rg -q '合并视频分段 已处理 .* · 100%' "$test_dir/enhance.log" \
-  || fail "FFmpeg 分段合并阶段没有报告结构化时长进度"
+if rg -q '合并视频分段' "$test_dir/enhance.log"; then
+  fail "单分段视频仍启动了冗余合并"
+fi
 rg -q '合并原始音轨 已处理 .* · 100%' "$test_dir/enhance.log" \
   || fail "FFmpeg 音轨合并阶段没有报告结构化时长进度"
 
@@ -364,6 +365,22 @@ assert_equal "$(jq '[.streams[] | select(.codec_type == "audio")] | length' <<<"
 assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio") | .codec_name] | join(",")' <<<"$video_json")" "aac,aac" "兼容 AAC 音轨原样保留"
 assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio") | .tags.language] | join(",")' <<<"$video_json")" "eng,zho" "音轨语言标签保留"
 assert_equal "$(jq -r '.format.tags.title' <<<"$video_json")" "JGV Regression Source" "媒体标题保留"
+
+# 38 秒、8 FPS 会按 300 帧上限拆成两个分段；单分段快路径不能绕过真正的合并。
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "testsrc2=size=64x48:rate=8:duration=38" \
+  -c:v libx264 -pix_fmt yuv420p "$test_dir/multi-segment.mp4"
+"$cli" interpolate "$test_dir/multi-segment.mp4" \
+  --fps-factor 2 --codec h264 --video-quality compact --strip-metadata --output "$test_dir" \
+  >"$test_dir/multi-segment.log"
+rg -q '编码视频 · 分段 2/2' "$test_dir/multi-segment.log" \
+  || fail "长视频没有生成第二个编码分段"
+rg -q '合并视频分段 已处理 .* · 100%' "$test_dir/multi-segment.log" \
+  || fail "多分段视频没有执行结构化合并"
+assert_equal \
+  "$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of default=nw=1:nk=1 "$test_dir/multi-segment-RIFE-2xFPS.mp4")" \
+  "608" \
+  "多分段视频合并帧数"
 
 "$cli" interpolate "$test_dir/input.mp4" \
   --fps-factor 2 --codec h264 --video-quality compact --strip-metadata --output "$test_dir" >/dev/null
@@ -446,4 +463,4 @@ if "$cli" image "$test_dir/input.png" --scale 5 --output "$test_dir" >/dev/null 
 fi
 
 elapsed="$(( $(date +%s) - started_at ))"
-echo "回归测试通过：版本查询、原子输出/同名编号/暂存清理、后台文件发现过滤、批量模型单次加载/数量与像素预算分组/合并缩放与解码/逐文件回退隔离/并行质量审计/全部失败、视频分段即时释放、FFmpeg 结构化进度、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/交替黑帧/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"
+echo "回归测试通过：版本查询、原子输出/同名编号/暂存清理、后台文件发现过滤、批量模型单次加载/数量与像素预算分组/合并缩放与解码/逐文件回退隔离/并行质量审计/全部失败、单分段直接复用/多分段合并/临时帧即时释放、FFmpeg 结构化进度、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/交替黑帧/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"
