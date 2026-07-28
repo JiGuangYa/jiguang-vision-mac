@@ -731,13 +731,145 @@ struct SelfTest {
             try? handle.write(contentsOf: Data("{\"truncated\"".utf8))
             try? handle.close()
         }
+        check(
+            (try? journalStore.load()) == expectedJournalSession,
+            "恢复读取只容忍未结束的最后半行",
+            into: &failures
+        )
         try? journalStore.append([
             .completed(input: journalInputB, output: journalOutputB),
         ], to: expectedJournalSession.identifier)
         expectedJournalSession.markCompleted(input: journalInputB, output: journalOutputB)
+        let repairedJournal = try? Data(contentsOf: journalStore.journalFileURL)
         check(
-            (try? journalStore.load()) == expectedJournalSession,
-            "恢复日志忽略截断尾行并继续接受后续有效记录",
+            (try? journalStore.load()) == expectedJournalSession
+                && repairedJournal?.range(of: Data("{\"truncated\"".utf8)) == nil,
+            "恢复追加先移除截断尾行再持久化后续有效记录",
+            into: &failures
+        )
+
+        var validTailSession = PendingProcessingSession(
+            startedAt: Date(timeIntervalSince1970: 567),
+            mode: .imageUpscale,
+            options: ProcessingOptions(scale: 2),
+            remainingInputs: [journalInputA]
+        )
+        let validTailStore = ProcessingSessionStore(
+            fileURL: recoveryFixture.appendingPathComponent("valid-tail-session.json")
+        )
+        try? validTailStore.save(validTailSession)
+        try? validTailStore.append([
+            .completed(input: journalInputA, output: journalOutputA),
+        ], to: validTailSession.identifier)
+        validTailSession.markCompleted(input: journalInputA, output: journalOutputA)
+        if var validTailData = try? Data(contentsOf: validTailStore.journalFileURL),
+           validTailData.last == 0x0A {
+            validTailData.removeLast()
+            try? validTailData.write(to: validTailStore.journalFileURL)
+        }
+        check(
+            (try? validTailStore.load()) == validTailSession,
+            "没有换行但 JSON 完整的最后日志仍会回放",
+            into: &failures
+        )
+        try? validTailStore.append([
+            .workDirectory(recoveryWorkDirectory),
+        ], to: validTailSession.identifier)
+        validTailSession.registerWorkDirectory(recoveryWorkDirectory)
+        check(
+            (try? validTailStore.load()) == validTailSession
+                && (try? Data(contentsOf: validTailStore.journalFileURL))?.last == 0x0A,
+            "继续追加会保留并结束完整的无换行日志",
+            into: &failures
+        )
+
+        let invalidSchemaTailStore = ProcessingSessionStore(
+            fileURL: recoveryFixture.appendingPathComponent("invalid-schema-tail-session.json")
+        )
+        let invalidSchemaTailSession = PendingProcessingSession(
+            startedAt: Date(timeIntervalSince1970: 589),
+            mode: .imageUpscale,
+            options: ProcessingOptions(scale: 2),
+            remainingInputs: [journalInputA]
+        )
+        try? invalidSchemaTailStore.save(invalidSchemaTailSession)
+        let invalidSchemaTail = Data("{\"broken\":true}".utf8)
+        try? invalidSchemaTail.write(to: invalidSchemaTailStore.journalFileURL)
+        let invalidSchemaAppendWasRejected: Bool
+        do {
+            try invalidSchemaTailStore.append([
+                .completed(input: journalInputA, output: journalOutputA),
+            ], to: invalidSchemaTailSession.identifier)
+            invalidSchemaAppendWasRejected = false
+        } catch is DecodingError {
+            invalidSchemaAppendWasRejected = true
+        } catch {
+            invalidSchemaAppendWasRejected = false
+        }
+        let invalidSchemaTailOutcome = invalidSchemaTailStore.loadForLaunch(
+            quarantineDate: Date(timeIntervalSince1970: 3_456)
+        )
+        let invalidSchemaTailArchive: URL?
+        if case .corruptFilesArchived(let archive) = invalidSchemaTailOutcome {
+            invalidSchemaTailArchive = archive
+        } else {
+            invalidSchemaTailArchive = nil
+        }
+        check(
+            invalidSchemaAppendWasRejected
+                && invalidSchemaTailArchive?.lastPathComponent.hasPrefix("corrupt-recovery-3456-") == true
+                && invalidSchemaTailArchive.flatMap {
+                    try? Data(contentsOf: $0.appendingPathComponent(invalidSchemaTailStore.journalFileURL.lastPathComponent))
+                } == invalidSchemaTail,
+            "无换行但语法完整的错误结构不会被当作半写尾行",
+            into: &failures
+        )
+
+        let corruptJournalStore = ProcessingSessionStore(
+            fileURL: recoveryFixture.appendingPathComponent("corrupt-journal-session.json")
+        )
+        let corruptJournalSession = PendingProcessingSession(
+            startedAt: Date(timeIntervalSince1970: 678),
+            mode: .imageUpscale,
+            options: ProcessingOptions(scale: 2),
+            remainingInputs: [journalInputA, journalInputB]
+        )
+        try? corruptJournalStore.save(corruptJournalSession)
+        try? corruptJournalStore.append([
+            .completed(input: journalInputA, output: journalOutputA),
+        ], to: corruptJournalSession.identifier)
+        if let handle = try? FileHandle(forWritingTo: corruptJournalStore.journalFileURL) {
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: Data("{\"broken\":true}\n".utf8))
+            try? handle.close()
+        }
+        try? corruptJournalStore.append([
+            .completed(input: journalInputB, output: journalOutputB),
+        ], to: corruptJournalSession.identifier)
+        let corruptJournalBaseline = try? Data(contentsOf: corruptJournalStore.fileURL)
+        let completeCorruptJournal = try? Data(contentsOf: corruptJournalStore.journalFileURL)
+        let corruptJournalOutcome = corruptJournalStore.loadForLaunch(
+            quarantineDate: Date(timeIntervalSince1970: 2_345)
+        )
+        let corruptJournalArchive: URL?
+        if case .corruptFilesArchived(let archive) = corruptJournalOutcome {
+            corruptJournalArchive = archive
+        } else {
+            corruptJournalArchive = nil
+        }
+        check(
+            corruptJournalArchive?.lastPathComponent.hasPrefix("corrupt-recovery-2345-") == true
+                && corruptJournalBaseline != nil
+                && completeCorruptJournal?.range(of: Data("{\"broken\":true}\n".utf8)) != nil
+                && corruptJournalArchive.flatMap {
+                    try? Data(contentsOf: $0.appendingPathComponent(corruptJournalStore.fileURL.lastPathComponent))
+                } == corruptJournalBaseline
+                && corruptJournalArchive.flatMap {
+                    try? Data(contentsOf: $0.appendingPathComponent(corruptJournalStore.journalFileURL.lastPathComponent))
+                } == completeCorruptJournal
+                && !FileManager.default.fileExists(atPath: corruptJournalStore.fileURL.path)
+                && !FileManager.default.fileExists(atPath: corruptJournalStore.journalFileURL.path),
+            "完整损坏日志行不会被后续有效记录掩盖并会原样归档",
             into: &failures
         )
 
@@ -839,6 +971,7 @@ struct SelfTest {
         check(!FileManager.default.fileExists(atPath: recoveryWorkDirectory.path), "恢复时只清理记录内的隐藏暂存目录", into: &failures)
         try? recoveryStore.clear()
         try? journalStore.clear()
+        try? validTailStore.clear()
         try? scaleStore.clear()
         check(
             (try? recoveryStore.load()) == nil

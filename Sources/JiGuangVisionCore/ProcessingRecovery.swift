@@ -178,11 +178,20 @@ public final class ProcessingSessionStore: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: journalFileURL.path) else { return session }
         let decoder = JSONDecoder()
         let journalData = try Data(contentsOf: journalFileURL, options: [.mappedIfSafe])
-        for line in journalData.split(separator: 0x0A) {
-            guard let entry = try? decoder.decode(ProcessingSessionJournalEntry.self, from: Data(line)) else {
-                continue
+        let lines = journalData.split(separator: 0x0A, omittingEmptySubsequences: false)
+        let endsWithNewline = journalData.last == 0x0A
+        for index in lines.indices {
+            let line = lines[index]
+            guard !line.isEmpty else { continue }
+            let lineData = Data(line)
+            do {
+                let entry = try decoder.decode(ProcessingSessionJournalEntry.self, from: lineData)
+                entry.apply(to: &session)
+            } catch {
+                let isUnterminatedTail = !endsWithNewline && index == lines.index(before: lines.endIndex)
+                if isUnterminatedTail && !Self.isSyntacticallyCompleteJSON(lineData) { break }
+                throw error
             }
-            entry.apply(to: &session)
         }
         return session
     }
@@ -271,8 +280,11 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     }
 
     /// Appends durable, newline-delimited changes instead of rewriting the
-    /// complete session after every file. A truncated final line is ignored on
-    /// recovery, while every earlier synchronized entry remains usable.
+    /// complete session after every file. Before appending, a decode-invalid
+    /// unterminated tail left by an interrupted write is removed; a complete
+    /// valid tail is preserved and terminated. Recovery therefore only needs
+    /// to tolerate the final unfinished line, while malformed complete lines
+    /// remain visible as corruption instead of silently losing state.
     public func append(_ changes: [ProcessingSessionChange], to sessionIdentifier: UUID) throws {
         guard !changes.isEmpty else { return }
         lock.lock()
@@ -306,10 +318,29 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             try handle.seek(toOffset: endOffset - 1)
             let lastByte = try handle.read(upToCount: 1)?.first
             try handle.seekToEnd()
-            if lastByte != 0x0A { try handle.write(contentsOf: Data([0x0A])) }
+            if lastByte != 0x0A {
+                let existing = try Data(contentsOf: journalFileURL, options: [.mappedIfSafe])
+                let tailStart = existing.lastIndex(of: 0x0A).map {
+                    existing.index(after: $0)
+                } ?? existing.startIndex
+                let tail = Data(existing[tailStart...])
+                do {
+                    _ = try JSONDecoder().decode(ProcessingSessionJournalEntry.self, from: tail)
+                    try handle.write(contentsOf: Data([0x0A]))
+                } catch {
+                    if Self.isSyntacticallyCompleteJSON(tail) { throw error }
+                    let validPrefixBytes = existing.distance(from: existing.startIndex, to: tailStart)
+                    try handle.truncate(atOffset: UInt64(validPrefixBytes))
+                    try handle.seekToEnd()
+                }
+            }
         }
         try handle.write(contentsOf: data)
         try handle.synchronize()
+    }
+
+    private static func isSyntacticallyCompleteJSON(_ data: Data) -> Bool {
+        (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) != nil
     }
 
     public func clear() throws {
