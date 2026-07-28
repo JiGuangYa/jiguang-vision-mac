@@ -366,21 +366,33 @@ assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio") | .codec_nam
 assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio") | .tags.language] | join(",")' <<<"$video_json")" "eng,zho" "音轨语言标签保留"
 assert_equal "$(jq -r '.format.tags.title' <<<"$video_json")" "JGV Regression Source" "媒体标题保留"
 
-# 38 秒、8 FPS 会按 300 帧上限拆成两个分段；单分段快路径不能绕过真正的合并。
+# 38 秒、8 FPS 会按 300 帧上限拆成两个分段；分段和音轨必须一次封装为成品。
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i "testsrc2=size=64x48:rate=8:duration=38" \
-  -c:v libx264 -pix_fmt yuv420p "$test_dir/multi-segment.mp4"
-"$cli" interpolate "$test_dir/multi-segment.mp4" \
-  --fps-factor 2 --codec h264 --video-quality compact --strip-metadata --output "$test_dir" \
+  -f lavfi -i "sine=frequency=660:duration=38" \
+  -f lavfi -i "sine=frequency=880:duration=38" \
+  -map 0:v:0 -map 1:a:0 -map 2:a:0 -shortest \
+  -metadata title="JGV Multi Segment" \
+  -metadata:s:a:0 language=eng -metadata:s:a:1 language=zho \
+  -c:v libx264 -pix_fmt yuv420p -c:a:0 aac -c:a:1 pcm_s16le "$test_dir/multi-segment.mkv"
+"$cli" interpolate "$test_dir/multi-segment.mkv" \
+  --fps-factor 2 --codec h264 --video-quality compact --output "$test_dir" \
   >"$test_dir/multi-segment.log"
 rg -q '编码视频 · 分段 2/2' "$test_dir/multi-segment.log" \
   || fail "长视频没有生成第二个编码分段"
-rg -q '合并视频分段 已处理 .* · 100%' "$test_dir/multi-segment.log" \
-  || fail "多分段视频没有执行结构化合并"
+rg -q '合并分段与原始音轨 已处理 .* · 100%' "$test_dir/multi-segment.log" \
+  || fail "多分段视频没有一次完成分段与音轨封装"
+rg -q '1 条兼容音轨原样保留，1 条转换为 AAC' "$test_dir/multi-segment.log" \
+  || fail "多分段视频没有逐条规划混合音轨"
+multi_segment_json="$(ffprobe -v error -show_streams -show_format -of json "$test_dir/multi-segment-RIFE-2xFPS.mp4")"
 assert_equal \
-  "$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of default=nw=1:nk=1 "$test_dir/multi-segment-RIFE-2xFPS.mp4")" \
+  "$(jq -r '.streams[] | select(.codec_type == "video") | .nb_frames' <<<"$multi_segment_json")" \
   "608" \
   "多分段视频合并帧数"
+assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio")] | length' <<<"$multi_segment_json")" "2" "多分段音轨数量"
+assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio") | .codec_name] | join(",")' <<<"$multi_segment_json")" "aac,aac" "多分段音轨无损复制与按需转码"
+assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio") | .tags.language] | join(",")' <<<"$multi_segment_json")" "eng,zho" "多分段音轨语言保留"
+assert_equal "$(jq -r '.format.tags.title' <<<"$multi_segment_json")" "JGV Multi Segment" "多分段媒体标题保留"
 
 "$cli" interpolate "$test_dir/input.mp4" \
   --fps-factor 2 --codec h264 --video-quality compact --strip-metadata --output "$test_dir" >/dev/null
