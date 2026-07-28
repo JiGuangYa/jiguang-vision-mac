@@ -405,6 +405,28 @@ assert_equal \
   "h264" \
   "编码回退输出可正常验收"
 
+# FFmpeg 生成的可删除视频中间帧使用快速无损 PNG；最终图片输出不受该策略影响。
+png_compression_output="$test_dir/png-compression-output"
+mkdir -p "$png_compression_output"
+env \
+  JGV_RESOURCES_DIR="$encoder_failure_resources" \
+  JGV_REAL_FFMPEG="$packaged_resources/tools/ffmpeg" \
+  JGV_FAIL_ENCODER_SIZE="1x1" \
+  JGV_FFMPEG_CALL_LOG="$test_dir/png-compression-calls.log" \
+  "$cli" video-upscale "$test_dir/input.mp4" \
+    --scale 2 --model realesrgan-x4plus --codec h264 --video-quality compact \
+    --output "$png_compression_output" >/dev/null
+rg -q -- '-fps_mode passthrough -compression_level 1 .*source/%08d\.png' \
+  "$test_dir/png-compression-calls.log" \
+  || fail "视频画面提取没有使用快速无损 PNG"
+rg -q -- '-vf scale=iw\*2/4:ih\*2/4:flags=lanczos -compression_level 1 .*resized/%08d\.png' \
+  "$test_dir/png-compression-calls.log" \
+  || fail "视频目标倍率缩放没有使用快速无损 PNG"
+assert_equal \
+  "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$png_compression_output/input-AI-2x.mp4")" \
+  "128x96" \
+  "快速中间 PNG 后的视频输出尺寸"
+
 # 38 秒、8 FPS 会按 300 帧上限拆成两个分段；分段和音轨必须一次封装为成品。
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i "testsrc2=size=64x48:rate=8:duration=38" \
