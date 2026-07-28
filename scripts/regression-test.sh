@@ -366,6 +366,45 @@ assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio") | .codec_nam
 assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio") | .tags.language] | join(",")' <<<"$video_json")" "eng,zho" "音轨语言标签保留"
 assert_equal "$(jq -r '.format.tags.title' <<<"$video_json")" "JGV Regression Source" "媒体标题保留"
 
+# 正常路径只做目标尺寸硬件预检；若目标失败，才补做 720p 诊断并回退 CPU。
+packaged_resources="$project_dir/dist/JiGuang Vision Mac.app/Contents/Resources"
+encoder_failure_resources="$test_dir/encoder-failure-resources"
+encoder_failure_output="$test_dir/encoder-failure-output"
+mkdir -p "$encoder_failure_resources/tools" "$encoder_failure_output"
+ln -s "$project_dir/scripts/fixtures/ffmpeg-target-preflight-failure.sh" "$encoder_failure_resources/tools/ffmpeg"
+ln -s "$packaged_resources/tools/ffprobe" "$encoder_failure_resources/tools/ffprobe"
+ln -s "$packaged_resources/tools/realesrgan-ncnn-vulkan" "$encoder_failure_resources/tools/realesrgan-ncnn-vulkan"
+ln -s "$packaged_resources/tools/rife-ncnn-vulkan" "$encoder_failure_resources/tools/rife-ncnn-vulkan"
+ln -s "$packaged_resources/models" "$encoder_failure_resources/models"
+env \
+  JGV_RESOURCES_DIR="$encoder_failure_resources" \
+  JGV_REAL_FFMPEG="$packaged_resources/tools/ffmpeg" \
+  JGV_FAIL_ENCODER_SIZE="64x48" \
+  JGV_FFMPEG_CALL_LOG="$test_dir/encoder-failure-calls.log" \
+  "$cli" interpolate "$test_dir/input.mp4" \
+    --fps-factor 2 --codec h264 --video-quality compact --output "$encoder_failure_output" \
+    >"$test_dir/encoder-failure.log"
+assert_equal \
+  "$(sed -n '1p' "$test_dir/encoder-failure-calls.log" | rg -o 'size=[0-9]+x[0-9]+|h264_videotoolbox' | paste -s -d ',' -)" \
+  "size=64x48,h264_videotoolbox" \
+  "硬件编码先检查目标尺寸"
+assert_equal \
+  "$(sed -n '2p' "$test_dir/encoder-failure-calls.log" | rg -o 'size=[0-9]+x[0-9]+|h264_videotoolbox' | paste -s -d ',' -)" \
+  "size=1280x720,h264_videotoolbox" \
+  "目标失败后执行 720p 诊断"
+assert_equal \
+  "$(sed -n '3p' "$test_dir/encoder-failure-calls.log" | rg -o 'size=[0-9]+x[0-9]+|libx264' | paste -s -d ',' -)" \
+  "size=64x48,libx264" \
+  "诊断后回退 CPU 目标预检"
+rg -q '1280×720 诊断通过，仅目标尺寸不可用' "$test_dir/encoder-failure.log" \
+  || fail "目标尺寸失败后没有保留 720p 可用诊断"
+rg -q '已选择 CPU · H.264' "$test_dir/encoder-failure.log" \
+  || fail "目标尺寸硬件失败后没有选择 CPU 编码"
+assert_equal \
+  "$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of default=nw=1:nk=1 "$encoder_failure_output/input-RIFE-2xFPS.mp4")" \
+  "h264" \
+  "编码回退输出可正常验收"
+
 # 38 秒、8 FPS 会按 300 帧上限拆成两个分段；分段和音轨必须一次封装为成品。
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i "testsrc2=size=64x48:rate=8:duration=38" \
@@ -475,4 +514,4 @@ if "$cli" image "$test_dir/input.png" --scale 5 --output "$test_dir" >/dev/null 
 fi
 
 elapsed="$(( $(date +%s) - started_at ))"
-echo "回归测试通过：版本查询、原子输出/同名编号/暂存清理、后台文件发现过滤、批量模型单次加载/数量与像素预算分组/合并缩放与解码/逐文件回退隔离/并行质量审计/全部失败、单分段直接复用/多分段合并/临时帧即时释放、FFmpeg 结构化进度、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/交替黑帧/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"
+echo "回归测试通过：版本查询、原子输出/同名编号/暂存清理、后台文件发现过滤、批量模型单次加载/数量与像素预算分组/合并缩放与解码/逐文件回退隔离/并行质量审计/全部失败、目标优先编码预检/720p 失败诊断/CPU 回退、单分段直接复用/多分段合并/临时帧即时释放、FFmpeg 结构化进度、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/交替黑帧/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"
