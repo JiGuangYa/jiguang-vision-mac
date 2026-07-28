@@ -153,13 +153,11 @@ public final class MediaProcessor: @unchecked Sendable {
 
         if mode == .imageUpscale,
            options.imageEngine == .faithful,
-           inputs.count > 1,
-           let outputDirectory = commonOutputDirectory(for: inputs, override: options.outputDirectory) {
-            return try await processFaithfulImageBatch(
+           inputs.count > 1 {
+            return try await processFaithfulImageGroups(
                 inputs: inputs,
                 options: options,
                 tools: tools,
-                outputDirectory: outputDirectory,
                 progress: progress
             )
         }
@@ -234,6 +232,70 @@ public final class MediaProcessor: @unchecked Sendable {
         return BatchProcessingReport(outputs: outputs, failures: failures)
     }
 
+    /// Processes adjacent inputs that share an output directory with one
+    /// Real-ESRGAN invocation per group. Keeping groups contiguous preserves
+    /// the user-visible completion order even when a selection spans folders.
+    private func processFaithfulImageGroups(
+        inputs: [URL],
+        options: ProcessingOptions,
+        tools: ToolchainStatus,
+        progress: @escaping ProgressHandler
+    ) async throws -> BatchProcessingReport {
+        let ranges = Self.faithfulImageBatchRanges(
+            inputs: inputs,
+            outputDirectory: options.outputDirectory
+        )
+        var outputs: [URL] = []
+        var failures: [BatchProcessingFailure] = []
+
+        for (groupIndex, range) in ranges.enumerated() {
+            try checkCancellation()
+            let groupInputs = Array(inputs[range])
+            guard let firstInput = groupInputs.first else { continue }
+            let base = Double(range.lowerBound) / Double(inputs.count)
+            let span = Double(range.count) / Double(inputs.count)
+            let groupedProgress: ProgressHandler = { update in
+                progress(ProgressUpdate(
+                    fraction: base + update.fraction * span,
+                    stage: update.stage,
+                    detail: update.detail,
+                    kind: update.kind,
+                    input: update.input
+                ))
+            }
+
+            let report: BatchProcessingReport
+            if groupInputs.count > 1 {
+                groupedProgress(ProgressUpdate(
+                    fraction: 0,
+                    stage: "批量图片分组 \(groupIndex + 1)/\(ranges.count)",
+                    detail: "同一输出目录复用一次模型 · \(groupInputs.count) 张",
+                    kind: .log,
+                    input: firstInput
+                ))
+                report = try await processFaithfulImageBatch(
+                    inputs: groupInputs,
+                    options: options,
+                    tools: tools,
+                    outputDirectory: Self.outputDirectory(for: firstInput, override: options.outputDirectory),
+                    progress: groupedProgress
+                )
+            } else {
+                report = try await processBatchIndividually(
+                    inputs: groupInputs,
+                    mode: .imageUpscale,
+                    options: options,
+                    tools: tools,
+                    encoderFallbackHandler: nil,
+                    progress: groupedProgress
+                )
+            }
+            outputs.append(contentsOf: report.outputs)
+            failures.append(contentsOf: report.failures)
+        }
+        return BatchProcessingReport(outputs: outputs, failures: failures)
+    }
+
     private struct FaithfulImageBatchItem: Sendable {
         let index: Int
         let input: URL
@@ -257,6 +319,31 @@ public final class MediaProcessor: @unchecked Sendable {
     /// unbounded decompression or memory spike.
     public static func imageQualityAuditConcurrency(activeProcessorCount: Int) -> Int {
         min(4, max(1, activeProcessorCount / 2))
+    }
+
+    /// Returns stable contiguous groups whose inputs resolve to the same output
+    /// directory. Groups are intentionally not reordered: completion events,
+    /// atomic commits, failures, and the final report remain in input order.
+    public static func faithfulImageBatchRanges(
+        inputs: [URL],
+        outputDirectory override: URL?
+    ) -> [Range<Int>] {
+        guard !inputs.isEmpty else { return [] }
+        if override != nil { return [0..<inputs.count] }
+
+        var ranges: [Range<Int>] = []
+        var start = 0
+        var previousDirectory = outputDirectory(for: inputs[0], override: nil).path
+        for index in inputs.indices.dropFirst() {
+            let directory = outputDirectory(for: inputs[index], override: nil).path
+            if directory != previousDirectory {
+                ranges.append(start..<index)
+                start = index
+                previousDirectory = directory
+            }
+        }
+        ranges.append(start..<inputs.count)
+        return ranges
     }
 
     /// Builds stable, contiguous subprocess groups constrained by both item
@@ -2353,21 +2440,14 @@ public final class MediaProcessor: @unchecked Sendable {
     }
 
     private func prepareOutputDirectory(for input: URL, override: URL?) throws -> URL {
-        let directory = override ?? input.deletingLastPathComponent().appendingPathComponent("JiGuang Vision Output", isDirectory: true)
+        let directory = Self.outputDirectory(for: input, override: override)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }
 
-    private func commonOutputDirectory(for inputs: [URL], override: URL?) -> URL? {
-        guard let firstInput = inputs.first else { return nil }
-        let first = (override ?? firstInput.deletingLastPathComponent()
+    private static func outputDirectory(for input: URL, override: URL?) -> URL {
+        (override ?? input.deletingLastPathComponent()
             .appendingPathComponent("JiGuang Vision Output", isDirectory: true)).standardizedFileURL
-        let allShareDirectory = inputs.dropFirst().allSatisfy { input in
-            let candidate = (override ?? input.deletingLastPathComponent()
-                .appendingPathComponent("JiGuang Vision Output", isDirectory: true)).standardizedFileURL
-            return candidate.path == first.path
-        }
-        return allShareDirectory ? first : nil
     }
 
     private func stageBatchInput(from source: URL, to destination: URL) throws {
