@@ -1,0 +1,829 @@
+import AppKit
+import Foundation
+import JiGuangVisionCore
+import UniformTypeIdentifiers
+
+@MainActor
+final class AppModel: ObservableObject {
+    @Published var mode: TaskMode {
+        didSet {
+            selectedFiles.removeAll { !SupportedMedia.accepts($0, for: mode) }
+            closePreview()
+            saveSettings()
+            refreshModelRecommendation()
+        }
+    }
+    @Published var selectedFiles: [URL] = []
+    @Published var options: ProcessingOptions {
+        didSet {
+            if oldValue.model != options.model && !isChangingModelFromRecommendation {
+                recommendationWasApplied = false
+                previousModelBeforeRecommendation = nil
+            }
+            if oldValue.imageEngine != options.imageEngine {
+                closePreview()
+                refreshModelRecommendation()
+            }
+            saveSettings()
+        }
+    }
+    @Published var toolStatus = ToolLocator.discover()
+    @Published var isProcessing = false
+    @Published var progress = 0.0
+    @Published var stage = "等待开始"
+    @Published var stageDetail = ""
+    @Published var logLines: [String] = []
+    @Published var completedOutputs: [URL] = []
+    @Published private(set) var failedItems: [BatchProcessingFailure] = []
+    @Published var alertMessage: String?
+    @Published private(set) var modelRecommendation: ModelRecommendationDecision?
+    @Published private(set) var isAnalyzingRecommendation = false
+    @Published private(set) var recommendationWasApplied = false
+    @Published private(set) var previewComparison: PreviewComparison?
+    @Published private(set) var enginePreviewComparison: EnginePreviewComparison?
+    @Published private(set) var isGeneratingPreview = false
+    @Published private(set) var previewStage = ""
+    @Published private(set) var isInstallingGenerativeModels = false
+    @Published private(set) var modelInstallProgress = 0.0
+    @Published private(set) var modelInstallStage = ""
+    @Published private(set) var modelInstallDetail = ""
+    @Published private(set) var interruptedSession: PendingProcessingSession?
+
+    private let processor = MediaProcessor()
+    private let previewProcessor = MediaProcessor()
+    private let generativeModelInstaller = GenerativeModelInstaller()
+    private var processingTask: Task<Void, Never>?
+    private var recommendationTask: Task<Void, Never>?
+    private var previewTask: Task<Void, Never>?
+    private var modelInstallTask: Task<Void, Never>?
+    private var recommendationGeneration = 0
+    private var previousModelBeforeRecommendation: UpscaleModel?
+    private var isChangingModelFromRecommendation = false
+    private var recommendationDismissed = false
+    private let settingsStore: AppSettingsStore
+    private let processingSessionStore: ProcessingSessionStore
+    private var activeProcessingSession: PendingProcessingSession?
+    private var processingActivity: NSObjectProtocol?
+    private var preservesSessionForTermination = false
+    private var preservesRecoveredOutputsOnNextStart = false
+    private var softwareEncoderFallbackDecision: Bool?
+
+    init(
+        defaults: UserDefaults = .standard,
+        processingSessionStore: ProcessingSessionStore = ProcessingSessionStore()
+    ) {
+        let settingsStore = AppSettingsStore(defaults: defaults)
+        self.settingsStore = settingsStore
+        self.processingSessionStore = processingSessionStore
+        if let saved = settingsStore.load() {
+            mode = saved.mode
+            options = saved.options
+        } else {
+            mode = .imageUpscale
+            options = ProcessingOptions()
+        }
+        interruptedSession = try? processingSessionStore.load()
+    }
+
+    var canStart: Bool {
+        !isProcessing && !isGeneratingPreview && !isInstallingGenerativeModels && !selectedFiles.isEmpty && toolStatus.isReady(for: mode, options: options) &&
+            options.validationIssue(for: mode) == nil
+    }
+
+    var environmentReady: Bool { toolStatus.isReady(for: mode, options: options) }
+    var environmentSummary: String { toolStatus.missingSummary(for: mode, options: options) }
+    var usesGenerativeImageEngine: Bool { options.usesGenerativeImageEngine(for: mode) }
+
+    var showsModelRecommendation: Bool {
+        !recommendationDismissed && (isAnalyzingRecommendation || modelRecommendation != nil)
+    }
+
+    var canGeneratePreview: Bool {
+        mode == .imageUpscale && options.imageEngine == .faithful && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview && !isInstallingGenerativeModels &&
+            !isAnalyzingRecommendation && environmentReady
+    }
+
+    var canGenerateEnginePreview: Bool {
+        mode == .imageUpscale && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview && !isInstallingGenerativeModels &&
+            toolStatus.imageReady && toolStatus.generativeImageReady
+    }
+
+    var hasPreviewComparison: Bool { previewComparison != nil || enginePreviewComparison != nil }
+
+    func refreshTools() {
+        toolStatus = ToolLocator.discover()
+    }
+
+    func chooseAndInstallGenerativeModels() {
+        guard !isProcessing, !isGeneratingPreview, !isInstallingGenerativeModels else { return }
+        let panel = NSOpenPanel()
+        panel.title = "选择 VOSR Core ML 模型包"
+        panel.message = "可选择 JiGuang-VOSR-CoreML.zip，或包含 models/vosr-coreml 的已解压目录。安装前会进行完整 SHA-256 校验。"
+        panel.prompt = "校验并安装"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = [.zip]
+        if panel.runModal() == .OK, let source = panel.url {
+            installGenerativeModels(from: source)
+        }
+    }
+
+    func installGenerativeModels(from source: URL) {
+        guard !isProcessing, !isGeneratingPreview, !isInstallingGenerativeModels else { return }
+        isInstallingGenerativeModels = true
+        modelInstallProgress = 0
+        modelInstallStage = "准备模型安装"
+        modelInstallDetail = source.lastPathComponent
+        modelInstallTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await generativeModelInstaller.install(from: source) { [weak self] update in
+                    Task { @MainActor in
+                        self?.modelInstallProgress = update.fraction
+                        self?.modelInstallStage = update.stage
+                        self?.modelInstallDetail = update.detail
+                    }
+                }
+                try Task.checkCancellation()
+                self.refreshTools()
+                if result.wasAlreadyInstalled {
+                    self.alertMessage = "VOSR Core ML 模型已经完整安装，无需重复复制。"
+                } else if let backup = result.backupURL {
+                    self.alertMessage = "VOSR Core ML 模型安装并复核完成。\n旧模型已安全备份到：\n\(backup.path)"
+                } else {
+                    self.alertMessage = "VOSR Core ML 模型安装并复核完成，现在可以使用生成式重绘和双引擎局部对比。"
+                }
+            } catch is CancellationError {
+                self.modelInstallStage = "模型安装已取消"
+                self.modelInstallDetail = "临时文件已清理"
+            } catch let error as ProcessorError where error.errorDescription == ProcessorError.cancelled.errorDescription {
+                self.modelInstallStage = "模型安装已取消"
+                self.modelInstallDetail = "临时文件已清理"
+            } catch {
+                self.modelInstallStage = "模型安装失败"
+                self.modelInstallDetail = error.localizedDescription
+                self.alertMessage = error.localizedDescription
+            }
+            self.isInstallingGenerativeModels = false
+            self.modelInstallTask = nil
+        }
+    }
+
+    func cancelGenerativeModelInstall() {
+        guard isInstallingGenerativeModels else { return }
+        generativeModelInstaller.cancel()
+        modelInstallTask?.cancel()
+        modelInstallStage = "正在取消模型安装…"
+    }
+
+    func chooseFiles() {
+        let panel = NSOpenPanel()
+        panel.title = mode.expectsImages ? "选择要超分的图片" : "选择要处理的视频"
+        panel.prompt = "添加"
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = mode.expectsImages ? [.image] : [.movie, .video]
+        if panel.runModal() == .OK { addURLs(panel.urls) }
+    }
+
+    func openExternalURLs(_ urls: [URL]) {
+        guard !isProcessing else {
+            alertMessage = "当前任务正在处理，请完成或取消后再添加素材。"
+            return
+        }
+        guard let firstSupported = urls.first(where: {
+            SupportedMedia.accepts($0, for: .imageUpscale) || SupportedMedia.accepts($0, for: .videoUpscale)
+        }) else {
+            alertMessage = urls.count == 1
+                ? "不支持的素材格式：\(urls[0].lastPathComponent)"
+                : "所选文件中没有支持的图片或视频。"
+            return
+        }
+
+        let targetMode: TaskMode
+        if SupportedMedia.accepts(firstSupported, for: .imageUpscale) {
+            targetMode = .imageUpscale
+        } else {
+            targetMode = mode.expectsImages ? .videoUpscale : mode
+        }
+        if mode != targetMode { mode = targetMode }
+
+        let accepted = urls.filter { SupportedMedia.accepts($0, for: targetMode) }
+        addURLs(accepted)
+        let skippedCount = urls.count - accepted.count
+        if skippedCount > 0 {
+            alertMessage = "已添加 \(accepted.count) 个素材；另有 \(skippedCount) 个与当前任务类型不兼容，已跳过。"
+        }
+    }
+
+    func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "选择素材文件夹"
+        panel.prompt = "扫描文件夹"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        if panel.runModal() == .OK, let directory = panel.url { addDirectory(directory) }
+    }
+
+    func chooseOutputDirectory() {
+        let panel = NSOpenPanel()
+        panel.title = "选择输出目录"
+        panel.prompt = "选择"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK { options.outputDirectory = panel.url }
+    }
+
+    func useDefaultOutputDirectory() {
+        options.outputDirectory = nil
+    }
+
+    func restoreDefaultSettings() {
+        guard !isProcessing else { return }
+        mode = .imageUpscale
+        options = ProcessingOptions()
+        settingsStore.reset()
+        saveSettings()
+    }
+
+    func addURLs(_ urls: [URL]) {
+        guard !isProcessing else {
+            alertMessage = "当前任务正在处理，请完成或取消后再添加素材。"
+            return
+        }
+        var didAddFile = false
+        for url in urls {
+            var isDirectory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
+                addDirectory(url)
+            } else if SupportedMedia.accepts(url, for: mode), !selectedFiles.contains(url) {
+                selectedFiles.append(url)
+                didAddFile = true
+            }
+        }
+        if didAddFile {
+            closePreview()
+            refreshModelRecommendation()
+        }
+    }
+
+    func addDirectory(_ directory: URL) {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey]
+        guard let enumerator = FileManager.default.enumerator(
+            at: directory,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) else { return }
+        var found: [URL] = []
+        for case let url as URL in enumerator where SupportedMedia.accepts(url, for: mode) {
+            found.append(url)
+        }
+        addURLs(found.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending })
+    }
+
+    func remove(_ url: URL) {
+        selectedFiles.removeAll { $0 == url }
+        closePreview()
+        refreshModelRecommendation()
+    }
+
+    func clearFiles() {
+        guard !isProcessing else { return }
+        selectedFiles.removeAll()
+        completedOutputs.removeAll()
+        failedItems.removeAll()
+        preservesRecoveredOutputsOnNextStart = false
+        progress = 0
+        stage = "等待开始"
+        stageDetail = ""
+        closePreview()
+        refreshModelRecommendation()
+    }
+
+    func restoreInterruptedSession() {
+        guard !isProcessing, let session = interruptedSession else { return }
+        let remaining = session.remainingInputs.filter {
+            FileManager.default.fileExists(atPath: $0.path) && SupportedMedia.accepts($0, for: session.mode)
+        }
+        let outputs = session.completedOutputs.filter { FileManager.default.fileExists(atPath: $0.path) }
+        let missingCount = session.remainingInputs.count - remaining.count
+
+        processingSessionStore.cleanupWorkDirectories(for: session)
+        try? processingSessionStore.clear()
+        interruptedSession = nil
+        closePreview()
+        mode = session.mode
+        options = session.options
+        selectedFiles = remaining
+        completedOutputs = outputs
+        preservesRecoveredOutputsOnNextStart = !outputs.isEmpty && !remaining.isEmpty
+        failedItems.removeAll()
+        progress = outputs.isEmpty ? 0 : Double(outputs.count) / Double(max(1, outputs.count + remaining.count))
+        stage = remaining.isEmpty ? "已恢复完成结果" : "已恢复上次未完成任务"
+        stageDetail = remaining.isEmpty
+            ? "找到 \(outputs.count) 个已完成文件"
+            : "待继续 \(remaining.count) 个，已完成 \(outputs.count) 个"
+        if missingCount > 0 {
+            alertMessage = "恢复时有 \(missingCount) 个源文件已移动或删除，未加入队列。"
+        }
+        refreshModelRecommendation()
+    }
+
+    func dismissInterruptedSession() {
+        guard let session = interruptedSession else { return }
+        processingSessionStore.cleanupWorkDirectories(for: session)
+        try? processingSessionStore.clear()
+        interruptedSession = nil
+        preservesRecoveredOutputsOnNextStart = false
+    }
+
+    func applyModelRecommendation() {
+        guard let recommendation = modelRecommendation,
+              options.model != recommendation.recommendedModel else { return }
+        previousModelBeforeRecommendation = options.model
+        isChangingModelFromRecommendation = true
+        options.model = recommendation.recommendedModel
+        isChangingModelFromRecommendation = false
+        recommendationWasApplied = true
+    }
+
+    func undoModelRecommendation() {
+        guard recommendationWasApplied, let previousModelBeforeRecommendation else { return }
+        isChangingModelFromRecommendation = true
+        options.model = previousModelBeforeRecommendation
+        isChangingModelFromRecommendation = false
+        self.previousModelBeforeRecommendation = nil
+        recommendationWasApplied = false
+    }
+
+    func dismissModelRecommendation() {
+        recommendationTask?.cancel()
+        recommendationTask = nil
+        isAnalyzingRecommendation = false
+        recommendationDismissed = true
+    }
+
+    func generatePreview() {
+        guard canGeneratePreview, let input = selectedFiles.first else { return }
+        closePreview()
+        isGeneratingPreview = true
+        previewStage = "准备智能裁切"
+        let family = modelRecommendation?.family ?? options.model.contentFamily
+        previewTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let comparison = try await PreviewComparisonGenerator.generate(
+                    input: input,
+                    family: family,
+                    processor: previewProcessor
+                ) { [weak self] detail in
+                    Task { @MainActor in self?.previewStage = detail }
+                }
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: comparison.workingDirectory)
+                    return
+                }
+                self.previewComparison = comparison
+                self.previewStage = "局部对比已完成"
+            } catch is CancellationError {
+                self.previewStage = "预览已取消"
+            } catch let error as ProcessorError where error.errorDescription == ProcessorError.cancelled.errorDescription {
+                self.previewStage = "预览已取消"
+            } catch {
+                self.previewStage = "预览失败"
+                self.alertMessage = "局部对比生成失败：\(error.localizedDescription)"
+            }
+            self.isGeneratingPreview = false
+            self.previewTask = nil
+        }
+    }
+
+    func generateEnginePreview() {
+        guard canGenerateEnginePreview, let input = selectedFiles.first else { return }
+        closePreview()
+        isGeneratingPreview = true
+        previewStage = "准备双引擎局部对比"
+        let faithfulModel = options.model
+        let seed = options.generativeSeed
+        let colorAlignment = options.generativeColorAlignment
+        previewTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let comparison = try await EnginePreviewComparisonGenerator.generate(
+                    input: input,
+                    faithfulModel: faithfulModel,
+                    seed: seed,
+                    colorAlignment: colorAlignment,
+                    processor: previewProcessor
+                ) { [weak self] detail in
+                    Task { @MainActor in self?.previewStage = detail }
+                }
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: comparison.workingDirectory)
+                    return
+                }
+                self.enginePreviewComparison = comparison
+                self.previewStage = "双引擎局部对比已完成"
+            } catch is CancellationError {
+                self.previewStage = "预览已取消"
+            } catch let error as ProcessorError where error.errorDescription == ProcessorError.cancelled.errorDescription {
+                self.previewStage = "预览已取消"
+            } catch {
+                self.previewStage = "预览失败"
+                self.alertMessage = "双引擎局部对比生成失败：\(error.localizedDescription)"
+            }
+            self.isGeneratingPreview = false
+            self.previewTask = nil
+        }
+    }
+
+    func cancelPreview() {
+        guard isGeneratingPreview else { return }
+        previewProcessor.cancel()
+        previewTask?.cancel()
+        previewTask = nil
+        isGeneratingPreview = false
+        previewStage = "预览已取消"
+    }
+
+    func choosePreviewModel(_ selectedModel: UpscaleModel) {
+        options.model = selectedModel
+        closePreview()
+    }
+
+    func choosePreviewEngine(_ engine: ImageProcessingEngine) {
+        options.imageEngine = engine
+        closePreview()
+    }
+
+    func closePreview() {
+        if isGeneratingPreview { cancelPreview() }
+        if let directory = previewComparison?.workingDirectory {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        if let directory = enginePreviewComparison?.workingDirectory {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        previewComparison = nil
+        enginePreviewComparison = nil
+    }
+
+    func start() {
+        let preserveRecoveredOutputs = preservesRecoveredOutputsOnNextStart
+        preservesRecoveredOutputsOnNextStart = false
+        beginProcessing(inputs: selectedFiles, preservingCompletedOutputs: preserveRecoveredOutputs)
+    }
+
+    func retryFailed() {
+        guard !isProcessing, !failedItems.isEmpty else { return }
+        let retryInputs = failedItems.map(\.input)
+        selectedFiles = retryInputs
+        closePreview()
+        refreshModelRecommendation()
+        beginProcessing(inputs: retryInputs, preservingCompletedOutputs: true)
+    }
+
+    private func beginProcessing(inputs: [URL], preservingCompletedOutputs: Bool) {
+        if let issue = options.validationIssue(for: mode) {
+            alertMessage = "处理参数无效：\(issue)"
+            return
+        }
+        guard canStart, !inputs.isEmpty else { return }
+        preservesSessionForTermination = false
+        isProcessing = true
+        processingActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .idleSystemSleepDisabled],
+            reason: "JiGuang Vision 正在处理图片或视频"
+        )
+        progress = 0
+        stage = "准备处理"
+        stageDetail = inputs.first?.lastPathComponent ?? ""
+        logLines.removeAll()
+        if !preservingCompletedOutputs { completedOutputs.removeAll() }
+        failedItems.removeAll()
+        let existingOutputs = completedOutputs
+        let selectedMode = mode
+        let selectedOptions = options
+        softwareEncoderFallbackDecision = nil
+        if let interruptedSession {
+            processingSessionStore.cleanupWorkDirectories(for: interruptedSession)
+            self.interruptedSession = nil
+        }
+        activeProcessingSession = PendingProcessingSession(
+            mode: selectedMode,
+            options: selectedOptions,
+            remainingInputs: inputs,
+            completedOutputs: existingOutputs
+        )
+        persistActiveProcessingSession()
+
+        processingTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let report = try await processor.processBatch(
+                    inputs: inputs,
+                    mode: selectedMode,
+                    options: selectedOptions,
+                    encoderFallbackHandler: { [weak self] request in
+                        guard let self else { return false }
+                        return await self.confirmSoftwareEncoderFallback(request)
+                    }
+                ) { [weak self] update in
+                    Task { @MainActor in self?.receive(update) }
+                }
+                self.completedOutputs = Array(Set(existingOutputs + self.completedOutputs + report.outputs)).sorted {
+                    $0.path.localizedStandardCompare($1.path) == .orderedAscending
+                }
+                self.failedItems = report.failures
+                self.progress = 1
+                if report.failures.isEmpty {
+                    self.stage = "全部完成"
+                    self.stageDetail = "已生成 \(report.outputs.count) 个文件"
+                } else if report.outputs.isEmpty {
+                    self.stage = "本批文件均未完成"
+                    self.stageDetail = "\(report.failedCount) 个失败；可展开原因后只重试失败项"
+                } else {
+                    self.stage = "批量处理完成，部分文件失败"
+                    self.stageDetail = "成功 \(report.succeededCount) 个，失败 \(report.failedCount) 个"
+                }
+                self.appendLog("[批量汇总] 尝试 \(report.attemptedCount) 个，成功 \(report.succeededCount) 个，失败 \(report.failedCount) 个")
+                self.finishActiveProcessingSession()
+            } catch is CancellationError {
+                self.stage = "任务已取消"
+                self.stageDetail = self.completedOutputs.isEmpty ? "临时文件已清理" : "已完成的文件仍然保留"
+                self.finishActiveProcessingSession()
+            } catch let error as ProcessorError where error.errorDescription == ProcessorError.cancelled.errorDescription {
+                self.stage = "任务已取消"
+                self.stageDetail = self.completedOutputs.isEmpty ? "临时文件已清理" : "已完成的文件仍然保留"
+                self.finishActiveProcessingSession()
+            } catch ProcessorError.encoderFallbackDeclined {
+                self.stage = "任务已取消"
+                self.stageDetail = "未启用 CPU 编码；临时文件已清理"
+                self.appendLog("硬件视频编码不可用，用户取消了本次 CPU 编码回退")
+                self.finishActiveProcessingSession()
+            } catch {
+                self.stage = "处理失败"
+                self.stageDetail = error.localizedDescription
+                self.alertMessage = error.localizedDescription
+                self.appendLog(error.localizedDescription)
+                self.finishActiveProcessingSession()
+            }
+            self.isProcessing = false
+            self.processingTask = nil
+            self.endProcessingActivity()
+        }
+    }
+
+    private func confirmSoftwareEncoderFallback(_ request: EncoderFallbackRequest) -> Bool {
+        if let decision = softwareEncoderFallbackDecision { return decision }
+
+        let failedChecks = request.failedHardwareChecks
+            .map { "• \($0)" }
+            .joined(separator: "\n")
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Apple 硬件编码不可用"
+        alert.informativeText = """
+        目标视频：\(request.targetSize.description)（\(request.requestedCodec.title)）
+
+        未通过的硬件预检：
+        \(failedChecks)
+
+        可以仅为本次任务改用 \(request.softwareEncoderTitle)。处理会更慢、耗电可能增加，但不会修改已保存的编码设置。
+        """
+        alert.addButton(withTitle: "仅本次改用 CPU")
+        alert.addButton(withTitle: "取消任务")
+        let decision = alert.runModal() == .alertFirstButtonReturn
+        softwareEncoderFallbackDecision = decision
+        return decision
+    }
+
+    func cancel() {
+        preservesSessionForTermination = false
+        processor.cancel()
+        processingTask?.cancel()
+        stage = "正在取消…"
+    }
+
+    func prepareForRecoveryTermination() {
+        guard isProcessing else { return }
+        preservesSessionForTermination = true
+        persistActiveProcessingSession()
+        processor.cancel()
+        processingTask?.cancel()
+        endProcessingActivity()
+    }
+
+    func openOutputFolder() {
+        if !completedOutputs.isEmpty {
+            NSWorkspace.shared.activateFileViewerSelecting(completedOutputs)
+        } else if let directory = options.outputDirectory {
+            NSWorkspace.shared.open(directory)
+        }
+    }
+
+    func revealOutput(_ output: URL) {
+        NSWorkspace.shared.activateFileViewerSelecting([output])
+    }
+
+    func copyLog() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(logLines.joined(separator: "\n"), forType: .string)
+    }
+
+    func exportDiagnostics() {
+        let panel = NSSavePanel()
+        panel.title = "导出诊断报告"
+        panel.prompt = "导出"
+        panel.allowedContentTypes = [.plainText]
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "JiGuang-Vision-Diagnostics-\(Self.fileTimestamp()).txt"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            try diagnosticReport().write(to: url, atomically: true, encoding: .utf8)
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+            alertMessage = "诊断报告已导出到：\n\(url.path)"
+        } catch {
+            alertMessage = "诊断报告导出失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func receive(_ update: ProgressUpdate) {
+        switch update.kind {
+        case .stage:
+            if update.fraction > 0 { progress = max(progress, update.fraction) }
+            stage = update.stage
+            if !update.detail.isEmpty { stageDetail = update.detail }
+        case .log:
+            appendLog("[\(update.stage)] \(update.detail)")
+        case .completedFile:
+            appendLog("[完成] \(update.detail)")
+            let output = URL(fileURLWithPath: update.detail)
+            if FileManager.default.fileExists(atPath: output.path), !completedOutputs.contains(output) {
+                completedOutputs.append(output)
+            }
+            if let input = update.input {
+                activeProcessingSession?.markCompleted(input: input, output: output)
+                persistActiveProcessingSession()
+            }
+        case .failedFile:
+            appendLog("[失败] \(update.detail)")
+        case .workingDirectory:
+            activeProcessingSession?.registerWorkDirectory(URL(fileURLWithPath: update.detail))
+            persistActiveProcessingSession()
+        }
+    }
+
+    private func persistActiveProcessingSession() {
+        guard let activeProcessingSession else { return }
+        do {
+            try processingSessionStore.save(activeProcessingSession)
+        } catch {
+            appendLog("[任务恢复] 无法保存恢复记录：\(error.localizedDescription)")
+        }
+    }
+
+    private func finishActiveProcessingSession() {
+        guard !preservesSessionForTermination else { return }
+        activeProcessingSession = nil
+        try? processingSessionStore.clear()
+    }
+
+    private func endProcessingActivity() {
+        if let processingActivity {
+            ProcessInfo.processInfo.endActivity(processingActivity)
+            self.processingActivity = nil
+        }
+    }
+
+    private func appendLog(_ text: String) {
+        for line in text.split(whereSeparator: \Character.isNewline) where !line.isEmpty {
+            logLines.append(String(line))
+        }
+        if logLines.count > 800 { logLines.removeFirst(logLines.count - 800) }
+    }
+
+    private func saveSettings() {
+        settingsStore.save(SavedAppSettings(mode: mode, options: options))
+    }
+
+    private func refreshModelRecommendation() {
+        recommendationTask?.cancel()
+        recommendationTask = nil
+        recommendationGeneration += 1
+        let generation = recommendationGeneration
+        recommendationDismissed = false
+        recommendationWasApplied = false
+        previousModelBeforeRecommendation = nil
+
+        guard mode.performsUpscale,
+              !options.usesGenerativeImageEngine(for: mode),
+              !selectedFiles.isEmpty else {
+            isAnalyzingRecommendation = false
+            modelRecommendation = nil
+            return
+        }
+
+        isAnalyzingRecommendation = true
+        modelRecommendation = nil
+        let inputs = Array(selectedFiles.prefix(3))
+        let expectsImages = mode.expectsImages
+        recommendationTask = Task { [weak self] in
+            let decision = await VisualContentAnalyzer.analyze(
+                urls: inputs,
+                expectsImages: expectsImages,
+                sampleLimit: 3
+            )
+            guard let self, !Task.isCancelled, generation == self.recommendationGeneration else { return }
+            self.modelRecommendation = decision
+            self.isAnalyzingRecommendation = false
+            self.recommendationTask = nil
+        }
+    }
+
+    private func diagnosticReport() -> String {
+        let processInfo = ProcessInfo.processInfo
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知"
+        let optionsText: String
+        if let data = try? JSONEncoder.pretty.encode(options), let text = String(data: data, encoding: .utf8) {
+            optionsText = text
+        } else {
+            optionsText = "无法序列化设置"
+        }
+        let files = selectedFiles.map { url -> String in
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey])
+            return "- \(url.path)（\(values?.fileSize ?? 0) bytes）"
+        }.joined(separator: "\n")
+        let outputs = completedOutputs.map { "- \($0.path)" }.joined(separator: "\n")
+        let failures = failedItems.map { "- \($0.input.path)\n  \($0.message)" }.joined(separator: "\n")
+
+        return """
+        JiGuang Vision Mac 诊断报告
+        ========================================
+        生成时间：\(ISO8601DateFormatter().string(from: Date()))
+        应用版本：\(version) (\(build))
+        macOS：\(processInfo.operatingSystemVersionString)
+        CPU 核心：\(processInfo.processorCount)
+        内存：\(String(format: "%.1f GB", Double(processInfo.physicalMemory) / 1_000_000_000))
+
+        当前任务：\(mode.title)
+        是否处理中：\(isProcessing ? "是" : "否")
+        当前阶段：\(stage)
+        阶段详情：\(stageDetail)
+        素材建议：\(modelRecommendation.map { "\($0.family.title) / \($0.recommendedModel.title) / \($0.confidenceTitle)" } ?? "未生成")
+        待恢复任务：\(interruptedSession.map { "待处理 \($0.remainingInputs.count) 个 / 已完成 \($0.completedOutputs.count) 个" } ?? "无")
+
+        处理设置
+        ----------------------------------------
+        \(optionsText)
+
+        工具链
+        ----------------------------------------
+        FFmpeg：\(toolStatus.ffmpeg?.path ?? "缺少")
+        FFprobe：\(toolStatus.ffprobe?.path ?? "缺少")
+        Real-ESRGAN：\(toolStatus.realESRGAN?.path ?? "缺少")
+        Real-ESRGAN 模型：\(toolStatus.realESRGANModels?.path ?? "缺少")
+        RIFE：\(toolStatus.rife?.path ?? "缺少")
+        RIFE 模型：\(toolStatus.rifeModel?.path ?? "缺少")
+        VOSR Core ML：\(toolStatus.generativeModels?.path ?? "缺少（可选模型包）")
+
+        输入文件
+        ----------------------------------------
+        \(files.isEmpty ? "无" : files)
+
+        成功输出
+        ----------------------------------------
+        \(outputs.isEmpty ? "无" : outputs)
+
+        批量失败项
+        ----------------------------------------
+        \(failures.isEmpty ? "无" : failures)
+
+        处理日志
+        ----------------------------------------
+        \(logLines.isEmpty ? "无" : logLines.joined(separator: "\n"))
+        """
+    }
+
+    private static func fileTimestamp() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return formatter.string(from: Date())
+    }
+}
+
+private extension JSONEncoder {
+    static var pretty: JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return encoder
+    }
+}

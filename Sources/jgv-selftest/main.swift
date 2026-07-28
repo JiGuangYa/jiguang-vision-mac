@@ -1,0 +1,395 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import JiGuangVisionCore
+
+@main
+struct SelfTest {
+    private static var checkCount = 0
+
+    static func main() {
+        var failures: [String] = []
+
+        check(abs(MediaProcessor.parseRate("24000/1001") - 23.976023976) < 0.000001, "解析 24000/1001 帧率", into: &failures)
+        check(MediaProcessor.parseRate("60/1") == 60, "解析整数帧率", into: &failures)
+        check(MediaProcessor.parseRate("0/0") == 0, "处理无效帧率", into: &failures)
+        check(abs((MediaProcessor.parseClockDuration("00:01:02.125000000") ?? 0) - 62.125) < 0.000001, "解析 Matroska 音轨时长", into: &failures)
+        check(SupportedMedia.accepts(URL(fileURLWithPath: "/tmp/a.HEIC"), for: .imageUpscale), "识别 HEIC 图片", into: &failures)
+        check(!SupportedMedia.accepts(URL(fileURLWithPath: "/tmp/a.HEIC"), for: .videoUpscale), "拒绝把图片作为视频", into: &failures)
+        check(SupportedMedia.accepts(URL(fileURLWithPath: "/tmp/a.MKV"), for: .videoEnhance), "识别 MKV 视频", into: &failures)
+        check(UpscaleModel.general.inferenceScale(for: 2) == 4, "通用模型以原生 4x 推理", into: &failures)
+        check(UpscaleModel.fidelity.inferenceScale(for: 3) == 4, "照片保真模型以原生 4x 推理", into: &failures)
+        check(UpscaleModel.fidelity.requiredModelFilenames == ["realesrnet-x4plus.param", "realesrnet-x4plus.bin"], "照片保真模型文件定义正确", into: &failures)
+        check(UpscaleModel.animeDetailed.inferenceScale(for: 3) == 4, "动漫细节模型以原生 4x 推理", into: &failures)
+        check(UpscaleModel.anime.inferenceScale(for: 2) == 2, "动漫视频模型使用原生 2x 权重", into: &failures)
+        let illustrationSamples = [
+            [VisualClassificationObservation(identifier: "art", confidence: 0.107)],
+            [VisualClassificationObservation(identifier: "art", confidence: 0.478)],
+            [VisualClassificationObservation(identifier: "painting", confidence: 0.669)]
+        ]
+        let illustrationDecision = ModelRecommendationEngine.decide(samples: illustrationSamples, expectsImages: true)
+        check(illustrationDecision?.recommendedModel == .animeDetailed, "批量插画推荐动漫细节模型", into: &failures)
+        check(illustrationDecision?.confidenceTitle == "高置信度", "批量证据提升推荐置信度", into: &failures)
+        let photoDecision = ModelRecommendationEngine.decide(
+            samples: [[VisualClassificationObservation(identifier: "outdoor", confidence: 0.91)]],
+            expectsImages: true
+        )
+        check(photoDecision?.recommendedModel == .general, "真实照片推荐照片模型", into: &failures)
+        let animatedVideoDecision = ModelRecommendationEngine.decide(samples: illustrationSamples, expectsImages: false)
+        check(animatedVideoDecision?.recommendedModel == .anime, "动画视频推荐快速连续帧模型", into: &failures)
+        check(ProcessingOptions(scale: 5).validationIssue(for: .imageUpscale) != nil, "拒绝无效超分倍率", into: &failures)
+        check(ProcessingOptions(interpolationFactor: 3).validationIssue(for: .videoInterpolate) != nil, "拒绝无效补帧倍率", into: &failures)
+        check(ProcessingOptions(tileSize: 16).validationIssue(for: .imageUpscale) != nil, "拒绝过小分块", into: &failures)
+        let generativeOptions = ProcessingOptions(imageEngine: .generative, scale: 4, generativeSeed: 42)
+        check(generativeOptions.validationIssue(for: .imageUpscale) == nil, "生成式模式接受固定 4x", into: &failures)
+        check(ProcessingOptions(imageEngine: .generative, scale: 2, tileSize: 256, useTTA: true).validationIssue(for: .imageUpscale) == nil, "切换生成式模式保留忠实参数", into: &failures)
+        check(!generativeOptions.usesGenerativeImageEngine(for: .videoUpscale), "视频任务不会误用生成式图片引擎", into: &failures)
+        check(GenerativeImageProcessor.tilePositions(length: 1_000) == [0, 448, 488], "生成式分块完整覆盖尾部", into: &failures)
+        let healthyImageMetrics = ImageQualityMetrics(
+            sampleWidth: 192,
+            sampleHeight: 128,
+            inputVisibleFraction: 1,
+            outputVisibleFraction: 1,
+            alphaMeanAbsoluteError: 0,
+            inputLumaMean: 0.48,
+            outputLumaMean: 0.49,
+            inputLumaStandardDeviation: 0.2,
+            outputLumaStandardDeviation: 0.21,
+            rgbMeanAbsoluteError: 0.04,
+            lumaCorrelation: 0.92,
+            gradientCorrelation: 0.78,
+            inputHalfPeriodicity: 0.55,
+            outputHalfPeriodicity: 0.57
+        )
+        check(ImageQualityAuditor.validationIssue(for: healthyImageMetrics, profile: .faithful) == nil, "图片质量闸门接受正常忠实输出", into: &failures)
+        let transparentMetrics = qualityMetrics(
+            basedOn: healthyImageMetrics,
+            outputVisibleFraction: 0.01,
+            alphaMeanAbsoluteError: 0.99
+        )
+        check(ImageQualityAuditor.validationIssue(for: transparentMetrics, profile: .faithful)?.contains("透明") == true, "图片质量闸门拒绝透明坏图", into: &failures)
+        let blankMetrics = qualityMetrics(
+            basedOn: healthyImageMetrics,
+            outputLumaStandardDeviation: 0.001
+        )
+        check(ImageQualityAuditor.validationIssue(for: blankMetrics, profile: .faithful)?.contains("纯色或空白") == true, "图片质量闸门拒绝空白坏图", into: &failures)
+        let repeatedGridMetrics = qualityMetrics(
+            basedOn: healthyImageMetrics,
+            inputHalfPeriodicity: 0.45,
+            outputHalfPeriodicity: 0.94
+        )
+        check(ImageQualityAuditor.validationIssue(for: repeatedGridMetrics, profile: .faithful)?.contains("重复网格") == true, "图片质量闸门拒绝重复网格", into: &failures)
+        let changedStructureMetrics = qualityMetrics(
+            basedOn: healthyImageMetrics,
+            rgbMeanAbsoluteError: 0.214,
+            lumaCorrelation: -0.08,
+            gradientCorrelation: 0.06
+        )
+        check(ImageQualityAuditor.validationIssue(for: changedStructureMetrics, profile: .faithful)?.contains("结构不一致") == true, "忠实路线拒绝主体结构失配", into: &failures)
+        check(ImageQualityAuditor.validationIssue(for: changedStructureMetrics, profile: .generative) == nil, "生成式路线允许合理创意变化", into: &failures)
+        let normalOrientationSize = ImageQualityAuditor.orientedPixelSize(width: 40, height: 20, orientation: 1)
+        check(normalOrientationSize.width == 40 && normalOrientationSize.height == 20, "普通图片方向保持尺寸", into: &failures)
+        let portraitOrientationSize = ImageQualityAuditor.orientedPixelSize(width: 40, height: 20, orientation: 6)
+        check(portraitOrientationSize.width == 20 && portraitOrientationSize.height == 40, "EXIF 竖拍方向交换尺寸", into: &failures)
+        let orientationFixtureRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jgv-orientation-selftest-\(UUID().uuidString)", isDirectory: true)
+        let orientedJPEG = orientationFixtureRoot.appendingPathComponent("oriented.jpg")
+        let normalizedPNG = orientationFixtureRoot.appendingPathComponent("normalized.png")
+        try? FileManager.default.createDirectory(at: orientationFixtureRoot, withIntermediateDirectories: true)
+        let wroteOrientationFixture = writeOrientationFixture(to: orientedJPEG)
+        check(
+            wroteOrientationFixture && ImageQualityAuditor.orientation(at: orientedJPEG) == 6,
+            "读取真实图片 EXIF 方向",
+            into: &failures
+        )
+        var normalizedOrientationIsCorrect = false
+        if wroteOrientationFixture,
+           (try? ImageQualityAuditor.writeOrientationNormalizedPNG(from: orientedJPEG, to: normalizedPNG)) != nil,
+           let normalizedSize = try? ImageQualityAuditor.orientedPixelSize(at: normalizedPNG) {
+            normalizedOrientationIsCorrect = ImageQualityAuditor.orientation(at: normalizedPNG) == 1 &&
+                normalizedSize.width == 20 && normalizedSize.height == 40
+        }
+        check(normalizedOrientationIsCorrect, "真实 EXIF 竖拍图片转正并清除方向标记", into: &failures)
+        try? FileManager.default.removeItem(at: orientationFixtureRoot)
+        check(GenerativeModelInstaller.expectedArtifactCount == 16, "模型安装器精确校验 16 个 Core ML 文件", into: &failures)
+        check(
+            GenerativeModelInstaller.firstUnsafeArchivePath(in: "JiGuang/models/vosr-coreml/file.bin\n") == nil,
+            "模型 ZIP 接受安全相对路径",
+            into: &failures
+        )
+        check(
+            GenerativeModelInstaller.firstUnsafeArchivePath(in: "../escape.bin\n") == "../escape.bin",
+            "模型 ZIP 拒绝父目录穿越",
+            into: &failures
+        )
+        check(
+            GenerativeModelInstaller.firstUnsafeArchivePath(in: "/tmp/escape.bin\n") == "/tmp/escape.bin",
+            "模型 ZIP 拒绝绝对路径",
+            into: &failures
+        )
+        check(
+            GenerativeModelInstaller.firstUnsafeArchivePath(in: "C:\\escape.bin\n") == "C:\\escape.bin",
+            "模型 ZIP 拒绝盘符路径",
+            into: &failures
+        )
+        let symbolicLinkListing = "lrwxr-xr-x  3.0 unx  6 bx  6 stor 26-Jul-28 00:00 models/link"
+        check(
+            GenerativeModelInstaller.firstSymbolicLink(in: symbolicLinkListing) == "models/link",
+            "模型 ZIP 拒绝符号链接",
+            into: &failures
+        )
+        let archiveMetadata = "-rw-r--r--  3.0 unx  123 bx  10 defN 26-Jul-28 00:00 models/file.bin"
+        check(GenerativeModelInstaller.archiveExpandedBytes(in: archiveMetadata) == 123, "模型 ZIP 预检解压体积", into: &failures)
+        let installerFixture = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jgv-installer-selftest-\(UUID().uuidString)", isDirectory: true)
+        let fixtureModelRoot = installerFixture.appendingPathComponent("models/vosr-coreml", isDirectory: true)
+        try? FileManager.default.createDirectory(
+            at: fixtureModelRoot.appendingPathComponent("VOSRSD2Encoder.mlmodelc", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        check(
+            GenerativeModelInstaller.resolveBundleRoot(in: installerFixture) == fixtureModelRoot,
+            "模型安装器识别标准目录结构",
+            into: &failures
+        )
+        try? FileManager.default.removeItem(at: installerFixture)
+        let legacyOptions = try? JSONDecoder().decode(
+            ProcessingOptions.self,
+            from: Data("{\"scale\":3,\"interpolationFactor\":2,\"model\":\"realesrgan-x4plus\",\"tileSize\":0,\"chunkStorageLimitGB\":6,\"useTTA\":false,\"videoCodec\":\"automatic\",\"videoQuality\":\"balanced\",\"preserveMetadata\":true}".utf8)
+        )
+        check(legacyOptions?.imageEngine == .faithful && legacyOptions?.generativeSeed == 42, "旧设置自动迁移到忠实引擎", into: &failures)
+        check(VideoQuality.high.audioBitrate == "256k", "高质量音频码率", into: &failures)
+        check(
+            MediaProcessor.hardwareEncoderPreflightSizes(targetWidth: 3840, targetHeight: 2160) == [
+                EncoderPreflightSize(width: 1280, height: 720),
+                EncoderPreflightSize(width: 3840, height: 2160),
+            ],
+            "硬件编码先检查 720p 再检查目标分辨率",
+            into: &failures
+        )
+        check(
+            MediaProcessor.hardwareEncoderPreflightSizes(targetWidth: 1281, targetHeight: 721) == [
+                EncoderPreflightSize(width: 1280, height: 720),
+            ],
+            "硬件编码预检合并重复的偶数分辨率",
+            into: &failures
+        )
+
+        let advancedOptions = ProcessingOptions(
+            scale: 3,
+            interpolationFactor: 4,
+            model: .animeDetailed,
+            tileSize: 256,
+            outputDirectory: URL(fileURLWithPath: "/tmp/output"),
+            chunkStorageLimitGB: 12,
+            useTTA: true,
+            videoCodec: .h264,
+            videoQuality: .high,
+            preserveMetadata: false
+        )
+        let roundTrip = try? JSONDecoder().decode(
+            ProcessingOptions.self,
+            from: JSONEncoder().encode(advancedOptions)
+        )
+        check(roundTrip == advancedOptions, "高级设置可持久化", into: &failures)
+        let settingsSuite = "JiGuangVisionMac.SelfTest.\(UUID().uuidString)"
+        if let settingsDefaults = UserDefaults(suiteName: settingsSuite) {
+            let store = AppSettingsStore(defaults: settingsDefaults, key: "settings")
+            let saved = SavedAppSettings(mode: .videoEnhance, options: advancedOptions)
+            store.save(saved)
+            check(store.load() == saved, "设置存储可跨启动恢复", into: &failures)
+            store.reset()
+            check(store.load() == nil, "设置可以恢复默认", into: &failures)
+            settingsDefaults.removePersistentDomain(forName: settingsSuite)
+        } else {
+            failures.append("创建隔离设置存储")
+            failures.append("设置可以恢复默认")
+        }
+        check(
+            MediaProcessor.hasAlternatingBlackPattern([16, 80, 16, 82, 16, 79, 16, 81]),
+            "识别交替黑帧",
+            into: &failures
+        )
+        check(
+            !MediaProcessor.hasAlternatingBlackPattern([16, 16, 16, 16, 16, 16, 16, 16]),
+            "允许正常全黑片段",
+            into: &failures
+        )
+        check(
+            !MediaProcessor.hasAlternatingBlackPattern([70, 72, 68, 71, 69, 73, 70, 72]),
+            "允许正常连续画面",
+            into: &failures
+        )
+        let timelineInput = MediaProbe(
+            width: 64, height: 48, fps: 24, duration: 10, frameCount: 240, audioStreamCount: 1,
+            videoStartTime: 0, audioStreamDurations: [10], audioStreamStartTimes: [0.1]
+        )
+        let timelineOutput = MediaProbe(
+            width: 128, height: 96, fps: 48, duration: 10, frameCount: 480, audioStreamCount: 1,
+            videoStartTime: 0, audioStreamDurations: [10.02], audioStreamStartTimes: [0.1]
+        )
+        check(MediaProcessor.audioTimelineIssue(input: timelineInput, output: timelineOutput) == nil, "允许正常音画时间线", into: &failures)
+        let shortAudioOutput = MediaProbe(
+            width: 128, height: 96, fps: 48, duration: 10, frameCount: 480, audioStreamCount: 1,
+            videoStartTime: 0, audioStreamDurations: [8], audioStreamStartTimes: [0.1]
+        )
+        check(MediaProcessor.audioTimelineIssue(input: timelineInput, output: shortAudioOutput)?.contains("时长漂移") == true, "识别音轨时长漂移", into: &failures)
+        let shiftedAudioOutput = MediaProbe(
+            width: 128, height: 96, fps: 48, duration: 10, frameCount: 480, audioStreamCount: 1,
+            videoStartTime: 0, audioStreamDurations: [10], audioStreamStartTimes: [0.8]
+        )
+        check(MediaProcessor.audioTimelineIssue(input: timelineInput, output: shiftedAudioOutput)?.contains("起点漂移") == true, "识别音轨起点漂移", into: &failures)
+        let mixedCodecInput = MediaProbe(
+            width: 64, height: 48, fps: 24, duration: 2, frameCount: 48, audioStreamCount: 3,
+            audioStreamCodecs: ["aac", "flac", "alac"]
+        )
+        let mixedPlan = MediaProcessor.audioMuxPlan(for: mixedCodecInput, bitrate: "192k")
+        check(mixedPlan.map(\.outputCodec) == ["aac", "aac", "alac"], "仅转换 MP4 不兼容音轨", into: &failures)
+        check(mixedPlan.map(\.copiesSource) == [true, false, true], "兼容音轨保持无损复制", into: &failures)
+        check(mixedPlan[1].bitrate == "192k", "转码音轨使用质量档码率", into: &failures)
+        let mixedCodecOutput = MediaProbe(
+            width: 64, height: 48, fps: 24, duration: 2, frameCount: 48, audioStreamCount: 3,
+            audioStreamCodecs: ["aac", "aac", "alac"]
+        )
+        check(MediaProcessor.audioCodecIssue(input: mixedCodecInput, output: mixedCodecOutput) == nil, "验收正确的逐音轨编码策略", into: &failures)
+        let wrongCodecOutput = MediaProbe(
+            width: 64, height: 48, fps: 24, duration: 2, frameCount: 48, audioStreamCount: 3,
+            audioStreamCodecs: ["aac", "flac", "alac"]
+        )
+        check(MediaProcessor.audioCodecIssue(input: mixedCodecInput, output: wrongCodecOutput)?.contains("第 2 条") == true, "拒绝未转换的不兼容音轨", into: &failures)
+        check(
+            abs(MediaProcessor.longestFreezeDuration(
+                in: "lavfi.freezedetect.freeze_start: 1.875\n",
+                analyzedDuration: 4
+            ) - 2.125) < 0.0001,
+            "识别持续到采样结尾的冻结",
+            into: &failures
+        )
+        check(MediaProcessor.longestFreezeDuration(in: "", analyzedDuration: 4) == 0, "允许正常运动画面", into: &failures)
+        check(MediaProcessor.temporalSampleStarts(duration: 60) == [0, 14.25, 28.5, 42.75, 57], "长视频抽查五个时段", into: &failures)
+
+        let processor = MediaProcessor()
+        let input = URL(fileURLWithPath: "/tmp/demo.mov")
+        let options = ProcessingOptions(scale: 4, interpolationFactor: 2)
+        let outputName = processor.suggestedOutputURL(for: input, mode: .videoEnhance, options: options).lastPathComponent
+        check(outputName == "demo-AI-4x-RIFE-2xFPS.mp4", "自动生成输出文件名", into: &failures)
+
+        let recoveryFixture = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jgv-recovery-selftest-\(UUID().uuidString)", isDirectory: true)
+        let recoveryOutputDirectory = recoveryFixture.appendingPathComponent("JiGuang Vision Output", isDirectory: true)
+        try? FileManager.default.createDirectory(at: recoveryOutputDirectory, withIntermediateDirectories: true)
+        let preferredOutput = recoveryOutputDirectory.appendingPathComponent("result.png")
+        let stagedOutput = recoveryOutputDirectory.appendingPathComponent(".staged-output.png")
+        try? Data("existing".utf8).write(to: preferredOutput)
+        try? Data("validated".utf8).write(to: stagedOutput)
+        let committedCollision = try? AtomicOutputCommitter.commit(
+            stagedOutput: stagedOutput,
+            preferredDestination: preferredOutput
+        )
+        check(committedCollision?.lastPathComponent == "result-2.png", "原子提交遇到同名文件自动编号", into: &failures)
+        check((try? Data(contentsOf: preferredOutput)) == Data("existing".utf8), "原子提交不覆盖既有输出", into: &failures)
+        check(committedCollision.flatMap { try? Data(contentsOf: $0) } == Data("validated".utf8), "原子提交保留暂存文件内容", into: &failures)
+
+        let pendingInputA = recoveryFixture.appendingPathComponent("a.png")
+        let pendingInputB = recoveryFixture.appendingPathComponent("b.png")
+        let recoveryWorkDirectory = recoveryOutputDirectory.appendingPathComponent(".jgv-image-test", isDirectory: true)
+        try? FileManager.default.createDirectory(at: recoveryWorkDirectory, withIntermediateDirectories: true)
+        var pendingSession = PendingProcessingSession(
+            startedAt: Date(timeIntervalSince1970: 123),
+            mode: .imageUpscale,
+            options: ProcessingOptions(scale: 2),
+            remainingInputs: [pendingInputA, pendingInputB]
+        )
+        pendingSession.registerWorkDirectory(recoveryWorkDirectory)
+        pendingSession.markCompleted(input: pendingInputA, output: preferredOutput)
+        check(pendingSession.remainingInputs == [pendingInputB], "恢复记录只保留未完成输入", into: &failures)
+        check(pendingSession.completedOutputs == [preferredOutput.standardizedFileURL], "恢复记录保存已完成输出", into: &failures)
+        let recoveryStore = ProcessingSessionStore(fileURL: recoveryFixture.appendingPathComponent("pending-session.json"))
+        try? recoveryStore.save(pendingSession)
+        check((try? recoveryStore.load()) == pendingSession, "恢复记录可原子持久化并读取", into: &failures)
+        recoveryStore.cleanupWorkDirectories(for: pendingSession)
+        check(!FileManager.default.fileExists(atPath: recoveryWorkDirectory.path), "恢复时只清理记录内的隐藏暂存目录", into: &failures)
+        try? recoveryStore.clear()
+        check((try? recoveryStore.load()) == nil, "恢复记录正常结束后清除", into: &failures)
+        try? FileManager.default.removeItem(at: recoveryFixture)
+
+        let batchReport = BatchProcessingReport(
+            outputs: [URL(fileURLWithPath: "/tmp/a-output.png"), URL(fileURLWithPath: "/tmp/c-output.png")],
+            failures: [BatchProcessingFailure(input: URL(fileURLWithPath: "/tmp/b.png"), message: "测试失败")]
+        )
+        check(batchReport.attemptedCount == 3, "批量报告统计全部尝试项", into: &failures)
+        check(batchReport.succeededCount == 2 && batchReport.failedCount == 1, "批量报告区分成功与失败", into: &failures)
+        check(!batchReport.isCompleteSuccess, "批量报告标记部分失败", into: &failures)
+
+        if failures.isEmpty {
+            print("自检通过：\(checkCount)/\(checkCount)")
+        } else {
+            failures.forEach { FileHandle.standardError.write(Data(("失败：\($0)\n").utf8)) }
+            exit(1)
+        }
+    }
+
+    private static func check(_ condition: Bool, _ name: String, into failures: inout [String]) {
+        checkCount += 1
+        if condition { print("通过：\(name)") } else { failures.append(name) }
+    }
+
+    private static func qualityMetrics(
+        basedOn base: ImageQualityMetrics,
+        outputVisibleFraction: Double? = nil,
+        alphaMeanAbsoluteError: Double? = nil,
+        outputLumaStandardDeviation: Double? = nil,
+        rgbMeanAbsoluteError: Double? = nil,
+        lumaCorrelation: Double? = nil,
+        gradientCorrelation: Double? = nil,
+        inputHalfPeriodicity: Double? = nil,
+        outputHalfPeriodicity: Double? = nil
+    ) -> ImageQualityMetrics {
+        ImageQualityMetrics(
+            sampleWidth: base.sampleWidth,
+            sampleHeight: base.sampleHeight,
+            inputVisibleFraction: base.inputVisibleFraction,
+            outputVisibleFraction: outputVisibleFraction ?? base.outputVisibleFraction,
+            alphaMeanAbsoluteError: alphaMeanAbsoluteError ?? base.alphaMeanAbsoluteError,
+            inputLumaMean: base.inputLumaMean,
+            outputLumaMean: base.outputLumaMean,
+            inputLumaStandardDeviation: base.inputLumaStandardDeviation,
+            outputLumaStandardDeviation: outputLumaStandardDeviation ?? base.outputLumaStandardDeviation,
+            rgbMeanAbsoluteError: rgbMeanAbsoluteError ?? base.rgbMeanAbsoluteError,
+            lumaCorrelation: lumaCorrelation ?? base.lumaCorrelation,
+            gradientCorrelation: gradientCorrelation ?? base.gradientCorrelation,
+            inputHalfPeriodicity: inputHalfPeriodicity ?? base.inputHalfPeriodicity,
+            outputHalfPeriodicity: outputHalfPeriodicity ?? base.outputHalfPeriodicity
+        )
+    }
+
+    private static func writeOrientationFixture(to url: URL) -> Bool {
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                data: nil,
+                width: 40,
+                height: 20,
+                bitsPerComponent: 8,
+                bytesPerRow: 40 * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return false }
+        context.setFillColor(red: 0.95, green: 0.15, blue: 0.1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
+        context.setFillColor(red: 0.1, green: 0.25, blue: 0.95, alpha: 1)
+        context.fill(CGRect(x: 20, y: 0, width: 20, height: 20))
+        guard let image = context.makeImage(),
+              let destination = CGImageDestinationCreateWithURL(
+                url as CFURL,
+                "public.jpeg" as CFString,
+                1,
+                nil
+              ) else { return false }
+        let properties: [CFString: Any] = [
+            kCGImagePropertyOrientation: 6,
+            kCGImageDestinationLossyCompressionQuality: 1.0,
+        ]
+        CGImageDestinationAddImage(destination, image, properties as CFDictionary)
+        return CGImageDestinationFinalize(destination)
+    }
+}

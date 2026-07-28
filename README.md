@@ -1,0 +1,101 @@
+# JiGuang Vision Mac
+
+**JiGuang Vision Mac** 是由 **JiGuang** 开发的原生 macOS 本地 AI 图片与视频增强工具，提供四类核心任务：
+
+- 图片超分
+- 视频超分
+- RIFE 视频补帧
+- 先超分、再补帧
+
+应用使用原生 SwiftUI 界面，推理由 Real-ESRGAN ncnn Vulkan 和 RIFE ncnn Vulkan 完成本地执行，Apple Silicon 通过 Vulkan / MoltenVK 使用 Apple GPU；视频解码、硬件编码和音轨处理由 FFmpeg 完成。图片任务还提供独立的实验性 VOSR 0.5B 生成式重绘引擎，使用原生 Core ML/Metal 离线执行，不依赖 Python。
+
+产品代码、界面与处理工作流独立维护；Real-ESRGAN、RIFE、VOSR、FFmpeg 等第三方组件按各自许可证使用，详见版权声明。
+
+## 一键准备并安装
+
+要求：macOS 13 或更高版本、Apple Silicon Mac，已安装 Xcode Command Line Tools。当前 Real-ESRGAN 后端为 arm64 原生构建，暂不宣称支持 Intel Mac。
+
+```bash
+./scripts/setup-macos.sh --install
+```
+
+脚本会：
+
+1. 检查 FFmpeg，缺少时通过 Homebrew 安装，并在发布包中打包 FFmpeg、FFprobe 及所需动态库；
+2. 下载 Real-ESRGAN 模型，并用当前版 ncnn/MoltenVK 构建原生 arm64 后端（兼容 M5 与 macOS 26）；
+3. 只下载 RIFE 4.6 所需的通用二进制和模型，跳过压缩包中约 400 MB 的旧模型；
+4. 校验所有 AI 二进制和模型的 SHA-256；
+5. 构建自包含的应用和 ZIP 发布包、临时签名，并安装 `JiGuang Vision Mac.app` 到 `/Applications`。最终用户运行应用不需要 Homebrew。
+
+默认应用包不内置 681 MB 的生成式模型。若要使用“生成式重绘（实验）”，在应用的“本机环境”中点击“安装 VOSR 模型包…”，选择 `JiGuang-VOSR-CoreML.zip` 即可；不需要打开终端。应用会在解压前拒绝路径穿越、符号链接和异常体积，逐个核对 16 个 Core ML 图与权重的大小及 SHA-256，安装后再次复核，并在替换旧模型时保留带时间戳的安全备份。
+
+命令行环境也可调用完全相同的安装器：
+
+```bash
+.build/release/jgv-cli install-generative-models /path/to/JiGuang-VOSR-CoreML.zip
+```
+
+模型最终安装到 `~/Library/Application Support/JiGuang Vision Mac/models/vosr-coreml`。模型来源、转换说明和使用限制都随模型包提供；`scripts/install-generative-models.sh` 仍作为开发环境的兼容入口保留。
+
+## 使用
+
+1. 打开“应用程序”中的 JiGuang Vision Mac。
+2. 选择任务，拖入图片或视频，也可以扫描文件夹；Finder 中多选素材后使用“打开方式”同样会一次加入完整队列。
+3. 选择模型、倍率、补帧倍数和输出目录。
+4. 点击“应用设置后开始”。
+
+默认在素材旁创建 `JiGuang Vision Output`。长视频会自动分段，每完成一段立即删除临时图片，避免一次性占满磁盘。输出视频默认使用 Apple VideoToolbox HEVC 硬件编码，并依次执行 720p 与目标分辨率预检；Mac 界面在全部硬件候选不可用时会询问是否仅为本次任务改用 CPU 编码，命令行工具则保持自动回退。
+
+批量任务会逐文件隔离故障：某张图片或某段视频读取、推理或质量验收失败，不会阻断队列中的后续素材。完成后界面分别列出成功输出和失败原因，可在 Finder 中定位每个结果；修正源文件或参数后点击“仅重试失败项”，已成功的结果不会重复计算。取消任务时，已经完整通过验收的输出仍然保留。
+
+所有图片与视频都先写入输出目录内的隐藏暂存区，只有完整通过尺寸、解码和质量验收后才通过同磁盘原子重命名出现在最终文件名下；异常退出不会在 Finder 中留下看似成功的半成品。若同名输出在处理期间由其他任务创建，应用会自动选择 `-2`、`-3` 编号，不覆盖或删除既有文件。
+
+处理期间应用会阻止 Mac 因空闲而自动睡眠（屏幕仍可正常熄灭）。如果应用崩溃、系统重启，或用户在退出确认中选择“退出并稍后恢复”，下次启动会显示恢复卡片：已经验收的输出直接保留，只把失败或尚未开始的素材放回队列，并安全清理该任务记录的隐藏暂存目录。
+
+处理设置会自动保存。加入图片后，应用会使用 macOS 本地 Vision 抽样判断真实照片或漫画插画，显示置信度与标签证据；建议不会上传素材，也不会未经确认修改模型。“比较忠实超分模型”会对 320×320 人脸或主体局部分别执行两条候选模型；“忠实 / 生成式局部对比”会对同一个 128×128 局部分别运行 Real-ESRGAN 与 VOSR，并以统一 4x 尺寸并排展示。两个对比窗口都只在用户点击后修改选项，不会自动开始整图处理。
+
+模型按素材选择：真实照片可选“增强（锐利）”或“保真（自然）”；漫画、AI 插画优先选“动漫插画（细节）”；连续动画视频优先选“动漫视频（快速）”。照片增强会强化感知纹理，照片保真使用官方 Real-ESRNet MSE 权重减少 GAN 纹理臆造并优先保持结构。视频可以选择自动、HEVC 或 H.264 编码，并提供节省空间、均衡和高质量三档。高级设置支持 Real-ESRGAN TTA 自集成增强；它会显著变慢，适合少量重要素材。
+
+图片的“处理方式”必须按目标选择：默认“忠实超分”尽量保持人物、文字和结构，支持 2x–4x；“生成式重绘（实验）”固定 4x，会利用随机种子创造新的可信纹理，感知观感可能更强，但并不代表恢复了真实细节。它可能改写五官、文字、标志、证件和微小物体，因此输出名独立使用 `-GenAI-4x.png`，界面持续显示橙色风险提示。相同输入和种子可复现，较大图片使用共享全局噪声的重叠分块以减少接缝。
+
+应用会在保存前执行分级图片质量闸门：除尺寸和完整解码外，还以 192 像素结构指纹检查空白、异常透明、整体明暗崩坏、主体结构错位和重复网格/周期性拼块。忠实路线使用严格阈值；生成式路线允许合理创意变化，只拦截主体完全失配。手机照片的 EXIF 方向会在推理前转正并清除旧方向标记，避免竖拍图旋转。成功审计的结构、边缘、颜色误差和周期性指标会写入处理日志；失败输出会自动删除，不会作为完成文件交付。
+
+视频合成会逐条判断音轨：AAC、ALAC、AC-3/E-AC-3 和 MP3 直接无损重封装，其他音轨才按质量档转为 AAC，避免兼容音轨被二次有损压缩。视频验收覆盖分辨率、帧率、实际编码帧数、总时长、每条音轨的编码、时长与起点偏移、交替黑帧及新增长冻结；长视频以首尾和四分位窗口轻量抽查，并与原片同一时间窗口比较，避免把剧情静帧误报为处理故障。
+
+“导出诊断”会生成包含系统、工具路径、任务设置、输入文件和处理日志的文本报告，便于定位素材兼容问题。
+
+## 命令行
+
+构建后也可以使用：
+
+```bash
+.build/release/jgv-cli check
+.build/release/jgv-cli install-generative-models /path/to/JiGuang-VOSR-CoreML.zip
+.build/release/jgv-cli recommend input.jpg more-inputs.jpg
+.build/release/jgv-cli compare input.jpg --output preview-directory
+.build/release/jgv-cli compare-engines input.jpg --model realesrnet-x4plus --seed 42 --output preview-directory
+.build/release/jgv-cli audit-image input.jpg output.png --scale 4 --engine faithful
+.build/release/jgv-cli audit-video source.mp4 output.mp4 --scale 2 --expected-fps 60
+.build/release/jgv-cli batch-image a.jpg b.jpg c.jpg -- --scale 2 --model realesrnet-x4plus --output output-directory
+.build/release/jgv-cli image input.jpg --scale 2
+.build/release/jgv-cli image input.jpg --engine generative --seed 42 --color-alignment adaptive
+.build/release/jgv-cli interpolate input.mp4 --fps-factor 2
+.build/release/jgv-cli enhance input.mp4 --scale 2 --fps-factor 2
+.build/release/jgv-cli enhance input.mp4 --scale 2 --fps-factor 2 --codec hevc --video-quality high --tta
+```
+
+## 开发与测试
+
+```bash
+swift run jgv-selftest
+./scripts/regression-test.sh
+./scripts/regression-generative.sh
+./scripts/build-app.sh
+./scripts/package-generative-models.sh
+```
+
+当前机器如果只安装 Apple Command Line Tools，通常不包含 XCTest/Testing 模块，因此项目提供了不依赖 Xcode 测试框架的 `jgv-selftest`。安装完整 Xcode 并不会改变应用功能。
+
+性能实测与硬件基准记录见 [BENCHMARKS.md](BENCHMARKS.md)，候选模型的实测取舍见 [MODEL_EVALUATION.md](MODEL_EVALUATION.md)，当前能力与支持边界见 [PRODUCT_STATUS.md](PRODUCT_STATUS.md)。
+
+构建结果位于 `dist/JiGuang Vision Mac.app`，适合分发的压缩包为 `dist/JiGuang-Vision-Mac.zip`。项目若放在 iCloud 同步的“文稿”目录，文件提供器可能稍后给松散 `.app` 重新附加 FinderInfo；ZIP 已在临时目录解压并通过严格签名验证，分发时应以 ZIP 为准，`setup-macos.sh --install` 也会在复制到 `/Applications` 后清理扩展属性并重新签名。第三方版权信息见 [THIRD_PARTY_NOTICES.md](Resources/THIRD_PARTY_NOTICES.md)。

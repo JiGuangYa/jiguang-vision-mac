@@ -1,0 +1,400 @@
+import Foundation
+import JiGuangVisionCore
+
+@main
+struct JiGuangVisionCLI {
+    static func main() async {
+        do {
+            try await run()
+        } catch let error as CLIError {
+            FileHandle.standardError.write(Data(("错误：\(error.localizedDescription)\n").utf8))
+            exit(error.exitCode)
+        } catch {
+            FileHandle.standardError.write(Data(("错误：\(error.localizedDescription)\n").utf8))
+            exit(1)
+        }
+    }
+
+    private static func run() async throws {
+        var arguments = Array(CommandLine.arguments.dropFirst())
+        guard let command = arguments.first else {
+            printUsage()
+            return
+        }
+        arguments.removeFirst()
+
+        switch command {
+        case "install-generative-models":
+            guard arguments.count == 1 else {
+                throw CLIError("install-generative-models 需要一个 VOSR ZIP 或目录")
+            }
+            let result = try await GenerativeModelInstaller().install(
+                from: URL(fileURLWithPath: arguments[0])
+            ) { update in
+                print("[\(Int((update.fraction * 100).rounded()))%] \(update.stage) \(update.detail)")
+            }
+            if result.wasAlreadyInstalled {
+                print("模型已完整安装：\(result.installedURL.path)")
+            } else {
+                print("模型安装完成：\(result.installedURL.path)")
+                if let backup = result.backupURL { print("旧模型备份：\(backup.path)") }
+            }
+
+        case "check":
+            let status = ToolLocator.discover()
+            print("FFmpeg: \(status.ffmpeg?.path ?? "缺少")")
+            print("FFprobe: \(status.ffprobe?.path ?? "缺少")")
+            print("Real-ESRGAN: \(status.realESRGAN?.path ?? "缺少")")
+            print("Real-ESRGAN 模型: \(status.realESRGANModels?.path ?? "缺少")")
+            print("RIFE: \(status.rife?.path ?? "缺少")")
+            print("RIFE 模型: \(status.rifeModel?.path ?? "缺少")")
+            print("VOSR Core ML（可选）: \(status.generativeModels?.path ?? "缺少")")
+            if !status.imageReady || !status.interpolationReady { throw ProcessorError.missingTools(status.missingSummary) }
+
+        case "probe":
+            guard let path = arguments.first else { throw CLIError("probe 需要输入文件") }
+            let probe = try await MediaProcessor().probe(URL(fileURLWithPath: path))
+            print(String(format: "%dx%d | %.6f fps | %.3f s | %d 帧 | %d 条音轨",
+                         probe.width, probe.height, probe.fps, probe.duration, probe.frameCount, probe.audioStreamCount))
+
+        case "recommend":
+            guard !arguments.isEmpty else { throw CLIError("recommend 需要至少一个输入文件") }
+            let urls = arguments.map { URL(fileURLWithPath: $0) }
+            let expectsImages: Bool
+            if SupportedMedia.accepts(urls[0], for: .imageUpscale) {
+                expectsImages = true
+            } else if SupportedMedia.accepts(urls[0], for: .videoUpscale) {
+                expectsImages = false
+            } else {
+                throw CLIError("不支持的素材格式：\(urls[0].lastPathComponent)")
+            }
+            guard urls.allSatisfy({ SupportedMedia.accepts($0, for: expectsImages ? .imageUpscale : .videoUpscale) }) else {
+                throw CLIError("请勿在一次 recommend 中混合图片和视频")
+            }
+            guard let recommendation = await VisualContentAnalyzer.analyze(
+                urls: urls,
+                expectsImages: expectsImages,
+                sampleLimit: 3
+            ) else {
+                throw CLIError("无法分析输入素材")
+            }
+            print("素材类型：\(recommendation.family.title)（\(recommendation.confidenceTitle)）")
+            print("推荐模型：\(recommendation.recommendedModel.rawValue) · \(recommendation.recommendedModel.title)")
+            print("判断依据：\(recommendation.reason)")
+
+        case "compare":
+            guard let path = arguments.first else { throw CLIError("compare 需要一个输入图片") }
+            arguments.removeFirst()
+            let input = URL(fileURLWithPath: path)
+            guard SupportedMedia.accepts(input, for: .imageUpscale) else {
+                throw CLIError("compare 当前只支持图片")
+            }
+            var outputParent = input.deletingLastPathComponent()
+                .appendingPathComponent("JiGuang Vision Preview", isDirectory: true)
+            if !arguments.isEmpty {
+                guard arguments.count == 2, arguments[0] == "--output" else {
+                    throw CLIError("compare 只接受可选参数 --output 目录")
+                }
+                outputParent = URL(fileURLWithPath: arguments[1], isDirectory: true)
+            }
+            let recommendation = await VisualContentAnalyzer.analyze(
+                urls: [input],
+                expectsImages: true,
+                sampleLimit: 1
+            )
+            let family = recommendation?.family ?? .photo
+            let comparison = try await PreviewComparisonGenerator.generate(
+                input: input,
+                family: family,
+                processor: MediaProcessor(),
+                parentDirectory: outputParent
+            ) { detail in
+                print("[局部对比] \(detail)")
+            }
+            print("裁切区域：\(comparison.cropKind)")
+            print("原始局部：\(comparison.originalURL.path)")
+            print("左侧 \(comparison.leftModel.title)：\(comparison.leftURL.path)")
+            print("右侧 \(comparison.rightModel.title)：\(comparison.rightURL.path)")
+
+        case "compare-engines":
+            guard let path = arguments.first else { throw CLIError("compare-engines 需要一个输入图片") }
+            arguments.removeFirst()
+            let input = URL(fileURLWithPath: path)
+            guard SupportedMedia.accepts(input, for: .imageUpscale) else {
+                throw CLIError("compare-engines 当前只支持图片")
+            }
+            var outputParent = input.deletingLastPathComponent()
+                .appendingPathComponent("JiGuang Vision Engine Preview", isDirectory: true)
+            var faithfulModel = UpscaleModel.general
+            var seed = 42
+            var colorAlignment = GenerativeColorAlignment.adaptive
+            var index = 0
+            while index < arguments.count {
+                guard index + 1 < arguments.count else { throw CLIError("\(arguments[index]) 缺少值") }
+                let value = arguments[index + 1]
+                switch arguments[index] {
+                case "--output": outputParent = URL(fileURLWithPath: value, isDirectory: true)
+                case "--model":
+                    guard let model = UpscaleModel(rawValue: value) else { throw CLIError("未知模型：\(value)") }
+                    faithfulModel = model
+                case "--seed": seed = Int(value) ?? -1
+                case "--color-alignment":
+                    guard let alignment = GenerativeColorAlignment(rawValue: value) else { throw CLIError("未知生成式校色：\(value)") }
+                    colorAlignment = alignment
+                default: throw CLIError("compare-engines 未知选项：\(arguments[index])")
+                }
+                index += 2
+            }
+            guard (0...999_999).contains(seed) else { throw CLIError("--seed 必须在 0...999999") }
+            let comparison = try await EnginePreviewComparisonGenerator.generate(
+                input: input,
+                faithfulModel: faithfulModel,
+                seed: seed,
+                colorAlignment: colorAlignment,
+                processor: MediaProcessor(),
+                parentDirectory: outputParent
+            ) { detail in
+                print("[双引擎对比] \(detail)")
+            }
+            print("裁切区域：\(comparison.cropKind)")
+            print("原始局部：\(comparison.originalURL.path)")
+            print("忠实超分：\(comparison.faithfulURL.path)")
+            print("生成式重绘：\(comparison.generativeURL.path)")
+
+        case "audit-video":
+            guard arguments.count >= 2 else { throw CLIError("audit-video 需要原片和输出视频") }
+            let input = URL(fileURLWithPath: arguments.removeFirst())
+            let output = URL(fileURLWithPath: arguments.removeFirst())
+            var expectedScale = 1
+            var expectedFPS: Double?
+            var expectedFrames: Int?
+            var index = 0
+            while index < arguments.count {
+                guard index + 1 < arguments.count else { throw CLIError("\(arguments[index]) 缺少值") }
+                switch arguments[index] {
+                case "--scale": expectedScale = Int(arguments[index + 1]) ?? 0
+                case "--expected-fps": expectedFPS = Double(arguments[index + 1])
+                case "--expected-frames": expectedFrames = Int(arguments[index + 1])
+                default: throw CLIError("audit-video 未知选项：\(arguments[index])")
+                }
+                index += 2
+            }
+            guard (1...4).contains(expectedScale) else { throw CLIError("audit-video 的 --scale 必须为 1...4") }
+            guard let expectedFPS, expectedFPS > 0 else { throw CLIError("audit-video 需要 --expected-fps") }
+            try await MediaProcessor().auditVideoOutput(
+                input: input,
+                output: output,
+                expectedScale: expectedScale,
+                expectedFPS: expectedFPS,
+                expectedFrameCount: expectedFrames
+            )
+            print("视频审计通过：尺寸、帧率、帧数、时长、音轨、音画同步、黑帧与冻结均正常")
+
+        case "audit-image":
+            guard arguments.count >= 2 else { throw CLIError("audit-image 需要原图和输出图片") }
+            let input = URL(fileURLWithPath: arguments.removeFirst())
+            let output = URL(fileURLWithPath: arguments.removeFirst())
+            var expectedScale = 0
+            var profile = ImageQualityProfile.faithful
+            var index = 0
+            while index < arguments.count {
+                guard index + 1 < arguments.count else { throw CLIError("\(arguments[index]) 缺少值") }
+                switch arguments[index] {
+                case "--scale": expectedScale = Int(arguments[index + 1]) ?? 0
+                case "--engine":
+                    guard let parsed = ImageQualityProfile(rawValue: arguments[index + 1]) else {
+                        throw CLIError("audit-image 的 --engine 必须为 faithful 或 generative")
+                    }
+                    profile = parsed
+                default: throw CLIError("audit-image 未知选项：\(arguments[index])")
+                }
+                index += 2
+            }
+            guard (1...4).contains(expectedScale) else { throw CLIError("audit-image 需要 --scale 1...4") }
+            let inputSize = try ImageQualityAuditor.orientedPixelSize(at: input)
+            let outputSize = try ImageQualityAuditor.orientedPixelSize(at: output)
+            let expectedSize = (width: inputSize.width * expectedScale, height: inputSize.height * expectedScale)
+            guard outputSize.width == expectedSize.width, outputSize.height == expectedSize.height else {
+                throw CLIError(
+                    "输出尺寸应为 \(expectedSize.width)x\(expectedSize.height)，实际为 \(outputSize.width)x\(outputSize.height)"
+                )
+            }
+            let metrics = try ImageQualityAuditor.audit(input: input, output: output, profile: profile)
+            print("图片质量审计通过：\(outputSize.width)x\(outputSize.height) · \(profile.rawValue)")
+            print(metrics.summary)
+
+        case "batch-image":
+            guard let delimiter = arguments.firstIndex(of: "--") else {
+                throw CLIError("batch-image 需要用 -- 分隔输入图片和处理选项")
+            }
+            let inputPaths = Array(arguments[..<delimiter])
+            let optionArguments = Array(arguments[arguments.index(after: delimiter)...])
+            guard !inputPaths.isEmpty else { throw CLIError("batch-image 需要至少一张输入图片") }
+            let batchOptions = try parseOptions(optionArguments, mode: .imageUpscale)
+            let report = try await MediaProcessor().processBatch(
+                inputs: inputPaths.map { URL(fileURLWithPath: $0) },
+                mode: .imageUpscale,
+                options: batchOptions
+            ) { update in
+                let percent = Int((update.fraction * 100).rounded())
+                switch update.kind {
+                case .failedFile:
+                    print("[\(percent)%] 失败 \(update.detail)")
+                default:
+                    print("[\(percent)%] \(update.stage) \(update.detail)")
+                }
+            }
+            report.outputs.forEach { print("输出：\($0.path)") }
+            report.failures.forEach { print("失败：\($0.input.path)\n  \($0.message)") }
+            print("批量汇总：尝试 \(report.attemptedCount)，成功 \(report.succeededCount)，失败 \(report.failedCount)")
+            if !report.failures.isEmpty {
+                throw CLIError(
+                    "批量任务含 \(report.failedCount) 个失败项；其他 \(report.succeededCount) 个已继续处理",
+                    exitCode: report.outputs.isEmpty ? 1 : 2
+                )
+            }
+
+        case "image", "video-upscale", "interpolate", "enhance":
+            guard let path = arguments.first else { throw CLIError("缺少输入文件") }
+            arguments.removeFirst()
+            let mode: TaskMode
+            switch command {
+            case "image": mode = .imageUpscale
+            case "video-upscale": mode = .videoUpscale
+            case "interpolate": mode = .videoInterpolate
+            default: mode = .videoEnhance
+            }
+            let options = try parseOptions(arguments, mode: mode)
+            let outputs = try await MediaProcessor().process(
+                inputs: [URL(fileURLWithPath: path)],
+                mode: mode,
+                options: options
+            ) { update in
+                let percent = Int((update.fraction * 100).rounded())
+                print("[\(percent)%] \(update.stage) \(update.detail)")
+            }
+            outputs.forEach { print("输出：\($0.path)") }
+
+        case "help", "--help", "-h":
+            printUsage()
+        default:
+            throw CLIError("未知命令：\(command)")
+        }
+    }
+
+    private static func parseOptions(_ arguments: [String], mode: TaskMode) throws -> ProcessingOptions {
+        var options = ProcessingOptions()
+        var explicitScale: Int?
+        var usedFaithfulOnlyOption: String?
+        var usedGenerativeOnlyOption: String?
+        var index = 0
+        while index < arguments.count {
+            let flag = arguments[index]
+            if flag == "--tta" {
+                options.useTTA = true
+                usedFaithfulOnlyOption = usedFaithfulOnlyOption ?? flag
+                index += 1
+                continue
+            }
+            if flag == "--strip-metadata" {
+                options.preserveMetadata = false
+                index += 1
+                continue
+            }
+            guard index + 1 < arguments.count else { throw CLIError("\(flag) 缺少值") }
+            let value = arguments[index + 1]
+            switch flag {
+            case "--scale":
+                let scale = Int(value) ?? 0
+                options.scale = scale
+                explicitScale = scale
+            case "--engine":
+                guard let engine = ImageProcessingEngine(rawValue: value) else { throw CLIError("未知图片引擎：\(value)") }
+                options.imageEngine = engine
+            case "--seed":
+                options.generativeSeed = Int(value) ?? -1
+                usedGenerativeOnlyOption = usedGenerativeOnlyOption ?? flag
+            case "--color-alignment":
+                guard let alignment = GenerativeColorAlignment(rawValue: value) else { throw CLIError("未知生成式校色：\(value)") }
+                options.generativeColorAlignment = alignment
+                usedGenerativeOnlyOption = usedGenerativeOnlyOption ?? flag
+            case "--fps-factor": options.interpolationFactor = Int(value) ?? 2
+            case "--model":
+                guard let model = UpscaleModel(rawValue: value) else { throw CLIError("未知模型：\(value)") }
+                options.model = model
+                usedFaithfulOnlyOption = usedFaithfulOnlyOption ?? flag
+            case "--tile":
+                options.tileSize = Int(value) ?? -1
+                usedFaithfulOnlyOption = usedFaithfulOnlyOption ?? flag
+            case "--output": options.outputDirectory = URL(fileURLWithPath: value, isDirectory: true)
+            case "--chunk-gb": options.chunkStorageLimitGB = Double(value) ?? 6
+            case "--codec":
+                guard let codec = VideoCodec(rawValue: value) else { throw CLIError("未知视频编码：\(value)") }
+                options.videoCodec = codec
+            case "--video-quality":
+                guard let quality = VideoQuality(rawValue: value) else { throw CLIError("未知视频质量：\(value)") }
+                options.videoQuality = quality
+            default: throw CLIError("未知选项：\(flag)")
+            }
+            index += 2
+        }
+        if mode != .imageUpscale && (options.imageEngine == .generative || usedGenerativeOnlyOption != nil) {
+            throw CLIError("生成式引擎和参数仅支持 image 图片任务")
+        }
+        if options.imageEngine == .generative {
+            if let explicitScale, explicitScale != 4 {
+                throw CLIError("生成式重绘固定为 4x，不能使用 --scale \(explicitScale)")
+            }
+            if let usedFaithfulOnlyOption {
+                throw CLIError("生成式重绘不使用 \(usedFaithfulOnlyOption)")
+            }
+            options.scale = 4
+            options.tileSize = 0
+            options.useTTA = false
+        } else if let usedGenerativeOnlyOption {
+            throw CLIError("\(usedGenerativeOnlyOption) 仅用于 --engine generative")
+        }
+        return options
+    }
+
+    private static func printUsage() {
+        print("""
+        JiGuang Vision Mac 命令行工具
+
+          jgv-cli check
+          jgv-cli install-generative-models <VOSR ZIP 或目录>
+          jgv-cli probe <视频>
+          jgv-cli recommend <图片或视频> [更多同类素材…]
+          jgv-cli compare <图片> [--output 目录]
+          jgv-cli compare-engines <图片> [--model 模型] [--seed 数字] [--color-alignment adaptive|none] [--output 目录]
+          jgv-cli audit-image <原图> <输出> --scale 1|2|3|4 [--engine faithful|generative]
+          jgv-cli batch-image <图片> [更多图片…] -- [图片处理选项]
+          jgv-cli audit-video <原片> <输出> --scale 1|2|3|4 --expected-fps FPS [--expected-frames 数量]
+          jgv-cli image <图片> [--engine faithful|generative] [--scale 2|3|4] [--model 模型] [--output 目录]
+          jgv-cli video-upscale <视频> [选项]
+          jgv-cli interpolate <视频> [--fps-factor 2|4] [选项]
+          jgv-cli enhance <视频> [--scale 2|3|4] [--fps-factor 2|4] [选项]
+
+        模型：realesrgan-x4plus | realesrnet-x4plus | realesr-animevideov3 | realesrgan-x4plus-anime
+        其他选项：
+          --tile 0|128|256|512
+          --seed 0...999999
+          --color-alignment adaptive|none
+          --chunk-gb 2...16
+          --tta
+          --codec automatic|hevc|h264
+          --video-quality compact|balanced|high
+          --strip-metadata
+        """)
+    }
+}
+
+private struct CLIError: LocalizedError {
+    let message: String
+    let exitCode: Int32
+    init(_ message: String, exitCode: Int32 = 1) {
+        self.message = message
+        self.exitCode = exitCode
+    }
+    var errorDescription: String? { message }
+}

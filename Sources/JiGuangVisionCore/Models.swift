@@ -1,0 +1,491 @@
+import Foundation
+
+public enum TaskMode: String, CaseIterable, Codable, Identifiable, Sendable {
+    case imageUpscale
+    case videoUpscale
+    case videoInterpolate
+    case videoEnhance
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .imageUpscale: return "图片超分"
+        case .videoUpscale: return "视频超分"
+        case .videoInterpolate: return "视频补帧"
+        case .videoEnhance: return "超分并补帧"
+        }
+    }
+
+    public var shortDescription: String {
+        switch self {
+        case .imageUpscale: return "提升图片分辨率与细节"
+        case .videoUpscale: return "逐帧增强并重新合成视频"
+        case .videoInterpolate: return "使用 RIFE 提高视频流畅度"
+        case .videoEnhance: return "先超分，再补帧"
+        }
+    }
+
+    public var expectsImages: Bool { self == .imageUpscale }
+    public var performsUpscale: Bool { self != .videoInterpolate }
+    public var performsInterpolation: Bool { self == .videoInterpolate || self == .videoEnhance }
+}
+
+public enum ImageProcessingEngine: String, CaseIterable, Codable, Identifiable, Sendable {
+    case faithful
+    case generative
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .faithful: return "忠实超分（推荐）"
+        case .generative: return "生成式重绘（实验）"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .faithful:
+            return "尽量保持人物、文字和原始结构；支持图片与视频、2x–4x。"
+        case .generative:
+            return "VOSR 一步生成新纹理，感知细节更强，但可能改变五官、文字和物体结构；仅图片 4x。"
+        }
+    }
+}
+
+public enum GenerativeColorAlignment: String, CaseIterable, Codable, Identifiable, Sendable {
+    case adaptive
+    case none
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .adaptive: return "自适应校色（推荐）"
+        case .none: return "保留模型色彩"
+        }
+    }
+}
+
+public enum UpscaleModel: String, CaseIterable, Codable, Identifiable, Sendable {
+    case general = "realesrgan-x4plus"
+    case fidelity = "realesrnet-x4plus"
+    case anime = "realesr-animevideov3"
+    case animeDetailed = "realesrgan-x4plus-anime"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .general: return "照片增强（锐利）"
+        case .fidelity: return "照片保真（自然）"
+        case .anime: return "动漫视频（快速）"
+        case .animeDetailed: return "动漫插画（细节）"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .general: return "真实照片：强化纹理与锐度，观感更鲜明"
+        case .fidelity: return "人像与写实照片：减少纹理臆造，结果更自然"
+        case .anime: return "动画视频：速度最快，适合连续帧"
+        case .animeDetailed: return "漫画、AI 插画首选：保留线稿、网点和边缘细节"
+        }
+    }
+
+    /// The x4plus models only have native 4x weights. Passing 2 or 3 directly
+    /// to the ncnn frontend produces a grid of independently zoomed tiles.
+    /// AnimeVideo-v3 ships dedicated weights for every supported scale.
+    public func inferenceScale(for requestedScale: Int) -> Int {
+        switch self {
+        case .anime: return requestedScale
+        case .general, .fidelity, .animeDetailed: return 4
+        }
+    }
+
+    public var requiredModelFilenames: [String] {
+        switch self {
+        case .anime:
+            return [2, 3, 4].flatMap { scale in
+                ["realesr-animevideov3-x\(scale).param", "realesr-animevideov3-x\(scale).bin"]
+            }
+        case .general, .fidelity, .animeDetailed:
+            return ["\(rawValue).param", "\(rawValue).bin"]
+        }
+    }
+
+    public func isAvailable(in modelDirectory: URL) -> Bool {
+        requiredModelFilenames.allSatisfy {
+            FileManager.default.fileExists(atPath: modelDirectory.appendingPathComponent($0).path)
+        }
+    }
+}
+
+public enum VideoCodec: String, CaseIterable, Codable, Identifiable, Sendable {
+    case automatic
+    case hevc
+    case h264
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .automatic: return "自动（推荐）"
+        case .hevc: return "HEVC / H.265"
+        case .h264: return "H.264（兼容优先）"
+        }
+    }
+}
+
+public enum VideoQuality: String, CaseIterable, Codable, Identifiable, Sendable {
+    case compact
+    case balanced
+    case high
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .compact: return "节省空间"
+        case .balanced: return "均衡"
+        case .high: return "高质量"
+        }
+    }
+
+    public var audioBitrate: String {
+        switch self {
+        case .compact: return "160k"
+        case .balanced: return "192k"
+        case .high: return "256k"
+        }
+    }
+}
+
+public struct ProcessingOptions: Codable, Sendable, Equatable {
+    public var imageEngine: ImageProcessingEngine
+    public var scale: Int
+    public var interpolationFactor: Int
+    public var model: UpscaleModel
+    public var tileSize: Int
+    public var outputDirectory: URL?
+    public var chunkStorageLimitGB: Double
+    public var useTTA: Bool
+    public var videoCodec: VideoCodec
+    public var videoQuality: VideoQuality
+    public var preserveMetadata: Bool
+    public var generativeSeed: Int
+    public var generativeColorAlignment: GenerativeColorAlignment
+
+    public init(
+        imageEngine: ImageProcessingEngine = .faithful,
+        scale: Int = 2,
+        interpolationFactor: Int = 2,
+        model: UpscaleModel = .general,
+        tileSize: Int = 0,
+        outputDirectory: URL? = nil,
+        chunkStorageLimitGB: Double = 6,
+        useTTA: Bool = false,
+        videoCodec: VideoCodec = .automatic,
+        videoQuality: VideoQuality = .balanced,
+        preserveMetadata: Bool = true,
+        generativeSeed: Int = 42,
+        generativeColorAlignment: GenerativeColorAlignment = .adaptive
+    ) {
+        self.imageEngine = imageEngine
+        self.scale = scale
+        self.interpolationFactor = interpolationFactor
+        self.model = model
+        self.tileSize = tileSize
+        self.outputDirectory = outputDirectory
+        self.chunkStorageLimitGB = chunkStorageLimitGB
+        self.useTTA = useTTA
+        self.videoCodec = videoCodec
+        self.videoQuality = videoQuality
+        self.preserveMetadata = preserveMetadata
+        self.generativeSeed = generativeSeed
+        self.generativeColorAlignment = generativeColorAlignment
+    }
+
+    public func validationIssue(for mode: TaskMode) -> String? {
+        if usesGenerativeImageEngine(for: mode) {
+            if !(0...999_999).contains(generativeSeed) { return "生成式随机种子必须在 0–999999 之间" }
+            // The generative pipeline is intrinsically 4x. `scale`, `tileSize`,
+            // and `useTTA` remain untouched so switching engines never destroys
+            // the user's faithful-upscale settings.
+            return nil
+        }
+        if mode.performsUpscale && ![2, 3, 4].contains(scale) {
+            return "超分倍率必须是 2x、3x 或 4x"
+        }
+        if mode.performsInterpolation && ![2, 4].contains(interpolationFactor) {
+            return "补帧倍率必须是 2x 或 4x"
+        }
+        if tileSize != 0 && tileSize < 32 {
+            return "显存分块必须为自动或至少 32"
+        }
+        if !mode.expectsImages && !(1...64).contains(chunkStorageLimitGB) {
+            return "每段临时空间上限必须在 1–64 GB 之间"
+        }
+        return nil
+    }
+
+    public func usesGenerativeImageEngine(for mode: TaskMode) -> Bool {
+        mode == .imageUpscale && imageEngine == .generative
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case imageEngine, scale, interpolationFactor, model, tileSize, outputDirectory
+        case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata
+        case generativeSeed, generativeColorAlignment
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        imageEngine = try values.decodeIfPresent(ImageProcessingEngine.self, forKey: .imageEngine) ?? .faithful
+        scale = try values.decodeIfPresent(Int.self, forKey: .scale) ?? 2
+        interpolationFactor = try values.decodeIfPresent(Int.self, forKey: .interpolationFactor) ?? 2
+        model = try values.decodeIfPresent(UpscaleModel.self, forKey: .model) ?? .general
+        tileSize = try values.decodeIfPresent(Int.self, forKey: .tileSize) ?? 0
+        outputDirectory = try values.decodeIfPresent(URL.self, forKey: .outputDirectory)
+        chunkStorageLimitGB = try values.decodeIfPresent(Double.self, forKey: .chunkStorageLimitGB) ?? 6
+        useTTA = try values.decodeIfPresent(Bool.self, forKey: .useTTA) ?? false
+        videoCodec = try values.decodeIfPresent(VideoCodec.self, forKey: .videoCodec) ?? .automatic
+        videoQuality = try values.decodeIfPresent(VideoQuality.self, forKey: .videoQuality) ?? .balanced
+        preserveMetadata = try values.decodeIfPresent(Bool.self, forKey: .preserveMetadata) ?? true
+        generativeSeed = try values.decodeIfPresent(Int.self, forKey: .generativeSeed) ?? 42
+        generativeColorAlignment = try values.decodeIfPresent(GenerativeColorAlignment.self, forKey: .generativeColorAlignment) ?? .adaptive
+    }
+}
+
+public struct ToolchainStatus: Sendable {
+    public let ffmpeg: URL?
+    public let ffprobe: URL?
+    public let realESRGAN: URL?
+    public let realESRGANModels: URL?
+    public let rife: URL?
+    public let rifeModel: URL?
+    public let generativeModels: URL?
+
+    public init(
+        ffmpeg: URL?,
+        ffprobe: URL?,
+        realESRGAN: URL?,
+        realESRGANModels: URL?,
+        rife: URL?,
+        rifeModel: URL?,
+        generativeModels: URL? = nil
+    ) {
+        self.ffmpeg = ffmpeg
+        self.ffprobe = ffprobe
+        self.realESRGAN = realESRGAN
+        self.realESRGANModels = realESRGANModels
+        self.rife = rife
+        self.rifeModel = rifeModel
+        self.generativeModels = generativeModels
+    }
+
+    public var imageReady: Bool { ffmpeg != nil && ffprobe != nil && realESRGAN != nil && realESRGANModels != nil }
+    public var videoUpscaleReady: Bool { ffmpeg != nil && ffprobe != nil && realESRGAN != nil && realESRGANModels != nil }
+    public var interpolationReady: Bool { ffmpeg != nil && ffprobe != nil && rife != nil && rifeModel != nil }
+    public var generativeImageReady: Bool { generativeModels != nil }
+
+    public func isReady(for mode: TaskMode) -> Bool {
+        switch mode {
+        case .imageUpscale: return imageReady
+        case .videoUpscale: return videoUpscaleReady
+        case .videoInterpolate: return interpolationReady
+        case .videoEnhance: return videoUpscaleReady && interpolationReady
+        }
+    }
+
+    public func isReady(for mode: TaskMode, options: ProcessingOptions) -> Bool {
+        options.usesGenerativeImageEngine(for: mode) ? generativeImageReady : isReady(for: mode)
+    }
+
+    public func missingSummary(for mode: TaskMode, options: ProcessingOptions) -> String {
+        if options.usesGenerativeImageEngine(for: mode) {
+            return generativeImageReady ? "生成式模型已准备完成" : "缺少：VOSR 生成式模型包"
+        }
+        return missingSummary
+    }
+
+    public var missingSummary: String {
+        var names: [String] = []
+        if ffmpeg == nil { names.append("FFmpeg") }
+        if ffprobe == nil { names.append("FFprobe") }
+        if realESRGAN == nil || realESRGANModels == nil { names.append("Real-ESRGAN") }
+        if rife == nil || rifeModel == nil { names.append("RIFE") }
+        return names.isEmpty ? "环境已准备完成" : "缺少：" + names.joined(separator: "、")
+    }
+}
+
+public struct MediaProbe: Sendable, Equatable {
+    public let width: Int
+    public let height: Int
+    public let fps: Double
+    public let duration: Double
+    public let frameCount: Int
+    public let frameCountIsReported: Bool
+    public let audioStreamCount: Int
+    public let videoStartTime: Double
+    public let audioStreamDurations: [Double]
+    public let audioStreamStartTimes: [Double]
+    public let audioStreamCodecs: [String]
+
+    public var hasAudio: Bool { audioStreamCount > 0 }
+
+    public init(
+        width: Int,
+        height: Int,
+        fps: Double,
+        duration: Double,
+        frameCount: Int,
+        audioStreamCount: Int,
+        frameCountIsReported: Bool = true,
+        videoStartTime: Double = 0,
+        audioStreamDurations: [Double] = [],
+        audioStreamStartTimes: [Double] = [],
+        audioStreamCodecs: [String] = []
+    ) {
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.duration = duration
+        self.frameCount = frameCount
+        self.frameCountIsReported = frameCountIsReported
+        self.audioStreamCount = audioStreamCount
+        self.videoStartTime = videoStartTime
+        self.audioStreamDurations = audioStreamDurations
+        self.audioStreamStartTimes = audioStreamStartTimes
+        self.audioStreamCodecs = audioStreamCodecs
+    }
+}
+
+public struct ProgressUpdate: Sendable {
+    public enum Kind: Sendable {
+        case stage
+        case log
+        case completedFile
+        case failedFile
+        case workingDirectory
+    }
+
+    public let fraction: Double
+    public let stage: String
+    public let detail: String
+    public let kind: Kind
+    public let input: URL?
+
+    public init(
+        fraction: Double,
+        stage: String,
+        detail: String = "",
+        kind: Kind = .stage,
+        input: URL? = nil
+    ) {
+        self.fraction = min(1, max(0, fraction))
+        self.stage = stage
+        self.detail = detail
+        self.kind = kind
+        self.input = input
+    }
+}
+
+public struct BatchProcessingFailure: Sendable, Equatable {
+    public let input: URL
+    public let message: String
+
+    public init(input: URL, message: String) {
+        self.input = input
+        self.message = message
+    }
+}
+
+public struct BatchProcessingReport: Sendable, Equatable {
+    public let outputs: [URL]
+    public let failures: [BatchProcessingFailure]
+
+    public init(outputs: [URL], failures: [BatchProcessingFailure]) {
+        self.outputs = outputs
+        self.failures = failures
+    }
+
+    public var attemptedCount: Int { outputs.count + failures.count }
+    public var succeededCount: Int { outputs.count }
+    public var failedCount: Int { failures.count }
+    public var isCompleteSuccess: Bool { failures.isEmpty }
+}
+
+public struct EncoderPreflightSize: Sendable, Equatable {
+    public let width: Int
+    public let height: Int
+
+    public init(width: Int, height: Int) {
+        self.width = width
+        self.height = height
+    }
+
+    public var description: String { "\(width)×\(height)" }
+}
+
+public struct EncoderFallbackRequest: Sendable, Equatable {
+    public let requestedCodec: VideoCodec
+    public let targetSize: EncoderPreflightSize
+    public let failedHardwareChecks: [String]
+    public let softwareEncoderTitle: String
+
+    public init(
+        requestedCodec: VideoCodec,
+        targetSize: EncoderPreflightSize,
+        failedHardwareChecks: [String],
+        softwareEncoderTitle: String
+    ) {
+        self.requestedCodec = requestedCodec
+        self.targetSize = targetSize
+        self.failedHardwareChecks = failedHardwareChecks
+        self.softwareEncoderTitle = softwareEncoderTitle
+    }
+}
+
+public enum ProcessorError: LocalizedError {
+    case missingTools(String)
+    case unsupportedInput(URL)
+    case invalidMedia(String)
+    case processFailed(command: String, code: Int32, output: String)
+    case cancelled
+    case insufficientSpace(requiredGB: Double, availableGB: Double)
+    case noFrames
+    case invalidOptions(String)
+    case outputValidationFailed(String)
+    case encoderFallbackDeclined
+
+    public var errorDescription: String? {
+        switch self {
+        case .missingTools(let detail): return "处理环境未准备完成。\(detail)"
+        case .unsupportedInput(let url): return "不支持的文件：\(url.lastPathComponent)"
+        case .invalidMedia(let detail): return "无法读取媒体信息：\(detail)"
+        case .processFailed(let command, let code, let output):
+            let tail = output.split(separator: "\n", omittingEmptySubsequences: true).suffix(18).joined(separator: "\n")
+            return "工具执行失败（退出码 \(code)）\n\(command)\n\(tail)"
+        case .cancelled: return "任务已取消"
+        case .insufficientSpace(let required, let available):
+            return String(format: "临时空间不足：当前分段约需 %.1f GB，可用 %.1f GB。请选择空间更充足的输出磁盘。", required, available)
+        case .noFrames: return "没有从视频中提取到可处理的画面"
+        case .invalidOptions(let detail): return "处理参数无效：\(detail)"
+        case .outputValidationFailed(let detail): return "输出文件校验失败：\(detail)"
+        case .encoderFallbackDeclined: return "硬件视频编码不可用，已取消本次任务"
+        }
+    }
+}
+
+public enum SupportedMedia {
+    public static let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "webp", "heic", "heif", "tif", "tiff", "bmp"]
+    public static let nativeUpscaleExtensions: Set<String> = ["jpg", "jpeg", "png", "webp"]
+    public static let videoExtensions: Set<String> = ["mp4", "mov", "mkv", "avi", "webm", "m4v", "ts", "mts", "m2ts"]
+
+    public static func accepts(_ url: URL, for mode: TaskMode) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        return mode.expectsImages ? imageExtensions.contains(ext) : videoExtensions.contains(ext)
+    }
+}

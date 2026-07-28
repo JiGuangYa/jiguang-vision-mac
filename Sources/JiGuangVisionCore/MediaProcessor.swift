@@ -1,0 +1,1437 @@
+import Foundation
+
+public final class MediaProcessor: @unchecked Sendable {
+    public typealias ProgressHandler = @Sendable (ProgressUpdate) -> Void
+    public typealias EncoderFallbackHandler = @Sendable (EncoderFallbackRequest) async -> Bool
+
+    private let runner: ProcessRunner
+    private let generativeProcessor: GenerativeImageProcessor
+    private let cancellationLock = NSLock()
+    private var cancellationRequested = false
+
+    public init(
+        runner: ProcessRunner = ProcessRunner(),
+        generativeProcessor: GenerativeImageProcessor = GenerativeImageProcessor()
+    ) {
+        self.runner = runner
+        self.generativeProcessor = generativeProcessor
+    }
+
+    public func cancel() {
+        cancellationLock.lock()
+        cancellationRequested = true
+        cancellationLock.unlock()
+        runner.cancel()
+    }
+
+    public func process(
+        inputs: [URL],
+        mode: TaskMode,
+        options: ProcessingOptions,
+        encoderFallbackHandler: EncoderFallbackHandler? = nil,
+        progress: @escaping ProgressHandler
+    ) async throws -> [URL] {
+        resetCancellation()
+        let tools = try validatedTools(for: mode, options: options)
+        guard !inputs.isEmpty else { return [] }
+
+        var outputs: [URL] = []
+        for (index, input) in inputs.enumerated() {
+            try checkCancellation()
+            let mappedProgress = mappedProgressHandler(
+                index: index,
+                count: inputs.count,
+                input: input,
+                progress: progress
+            )
+            let output = try await processSingle(
+                input,
+                mode: mode,
+                options: options,
+                tools: tools,
+                encoderFallbackHandler: encoderFallbackHandler,
+                progress: mappedProgress
+            )
+            outputs.append(output)
+            mappedProgress(ProgressUpdate(fraction: 1, stage: "已完成", detail: output.path, kind: .completedFile))
+        }
+        return outputs
+    }
+
+    /// Processes every file independently. Invalid media or a failed quality
+    /// gate is recorded for that item while later files continue. Cancellation,
+    /// invalid global options, and an unavailable toolchain still terminate the
+    /// whole batch because retrying individual files cannot fix those states.
+    public func processBatch(
+        inputs: [URL],
+        mode: TaskMode,
+        options: ProcessingOptions,
+        encoderFallbackHandler: EncoderFallbackHandler? = nil,
+        progress: @escaping ProgressHandler
+    ) async throws -> BatchProcessingReport {
+        resetCancellation()
+        let tools = try validatedTools(for: mode, options: options)
+        guard !inputs.isEmpty else { return BatchProcessingReport(outputs: [], failures: []) }
+
+        var outputs: [URL] = []
+        var failures: [BatchProcessingFailure] = []
+        for (index, input) in inputs.enumerated() {
+            try checkCancellation()
+            let mappedProgress = mappedProgressHandler(
+                index: index,
+                count: inputs.count,
+                input: input,
+                progress: progress
+            )
+            do {
+                let output = try await processSingle(
+                    input,
+                    mode: mode,
+                    options: options,
+                    tools: tools,
+                    encoderFallbackHandler: encoderFallbackHandler,
+                    progress: mappedProgress
+                )
+                outputs.append(output)
+                mappedProgress(ProgressUpdate(
+                    fraction: 1,
+                    stage: "已完成",
+                    detail: output.path,
+                    kind: .completedFile
+                ))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as ProcessorError {
+                if case .cancelled = error { throw error }
+                if case .encoderFallbackDeclined = error { throw error }
+                failures.append(BatchProcessingFailure(input: input, message: error.localizedDescription))
+                mappedProgress(ProgressUpdate(
+                    fraction: 1,
+                    stage: "文件处理失败",
+                    detail: "\(input.lastPathComponent)：\(error.localizedDescription)",
+                    kind: .failedFile
+                ))
+            } catch {
+                failures.append(BatchProcessingFailure(input: input, message: error.localizedDescription))
+                mappedProgress(ProgressUpdate(
+                    fraction: 1,
+                    stage: "文件处理失败",
+                    detail: "\(input.lastPathComponent)：\(error.localizedDescription)",
+                    kind: .failedFile
+                ))
+            }
+        }
+        return BatchProcessingReport(outputs: outputs, failures: failures)
+    }
+
+    private func validatedTools(for mode: TaskMode, options: ProcessingOptions) throws -> ToolchainStatus {
+        if let issue = options.validationIssue(for: mode) {
+            throw ProcessorError.invalidOptions(issue)
+        }
+        let tools = ToolLocator.discover()
+        guard tools.isReady(for: mode, options: options) else {
+            throw ProcessorError.missingTools(tools.missingSummary(for: mode, options: options))
+        }
+        if mode.performsUpscale,
+           !options.usesGenerativeImageEngine(for: mode),
+           let modelDirectory = tools.realESRGANModels,
+           !options.model.isAvailable(in: modelDirectory) {
+            throw ProcessorError.missingTools("缺少超分模型：\(options.model.title)")
+        }
+        return tools
+    }
+
+    private func mappedProgressHandler(
+        index: Int,
+        count: Int,
+        input: URL,
+        progress: @escaping ProgressHandler
+    ) -> ProgressHandler {
+        let base = Double(index) / Double(count)
+        let span = 1.0 / Double(count)
+        return { update in
+            progress(ProgressUpdate(
+                fraction: base + update.fraction * span,
+                stage: update.stage,
+                detail: update.detail,
+                kind: update.kind,
+                input: update.input ?? input
+            ))
+        }
+    }
+
+    private func processSingle(
+        _ input: URL,
+        mode: TaskMode,
+        options: ProcessingOptions,
+        tools: ToolchainStatus,
+        encoderFallbackHandler: EncoderFallbackHandler?,
+        progress: @escaping ProgressHandler
+    ) async throws -> URL {
+        guard SupportedMedia.accepts(input, for: mode) else {
+            throw ProcessorError.unsupportedInput(input)
+        }
+        if mode == .imageUpscale {
+            if options.usesGenerativeImageEngine(for: mode) {
+                return try await processGenerativeImage(input, options: options, tools: tools, progress: progress)
+            }
+            return try await processImage(input, options: options, tools: tools, progress: progress)
+        }
+        return try await processVideo(
+            input,
+            mode: mode,
+            options: options,
+            tools: tools,
+            encoderFallbackHandler: encoderFallbackHandler,
+            progress: progress
+        )
+    }
+
+    private func processGenerativeImage(
+        _ input: URL,
+        options: ProcessingOptions,
+        tools: ToolchainStatus,
+        progress: @escaping ProgressHandler
+    ) async throws -> URL {
+        guard let modelDirectory = tools.generativeModels else {
+            throw ProcessorError.missingTools("缺少 VOSR 生成式模型包")
+        }
+        let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory)
+        let output = uniqueOutputURL(
+            directory: outputDirectory,
+            baseName: "\(input.deletingPathExtension().lastPathComponent)-GenAI-4x",
+            extension: "png"
+        )
+        let workRoot = outputDirectory.appendingPathComponent(".jgv-image-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workRoot) }
+        progress(ProgressUpdate(
+            fraction: 0,
+            stage: "记录暂存目录",
+            detail: workRoot.path,
+            kind: .workingDirectory
+        ))
+        let stagedOutput = workRoot.appendingPathComponent("generated.png")
+        do {
+            try await generativeProcessor.process(
+                input: input,
+                output: stagedOutput,
+                modelDirectory: modelDirectory,
+                seed: options.generativeSeed,
+                colorAlignment: options.generativeColorAlignment,
+                progress: progress,
+                checkCancellation: { [weak self] in
+                    guard let self else { throw ProcessorError.cancelled }
+                    try self.checkCancellation()
+                }
+            )
+            try checkCancellation()
+            progress(ProgressUpdate(
+                fraction: 0.995,
+                stage: "质量闸门",
+                detail: "检查空白、透明、结构失配与重复拼块"
+            ))
+            let quality = try await Task.detached(priority: .utility) {
+                try ImageQualityAuditor.audit(input: input, output: stagedOutput, profile: .generative)
+            }.value
+            progress(ProgressUpdate(
+                fraction: 0.995,
+                stage: "质量闸门",
+                detail: quality.summary,
+                kind: .log
+            ))
+        } catch {
+            throw error
+        }
+        return try AtomicOutputCommitter.commit(stagedOutput: stagedOutput, preferredDestination: output)
+    }
+
+    public func probe(_ input: URL) async throws -> MediaProbe {
+        let tools = ToolLocator.discover()
+        guard let ffprobe = tools.ffprobe else { throw ProcessorError.missingTools("缺少 FFprobe") }
+        return try await probe(input, ffprobe: ffprobe)
+    }
+
+    /// Audits an already-produced video without modifying it. Used by the CLI,
+    /// regression fixtures, and support workflows to reproduce output validation.
+    public func auditVideoOutput(
+        input: URL,
+        output: URL,
+        expectedScale: Int,
+        expectedFPS: Double,
+        expectedFrameCount: Int? = nil
+    ) async throws {
+        let tools = ToolLocator.discover()
+        guard let ffmpeg = tools.ffmpeg, let ffprobe = tools.ffprobe else {
+            throw ProcessorError.missingTools("缺少 FFmpeg/FFprobe")
+        }
+        let inputProbe = try await probe(input, ffprobe: ffprobe)
+        let expectedFrames = expectedFrameCount ?? max(1, Int((inputProbe.duration * expectedFPS).rounded()))
+        try await validateVideoOutput(
+            output,
+            input: input,
+            inputProbe: inputProbe,
+            expectedScale: expectedScale,
+            expectedFPS: expectedFPS,
+            expectedFrameCount: expectedFrames,
+            ffmpeg: ffmpeg,
+            ffprobe: ffprobe
+        )
+    }
+
+    private func processImage(
+        _ input: URL,
+        options: ProcessingOptions,
+        tools: ToolchainStatus,
+        progress: @escaping ProgressHandler
+    ) async throws -> URL {
+        guard let realESRGAN = tools.realESRGAN,
+              let realESRGANModels = tools.realESRGANModels,
+              let ffmpeg = tools.ffmpeg,
+              let ffprobe = tools.ffprobe else {
+            throw ProcessorError.missingTools(tools.missingSummary)
+        }
+        let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory)
+        let output = uniqueOutputURL(
+            directory: outputDirectory,
+            baseName: "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x",
+            extension: "png"
+        )
+        let workRoot = outputDirectory.appendingPathComponent(".jgv-image-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workRoot) }
+        progress(ProgressUpdate(
+            fraction: 0,
+            stage: "记录暂存目录",
+            detail: workRoot.path,
+            kind: .workingDirectory
+        ))
+        let stagedOutput = workRoot.appendingPathComponent("output.png")
+
+        let preparedInput: URL
+        let orientation = ImageQualityAuditor.orientation(at: input)
+        if orientation != 1 {
+            progress(ProgressUpdate(
+                fraction: 0.04,
+                stage: "规范图片方向",
+                detail: "应用 EXIF 方向 \(orientation)，避免竖拍图片旋转"
+            ))
+            preparedInput = workRoot.appendingPathComponent("oriented-input.png")
+            try await Task.detached(priority: .userInitiated) {
+                try ImageQualityAuditor.writeOrientationNormalizedPNG(from: input, to: preparedInput)
+            }.value
+        } else if SupportedMedia.nativeUpscaleExtensions.contains(input.pathExtension.lowercased()) {
+            preparedInput = input
+        } else {
+            progress(ProgressUpdate(fraction: 0.05, stage: "转换图片格式", detail: input.lastPathComponent))
+            preparedInput = workRoot.appendingPathComponent("input.png")
+            _ = try await runner.run(
+                executable: ffmpeg,
+                arguments: ["-hide_banner", "-loglevel", "warning", "-y", "-i", input.path, "-frames:v", "1", preparedInput.path],
+                onOutput: logForwarder(stage: "转换图片格式", progress: progress)
+            )
+        }
+        let inputProbe = try await probe(preparedInput, ffprobe: ffprobe)
+        guard inputProbe.width > 0, inputProbe.height > 0 else {
+            throw ProcessorError.invalidMedia("无法读取图片尺寸：\(input.lastPathComponent)")
+        }
+
+        progress(ProgressUpdate(fraction: 0.1, stage: "AI 图片超分", detail: "\(options.model.title) · \(options.scale)x"))
+        let inferenceScale = options.model.inferenceScale(for: options.scale)
+        let inferenceOutput = inferenceScale == options.scale
+            ? stagedOutput
+            : workRoot.appendingPathComponent("native-\(inferenceScale)x.png")
+        do {
+            _ = try await runner.run(
+                executable: realESRGAN,
+                arguments: realESRGANArguments(
+                    input: preparedInput,
+                    output: inferenceOutput,
+                    models: realESRGANModels,
+                    options: options,
+                    inferenceScale: inferenceScale
+                ),
+                onOutput: percentForwarder(
+                    start: 0.1,
+                    end: inferenceScale == options.scale ? 0.96 : 0.9,
+                    stage: "AI 图片超分",
+                    progress: progress
+                )
+            )
+
+            if inferenceScale != options.scale {
+                try checkCancellation()
+                progress(ProgressUpdate(
+                    fraction: 0.91,
+                    stage: "生成目标倍率",
+                    detail: "原生 \(inferenceScale)x 推理 → 高质量 \(options.scale)x"
+                ))
+                _ = try await runner.run(
+                    executable: ffmpeg,
+                    arguments: [
+                        "-hide_banner", "-loglevel", "warning", "-y",
+                        "-i", inferenceOutput.path,
+                        "-frames:v", "1",
+                        "-update", "1",
+                        "-vf", resizeFilter(from: inferenceScale, to: options.scale),
+                        stagedOutput.path,
+                    ],
+                    onOutput: logForwarder(stage: "生成目标倍率", progress: progress)
+                )
+            }
+        } catch {
+            throw error
+        }
+        try checkCancellation()
+        guard FileManager.default.fileExists(atPath: stagedOutput.path) else {
+            throw ProcessorError.invalidMedia("超分工具没有生成输出文件")
+        }
+        progress(ProgressUpdate(
+            fraction: 0.97,
+            stage: "质量闸门",
+            detail: "检查尺寸、解码、空白、透明、结构失配与重复拼块"
+        ))
+        do {
+            let quality = try await validateImageOutput(
+                stagedOutput,
+                input: preparedInput,
+                expectedWidth: inputProbe.width * options.scale,
+                expectedHeight: inputProbe.height * options.scale,
+                profile: .faithful,
+                ffmpeg: ffmpeg,
+                ffprobe: ffprobe
+            )
+            progress(ProgressUpdate(
+                fraction: 0.99,
+                stage: "质量闸门",
+                detail: quality.summary,
+                kind: .log
+            ))
+        } catch {
+            throw error
+        }
+        return try AtomicOutputCommitter.commit(stagedOutput: stagedOutput, preferredDestination: output)
+    }
+
+    private func processVideo(
+        _ input: URL,
+        mode: TaskMode,
+        options: ProcessingOptions,
+        tools: ToolchainStatus,
+        encoderFallbackHandler: EncoderFallbackHandler?,
+        progress: @escaping ProgressHandler
+    ) async throws -> URL {
+        guard let ffmpeg = tools.ffmpeg, let ffprobe = tools.ffprobe else {
+            throw ProcessorError.missingTools(tools.missingSummary)
+        }
+        let probe = try await probe(input, ffprobe: ffprobe)
+        guard probe.width > 0, probe.height > 0, probe.fps > 0, probe.duration > 0 else {
+            throw ProcessorError.invalidMedia("分辨率、帧率或时长无效")
+        }
+
+        let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory)
+        let suffix: String
+        switch mode {
+        case .videoUpscale: suffix = "AI-\(options.scale)x"
+        case .videoInterpolate: suffix = "RIFE-\(options.interpolationFactor)xFPS"
+        case .videoEnhance: suffix = "AI-\(options.scale)x-RIFE-\(options.interpolationFactor)xFPS"
+        case .imageUpscale: suffix = "AI"
+        }
+        let output = uniqueOutputURL(
+            directory: outputDirectory,
+            baseName: "\(input.deletingPathExtension().lastPathComponent)-\(suffix)",
+            extension: "mp4"
+        )
+        let workRoot = outputDirectory.appendingPathComponent(".jgv-video-\(UUID().uuidString)", isDirectory: true)
+        let segmentsDirectory = workRoot.appendingPathComponent("segments", isDirectory: true)
+        let chunkDirectory = workRoot.appendingPathComponent("chunk", isDirectory: true)
+        try FileManager.default.createDirectory(at: segmentsDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workRoot) }
+        progress(ProgressUpdate(
+            fraction: 0,
+            stage: "记录暂存目录",
+            detail: workRoot.path,
+            kind: .workingDirectory
+        ))
+
+        let plan = try makeChunkPlan(probe: probe, mode: mode, options: options, outputDirectory: outputDirectory)
+        progress(ProgressUpdate(
+            fraction: 0.01,
+            stage: "分析视频",
+            detail: String(format: "%dx%d · %.3f FPS · %.1f 秒 · %d 个分段", probe.width, probe.height, probe.fps, probe.duration, plan.chunkCount)
+        ))
+        progress(ProgressUpdate(
+            fraction: 0.015,
+            stage: "临时空间保护",
+            detail: String(format: "每段最多约 %.1f GB，完成一段即清理临时图片", plan.estimatedChunkGB),
+            kind: .log
+        ))
+
+        let outputScale = mode.performsUpscale ? options.scale : 1
+        let encoder = try await selectEncoder(
+            ffmpeg: ffmpeg,
+            width: probe.width * outputScale,
+            height: probe.height * outputScale,
+            workRoot: workRoot,
+            requestedCodec: options.videoCodec,
+            quality: options.videoQuality,
+            fallbackHandler: encoderFallbackHandler,
+            progress: progress
+        )
+        let targetFPS = probe.fps * (mode.performsInterpolation ? Double(options.interpolationFactor) : 1)
+        var segmentURLs: [URL] = []
+        var totalOutputFrames = 0
+
+        for chunkIndex in 0..<plan.chunkCount {
+            try checkCancellation()
+            if FileManager.default.fileExists(atPath: chunkDirectory.path) {
+                try FileManager.default.removeItem(at: chunkDirectory)
+            }
+            let sourceFrames = chunkDirectory.appendingPathComponent("source", isDirectory: true)
+            let upscaledFrames = chunkDirectory.appendingPathComponent("upscaled", isDirectory: true)
+            let resizedFrames = chunkDirectory.appendingPathComponent("resized", isDirectory: true)
+            let interpolatedFrames = chunkDirectory.appendingPathComponent("interpolated", isDirectory: true)
+            try FileManager.default.createDirectory(at: sourceFrames, withIntermediateDirectories: true)
+
+            let startTime = Double(chunkIndex) * plan.chunkDuration
+            let duration = min(plan.chunkDuration, max(0, probe.duration - startTime))
+            let chunkBase = 0.02 + Double(chunkIndex) / Double(plan.chunkCount) * 0.9
+            let chunkSpan = 0.9 / Double(plan.chunkCount)
+            progress(ProgressUpdate(
+                fraction: chunkBase,
+                stage: "提取画面 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                detail: String(format: "%.1f–%.1f 秒", startTime, startTime + duration)
+            ))
+
+            _ = try await runner.run(
+                executable: ffmpeg,
+                arguments: [
+                    "-hide_banner", "-loglevel", "warning", "-y",
+                    "-ss", formatDecimal(startTime), "-i", input.path,
+                    "-t", formatDecimal(duration), "-map", "0:v:0", "-fps_mode", "passthrough",
+                    sourceFrames.appendingPathComponent("%08d.png").path,
+                ],
+                onOutput: logForwarder(stage: "提取画面", progress: progress)
+            )
+            let sourceCount = countFrames(in: sourceFrames)
+            guard sourceCount > 0 else { throw ProcessorError.noFrames }
+
+            var processedFrames = sourceFrames
+            if mode.performsUpscale {
+                guard let realESRGAN = tools.realESRGAN, let realESRGANModels = tools.realESRGANModels else { throw ProcessorError.missingTools("缺少 Real-ESRGAN") }
+                let inferenceScale = options.model.inferenceScale(for: options.scale)
+                let requiresResize = inferenceScale != options.scale
+                try FileManager.default.createDirectory(at: upscaledFrames, withIntermediateDirectories: true)
+                progress(ProgressUpdate(
+                    fraction: chunkBase + chunkSpan * 0.16,
+                    stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                    detail: "\(options.model.title) · \(options.scale)x"
+                ))
+                _ = try await runner.run(
+                    executable: realESRGAN,
+                    arguments: realESRGANArguments(
+                        input: sourceFrames,
+                        output: upscaledFrames,
+                        models: realESRGANModels,
+                        options: options,
+                        inferenceScale: inferenceScale
+                    ),
+                    onOutput: percentForwarder(
+                        start: chunkBase + chunkSpan * 0.16,
+                        end: chunkBase + chunkSpan * (requiresResize ? (mode.performsInterpolation ? 0.52 : 0.70) : (mode.performsInterpolation ? 0.58 : 0.78)),
+                        stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                        progress: progress
+                    )
+                )
+                processedFrames = upscaledFrames
+                try? FileManager.default.removeItem(at: sourceFrames)
+
+                if requiresResize {
+                    try checkCancellation()
+                    try FileManager.default.createDirectory(at: resizedFrames, withIntermediateDirectories: true)
+                    progress(ProgressUpdate(
+                        fraction: chunkBase + chunkSpan * (mode.performsInterpolation ? 0.53 : 0.71),
+                        stage: "生成目标倍率 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                        detail: "原生 \(inferenceScale)x 推理 → 高质量 \(options.scale)x"
+                    ))
+                    _ = try await runner.run(
+                        executable: ffmpeg,
+                        arguments: [
+                            "-hide_banner", "-loglevel", "warning", "-y",
+                            "-i", upscaledFrames.appendingPathComponent("%08d.png").path,
+                            "-vf", resizeFilter(from: inferenceScale, to: options.scale),
+                            resizedFrames.appendingPathComponent("%08d.png").path,
+                        ],
+                        onOutput: logForwarder(stage: "生成目标倍率", progress: progress)
+                    )
+                    try? FileManager.default.removeItem(at: upscaledFrames)
+                    processedFrames = resizedFrames
+                }
+            }
+
+            if mode.performsInterpolation {
+                guard let rife = tools.rife, let rifeModel = tools.rifeModel else { throw ProcessorError.missingTools("缺少 RIFE") }
+                try FileManager.default.createDirectory(at: interpolatedFrames, withIntermediateDirectories: true)
+                let inputCount = countFrames(in: processedFrames)
+                let targetCount = max(2, inputCount * options.interpolationFactor)
+                progress(ProgressUpdate(
+                    fraction: chunkBase + chunkSpan * (mode.performsUpscale ? 0.6 : 0.22),
+                    stage: "RIFE 补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                    detail: "\(options.interpolationFactor)x 帧率"
+                ))
+                _ = try await runner.run(
+                    executable: rife,
+                    arguments: [
+                        "-i", processedFrames.path,
+                        "-o", interpolatedFrames.path,
+                        "-n", String(targetCount),
+                        "-m", rifeModel.path,
+                        "-g", "0",
+                        "-f", "%08d.png",
+                    ],
+                    onOutput: percentForwarder(
+                        start: chunkBase + chunkSpan * (mode.performsUpscale ? 0.6 : 0.22),
+                        end: chunkBase + chunkSpan * 0.8,
+                        stage: "RIFE 补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                        progress: progress
+                    )
+                )
+                if processedFrames != sourceFrames { try? FileManager.default.removeItem(at: processedFrames) }
+                processedFrames = interpolatedFrames
+            }
+
+            let outputFrameCount = countFrames(in: processedFrames)
+            guard outputFrameCount > 0 else { throw ProcessorError.noFrames }
+            totalOutputFrames += outputFrameCount
+            let segmentURL = segmentsDirectory.appendingPathComponent(String(format: "segment_%05d.mp4", chunkIndex))
+            progress(ProgressUpdate(
+                fraction: chunkBase + chunkSpan * 0.82,
+                stage: "编码视频 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                detail: encoder.title
+            ))
+            _ = try await runner.run(
+                executable: ffmpeg,
+                arguments: encodeArguments(frames: processedFrames, fps: targetFPS, encoder: encoder, output: segmentURL),
+                onOutput: logForwarder(stage: "编码视频", progress: progress)
+            )
+            segmentURLs.append(segmentURL)
+        }
+
+        try checkCancellation()
+        progress(ProgressUpdate(fraction: 0.93, stage: "合并视频分段", detail: "共 \(segmentURLs.count) 段"))
+        let manifest = segmentsDirectory.appendingPathComponent("segments.txt")
+        let manifestText = segmentURLs.map { "file '\($0.lastPathComponent)'" }.joined(separator: "\n") + "\n"
+        try manifestText.write(to: manifest, atomically: true, encoding: .utf8)
+        let silentVideo = workRoot.appendingPathComponent("video.mp4")
+        _ = try await runner.run(
+            executable: ffmpeg,
+            arguments: ["-hide_banner", "-loglevel", "warning", "-y", "-f", "concat", "-safe", "0", "-i", manifest.path, "-c", "copy", silentVideo.path],
+            currentDirectory: segmentsDirectory,
+            onOutput: logForwarder(stage: "合并视频分段", progress: progress)
+        )
+
+        let finalTemporary = workRoot.appendingPathComponent("final.mp4")
+        let outputDuration = Double(totalOutputFrames) / targetFPS
+        if probe.hasAudio || options.preserveMetadata {
+            let muxStage = probe.hasAudio ? "合并原始音轨" : "保留媒体信息"
+            let audioPlan = Self.audioMuxPlan(for: probe, bitrate: options.videoQuality.audioBitrate)
+            let muxDetail: String
+            if probe.hasAudio {
+                let copied = audioPlan.filter(\.copiesSource).count
+                let converted = audioPlan.count - copied
+                switch (copied, converted) {
+                case (_, 0): muxDetail = "原样保留全部 \(copied) 条兼容音轨"
+                case (0, _): muxDetail = "\(converted) 条音轨按需转换为 AAC"
+                default: muxDetail = "\(copied) 条兼容音轨原样保留，\(converted) 条转换为 AAC"
+                }
+            } else {
+                muxDetail = "复制来源元数据与章节"
+            }
+            progress(ProgressUpdate(fraction: 0.965, stage: muxStage, detail: muxDetail))
+            var muxArguments = [
+                "-hide_banner", "-loglevel", "warning", "-y",
+                "-i", silentVideo.path, "-i", input.path,
+                "-map", "0:v:0", "-map", "1:a?",
+                "-c:v", "copy",
+                "-t", formatDecimal(outputDuration), "-movflags", "+faststart",
+            ]
+            for (index, item) in audioPlan.enumerated() {
+                muxArguments += ["-c:a:\(index)", item.copiesSource ? "copy" : item.outputCodec]
+                if !item.copiesSource {
+                    muxArguments += ["-b:a:\(index)", item.bitrate]
+                }
+            }
+            if options.preserveMetadata {
+                muxArguments += ["-map_metadata", "1", "-map_chapters", "1"]
+            }
+            muxArguments.append(finalTemporary.path)
+            _ = try await runner.run(
+                executable: ffmpeg,
+                arguments: muxArguments,
+                onOutput: logForwarder(stage: muxStage, progress: progress)
+            )
+        } else {
+            try FileManager.default.moveItem(at: silentVideo, to: finalTemporary)
+        }
+        progress(ProgressUpdate(fraction: 0.985, stage: "校验输出", detail: "检查分辨率、帧数、音画时序、黑帧和冻结"))
+        try await validateVideoOutput(
+            finalTemporary,
+            input: input,
+            inputProbe: probe,
+            expectedScale: outputScale,
+            expectedFPS: targetFPS,
+            expectedFrameCount: totalOutputFrames,
+            ffmpeg: ffmpeg,
+            ffprobe: ffprobe
+        )
+        return try AtomicOutputCommitter.commit(stagedOutput: finalTemporary, preferredDestination: output)
+    }
+
+    private struct ChunkPlan {
+        let chunkDuration: Double
+        let chunkCount: Int
+        let estimatedChunkGB: Double
+    }
+
+    private func makeChunkPlan(
+        probe: MediaProbe,
+        mode: TaskMode,
+        options: ProcessingOptions,
+        outputDirectory: URL
+    ) throws -> ChunkPlan {
+        let basePixels = Double(probe.width) * Double(probe.height)
+        let inferenceScale = options.model.inferenceScale(for: options.scale)
+        let upscaleMultiplier = mode.performsUpscale ? Double(options.scale * options.scale) : 1
+        let inferenceMultiplier = mode.performsUpscale ? Double(inferenceScale * inferenceScale) : 1
+        let interpolationMultiplier = mode.performsInterpolation ? Double(options.interpolationFactor) : 1
+        let sourceBytes = basePixels * 3 * 0.72
+        let enhancedBytes = basePixels * upscaleMultiplier * 3 * 0.72
+        let inferenceBytes = basePixels * inferenceMultiplier * 3 * 0.72
+        var bytesPerSourceFrame = sourceBytes
+        if mode.performsUpscale {
+            bytesPerSourceFrame += inferenceBytes
+            if inferenceScale != options.scale { bytesPerSourceFrame += enhancedBytes }
+        }
+        if mode.performsInterpolation { bytesPerSourceFrame += enhancedBytes * interpolationMultiplier }
+
+        let requestedBudget = max(1, options.chunkStorageLimitGB) * 1_000_000_000
+        let availableBytes = availableSpace(at: outputDirectory)
+        let safeBudget = min(requestedBudget, Double(availableBytes) * 0.65)
+        let minimumFrames = 8
+        let minimumRequired = bytesPerSourceFrame * Double(minimumFrames)
+        if minimumRequired > Double(availableBytes) * 0.8 {
+            throw ProcessorError.insufficientSpace(
+                requiredGB: minimumRequired / 1_000_000_000,
+                availableGB: Double(availableBytes) / 1_000_000_000
+            )
+        }
+        let framesPerChunk = max(minimumFrames, min(300, Int(safeBudget / max(1, bytesPerSourceFrame))))
+        let chunkDuration = max(0.25, Double(framesPerChunk) / probe.fps)
+        let chunkCount = max(1, Int(ceil(probe.duration / chunkDuration)))
+        let estimateGB = bytesPerSourceFrame * Double(framesPerChunk) / 1_000_000_000
+        return ChunkPlan(chunkDuration: chunkDuration, chunkCount: chunkCount, estimatedChunkGB: estimateGB)
+    }
+
+    private struct VideoEncoder {
+        enum Backend {
+            case hevcVideoToolbox
+            case h264VideoToolbox
+            case hevcSoftware
+            case h264Software
+        }
+
+        let backend: Backend
+        let quality: VideoQuality
+
+        var usesHardware: Bool {
+            switch backend {
+            case .hevcVideoToolbox, .h264VideoToolbox: return true
+            case .hevcSoftware, .h264Software: return false
+            }
+        }
+
+        var title: String {
+            switch backend {
+            case .hevcVideoToolbox: return "Apple VideoToolbox · HEVC · \(quality.title)"
+            case .h264VideoToolbox: return "Apple VideoToolbox · H.264 · \(quality.title)"
+            case .hevcSoftware: return "CPU · HEVC · \(quality.title)"
+            case .h264Software: return "CPU · H.264 · \(quality.title)"
+            }
+        }
+
+        var arguments: [String] {
+            let hardwareQuality: String
+            let h264CRF: String
+            let hevcCRF: String
+            switch quality {
+            case .compact:
+                hardwareQuality = "55"
+                h264CRF = "23"
+                hevcCRF = "28"
+            case .balanced:
+                hardwareQuality = "65"
+                h264CRF = "18"
+                hevcCRF = "22"
+            case .high:
+                hardwareQuality = "80"
+                h264CRF = "14"
+                hevcCRF = "17"
+            }
+
+            switch backend {
+            case .hevcVideoToolbox:
+                return [
+                    "-c:v", "hevc_videotoolbox", "-q:v", hardwareQuality,
+                    "-tag:v", "hvc1", "-allow_sw", "0", "-spatial_aq", "1",
+                ]
+            case .h264VideoToolbox:
+                return [
+                    "-c:v", "h264_videotoolbox", "-q:v", hardwareQuality,
+                    "-profile:v", "high", "-allow_sw", "0", "-spatial_aq", "1",
+                ]
+            case .hevcSoftware:
+                return ["-c:v", "libx265", "-preset", "medium", "-crf", hevcCRF, "-tag:v", "hvc1"]
+            case .h264Software:
+                return ["-c:v", "libx264", "-preset", "medium", "-crf", h264CRF, "-profile:v", "high"]
+            }
+        }
+    }
+
+    private func selectEncoder(
+        ffmpeg: URL,
+        width: Int,
+        height: Int,
+        workRoot: URL,
+        requestedCodec: VideoCodec,
+        quality: VideoQuality,
+        fallbackHandler: EncoderFallbackHandler?,
+        progress: @escaping ProgressHandler
+    ) async throws -> VideoEncoder {
+        let testOutput = workRoot.appendingPathComponent("encoder-test.mp4")
+        let targetSize = Self.evenEncoderSize(width: width, height: height)
+        let candidates: [VideoEncoder.Backend]
+        switch requestedCodec {
+        case .automatic:
+            candidates = [.hevcVideoToolbox, .h264VideoToolbox, .h264Software]
+        case .hevc:
+            candidates = [.hevcVideoToolbox, .hevcSoftware]
+        case .h264:
+            candidates = [.h264VideoToolbox, .h264Software]
+        }
+
+        var lastError: Error?
+        var failedHardwareChecks: [String] = []
+        for backend in candidates {
+            let candidate = VideoEncoder(backend: backend, quality: quality)
+            if !candidate.usesHardware, !failedHardwareChecks.isEmpty, let fallbackHandler {
+                let request = EncoderFallbackRequest(
+                    requestedCodec: requestedCodec,
+                    targetSize: targetSize,
+                    failedHardwareChecks: failedHardwareChecks,
+                    softwareEncoderTitle: candidate.title
+                )
+                progress(ProgressUpdate(
+                    fraction: 0.018,
+                    stage: "等待编码回退确认",
+                    detail: "Apple 硬件编码不可用；是否仅本次改用 \(candidate.title)"
+                ))
+                guard await fallbackHandler(request) else {
+                    throw ProcessorError.encoderFallbackDeclined
+                }
+                try checkCancellation()
+                progress(ProgressUpdate(
+                    fraction: 0.018,
+                    stage: "编码器检查",
+                    detail: "用户已确认仅本次改用 \(candidate.title)",
+                    kind: .log
+                ))
+            }
+
+            let preflightSizes = candidate.usesHardware
+                ? Self.hardwareEncoderPreflightSizes(targetWidth: targetSize.width, targetHeight: targetSize.height)
+                : [targetSize]
+            var currentSize = targetSize
+            do {
+                for size in preflightSizes {
+                    currentSize = size
+                    try checkCancellation()
+                    _ = try await runner.run(
+                        executable: ffmpeg,
+                        arguments: [
+                            "-hide_banner", "-loglevel", "error", "-y",
+                            "-f", "lavfi", "-i", "color=black:size=\(size.width)x\(size.height):rate=1",
+                            "-frames:v", "1",
+                        ] + candidate.arguments + ["-pix_fmt", "yuv420p", testOutput.path]
+                    )
+                    try? FileManager.default.removeItem(at: testOutput)
+                    if candidate.usesHardware {
+                        progress(ProgressUpdate(
+                            fraction: 0.018,
+                            stage: "编码器检查",
+                            detail: "\(candidate.title) · \(size.description) 预检通过",
+                            kind: .log
+                        ))
+                    }
+                }
+                progress(ProgressUpdate(fraction: 0.018, stage: "编码器检查", detail: "已选择 \(candidate.title)", kind: .log))
+                return candidate
+            } catch ProcessorError.cancelled {
+                throw ProcessorError.cancelled
+            } catch {
+                lastError = error
+                try? FileManager.default.removeItem(at: testOutput)
+                if candidate.usesHardware {
+                    failedHardwareChecks.append("\(candidate.title) · \(currentSize.description)")
+                }
+                progress(ProgressUpdate(
+                    fraction: 0.018,
+                    stage: "编码器检查",
+                    detail: "\(candidate.title) · \(currentSize.description) 不可用，尝试后备方案",
+                    kind: .log
+                ))
+            }
+        }
+        throw lastError ?? ProcessorError.invalidMedia("没有可用的视频编码器")
+    }
+
+    public static func hardwareEncoderPreflightSizes(
+        targetWidth: Int,
+        targetHeight: Int
+    ) -> [EncoderPreflightSize] {
+        let baseline = EncoderPreflightSize(width: 1280, height: 720)
+        let target = evenEncoderSize(width: targetWidth, height: targetHeight)
+        return target == baseline ? [baseline] : [baseline, target]
+    }
+
+    private static func evenEncoderSize(width: Int, height: Int) -> EncoderPreflightSize {
+        EncoderPreflightSize(
+            width: max(2, width / 2 * 2),
+            height: max(2, height / 2 * 2)
+        )
+    }
+
+    private func encodeArguments(frames: URL, fps: Double, encoder: VideoEncoder, output: URL) -> [String] {
+        [
+            "-hide_banner", "-loglevel", "warning", "-y",
+            "-framerate", formatDecimal(fps),
+            "-i", frames.appendingPathComponent("%08d.png").path,
+            "-an", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        ] + encoder.arguments + ["-pix_fmt", "yuv420p", "-movflags", "+faststart", output.path]
+    }
+
+    private func realESRGANArguments(
+        input: URL,
+        output: URL,
+        models: URL,
+        options: ProcessingOptions,
+        inferenceScale: Int
+    ) -> [String] {
+        var arguments = [
+            "-i", input.path,
+            "-o", output.path,
+            "-s", String(inferenceScale),
+            "-n", options.model.rawValue,
+            "-m", models.path,
+            "-t", String(options.tileSize),
+            "-g", "0",
+            "-f", "png",
+        ]
+        if options.useTTA { arguments.append("-x") }
+        return arguments
+    }
+
+    private func resizeFilter(from inferenceScale: Int, to requestedScale: Int) -> String {
+        "scale=iw*\(requestedScale)/\(inferenceScale):ih*\(requestedScale)/\(inferenceScale):flags=lanczos"
+    }
+
+    private func validateImageOutput(
+        _ output: URL,
+        input: URL,
+        expectedWidth: Int,
+        expectedHeight: Int,
+        profile: ImageQualityProfile,
+        ffmpeg: URL,
+        ffprobe: URL
+    ) async throws -> ImageQualityMetrics {
+        let result = try await probe(output, ffprobe: ffprobe)
+        guard result.width == expectedWidth, result.height == expectedHeight else {
+            throw ProcessorError.outputValidationFailed(
+                "图片尺寸应为 \(expectedWidth)x\(expectedHeight)，实际为 \(result.width)x\(result.height)"
+            )
+        }
+        guard fileSize(of: output) > 0 else {
+            throw ProcessorError.outputValidationFailed("图片文件为空")
+        }
+        _ = try await runner.run(
+            executable: ffmpeg,
+            arguments: [
+                "-hide_banner", "-loglevel", "error",
+                "-i", output.path, "-frames:v", "1", "-f", "null", "-",
+            ]
+        )
+        return try await Task.detached(priority: .utility) {
+            try ImageQualityAuditor.audit(input: input, output: output, profile: profile)
+        }.value
+    }
+
+    private func validateVideoOutput(
+        _ output: URL,
+        input: URL,
+        inputProbe: MediaProbe,
+        expectedScale: Int,
+        expectedFPS: Double,
+        expectedFrameCount: Int,
+        ffmpeg: URL,
+        ffprobe: URL
+    ) async throws {
+        let result = try await probe(output, ffprobe: ffprobe)
+        let expectedWidth = max(2, inputProbe.width * expectedScale / 2 * 2)
+        let expectedHeight = max(2, inputProbe.height * expectedScale / 2 * 2)
+        guard result.width == expectedWidth, result.height == expectedHeight else {
+            throw ProcessorError.outputValidationFailed(
+                "视频尺寸应为 \(expectedWidth)x\(expectedHeight)，实际为 \(result.width)x\(result.height)"
+            )
+        }
+        let fpsTolerance = max(0.01, expectedFPS * 0.001)
+        guard abs(result.fps - expectedFPS) <= fpsTolerance else {
+            throw ProcessorError.outputValidationFailed(
+                String(format: "视频帧率应为 %.3f，实际为 %.3f", expectedFPS, result.fps)
+            )
+        }
+        let durationTolerance = max(0.5, 2 / max(1, expectedFPS))
+        guard abs(result.duration - inputProbe.duration) <= durationTolerance else {
+            throw ProcessorError.outputValidationFailed(
+                String(format: "视频时长应约为 %.3f 秒，实际为 %.3f 秒", inputProbe.duration, result.duration)
+            )
+        }
+        if result.audioStreamCount != inputProbe.audioStreamCount {
+            throw ProcessorError.outputValidationFailed(
+                "输入含 \(inputProbe.audioStreamCount) 条音轨，输出只有 \(result.audioStreamCount) 条"
+            )
+        }
+        if let codecIssue = Self.audioCodecIssue(input: inputProbe, output: result) {
+            throw ProcessorError.outputValidationFailed(codecIssue)
+        }
+        if result.frameCountIsReported && abs(result.frameCount - expectedFrameCount) > 1 {
+            throw ProcessorError.outputValidationFailed(
+                "视频应包含约 \(expectedFrameCount) 帧，实际编码 \(result.frameCount) 帧"
+            )
+        }
+        if let timelineIssue = Self.audioTimelineIssue(input: inputProbe, output: result) {
+            throw ProcessorError.outputValidationFailed(timelineIssue)
+        }
+        guard result.frameCount > 0, fileSize(of: output) > 0 else {
+            throw ProcessorError.outputValidationFailed("视频没有有效画面或文件为空")
+        }
+        let lumaSamples = try await firstFrameLumaSamples(output, ffmpeg: ffmpeg)
+        if Self.hasAlternatingBlackPattern(lumaSamples) {
+            throw ProcessorError.outputValidationFailed("检测到交替黑帧，已阻止保存异常视频")
+        }
+        try await validateTemporalContinuity(
+            input: input,
+            output: output,
+            duration: min(inputProbe.duration, result.duration),
+            ffmpeg: ffmpeg
+        )
+    }
+
+    private func firstFrameLumaSamples(_ output: URL, ffmpeg: URL) async throws -> [Double] {
+        let text = try await runner.run(
+            executable: ffmpeg,
+            arguments: [
+                "-hide_banner", "-loglevel", "error",
+                "-i", output.path,
+                "-vf", "select=lt(n\\,16),signalstats,metadata=print:file=-",
+                "-an", "-f", "null", "-",
+            ]
+        )
+        return text.split(whereSeparator: \Character.isNewline).compactMap { line in
+            let prefix = "lavfi.signalstats.YAVG="
+            guard line.hasPrefix(prefix) else { return nil }
+            return Double(line.dropFirst(prefix.count))
+        }
+    }
+
+    public static func hasAlternatingBlackPattern(_ lumaSamples: [Double]) -> Bool {
+        guard lumaSamples.count >= 6 else { return false }
+        let even = lumaSamples.enumerated().compactMap { $0.offset.isMultiple(of: 2) ? $0.element : nil }
+        let odd = lumaSamples.enumerated().compactMap { $0.offset.isMultiple(of: 2) ? nil : $0.element }
+        guard !even.isEmpty, !odd.isEmpty else { return false }
+
+        func ratio(_ values: [Double], matching predicate: (Double) -> Bool) -> Double {
+            Double(values.filter(predicate).count) / Double(values.count)
+        }
+
+        let evenBlack = ratio(even) { $0 <= 18.5 }
+        let oddBlack = ratio(odd) { $0 <= 18.5 }
+        let evenVisible = ratio(even) { $0 >= 24 }
+        let oddVisible = ratio(odd) { $0 >= 24 }
+        return (evenBlack >= 0.8 && oddVisible >= 0.8) || (oddBlack >= 0.8 && evenVisible >= 0.8)
+    }
+
+    public static func audioTimelineIssue(input: MediaProbe, output: MediaProbe) -> String? {
+        guard input.audioStreamCount == output.audioStreamCount else {
+            return "输入含 \(input.audioStreamCount) 条音轨，输出只有 \(output.audioStreamCount) 条"
+        }
+        for index in 0..<input.audioStreamCount {
+            let inputDuration = input.audioStreamDurations.indices.contains(index)
+                ? input.audioStreamDurations[index] : 0
+            let outputDuration = output.audioStreamDurations.indices.contains(index)
+                ? output.audioStreamDurations[index] : 0
+            if inputDuration > 0, outputDuration > 0 {
+                let expectedDuration = min(inputDuration, output.duration)
+                let tolerance = max(0.35, expectedDuration * 0.01)
+                if abs(outputDuration - expectedDuration) > tolerance {
+                    return String(
+                        format: "第 %d 条音轨时长漂移：应约 %.3f 秒，实际 %.3f 秒",
+                        index + 1, expectedDuration, outputDuration
+                    )
+                }
+            }
+
+            let inputStart = input.audioStreamStartTimes.indices.contains(index)
+                ? input.audioStreamStartTimes[index] : input.videoStartTime
+            let outputStart = output.audioStreamStartTimes.indices.contains(index)
+                ? output.audioStreamStartTimes[index] : output.videoStartTime
+            let inputOffset = inputStart - input.videoStartTime
+            let outputOffset = outputStart - output.videoStartTime
+            if abs(outputOffset - inputOffset) > 0.25 {
+                return String(
+                    format: "第 %d 条音轨起点漂移：输入偏移 %.3f 秒，输出偏移 %.3f 秒",
+                    index + 1, inputOffset, outputOffset
+                )
+            }
+        }
+        return nil
+    }
+
+    public struct AudioMuxItem: Sendable, Equatable {
+        public let sourceCodec: String
+        public let outputCodec: String
+        public let copiesSource: Bool
+        public let bitrate: String
+
+        public init(sourceCodec: String, outputCodec: String, copiesSource: Bool, bitrate: String) {
+            self.sourceCodec = sourceCodec
+            self.outputCodec = outputCodec
+            self.copiesSource = copiesSource
+            self.bitrate = bitrate
+        }
+    }
+
+    /// Conservative QuickTime/MP4 allowlist. Codecs outside this set are
+    /// transcoded independently so one incompatible track does not force a
+    /// lossy re-encode of every other track.
+    public static func audioMuxPlan(for input: MediaProbe, bitrate: String) -> [AudioMuxItem] {
+        let copyableCodecs: Set<String> = ["aac", "alac", "ac3", "eac3", "mp3"]
+        return (0..<input.audioStreamCount).map { index in
+            let source = input.audioStreamCodecs.indices.contains(index)
+                ? input.audioStreamCodecs[index].lowercased()
+                : ""
+            let copiesSource = copyableCodecs.contains(source)
+            return AudioMuxItem(
+                sourceCodec: source,
+                outputCodec: copiesSource ? source : "aac",
+                copiesSource: copiesSource,
+                bitrate: bitrate
+            )
+        }
+    }
+
+    public static func audioCodecIssue(input: MediaProbe, output: MediaProbe) -> String? {
+        let expected = audioMuxPlan(for: input, bitrate: "").map(\.outputCodec)
+        guard expected.count == output.audioStreamCount else {
+            return "音轨数量不一致，无法验证编码格式"
+        }
+        for (index, expectedCodec) in expected.enumerated() {
+            let actualCodec = output.audioStreamCodecs.indices.contains(index)
+                ? output.audioStreamCodecs[index].lowercased()
+                : ""
+            if actualCodec != expectedCodec {
+                return "第 \(index + 1) 条音轨编码应为 \(expectedCodec)，实际为 \(actualCodec.isEmpty ? "未知" : actualCodec)"
+            }
+        }
+        return nil
+    }
+
+    public static func temporalSampleStarts(duration: Double, window: Double = 3) -> [Double] {
+        guard duration > 0, window > 0 else { return [] }
+        let maximumStart = max(0, duration - window)
+        if maximumStart == 0 { return [0] }
+        let fractions: [Double] = duration <= 12 ? [0, 1] : [0, 0.25, 0.5, 0.75, 1]
+        var result: [Double] = []
+        for fraction in fractions {
+            let value = maximumStart * fraction
+            if result.last.map({ abs($0 - value) > 0.01 }) ?? true { result.append(value) }
+        }
+        return result
+    }
+
+    public static func longestFreezeDuration(in detectorOutput: String, analyzedDuration: Double) -> Double {
+        var longest = 0.0
+        var openFreezeStart: Double?
+        for line in detectorOutput.split(whereSeparator: \Character.isNewline).map(String.init) {
+            if let value = freezeValue(in: line, marker: "lavfi.freezedetect.freeze_start:") {
+                openFreezeStart = value
+            }
+            if let value = freezeValue(in: line, marker: "lavfi.freezedetect.freeze_duration:") {
+                longest = max(longest, value)
+            }
+            if line.contains("lavfi.freezedetect.freeze_end:") { openFreezeStart = nil }
+        }
+        if let openFreezeStart {
+            longest = max(longest, max(0, analyzedDuration - openFreezeStart))
+        }
+        return longest
+    }
+
+    private static func freezeValue(in line: String, marker: String) -> Double? {
+        guard let range = line.range(of: marker) else { return nil }
+        let tail = line[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let token = tail.split(whereSeparator: { $0 == " " || $0 == "\t" }).first else { return nil }
+        return Double(token)
+    }
+
+    private func validateTemporalContinuity(
+        input: URL,
+        output: URL,
+        duration: Double,
+        ffmpeg: URL
+    ) async throws {
+        let window = 3.0
+        for start in Self.temporalSampleStarts(duration: duration, window: window) {
+            try checkCancellation()
+            let analyzedDuration = min(window, max(0, duration - start))
+            guard analyzedDuration > 0 else { continue }
+            let outputFreeze = try await longestFreeze(
+                in: output,
+                start: start,
+                duration: analyzedDuration,
+                ffmpeg: ffmpeg
+            )
+            guard outputFreeze >= 1.25 else { continue }
+            let inputFreeze = try await longestFreeze(
+                in: input,
+                start: start,
+                duration: analyzedDuration,
+                ffmpeg: ffmpeg
+            )
+            if outputFreeze > inputFreeze + 0.75 {
+                throw ProcessorError.outputValidationFailed(String(
+                    format: "在 %.1f 秒附近检测到新增长冻结：输出 %.2f 秒，原片 %.2f 秒",
+                    start, outputFreeze, inputFreeze
+                ))
+            }
+        }
+    }
+
+    private func longestFreeze(
+        in video: URL,
+        start: Double,
+        duration: Double,
+        ffmpeg: URL
+    ) async throws -> Double {
+        let text = try await runner.run(
+            executable: ffmpeg,
+            arguments: [
+                "-hide_banner", "-loglevel", "info",
+                "-ss", formatDecimal(start), "-i", video.path,
+                "-t", formatDecimal(duration),
+                "-vf", "scale=320:-2:force_original_aspect_ratio=decrease,freezedetect=n=-50dB:d=1",
+                "-an", "-f", "null", "-",
+            ]
+        )
+        return Self.longestFreezeDuration(in: text, analyzedDuration: duration)
+    }
+
+    private func probe(_ input: URL, ffprobe: URL) async throws -> MediaProbe {
+        let output = try await runner.run(
+            executable: ffprobe,
+            arguments: ["-v", "error", "-show_streams", "-show_format", "-of", "json", input.path]
+        )
+        guard let data = output.data(using: .utf8),
+              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let streams = json["streams"] as? [[String: Any]],
+              let video = streams.first(where: { ($0["codec_type"] as? String) == "video" }) else {
+            throw ProcessorError.invalidMedia(input.lastPathComponent)
+        }
+        let format = json["format"] as? [String: Any]
+        let width = numberInt(video["width"])
+        let height = numberInt(video["height"])
+        let fps = Self.parseRate((video["avg_frame_rate"] as? String) ?? (video["r_frame_rate"] as? String) ?? "0/1")
+        let duration = numberDouble(video["duration"]) ?? numberDouble(format?["duration"]) ?? 0
+        let reportedFrames = numberInt(video["nb_frames"])
+        let estimatedFrames = max(1, Int((duration * fps).rounded()))
+        let frameCount = reportedFrames > 0 ? reportedFrames : estimatedFrames
+        let audioStreams = streams.filter { ($0["codec_type"] as? String) == "audio" }
+        let audioStreamCount = audioStreams.count
+        let formatDuration = numberDouble(format?["duration"]) ?? duration
+        let videoStartTime = numberDouble(video["start_time"]) ?? 0
+        let audioDurations = audioStreams.map { stream in
+            if let duration = numberDouble(stream["duration"]) { return duration }
+            if let tags = stream["tags"] as? [String: Any],
+               let taggedDuration = tags["DURATION"] as? String,
+               let duration = Self.parseClockDuration(taggedDuration) {
+                return duration
+            }
+            return formatDuration
+        }
+        let audioStartTimes = audioStreams.map { numberDouble($0["start_time"]) ?? videoStartTime }
+        let audioCodecs = audioStreams.map { ($0["codec_name"] as? String) ?? "" }
+        return MediaProbe(
+            width: width,
+            height: height,
+            fps: fps,
+            duration: duration,
+            frameCount: frameCount,
+            audioStreamCount: audioStreamCount,
+            frameCountIsReported: reportedFrames > 0,
+            videoStartTime: videoStartTime,
+            audioStreamDurations: audioDurations,
+            audioStreamStartTimes: audioStartTimes,
+            audioStreamCodecs: audioCodecs
+        )
+    }
+
+    public static func parseRate(_ value: String) -> Double {
+        let parts = value.split(separator: "/", omittingEmptySubsequences: false)
+        if parts.count == 2, let numerator = Double(parts[0]), let denominator = Double(parts[1]), denominator != 0 {
+            return numerator / denominator
+        }
+        return Double(value) ?? 0
+    }
+
+    public static func parseClockDuration(_ value: String) -> Double? {
+        let parts = value.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              let hours = Double(parts[0]),
+              let minutes = Double(parts[1]),
+              let seconds = Double(parts[2]),
+              hours >= 0, minutes >= 0, minutes < 60, seconds >= 0, seconds < 60 else {
+            return nil
+        }
+        return hours * 3_600 + minutes * 60 + seconds
+    }
+
+    private func numberInt(_ value: Any?) -> Int {
+        if let value = value as? Int { return value }
+        if let value = value as? NSNumber { return value.intValue }
+        if let value = value as? String { return Int(value) ?? 0 }
+        return 0
+    }
+
+    private func numberDouble(_ value: Any?) -> Double? {
+        if let value = value as? Double { return value }
+        if let value = value as? NSNumber { return value.doubleValue }
+        if let value = value as? String { return Double(value) }
+        return nil
+    }
+
+    private func prepareOutputDirectory(for input: URL, override: URL?) throws -> URL {
+        let directory = override ?? input.deletingLastPathComponent().appendingPathComponent("JiGuang Vision Output", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    public func suggestedOutputURL(for input: URL, mode: TaskMode, options: ProcessingOptions) -> URL {
+        let directory = options.outputDirectory ?? input.deletingLastPathComponent().appendingPathComponent("JiGuang Vision Output", isDirectory: true)
+        let base: String
+        switch mode {
+        case .imageUpscale where options.usesGenerativeImageEngine(for: mode):
+            base = "\(input.deletingPathExtension().lastPathComponent)-GenAI-4x"
+        case .imageUpscale, .videoUpscale: base = "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x"
+        case .videoInterpolate: base = "\(input.deletingPathExtension().lastPathComponent)-RIFE-\(options.interpolationFactor)xFPS"
+        case .videoEnhance: base = "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x-RIFE-\(options.interpolationFactor)xFPS"
+        }
+        return directory.appendingPathComponent(base).appendingPathExtension(mode.expectsImages ? "png" : "mp4")
+    }
+
+    private func uniqueOutputURL(directory: URL, baseName: String, extension ext: String) -> URL {
+        var candidate = directory.appendingPathComponent(baseName).appendingPathExtension(ext)
+        var index = 2
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = directory.appendingPathComponent("\(baseName)-\(index)").appendingPathExtension(ext)
+            index += 1
+        }
+        return candidate
+    }
+
+    private func countFrames(in directory: URL) -> Int {
+        let keys: [URLResourceKey] = [.isRegularFileKey]
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])) ?? []
+        return files.reduce(into: 0) { count, url in
+            let ext = url.pathExtension.lowercased()
+            if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" { count += 1 }
+        }
+    }
+
+    private func fileSize(of url: URL) -> Int64 {
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey])
+        return Int64(values?.fileSize ?? 0)
+    }
+
+    private func availableSpace(at directory: URL) -> Int64 {
+        if let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let capacity = values.volumeAvailableCapacityForImportantUsage {
+            return capacity
+        }
+        let attributes = try? FileManager.default.attributesOfFileSystem(forPath: directory.path)
+        return (attributes?[.systemFreeSize] as? NSNumber)?.int64Value ?? Int64.max / 4
+    }
+
+    private func formatDecimal(_ value: Double) -> String {
+        String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), value)
+    }
+
+    private func percentForwarder(
+        start: Double,
+        end: Double,
+        stage: String,
+        progress: @escaping ProgressHandler
+    ) -> @Sendable (String) -> Void {
+        { text in
+            let lines = text.split(whereSeparator: \Character.isNewline)
+            var foundPercent = false
+            for lineSlice in lines {
+                let line = String(lineSlice)
+                if line.contains("dlopen failed dlopen(libvulkan.1.dylib") { continue }
+                if let percent = Self.lastPercent(in: line) {
+                    foundPercent = true
+                    let fraction = start + (end - start) * percent / 100
+                    progress(ProgressUpdate(fraction: fraction, stage: stage, detail: line))
+                } else if !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    progress(ProgressUpdate(fraction: start, stage: stage, detail: line, kind: .log))
+                }
+            }
+            if !foundPercent && lines.isEmpty && !text.isEmpty {
+                progress(ProgressUpdate(fraction: start, stage: stage, detail: text, kind: .log))
+            }
+        }
+    }
+
+    private func logForwarder(stage: String, progress: @escaping ProgressHandler) -> @Sendable (String) -> Void {
+        { text in
+            for line in text.split(whereSeparator: \Character.isNewline) where !line.isEmpty {
+                progress(ProgressUpdate(fraction: 0, stage: stage, detail: String(line), kind: .log))
+            }
+        }
+    }
+
+    private static func lastPercent(in text: String) -> Double? {
+        guard let range = text.range(of: #"([0-9]+(?:\.[0-9]+)?)%"#, options: .regularExpression) else { return nil }
+        return Double(text[range].dropLast())
+    }
+
+    private func resetCancellation() {
+        cancellationLock.lock()
+        cancellationRequested = false
+        cancellationLock.unlock()
+    }
+
+    private func checkCancellation() throws {
+        cancellationLock.lock()
+        let cancelled = cancellationRequested
+        cancellationLock.unlock()
+        if cancelled || Task.isCancelled { throw ProcessorError.cancelled }
+    }
+}

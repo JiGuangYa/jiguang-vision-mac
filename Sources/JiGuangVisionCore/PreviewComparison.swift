@@ -1,0 +1,327 @@
+import AppKit
+import Foundation
+import ImageIO
+import Vision
+
+public struct PreviewComparison: Identifiable, Sendable {
+    public let id = UUID()
+    public let inputName: String
+    public let cropKind: String
+    public let originalURL: URL
+    public let leftURL: URL
+    public let rightURL: URL
+    public let leftModel: UpscaleModel
+    public let rightModel: UpscaleModel
+    public let workingDirectory: URL
+
+    public init(
+        inputName: String,
+        cropKind: String,
+        originalURL: URL,
+        leftURL: URL,
+        rightURL: URL,
+        leftModel: UpscaleModel,
+        rightModel: UpscaleModel,
+        workingDirectory: URL
+    ) {
+        self.inputName = inputName
+        self.cropKind = cropKind
+        self.originalURL = originalURL
+        self.leftURL = leftURL
+        self.rightURL = rightURL
+        self.leftModel = leftModel
+        self.rightModel = rightModel
+        self.workingDirectory = workingDirectory
+    }
+}
+
+public struct EnginePreviewComparison: Identifiable, Sendable {
+    public let id = UUID()
+    public let inputName: String
+    public let cropKind: String
+    public let originalURL: URL
+    public let faithfulURL: URL
+    public let generativeURL: URL
+    public let faithfulModel: UpscaleModel
+    public let seed: Int
+    public let colorAlignment: GenerativeColorAlignment
+    public let workingDirectory: URL
+
+    public init(
+        inputName: String,
+        cropKind: String,
+        originalURL: URL,
+        faithfulURL: URL,
+        generativeURL: URL,
+        faithfulModel: UpscaleModel,
+        seed: Int,
+        colorAlignment: GenerativeColorAlignment,
+        workingDirectory: URL
+    ) {
+        self.inputName = inputName
+        self.cropKind = cropKind
+        self.originalURL = originalURL
+        self.faithfulURL = faithfulURL
+        self.generativeURL = generativeURL
+        self.faithfulModel = faithfulModel
+        self.seed = seed
+        self.colorAlignment = colorAlignment
+        self.workingDirectory = workingDirectory
+    }
+}
+
+public enum PreviewComparisonGenerator {
+    public static func generate(
+        input: URL,
+        family: VisualContentFamily,
+        processor: MediaProcessor,
+        parentDirectory: URL? = nil,
+        progress: @escaping @Sendable (String) -> Void
+    ) async throws -> PreviewComparison {
+        let parent = parentDirectory ?? FileManager.default.temporaryDirectory
+        let root = parent.appendingPathComponent("jgv-preview-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            progress("寻找人脸或画面主体")
+            let crop = try await Task.detached(priority: .userInitiated) {
+                try SmartPreviewCropper.makeCrop(from: input, in: root)
+            }.value
+
+            let models: (UpscaleModel, UpscaleModel) = family == .illustration
+                ? (.general, .animeDetailed)
+                : (.general, .fidelity)
+            let leftDirectory = root.appendingPathComponent("left", isDirectory: true)
+            let rightDirectory = root.appendingPathComponent("right", isDirectory: true)
+            try FileManager.default.createDirectory(at: leftDirectory, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: rightDirectory, withIntermediateDirectories: true)
+
+            progress("生成左侧：\(models.0.title)")
+            let left = try await processor.process(
+                inputs: [crop.url],
+                mode: .imageUpscale,
+                options: previewOptions(model: models.0, outputDirectory: leftDirectory)
+            ) { _ in }
+            guard let leftURL = left.first else { throw PreviewError.noOutput }
+
+            progress("生成右侧：\(models.1.title)")
+            let right = try await processor.process(
+                inputs: [crop.url],
+                mode: .imageUpscale,
+                options: previewOptions(model: models.1, outputDirectory: rightDirectory)
+            ) { _ in }
+            guard let rightURL = right.first else { throw PreviewError.noOutput }
+
+            progress("局部对比已完成")
+            return PreviewComparison(
+                inputName: input.lastPathComponent,
+                cropKind: crop.kind,
+                originalURL: crop.url,
+                leftURL: leftURL,
+                rightURL: rightURL,
+                leftModel: models.0,
+                rightModel: models.1,
+                workingDirectory: root
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: root)
+            throw error
+        }
+    }
+
+    private static func previewOptions(model: UpscaleModel, outputDirectory: URL) -> ProcessingOptions {
+        ProcessingOptions(
+            scale: 4,
+            model: model,
+            tileSize: 0,
+            outputDirectory: outputDirectory,
+            useTTA: false
+        )
+    }
+}
+
+public enum EnginePreviewComparisonGenerator {
+    public static let cropSize = 128
+
+    public static func generate(
+        input: URL,
+        faithfulModel: UpscaleModel,
+        seed: Int,
+        colorAlignment: GenerativeColorAlignment,
+        processor: MediaProcessor,
+        parentDirectory: URL? = nil,
+        progress: @escaping @Sendable (String) -> Void
+    ) async throws -> EnginePreviewComparison {
+        let parent = parentDirectory ?? FileManager.default.temporaryDirectory
+        let root = parent.appendingPathComponent("jgv-engine-preview-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            progress("寻找人脸或画面主体")
+            let crop = try await Task.detached(priority: .userInitiated) {
+                try SmartPreviewCropper.makeCrop(from: input, in: root, targetSize: cropSize)
+            }.value
+
+            let faithfulDirectory = root.appendingPathComponent("faithful", isDirectory: true)
+            let generativeDirectory = root.appendingPathComponent("generative", isDirectory: true)
+            try FileManager.default.createDirectory(at: faithfulDirectory, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: generativeDirectory, withIntermediateDirectories: true)
+
+            progress("生成忠实超分：\(faithfulModel.title)")
+            let faithful = try await processor.process(
+                inputs: [crop.url],
+                mode: .imageUpscale,
+                options: ProcessingOptions(
+                    imageEngine: .faithful,
+                    scale: 4,
+                    model: faithfulModel,
+                    tileSize: 0,
+                    outputDirectory: faithfulDirectory,
+                    useTTA: false
+                )
+            ) { _ in }
+            guard let faithfulURL = faithful.first else { throw PreviewError.noOutput }
+
+            progress("生成式重绘：种子 \(seed)")
+            let generative = try await processor.process(
+                inputs: [crop.url],
+                mode: .imageUpscale,
+                options: ProcessingOptions(
+                    imageEngine: .generative,
+                    scale: 4,
+                    outputDirectory: generativeDirectory,
+                    generativeSeed: seed,
+                    generativeColorAlignment: colorAlignment
+                )
+            ) { update in
+                guard update.kind == .stage, !update.detail.isEmpty else { return }
+                progress("生成式重绘：\(update.detail)")
+            }
+            guard let generativeURL = generative.first else { throw PreviewError.noOutput }
+
+            progress("双引擎局部对比已完成")
+            return EnginePreviewComparison(
+                inputName: input.lastPathComponent,
+                cropKind: crop.kind,
+                originalURL: crop.url,
+                faithfulURL: faithfulURL,
+                generativeURL: generativeURL,
+                faithfulModel: faithfulModel,
+                seed: seed,
+                colorAlignment: colorAlignment,
+                workingDirectory: root
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: root)
+            throw error
+        }
+    }
+}
+
+public enum SmartPreviewCropper {
+    public static func makeCrop(
+        from input: URL,
+        in directory: URL,
+        targetSize: Int = 320
+    ) throws -> (url: URL, kind: String) {
+        guard (64...512).contains(targetSize) else { throw PreviewError.invalidCropSize }
+        guard let source = CGImageSourceCreateWithURL(input as CFURL, nil) else {
+            throw PreviewError.cannotReadImage
+        }
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2048,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
+            throw PreviewError.cannotReadImage
+        }
+
+        let focus = focusRegion(in: cgImage)
+        let square = squareRegion(around: focus.rect, margin: focus.margin)
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        let sourceRect = NSRect(
+            x: square.minX * image.size.width,
+            y: square.minY * image.size.height,
+            width: square.width * image.size.width,
+            height: square.height * image.size.height
+        )
+        guard let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: targetSize,
+            pixelsHigh: targetSize,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { throw PreviewError.cannotCreateCrop }
+
+        NSGraphicsContext.saveGraphicsState()
+        guard let context = NSGraphicsContext(bitmapImageRep: bitmap) else {
+            NSGraphicsContext.restoreGraphicsState()
+            throw PreviewError.cannotCreateCrop
+        }
+        NSGraphicsContext.current = context
+        NSColor.black.setFill()
+        NSRect(x: 0, y: 0, width: targetSize, height: targetSize).fill()
+        image.draw(
+            in: NSRect(x: 0, y: 0, width: targetSize, height: targetSize),
+            from: sourceRect,
+            operation: .copy,
+            fraction: 1
+        )
+        context.flushGraphics()
+        NSGraphicsContext.restoreGraphicsState()
+
+        guard let data = bitmap.representation(using: .png, properties: [:]) else {
+            throw PreviewError.cannotCreateCrop
+        }
+        let output = directory.appendingPathComponent("preview-source.png")
+        try data.write(to: output, options: .atomic)
+        return (output, focus.kind)
+    }
+
+    private static func focusRegion(in image: CGImage) -> (rect: CGRect, margin: CGFloat, kind: String) {
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        let faceRequest = VNDetectFaceRectanglesRequest()
+        if (try? handler.perform([faceRequest])) != nil,
+           let face = faceRequest.results?.max(by: { area($0.boundingBox) < area($1.boundingBox) }) {
+            return (face.boundingBox, 2.0, "人脸区域")
+        }
+
+        let saliencyRequest = VNGenerateAttentionBasedSaliencyImageRequest()
+        if (try? handler.perform([saliencyRequest])) != nil,
+           let object = saliencyRequest.results?.first?.salientObjects?.max(by: { area($0.boundingBox) < area($1.boundingBox) }) {
+            return (object.boundingBox, 1.45, "显著主体区域")
+        }
+        return (CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6), 1, "画面中心区域")
+    }
+
+    private static func squareRegion(around rect: CGRect, margin: CGFloat) -> CGRect {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let side = min(1, max(0.24, max(rect.width, rect.height) * margin))
+        let originX = min(max(0, center.x - side / 2), 1 - side)
+        let originY = min(max(0, center.y - side / 2), 1 - side)
+        return CGRect(x: originX, y: originY, width: side, height: side)
+    }
+
+    private static func area(_ rect: CGRect) -> CGFloat { rect.width * rect.height }
+}
+
+private enum PreviewError: LocalizedError {
+    case cannotReadImage
+    case cannotCreateCrop
+    case invalidCropSize
+    case noOutput
+
+    var errorDescription: String? {
+        switch self {
+        case .cannotReadImage: return "无法读取预览图片"
+        case .cannotCreateCrop: return "无法生成预览裁切区域"
+        case .invalidCropSize: return "预览裁切尺寸必须在 64–512 像素之间"
+        case .noOutput: return "预览模型没有生成输出"
+        }
+    }
+}

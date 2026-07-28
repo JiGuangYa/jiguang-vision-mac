@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "packageVersion": "1.0.0",
+  "createdUTC": "2026-07-28T00:00:00Z",
+  "target": {
+    "platform": "macOS 13+",
+    "architecture": "arm64",
+    "runtime": "Core ML",
+    "nativeScale": 4,
+    "tileSize": 512,
+    "tileOverlap": 64
+  },
+  "conversion": {
+    "coremltools": "9.0",
+    "pytorch": "2.7",
+    "computePrecision": "FLOAT16",
+    "ditWeightQuantization": "INT8 linear symmetric per-channel weight-only"
+  },
+  "sources": [
+    {
+      "name": "VOSR 0.5B one-step",
+      "url": "https://huggingface.co/CSWRY/VOSR",
+      "repository": "https://github.com/cswry/VOSR",
+      "commit": "25fbf8e6cb9656b8991c24474f408bdce6fcb1b1",
+      "file": "VOSR_0.5B_os/checkpoints/ema_model.safetensors",
+      "bytes": 1948337520,
+      "sha256": "45b6687b4ce59fa3451300f9e0fdcaf2e729c15e65f444af210a7851dfa13203",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "DINOv2 ViT-B/14",
+      "url": "https://github.com/facebookresearch/dinov2",
+      "commit": "7764ea0f912e53c92e82eb78a2a1631e92725fc8",
+      "file": "dinov2_vitb14_pretrain.pth",
+      "bytes": 346378731,
+      "sha256": "0b8b82f85de91b424aded121c7e1dcc2b7bc6d0adeea651bf73a13307fad8c73",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "Stable Diffusion 2.1 Base VAE",
+      "url": "https://huggingface.co/stabilityai/stable-diffusion-2-1-base",
+      "file": "vae/diffusion_pytorch_model.safetensors",
+      "bytes": 334643276,
+      "sha256": "a1d993488569e928462932c8c38a0760b874d166399b14414135bd9c42df5815",
+      "license": "CreativeML-OpenRAIL++-M"
+    },
+    {
+      "name": "VOSR SD2.1 lightweight decoder",
+      "url": "https://huggingface.co/CSWRY/VOSR",
+      "file": "sd21_lwdecoder.pth",
+      "bytes": 52086482,
+      "sha256": "a326a5e5c4a2445ce970987695979f3d5e5413d39b98c73a2ddac0055d2cdf59",
+      "license": "Apache-2.0 and applicable upstream model terms"
+    }
+  ],
+  "artifacts": [
+    {
+      "path": "VOSRDINOv2BLayer8.mlmodelc/weights/weight.bin",
+      "bytes": 130098368,
+      "sha256": "0648cee5209431fff4db96254b99a32c48e347139c09f11d959c4eb1830fb4b0"
+    },
+    {
+      "path": "VOSRDINOv2BLayer8.mlmodelc/model.mil",
+      "bytes": 114832,
+      "sha256": "34fe5b3e96c7b2ba2bfbca66b6f9565f39116c8fd604d24f2af0b332d503976b"
+    },
+    {
+      "path": "VOSRDiT05BOneStep.mlmodelc/weights/weight.bin",
+      "bytes": 487970624,
+      "sha256": "85666f9adf9c6873ca82beeb0b09baf6716f969f08d0426c6d9b621074adde0d"
+    },
+    {
+      "path": "VOSRDiT05BOneStep.mlmodelc/model.mil",
+      "bytes": 1142534,
+      "sha256": "9ff2247ec59b86e1b58651fad82b9af415a89e953e6530d2b85b016f9dfe5890"
+    },
+    {
+      "path": "VOSRLightDecoderExport.mlmodelc/weights/weight.bin",
+      "bytes": 26028032,
+      "sha256": "770c826f5033f29680023153920f5c9001dc2d624666c4020106fa6836601970"
+    },
+    {
+      "path": "VOSRLightDecoderExport.mlmodelc/model.mil",
+      "bytes": 187900,
+      "sha256": "dcd9107c3c84bdc7ff89422cdf1817c400696fe86e6e31107484ba1b5b4f12c0"
+    },
+    {
+      "path": "VOSRSD2Encoder.mlmodelc/weights/weight.bin",
+      "bytes": 68338112,
+      "sha256": "71bf826e5ee1b455462aff0b34e3a469f5f58955ae715708962b1d81db92dc64"
+    },
+    {
+      "path": "VOSRSD2Encoder.mlmodelc/model.mil",
+      "bytes": 150482,
+      "sha256": "2992e4fc17e1071f1f5be8be969c6d73eac85f5e3d03123814899ddc306f2d95"
+    }
+  ]
+}

@@ -1,0 +1,215 @@
+#!/bin/bash
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+project_dir="$(cd "$script_dir/.." && pwd)"
+test_dir="$(mktemp -d /tmp/jgv-regression.XXXXXX)"
+started_at="$(date +%s)"
+
+cleanup() {
+  if [[ "${JGV_KEEP_TEST_ARTIFACTS:-0}" == "1" ]]; then
+    echo "测试产物保留在：$test_dir"
+  else
+    rm -rf "$test_dir"
+  fi
+}
+trap cleanup EXIT
+
+fail() {
+  echo "回归测试失败：$1" >&2
+  exit 1
+}
+
+assert_equal() {
+  local actual="$1"
+  local expected="$2"
+  local label="$3"
+  [[ "$actual" == "$expected" ]] || fail "${label}（预期 ${expected}，实际 ${actual}）"
+}
+
+cd "$project_dir"
+swift build --product jgv-cli >/dev/null
+swift build --product jgv-selftest >/dev/null
+.build/debug/jgv-selftest >/dev/null
+
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "testsrc2=size=24x20:rate=1" -frames:v 1 "$test_dir/input.png"
+.build/debug/jgv-cli image "$test_dir/input.png" \
+  --scale 2 --model realesrgan-x4plus --tta --output "$test_dir" >/dev/null
+
+image_size="$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$test_dir/input-AI-2x.png")"
+assert_equal "$image_size" "48x40" "图片 2x 尺寸"
+.build/debug/jgv-cli image "$test_dir/input.png" \
+  --scale 2 --model realesrgan-x4plus --tta --output "$test_dir" >/dev/null
+[[ -f "$test_dir/input-AI-2x-2.png" ]] || fail "同名输出没有安全编号"
+assert_equal "$(find "$test_dir" -maxdepth 1 -type d -name '.jgv-image-*' | wc -l | tr -d ' ')" "0" "成功后清理图片暂存目录"
+
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "testsrc2=size=24x20:rate=1" -frames:v 1 "$test_dir/fidelity-input.png"
+.build/debug/jgv-cli image "$test_dir/fidelity-input.png" \
+  --scale 2 --model realesrnet-x4plus --output "$test_dir" >/dev/null
+fidelity_size="$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$test_dir/fidelity-input-AI-2x.png")"
+assert_equal "$fidelity_size" "48x40" "照片保真模型 2x 尺寸"
+.build/debug/jgv-cli audit-image "$test_dir/fidelity-input.png" "$test_dir/fidelity-input-AI-2x.png" \
+  --scale 2 --engine faithful >/dev/null
+
+# 批量中间项损坏时必须继续完成后续文件，并用退出码 2 表示“部分成功”。
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "testsrc2=size=28x20:rate=1" -frames:v 1 "$test_dir/batch-a.png"
+printf 'not a png' > "$test_dir/batch-broken.png"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "smptebars=size=28x20:rate=1" -frames:v 1 "$test_dir/batch-c.png"
+mkdir -p "$test_dir/batch-output"
+set +e
+.build/debug/jgv-cli batch-image \
+  "$test_dir/batch-a.png" "$test_dir/batch-broken.png" "$test_dir/batch-c.png" -- \
+  --scale 2 --model realesrgan-x4plus --output "$test_dir/batch-output" \
+  >"$test_dir/batch-partial.log" 2>&1
+batch_partial_status=$?
+set -e
+assert_equal "$batch_partial_status" "2" "批量部分成功退出码"
+assert_equal "$(find "$test_dir/batch-output" -type f -name '*-AI-2x.png' | wc -l | tr -d ' ')" "2" "批量失败隔离后的成功输出数"
+[[ -f "$test_dir/batch-output/batch-a-AI-2x.png" ]] || fail "批量首项没有完成"
+[[ -f "$test_dir/batch-output/batch-c-AI-2x.png" ]] || fail "批量中间失败后未继续末项"
+[[ ! -e "$test_dir/batch-output/batch-broken-AI-2x.png" ]] || fail "批量失败项留下了无效输出"
+rg -q "批量汇总：尝试 3，成功 2，失败 1" "$test_dir/batch-partial.log" || fail "批量部分成功汇总不正确"
+rg -q "batch-broken.png" "$test_dir/batch-partial.log" || fail "批量失败明细缺少文件名"
+
+# 全部输入都损坏时必须返回普通失败码 1，且不能生成伪成功文件。
+printf 'broken one' > "$test_dir/batch-broken-1.png"
+printf 'broken two' > "$test_dir/batch-broken-2.png"
+mkdir -p "$test_dir/batch-all-failed-output"
+set +e
+.build/debug/jgv-cli batch-image \
+  "$test_dir/batch-broken-1.png" "$test_dir/batch-broken-2.png" -- \
+  --scale 2 --model realesrgan-x4plus --output "$test_dir/batch-all-failed-output" \
+  >"$test_dir/batch-all-failed.log" 2>&1
+batch_all_failed_status=$?
+set -e
+assert_equal "$batch_all_failed_status" "1" "批量全部失败退出码"
+assert_equal "$(find "$test_dir/batch-all-failed-output" -type f | wc -l | tr -d ' ')" "0" "批量全部失败不产生输出"
+rg -q "批量汇总：尝试 2，成功 0，失败 2" "$test_dir/batch-all-failed.log" || fail "批量全部失败汇总不正确"
+
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "color=c=black:size=48x40" -frames:v 1 "$test_dir/qa-blank.png"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "color=c=black@0.0:size=48x40,format=rgba" -frames:v 1 "$test_dir/qa-transparent.png"
+ffmpeg -hide_banner -loglevel error -y \
+  -loop 1 -i "$test_dir/fidelity-input.png" -vf "tile=2x2" -frames:v 1 "$test_dir/qa-grid.png"
+ffmpeg -hide_banner -loglevel error -y \
+  -i "$test_dir/fidelity-input-AI-2x.png" -vf "hflip,vflip" -frames:v 1 "$test_dir/qa-rotated.png"
+for fixture in blank transparent grid rotated; do
+  if .build/debug/jgv-cli audit-image \
+    "$test_dir/fidelity-input.png" "$test_dir/qa-$fixture.png" \
+    --scale 2 --engine faithful >"$test_dir/qa-$fixture.log" 2>&1; then
+    fail "图片质量闸门没有拒绝 $fixture 坏图"
+  fi
+done
+rg -q "纯色或空白" "$test_dir/qa-blank.log" || fail "空白图片审计没有返回明确原因"
+rg -q "完全透明" "$test_dir/qa-transparent.log" || fail "透明图片审计没有返回明确原因"
+rg -q "重复网格" "$test_dir/qa-grid.log" || fail "网格图片审计没有返回明确原因"
+rg -q "结构不一致" "$test_dir/qa-rotated.log" || fail "错位图片审计没有返回明确原因"
+
+.build/debug/jgv-cli compare "$test_dir/input.png" --output "$test_dir/preview" >/dev/null
+preview_source="$(find "$test_dir/preview" -type f -name 'preview-source.png' -print -quit)"
+preview_count="$(find "$test_dir/preview" -type f -name '*-AI-4x.png' | wc -l | tr -d ' ')"
+assert_equal "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$preview_source")" "320x320" "智能预览裁切尺寸"
+assert_equal "$preview_count" "2" "智能预览双模型输出数量"
+while IFS= read -r preview_output; do
+  assert_equal "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$preview_output")" "1280x1280" "智能预览 4x 尺寸"
+done < <(find "$test_dir/preview" -type f -name '*-AI-4x.png')
+
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "testsrc2=size=64x48:rate=4:duration=1" \
+  -f lavfi -i "sine=frequency=440:duration=1" \
+  -f lavfi -i "sine=frequency=880:duration=1" \
+  -map 0:v:0 -map 1:a:0 -map 2:a:0 -shortest \
+  -metadata title="JGV Regression Source" \
+  -metadata:s:a:0 language=eng -metadata:s:a:1 language=zho \
+  -c:v libx264 -pix_fmt yuv420p -c:a aac "$test_dir/input.mp4"
+
+.build/debug/jgv-cli enhance "$test_dir/input.mp4" \
+  --scale 2 --fps-factor 2 --model realesrgan-x4plus \
+  --codec hevc --video-quality high --output "$test_dir" >/dev/null
+
+video_json="$(ffprobe -v error -show_streams -show_format -of json "$test_dir/input-AI-2x-RIFE-2xFPS.mp4")"
+assert_equal "$(jq -r '.streams[] | select(.codec_type == "video") | .codec_name' <<<"$video_json")" "hevc" "HEVC 编码"
+assert_equal "$(jq -r '.streams[] | select(.codec_type == "video") | "\(.width)x\(.height)"' <<<"$video_json")" "128x96" "视频 2x 尺寸"
+assert_equal "$(jq -r '.streams[] | select(.codec_type == "video") | .avg_frame_rate' <<<"$video_json")" "8/1" "视频 2x 帧率"
+assert_equal "$(jq '[.streams[] | select(.codec_type == "audio")] | length' <<<"$video_json")" "2" "全部音轨保留"
+assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio") | .codec_name] | join(",")' <<<"$video_json")" "aac,aac" "兼容 AAC 音轨原样保留"
+assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio") | .tags.language] | join(",")' <<<"$video_json")" "eng,zho" "音轨语言标签保留"
+assert_equal "$(jq -r '.format.tags.title' <<<"$video_json")" "JGV Regression Source" "媒体标题保留"
+
+.build/debug/jgv-cli interpolate "$test_dir/input.mp4" \
+  --fps-factor 2 --codec h264 --video-quality compact --strip-metadata --output "$test_dir" >/dev/null
+assert_equal "$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of default=nw=1:nk=1 "$test_dir/input-RIFE-2xFPS.mp4")" "h264" "H.264 编码"
+
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "testsrc2=size=64x48:rate=4:duration=2" \
+  -itsoffset 0.5 -f lavfi -i "sine=frequency=660:duration=1.5" \
+  -map 0:v:0 -map 1:a:0 -c:v libx264 -pix_fmt yuv420p -c:a aac "$test_dir/delayed-audio.mp4"
+.build/debug/jgv-cli interpolate "$test_dir/delayed-audio.mp4" \
+  --fps-factor 2 --codec h264 --output "$test_dir" >/dev/null
+input_audio_start="$(ffprobe -v error -select_streams a:0 -show_entries stream=start_time -of default=nw=1:nk=1 "$test_dir/delayed-audio.mp4")"
+output_audio_start="$(ffprobe -v error -select_streams a:0 -show_entries stream=start_time -of default=nw=1:nk=1 "$test_dir/delayed-audio-RIFE-2xFPS.mp4")"
+awk -v input="$input_audio_start" -v output="$output_audio_start" 'BEGIN { d=input-output; if (d<0) d=-d; exit !(d<=0.25) }' \
+  || fail "原片音轨起点偏移没有保留"
+
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "testsrc2=size=64x48:rate=4:duration=2" \
+  -f lavfi -i "sine=frequency=523:duration=1.5" \
+  -map 0:v:0 -map 1:a:0 -c:v libx264 -pix_fmt yuv420p -c:a aac "$test_dir/copy-audio.mp4"
+.build/debug/jgv-cli interpolate "$test_dir/copy-audio.mp4" \
+  --fps-factor 2 --codec h264 --output "$test_dir" >/dev/null
+copy_input_hash="$(ffmpeg -v error -i "$test_dir/copy-audio.mp4" -map 0:a:0 -c copy -f hash -hash sha256 -)"
+copy_output_hash="$(ffmpeg -v error -i "$test_dir/copy-audio-RIFE-2xFPS.mp4" -map 0:a:0 -c copy -f hash -hash sha256 -)"
+assert_equal "$copy_output_hash" "$copy_input_hash" "兼容 AAC 音轨比特流无损复制"
+
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "testsrc2=size=64x48:rate=4:duration=2" \
+  -f lavfi -i "sine=frequency=330:duration=1.5" \
+  -f lavfi -i "sine=frequency=990:duration=1.25" \
+  -map 0:v:0 -map 1:a:0 -map 2:a:0 \
+  -c:v libx264 -pix_fmt yuv420p -c:a:0 aac -c:a:1 flac "$test_dir/mixed-audio.mkv"
+.build/debug/jgv-cli interpolate "$test_dir/mixed-audio.mkv" \
+  --fps-factor 2 --codec h264 --video-quality high --output "$test_dir" >/dev/null
+mixed_output="$test_dir/mixed-audio-RIFE-2xFPS.mp4"
+mixed_codecs="$(ffprobe -v error -select_streams a -show_entries stream=codec_name -of csv=p=0 "$mixed_output" | paste -sd ',' -)"
+assert_equal "$mixed_codecs" "aac,aac" "仅将 FLAC 音轨转换为 AAC"
+mixed_input_aac_hash="$(ffmpeg -v error -i "$test_dir/mixed-audio.mkv" -map 0:a:0 -c copy -f hash -hash sha256 -)"
+mixed_output_aac_hash="$(ffmpeg -v error -i "$mixed_output" -map 0:a:0 -c copy -f hash -hash sha256 -)"
+assert_equal "$mixed_output_aac_hash" "$mixed_input_aac_hash" "混合音轨中的 AAC 仍为比特流复制"
+
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "testsrc2=size=64x48:rate=8:duration=4" \
+  -f lavfi -i "sine=frequency=440:duration=4" \
+  -map 0:v:0 -map 1:a:0 -c:v libx264 -pix_fmt yuv420p -c:a aac "$test_dir/qa-source.mp4"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "color=c=blue:size=64x48:rate=8:duration=4" \
+  -f lavfi -i "sine=frequency=440:duration=4" \
+  -map 0:v:0 -map 1:a:0 -c:v libx264 -pix_fmt yuv420p -c:a aac "$test_dir/qa-frozen.mp4"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "testsrc2=size=64x48:rate=8:duration=4" \
+  -f lavfi -i "sine=frequency=440:duration=2" \
+  -map 0:v:0 -map 1:a:0 -c:v libx264 -pix_fmt yuv420p -c:a aac "$test_dir/qa-audio-short.mp4"
+
+.build/debug/jgv-cli audit-video "$test_dir/qa-source.mp4" "$test_dir/qa-source.mp4" \
+  --scale 1 --expected-fps 8 --expected-frames 32 >/dev/null
+if .build/debug/jgv-cli audit-video "$test_dir/qa-source.mp4" "$test_dir/qa-frozen.mp4" \
+  --scale 1 --expected-fps 8 --expected-frames 32 >"$test_dir/freeze-audit.log" 2>&1; then
+  fail "新增长冻结没有被拒绝"
+fi
+rg -q "新增长冻结" "$test_dir/freeze-audit.log" || fail "冻结审计没有返回明确原因"
+if .build/debug/jgv-cli audit-video "$test_dir/qa-source.mp4" "$test_dir/qa-audio-short.mp4" \
+  --scale 1 --expected-fps 8 --expected-frames 32 >"$test_dir/audio-audit.log" 2>&1; then
+  fail "音轨时长漂移没有被拒绝"
+fi
+rg -q "时长漂移" "$test_dir/audio-audit.log" || fail "音轨审计没有返回明确原因"
+
+if .build/debug/jgv-cli image "$test_dir/input.png" --scale 5 --output "$test_dir" >/dev/null 2>&1; then
+  fail "无效倍率没有被拒绝"
+fi
+
+elapsed="$(( $(date +%s) - started_at ))"
+echo "回归测试通过：原子输出/同名编号/暂存清理、批量逐文件失败隔离/全部失败、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"
