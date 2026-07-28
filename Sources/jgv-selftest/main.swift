@@ -38,6 +38,77 @@ struct SelfTest {
         }
         check(cancellationWasImmediate, "启动窗口取消不会继续运行子进程", into: &failures)
 
+        let stubbornRunner = ProcessRunner(cancellationEscalationDelay: 0.1)
+        let stubbornReady = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jgv-stubborn-ready-\(UUID().uuidString)")
+        let stubbornTask = Task {
+            try await stubbornRunner.run(
+                executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: [
+                    "-c",
+                    "trap '' TERM; printf ready > \"$1\"; exec /bin/sleep 30",
+                    "jgv-selftest",
+                    stubbornReady.path,
+                ]
+            )
+        }
+        let stubbornProcessStarted = await waitForFile(at: stubbornReady, timeout: 2)
+        let stubbornCancellationStarted = Date()
+        stubbornRunner.cancel()
+        let stubbornProcessWasCancelled: Bool
+        do {
+            _ = try await stubbornTask.value
+            stubbornProcessWasCancelled = false
+        } catch ProcessorError.cancelled {
+            stubbornProcessWasCancelled = true
+        } catch {
+            stubbornProcessWasCancelled = false
+        }
+        check(
+            stubbornProcessStarted
+                && stubbornProcessWasCancelled
+                && Date().timeIntervalSince(stubbornCancellationStarted) < 1.5,
+            "忽略温和信号的外部进程会在宽限期后强制取消",
+            into: &failures
+        )
+        try? FileManager.default.removeItem(at: stubbornReady)
+
+        let reuseRunner = ProcessRunner(cancellationEscalationDelay: 0.15)
+        let firstProcessReady = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jgv-reuse-ready-\(UUID().uuidString)")
+        let firstProcessTask = Task {
+            try await reuseRunner.run(
+                executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: [
+                    "-c",
+                    "printf ready > \"$1\"; exec /bin/sleep 30",
+                    "jgv-selftest",
+                    firstProcessReady.path,
+                ]
+            )
+        }
+        let firstProcessStarted = await waitForFile(at: firstProcessReady, timeout: 2)
+        reuseRunner.cancel()
+        let firstProcessWasCancelled: Bool
+        do {
+            _ = try await firstProcessTask.value
+            firstProcessWasCancelled = false
+        } catch ProcessorError.cancelled {
+            firstProcessWasCancelled = true
+        } catch {
+            firstProcessWasCancelled = false
+        }
+        let nextProcessCompleted = (try? await reuseRunner.run(
+            executable: URL(fileURLWithPath: "/bin/sleep"),
+            arguments: ["0.3"]
+        )) != nil
+        check(
+            firstProcessStarted && firstProcessWasCancelled && nextProcessCompleted,
+            "上一进程的延迟强制终止不会误伤下一任务",
+            into: &failures
+        )
+        try? FileManager.default.removeItem(at: firstProcessReady)
+
         var frameProgress = PercentProgressCoalescer(expectedItemCount: 240)
         let coalescedFramePercents = (0..<240).compactMap { _ in
             frameProgress.consume(reportedPercent: 0)
@@ -676,6 +747,15 @@ struct SelfTest {
     private static func check(_ condition: Bool, _ name: String, into failures: inout [String]) {
         checkCount += 1
         if condition { print("通过：\(name)") } else { failures.append(name) }
+    }
+
+    private static func waitForFile(at url: URL, timeout: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if FileManager.default.fileExists(atPath: url.path) { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return FileManager.default.fileExists(atPath: url.path)
     }
 
     private static func qualityMetrics(
