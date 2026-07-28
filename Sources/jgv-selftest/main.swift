@@ -17,6 +17,49 @@ struct SelfTest {
         check(SupportedMedia.accepts(URL(fileURLWithPath: "/tmp/a.HEIC"), for: .imageUpscale), "识别 HEIC 图片", into: &failures)
         check(!SupportedMedia.accepts(URL(fileURLWithPath: "/tmp/a.HEIC"), for: .videoUpscale), "拒绝把图片作为视频", into: &failures)
         check(SupportedMedia.accepts(URL(fileURLWithPath: "/tmp/a.MKV"), for: .videoEnhance), "识别 MKV 视频", into: &failures)
+        let discoveryFixture = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jgv-discovery-selftest-\(UUID().uuidString)", isDirectory: true)
+        let nestedDiscoveryDirectory = discoveryFixture.appendingPathComponent("nested", isDirectory: true)
+        let hiddenDiscoveryDirectory = discoveryFixture.appendingPathComponent(".hidden", isDirectory: true)
+        let packageDirectory = discoveryFixture.appendingPathComponent("Ignored.app", isDirectory: true)
+        let fakeImageDirectory = discoveryFixture.appendingPathComponent("fake.jpg", isDirectory: true)
+        try? FileManager.default.createDirectory(at: nestedDiscoveryDirectory, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: hiddenDiscoveryDirectory, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: packageDirectory, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: fakeImageDirectory, withIntermediateDirectories: true)
+        let firstImage = discoveryFixture.appendingPathComponent("01.JPG")
+        let secondImage = nestedDiscoveryDirectory.appendingPathComponent("02.png")
+        try? Data("image-one".utf8).write(to: firstImage)
+        try? Data("image-two".utf8).write(to: secondImage)
+        try? Data("video".utf8).write(to: discoveryFixture.appendingPathComponent("03.MKV"))
+        try? Data("hidden".utf8).write(to: hiddenDiscoveryDirectory.appendingPathComponent("hidden.png"))
+        try? Data("package".utf8).write(to: packageDirectory.appendingPathComponent("inside.png"))
+        try? Data("text".utf8).write(to: discoveryFixture.appendingPathComponent("notes.txt"))
+        try? FileManager.default.createSymbolicLink(
+            at: discoveryFixture.appendingPathComponent("linked.png"),
+            withDestinationURL: firstImage
+        )
+        try? FileManager.default.createSymbolicLink(
+            at: discoveryFixture.appendingPathComponent("linked-folder"),
+            withDestinationURL: nestedDiscoveryDirectory
+        )
+        let imageDiscovery = try? MediaFileDiscovery.discover(
+            in: [discoveryFixture, discoveryFixture, discoveryFixture.appendingPathComponent("missing")],
+            mode: .imageUpscale
+        )
+        check(
+            imageDiscovery?.files.map(\.lastPathComponent) == ["01.JPG", "02.png"],
+            "文件夹扫描只加入支持的普通图片",
+            into: &failures
+        )
+        check(
+            (imageDiscovery?.skippedEntryCount ?? 0) >= 3,
+            "文件夹扫描跳过目录伪装、符号链接和缺失目录",
+            into: &failures
+        )
+        let videoDiscovery = try? MediaFileDiscovery.discover(in: [discoveryFixture], mode: .videoEnhance)
+        check(videoDiscovery?.files.map(\.lastPathComponent) == ["03.MKV"], "文件夹扫描按任务过滤视频", into: &failures)
+        try? FileManager.default.removeItem(at: discoveryFixture)
         check(UpscaleModel.general.inferenceScale(for: 2) == 4, "通用模型以原生 4x 推理", into: &failures)
         check(UpscaleModel.fidelity.inferenceScale(for: 3) == 4, "照片保真模型以原生 4x 推理", into: &failures)
         check(UpscaleModel.fidelity.requiredModelFilenames == ["realesrnet-x4plus.param", "realesrnet-x4plus.bin"], "照片保真模型文件定义正确", into: &failures)

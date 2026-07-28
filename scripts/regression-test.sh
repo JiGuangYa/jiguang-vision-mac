@@ -130,7 +130,12 @@ ffmpeg -hide_banner -loglevel error -y \
 
 .build/debug/jgv-cli enhance "$test_dir/input.mp4" \
   --scale 2 --fps-factor 2 --model realesrgan-x4plus \
-  --codec hevc --video-quality high --output "$test_dir" >/dev/null
+  --codec hevc --video-quality high --output "$test_dir" >"$test_dir/enhance.log"
+
+cleanup_line="$(rg -n '分段 1/1 临时帧已释放' "$test_dir/enhance.log" | head -1 | cut -d: -f1)"
+merge_line="$(rg -n '合并视频分段' "$test_dir/enhance.log" | head -1 | cut -d: -f1)"
+[[ -n "$cleanup_line" && -n "$merge_line" && "$cleanup_line" -lt "$merge_line" ]] \
+  || fail "视频分段临时帧没有在最终合并前释放"
 
 video_json="$(ffprobe -v error -show_streams -show_format -of json "$test_dir/input-AI-2x-RIFE-2xFPS.mp4")"
 assert_equal "$(jq -r '.streams[] | select(.codec_type == "video") | .codec_name' <<<"$video_json")" "hevc" "HEVC 编码"
@@ -212,4 +217,4 @@ if .build/debug/jgv-cli image "$test_dir/input.png" --scale 5 --output "$test_di
 fi
 
 elapsed="$(( $(date +%s) - started_at ))"
-echo "回归测试通过：原子输出/同名编号/暂存清理、批量逐文件失败隔离/全部失败、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"
+echo "回归测试通过：原子输出/同名编号/暂存清理、后台文件发现过滤、批量逐文件失败隔离/全部失败、视频分段即时释放、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"

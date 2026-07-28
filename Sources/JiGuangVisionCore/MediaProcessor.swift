@@ -623,6 +623,22 @@ public final class MediaProcessor: @unchecked Sendable {
                 onOutput: logForwarder(stage: "编码视频", progress: progress)
             )
             segmentURLs.append(segmentURL)
+            do {
+                try FileManager.default.removeItem(at: chunkDirectory)
+                progress(ProgressUpdate(
+                    fraction: chunkBase + chunkSpan * 0.9,
+                    stage: "临时空间保护",
+                    detail: "分段 \(chunkIndex + 1)/\(plan.chunkCount) 临时帧已释放",
+                    kind: .log
+                ))
+            } catch {
+                progress(ProgressUpdate(
+                    fraction: chunkBase + chunkSpan * 0.9,
+                    stage: "临时空间保护",
+                    detail: "分段 \(chunkIndex + 1)/\(plan.chunkCount) 无法立即清理，将在任务结束时重试：\(error.localizedDescription)",
+                    kind: .log
+                ))
+            }
         }
 
         try checkCancellation()

@@ -11,17 +11,32 @@ public enum VisualContentAnalyzer {
         let sampledURLs = Array(urls.prefix(max(1, sampleLimit)))
         guard !sampledURLs.isEmpty else { return nil }
 
-        return await Task.detached(priority: .utility) {
-            var samples: [[VisualClassificationObservation]] = []
-            for url in sampledURLs {
-                if Task.isCancelled { return nil }
-                let observations: [VisualClassificationObservation]?
-                if expectsImages {
-                    observations = try? classifyImage(at: url)
-                } else {
-                    observations = try? await classifyVideoFrame(at: url)
+        return await Task.detached(priority: .utility) { () -> ModelRecommendationDecision? in
+            var orderedSamples = [[VisualClassificationObservation]?](
+                repeating: nil,
+                count: sampledURLs.count
+            )
+            await withTaskGroup(of: (Int, [VisualClassificationObservation]?).self) { group in
+                for (index, url) in sampledURLs.enumerated() {
+                    group.addTask {
+                        guard !Task.isCancelled else { return (index, nil) }
+                        let observations: [VisualClassificationObservation]?
+                        if expectsImages {
+                            observations = try? classifyImage(at: url)
+                        } else {
+                            observations = try? await classifyVideoFrame(at: url)
+                        }
+                        return (index, observations)
+                    }
                 }
-                if let observations, !observations.isEmpty { samples.append(observations) }
+                for await (index, observations) in group {
+                    orderedSamples[index] = observations
+                }
+            }
+            guard !Task.isCancelled else { return nil }
+            let samples: [[VisualClassificationObservation]] = orderedSamples.compactMap { observations in
+                guard let observations, !observations.isEmpty else { return nil }
+                return observations
             }
             return ModelRecommendationEngine.decide(samples: samples, expectsImages: expectsImages)
         }.value

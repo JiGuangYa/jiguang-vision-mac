@@ -137,7 +137,7 @@ struct ContentView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(model.isProcessing)
+                    .disabled(model.isProcessing || model.isScanningFiles)
                 }
             }
         }
@@ -145,20 +145,35 @@ struct ContentView: View {
 
     private var dropZone: some View {
         VStack(spacing: 12) {
-            Image(systemName: model.mode.expectsImages ? "photo.on.rectangle.angled" : "film.stack")
-                .font(.system(size: 34, weight: .light))
-                .foregroundStyle(isDropTarget ? .green : .secondary)
-            Text(model.mode.expectsImages ? "拖放图片到这里" : "拖放视频到这里")
-                .font(.headline)
-            Text("支持多选，也可以扫描整个文件夹")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            HStack {
-                Button("选择文件", action: model.chooseFiles)
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
-                Button("选择文件夹", action: model.chooseFolder)
+            if model.isScanningFiles {
+                ProgressView()
+                    .controlSize(.large)
+                Text("正在后台扫描素材")
+                    .font(.headline)
+                Text(model.fileScanDetail)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Button("取消扫描", action: model.cancelFileScan)
                     .buttonStyle(.bordered)
+                    .foregroundStyle(.red)
+            } else {
+                Image(systemName: model.mode.expectsImages ? "photo.on.rectangle.angled" : "film.stack")
+                    .font(.system(size: 34, weight: .light))
+                    .foregroundStyle(isDropTarget ? .green : .secondary)
+                Text(model.mode.expectsImages ? "拖放图片到这里" : "拖放视频到这里")
+                    .font(.headline)
+                Text(model.fileScanDetail.isEmpty ? "支持多选，也可以扫描整个文件夹" : model.fileScanDetail)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                HStack {
+                    Button("选择文件", action: model.chooseFiles)
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                    Button("选择文件夹", action: model.chooseFolder)
+                        .buttonStyle(.bordered)
+                }
             }
         }
         .frame(maxWidth: .infinity, minHeight: 170)
@@ -172,7 +187,8 @@ struct ContentView: View {
                 .foregroundStyle(isDropTarget ? Color.green : Color.secondary.opacity(0.35))
         }
         .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isDropTarget) { providers in
-            handleDrop(providers)
+            guard !model.isProcessing, !model.isScanningFiles else { return false }
+            return handleDrop(providers)
         }
     }
 
@@ -186,9 +202,9 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                 Button("清空", action: model.clearFiles)
                     .font(.caption)
-                    .disabled(model.isProcessing)
+                    .disabled(model.isProcessing || model.isScanningFiles)
             }
-            VStack(spacing: 0) {
+            LazyVStack(spacing: 0) {
                 ForEach(model.selectedFiles, id: \.self) { url in
                     HStack(spacing: 10) {
                         Image(systemName: model.mode.expectsImages ? "photo" : "film")
@@ -206,7 +222,7 @@ struct ContentView: View {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
-                        .disabled(model.isProcessing)
+                        .disabled(model.isProcessing || model.isScanningFiles)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
@@ -730,6 +746,10 @@ struct ContentView: View {
         HStack {
             if model.isInstallingGenerativeModels {
                 Label(model.modelInstallStage, systemImage: "externaldrive.badge.timemachine")
+                    .font(.subheadline)
+                    .foregroundStyle(.green)
+            } else if model.isScanningFiles {
+                Label(model.fileScanDetail, systemImage: "folder.badge.gearshape")
                     .font(.subheadline)
                     .foregroundStyle(.green)
             } else if !model.environmentReady {

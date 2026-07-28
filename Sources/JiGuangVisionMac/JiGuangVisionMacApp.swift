@@ -54,8 +54,10 @@ struct JiGuangVisionMacApp: App {
             CommandGroup(after: .newItem) {
                 Button("选择文件…") { model.chooseFiles() }
                     .keyboardShortcut("o")
+                    .disabled(model.isProcessing || model.isScanningFiles)
                 Button("选择文件夹…") { model.chooseFolder() }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
+                    .disabled(model.isProcessing || model.isScanningFiles)
                 Divider()
                 Button("智能局部对比") { model.generatePreview() }
                     .keyboardShortcut("p", modifiers: [.command, .option])
@@ -69,14 +71,14 @@ struct JiGuangVisionMacApp: App {
                     .disabled(!model.canStart)
                 Button("仅重试失败项") { model.retryFailed() }
                     .keyboardShortcut(.return, modifiers: [.command, .shift])
-                    .disabled(model.isProcessing || model.failedItems.isEmpty)
+                    .disabled(model.isProcessing || model.isScanningFiles || model.failedItems.isEmpty)
                 if model.isProcessing {
                     Button("取消任务") { model.cancel() }
                         .keyboardShortcut(.escape, modifiers: [])
                 }
                 Divider()
                 Button("安装 VOSR 模型包…") { model.chooseAndInstallGenerativeModels() }
-                    .disabled(model.isProcessing || model.isGeneratingPreview || model.isInstallingGenerativeModels)
+                    .disabled(model.isProcessing || model.isGeneratingPreview || model.isInstallingGenerativeModels || model.isScanningFiles)
             }
         }
     }

@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 final class AppModel: ObservableObject {
     @Published var mode: TaskMode {
         didSet {
+            cancelFileScan(resetStatus: true)
             selectedFiles.removeAll { !SupportedMedia.accepts($0, for: mode) }
             closePreview()
             saveSettings()
@@ -38,6 +39,8 @@ final class AppModel: ObservableObject {
     @Published var alertMessage: String?
     @Published private(set) var modelRecommendation: ModelRecommendationDecision?
     @Published private(set) var isAnalyzingRecommendation = false
+    @Published private(set) var isScanningFiles = false
+    @Published private(set) var fileScanDetail = ""
     @Published private(set) var recommendationWasApplied = false
     @Published private(set) var previewComparison: PreviewComparison?
     @Published private(set) var enginePreviewComparison: EnginePreviewComparison?
@@ -54,9 +57,11 @@ final class AppModel: ObservableObject {
     private let generativeModelInstaller = GenerativeModelInstaller()
     private var processingTask: Task<Void, Never>?
     private var recommendationTask: Task<Void, Never>?
+    private var fileScanTask: Task<Void, Never>?
     private var previewTask: Task<Void, Never>?
     private var modelInstallTask: Task<Void, Never>?
     private var recommendationGeneration = 0
+    private var fileScanGeneration = 0
     private var previousModelBeforeRecommendation: UpscaleModel?
     private var isChangingModelFromRecommendation = false
     private var recommendationDismissed = false
@@ -86,7 +91,8 @@ final class AppModel: ObservableObject {
     }
 
     var canStart: Bool {
-        !isProcessing && !isGeneratingPreview && !isInstallingGenerativeModels && !selectedFiles.isEmpty && toolStatus.isReady(for: mode, options: options) &&
+        !isProcessing && !isGeneratingPreview && !isInstallingGenerativeModels && !isScanningFiles &&
+            !selectedFiles.isEmpty && toolStatus.isReady(for: mode, options: options) &&
             options.validationIssue(for: mode) == nil
     }
 
@@ -100,12 +106,12 @@ final class AppModel: ObservableObject {
 
     var canGeneratePreview: Bool {
         mode == .imageUpscale && options.imageEngine == .faithful && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview && !isInstallingGenerativeModels &&
-            !isAnalyzingRecommendation && environmentReady
+            !isScanningFiles && !isAnalyzingRecommendation && environmentReady
     }
 
     var canGenerateEnginePreview: Bool {
         mode == .imageUpscale && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview && !isInstallingGenerativeModels &&
-            toolStatus.imageReady && toolStatus.generativeImageReady
+            !isScanningFiles && toolStatus.imageReady && toolStatus.generativeImageReady
     }
 
     var hasPreviewComparison: Bool { previewComparison != nil || enginePreviewComparison != nil }
@@ -115,7 +121,7 @@ final class AppModel: ObservableObject {
     }
 
     func chooseAndInstallGenerativeModels() {
-        guard !isProcessing, !isGeneratingPreview, !isInstallingGenerativeModels else { return }
+        guard !isProcessing, !isGeneratingPreview, !isInstallingGenerativeModels, !isScanningFiles else { return }
         let panel = NSOpenPanel()
         panel.title = "选择 VOSR Core ML 模型包"
         panel.message = "可选择 JiGuang-VOSR-CoreML.zip，或包含 models/vosr-coreml 的已解压目录。安装前会进行完整 SHA-256 校验。"
@@ -130,7 +136,7 @@ final class AppModel: ObservableObject {
     }
 
     func installGenerativeModels(from source: URL) {
-        guard !isProcessing, !isGeneratingPreview, !isInstallingGenerativeModels else { return }
+        guard !isProcessing, !isGeneratingPreview, !isInstallingGenerativeModels, !isScanningFiles else { return }
         isInstallingGenerativeModels = true
         modelInstallProgress = 0
         modelInstallStage = "准备模型安装"
@@ -178,6 +184,7 @@ final class AppModel: ObservableObject {
     }
 
     func chooseFiles() {
+        guard !isProcessing, !isScanningFiles else { return }
         let panel = NSOpenPanel()
         panel.title = mode.expectsImages ? "选择要超分的图片" : "选择要处理的视频"
         panel.prompt = "添加"
@@ -219,6 +226,7 @@ final class AppModel: ObservableObject {
     }
 
     func chooseFolder() {
+        guard !isProcessing, !isScanningFiles else { return }
         let panel = NSOpenPanel()
         panel.title = "选择素材文件夹"
         panel.prompt = "扫描文件夹"
@@ -256,34 +264,40 @@ final class AppModel: ObservableObject {
             alertMessage = "当前任务正在处理，请完成或取消后再添加素材。"
             return
         }
-        var didAddFile = false
+        guard !isScanningFiles else {
+            alertMessage = "正在扫描素材文件夹；可等待完成或先取消扫描。"
+            return
+        }
+        var existing = Set(selectedFiles.map(\.standardizedFileURL))
+        var filesToAdd: [URL] = []
+        var directories: [URL] = []
         for url in urls {
             var isDirectory: ObjCBool = false
             if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
-                addDirectory(url)
-            } else if SupportedMedia.accepts(url, for: mode), !selectedFiles.contains(url) {
-                selectedFiles.append(url)
-                didAddFile = true
+                directories.append(url)
+            } else {
+                let standardized = url.standardizedFileURL
+                if SupportedMedia.accepts(standardized, for: mode), existing.insert(standardized).inserted {
+                    filesToAdd.append(standardized)
+                }
             }
         }
-        if didAddFile {
+        if !filesToAdd.isEmpty {
+            selectedFiles.append(contentsOf: filesToAdd)
             closePreview()
-            refreshModelRecommendation()
+            if directories.isEmpty { refreshModelRecommendation() }
         }
+        if !directories.isEmpty { scanDirectories(directories) }
     }
 
     func addDirectory(_ directory: URL) {
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey]
-        guard let enumerator = FileManager.default.enumerator(
-            at: directory,
-            includingPropertiesForKeys: keys,
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]
-        ) else { return }
-        var found: [URL] = []
-        for case let url as URL in enumerator where SupportedMedia.accepts(url, for: mode) {
-            found.append(url)
-        }
-        addURLs(found.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending })
+        guard !isProcessing, !isScanningFiles else { return }
+        scanDirectories([directory])
+    }
+
+    func cancelFileScan() {
+        cancelFileScan(resetStatus: false)
+        refreshModelRecommendation()
     }
 
     func remove(_ url: URL) {
@@ -294,6 +308,7 @@ final class AppModel: ObservableObject {
 
     func clearFiles() {
         guard !isProcessing else { return }
+        cancelFileScan(resetStatus: true)
         selectedFiles.removeAll()
         completedOutputs.removeAll()
         failedItems.removeAll()
@@ -480,7 +495,7 @@ final class AppModel: ObservableObject {
     }
 
     func retryFailed() {
-        guard !isProcessing, !failedItems.isEmpty else { return }
+        guard !isProcessing, !isScanningFiles, !failedItems.isEmpty else { return }
         let retryInputs = failedItems.map(\.input)
         selectedFiles = retryInputs
         closePreview()
@@ -713,6 +728,82 @@ final class AppModel: ObservableObject {
         settingsStore.save(SavedAppSettings(mode: mode, options: options))
     }
 
+    private func scanDirectories(_ directories: [URL]) {
+        guard !directories.isEmpty, !isProcessing, !isScanningFiles else { return }
+        closePreview()
+        recommendationTask?.cancel()
+        recommendationTask = nil
+        recommendationGeneration += 1
+        isAnalyzingRecommendation = false
+        modelRecommendation = nil
+        fileScanGeneration += 1
+        let generation = fileScanGeneration
+        let selectedMode = mode
+        let directoryNames = directories.map(\.lastPathComponent)
+        isScanningFiles = true
+        fileScanDetail = directories.count == 1
+            ? "正在扫描 \(directoryNames[0])…"
+            : "正在扫描 \(directories.count) 个文件夹…"
+
+        let discoveryTask = Task.detached(priority: .utility) {
+            try MediaFileDiscovery.discover(in: directories, mode: selectedMode)
+        }
+        fileScanTask = Task { [weak self] in
+            do {
+                let result = try await withTaskCancellationHandler {
+                    try await discoveryTask.value
+                } onCancel: {
+                    discoveryTask.cancel()
+                }
+                guard let self,
+                      !Task.isCancelled,
+                      generation == self.fileScanGeneration,
+                      selectedMode == self.mode else { return }
+
+                var existing = Set(self.selectedFiles.map(\.standardizedFileURL))
+                let filesToAdd = result.files.filter { existing.insert($0.standardizedFileURL).inserted }
+                let addedCount = filesToAdd.count
+                if !filesToAdd.isEmpty { self.selectedFiles.append(contentsOf: filesToAdd) }
+                self.isScanningFiles = false
+                self.fileScanTask = nil
+                let skippedSuffix = result.skippedEntryCount > 0
+                    ? "，跳过 \(result.skippedEntryCount) 个非普通或不可读项目"
+                    : ""
+                self.fileScanDetail = "已检查 \(result.examinedEntryCount) 项，新增 \(addedCount) 个素材\(skippedSuffix)"
+                if !self.selectedFiles.isEmpty {
+                    self.refreshModelRecommendation()
+                } else {
+                    self.alertMessage = "所选文件夹中没有找到当前任务支持的素材。"
+                }
+            } catch is CancellationError {
+                guard let self, generation == self.fileScanGeneration else { return }
+                self.isScanningFiles = false
+                self.fileScanTask = nil
+                self.fileScanDetail = "文件夹扫描已取消"
+                if !self.selectedFiles.isEmpty { self.refreshModelRecommendation() }
+            } catch {
+                guard let self, generation == self.fileScanGeneration else { return }
+                self.isScanningFiles = false
+                self.fileScanTask = nil
+                self.fileScanDetail = "文件夹扫描失败"
+                self.alertMessage = "无法扫描素材文件夹：\(error.localizedDescription)"
+                if !self.selectedFiles.isEmpty { self.refreshModelRecommendation() }
+            }
+        }
+    }
+
+    private func cancelFileScan(resetStatus: Bool) {
+        guard fileScanTask != nil || isScanningFiles else {
+            if resetStatus { fileScanDetail = "" }
+            return
+        }
+        fileScanGeneration += 1
+        fileScanTask?.cancel()
+        fileScanTask = nil
+        isScanningFiles = false
+        fileScanDetail = resetStatus ? "" : "文件夹扫描已取消"
+    }
+
     private func refreshModelRecommendation() {
         recommendationTask?.cancel()
         recommendationTask = nil
@@ -775,6 +866,7 @@ final class AppModel: ObservableObject {
 
         当前任务：\(mode.title)
         是否处理中：\(isProcessing ? "是" : "否")
+        是否扫描文件夹：\(isScanningFiles ? "是（\(fileScanDetail)）" : "否")
         当前阶段：\(stage)
         阶段详情：\(stageDetail)
         素材建议：\(modelRecommendation.map { "\($0.family.title) / \($0.recommendedModel.title) / \($0.confidenceTitle)" } ?? "未生成")
