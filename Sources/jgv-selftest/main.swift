@@ -69,6 +69,45 @@ struct SelfTest {
             into: &failures
         )
 
+        let placeholderTool = URL(fileURLWithPath: "/tmp/jgv-tool")
+        let placeholderModels = URL(fileURLWithPath: "/tmp/jgv-models", isDirectory: true)
+        let imageOnlyToolchain = ToolchainStatus(
+            ffmpeg: placeholderTool,
+            ffprobe: nil,
+            realESRGAN: placeholderTool,
+            realESRGANModels: placeholderModels,
+            rife: nil,
+            rifeModel: nil
+        )
+        check(
+            imageOnlyToolchain.imageReady,
+            "图片流水线不再依赖未使用的 FFprobe",
+            into: &failures
+        )
+        check(
+            !imageOnlyToolchain.videoUpscaleReady,
+            "视频流水线仍要求 FFprobe",
+            into: &failures
+        )
+        check(
+            imageOnlyToolchain.missingSummary(for: .videoUpscale, options: ProcessingOptions()) == "缺少：FFprobe",
+            "工具缺失提示只列出当前任务所需组件",
+            into: &failures
+        )
+        let missingImageDecoderToolchain = ToolchainStatus(
+            ffmpeg: nil,
+            ffprobe: nil,
+            realESRGAN: placeholderTool,
+            realESRGANModels: placeholderModels,
+            rife: nil,
+            rifeModel: nil
+        )
+        check(
+            missingImageDecoderToolchain.missingSummary(for: .imageUpscale, options: ProcessingOptions()) == "缺少：FFmpeg",
+            "图片环境错误不再混入视频工具",
+            into: &failures
+        )
+
         let durationProgressParser = FFmpegProgressParser(expectedDuration: 10, minimumStep: 0.1)
         let partialProgressEvents = durationProgressParser.consume(
             "frame=12\nout_time_us=2500000\npro"

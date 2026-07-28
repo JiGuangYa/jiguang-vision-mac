@@ -164,7 +164,7 @@ final class AppModel: ObservableObject {
             } catch is CancellationError {
                 self.modelInstallStage = "模型安装已取消"
                 self.modelInstallDetail = "临时文件已清理"
-            } catch let error as ProcessorError where error.errorDescription == ProcessorError.cancelled.errorDescription {
+            } catch ProcessorError.cancelled {
                 self.modelInstallStage = "模型安装已取消"
                 self.modelInstallDetail = "临时文件已清理"
             } catch {
@@ -410,7 +410,7 @@ final class AppModel: ObservableObject {
                 self.previewStage = "局部对比已完成"
             } catch is CancellationError {
                 self.previewStage = "预览已取消"
-            } catch let error as ProcessorError where error.errorDescription == ProcessorError.cancelled.errorDescription {
+            } catch ProcessorError.cancelled {
                 self.previewStage = "预览已取消"
             } catch {
                 self.previewStage = "预览失败"
@@ -449,7 +449,7 @@ final class AppModel: ObservableObject {
                 self.previewStage = "双引擎局部对比已完成"
             } catch is CancellationError {
                 self.previewStage = "预览已取消"
-            } catch let error as ProcessorError where error.errorDescription == ProcessorError.cancelled.errorDescription {
+            } catch ProcessorError.cancelled {
                 self.previewStage = "预览已取消"
             } catch {
                 self.previewStage = "预览失败"
@@ -596,7 +596,7 @@ final class AppModel: ObservableObject {
                 self.stage = "任务已取消"
                 self.stageDetail = self.completedOutputs.isEmpty ? "临时文件已清理" : "已完成的文件仍然保留"
                 self.finishActiveProcessingSession()
-            } catch let error as ProcessorError where error.errorDescription == ProcessorError.cancelled.errorDescription {
+            } catch ProcessorError.cancelled {
                 self.drainProgressUpdates(from: progressMailbox)
                 self.stage = "任务已取消"
                 self.stageDetail = self.completedOutputs.isEmpty ? "临时文件已清理" : "已完成的文件仍然保留"

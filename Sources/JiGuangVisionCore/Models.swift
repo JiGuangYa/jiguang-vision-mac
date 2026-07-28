@@ -285,7 +285,7 @@ public struct ToolchainStatus: Sendable {
         self.generativeModels = generativeModels
     }
 
-    public var imageReady: Bool { ffmpeg != nil && ffprobe != nil && realESRGAN != nil && realESRGANModels != nil }
+    public var imageReady: Bool { ffmpeg != nil && realESRGAN != nil && realESRGANModels != nil }
     public var videoUpscaleReady: Bool { ffmpeg != nil && ffprobe != nil && realESRGAN != nil && realESRGANModels != nil }
     public var interpolationReady: Bool { ffmpeg != nil && ffprobe != nil && rife != nil && rifeModel != nil }
     public var generativeImageReady: Bool { generativeModels != nil }
@@ -307,7 +307,23 @@ public struct ToolchainStatus: Sendable {
         if options.usesGenerativeImageEngine(for: mode) {
             return generativeImageReady ? "生成式模型已准备完成" : "缺少：VOSR 生成式模型包"
         }
-        return missingSummary
+        var names: [String] = []
+        if ffmpeg == nil { names.append("FFmpeg") }
+        switch mode {
+        case .imageUpscale:
+            if realESRGAN == nil || realESRGANModels == nil { names.append("Real-ESRGAN") }
+        case .videoUpscale:
+            if ffprobe == nil { names.append("FFprobe") }
+            if realESRGAN == nil || realESRGANModels == nil { names.append("Real-ESRGAN") }
+        case .videoInterpolate:
+            if ffprobe == nil { names.append("FFprobe") }
+            if rife == nil || rifeModel == nil { names.append("RIFE") }
+        case .videoEnhance:
+            if ffprobe == nil { names.append("FFprobe") }
+            if realESRGAN == nil || realESRGANModels == nil { names.append("Real-ESRGAN") }
+            if rife == nil || rifeModel == nil { names.append("RIFE") }
+        }
+        return names.isEmpty ? "环境已准备完成" : "缺少：" + names.joined(separator: "、")
     }
 
     public var missingSummary: String {

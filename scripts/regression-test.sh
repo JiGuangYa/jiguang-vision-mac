@@ -98,7 +98,98 @@ rg -q "批量汇总：尝试 3，成功 2，失败 1" "$test_dir/batch-partial.l
 rg -q "batch-broken.png" "$test_dir/batch-partial.log" || fail "批量失败明细缺少文件名"
 batch_engine_initializations="$(rg -c '\[[0-9]+ .+\].*queueC=' "$test_dir/batch-partial.log" || true)"
 assert_equal "$batch_engine_initializations" "1" "批量图片共享一次模型与设备初始化"
+rg -q "批量生成目标倍率.*合并处理 2 张" "$test_dir/batch-partial.log" || fail "批量图片没有合并目标倍率缩放"
+rg -q "批量解码验收.*一次完整解码 2 张" "$test_dir/batch-partial.log" || fail "批量图片没有合并完整解码验收"
 assert_equal "$(find "$test_dir/batch-output" -maxdepth 1 -type d -name '.jgv-image-batch-*' | wc -l | tr -d ' ')" "0" "批量部分成功后清理暂存目录"
+
+# 合并的缩放或解码进程失败时，必须回退逐文件检查并保住全部正常输出。
+tool_check="$($cli check)"
+actual_ffmpeg="$(awk -F ': ' '$1 == "FFmpeg" { print $2 }' <<<"$tool_check")"
+actual_realesrgan="$(awk -F ': ' '$1 == "Real-ESRGAN" { print $2 }' <<<"$tool_check")"
+actual_realesrgan_models="$(awk -F ': ' '$1 == "Real-ESRGAN 模型" { print $2 }' <<<"$tool_check")"
+[[ -x "$actual_ffmpeg" && -x "$actual_realesrgan" && -d "$actual_realesrgan_models" ]] \
+  || fail "无法建立批量子进程回退夹具"
+fallback_resources="$test_dir/fallback-resources"
+mkdir -p "$fallback_resources/tools" "$fallback_resources/models" "$test_dir/batch-fallback-output"
+ln -s "$actual_realesrgan" "$fallback_resources/tools/realesrgan-ncnn-vulkan"
+ln -s "$actual_realesrgan_models" "$fallback_resources/models/realesrgan"
+printf '%s\n' \
+  '#!/bin/bash' \
+  'input_count=0' \
+  'for argument in "$@"; do' \
+  '  if [[ "$argument" == "-i" ]]; then input_count=$((input_count + 1)); fi' \
+  'done' \
+  'if [[ "$input_count" -gt 1 ]]; then' \
+  '  echo "forced multi-input failure" >&2' \
+  '  exit 69' \
+  'fi' \
+  "exec '$actual_ffmpeg' \"\$@\"" \
+  > "$fallback_resources/tools/ffmpeg"
+chmod +x "$fallback_resources/tools/ffmpeg"
+JGV_RESOURCES_DIR="$fallback_resources" "$cli" batch-image \
+  "$test_dir/batch-a.png" "$test_dir/batch-c.png" -- \
+  --scale 2 --model realesrgan-x4plus --output "$test_dir/batch-fallback-output" \
+  >"$test_dir/batch-fallback.log" 2>&1
+assert_equal "$(find "$test_dir/batch-fallback-output" -type f -name '*-AI-2x.png' | wc -l | tr -d ' ')" "2" "合并子进程失败后逐文件回退输出数"
+rg -q "合并处理失败，正在逐文件定位并隔离问题" "$test_dir/batch-fallback.log" || fail "批量缩放失败没有回退逐文件处理"
+rg -q "合并验收失败，正在逐文件定位并隔离损坏输出" "$test_dir/batch-fallback.log" || fail "批量解码失败没有回退逐文件验收"
+
+# 批量缩放成功但其中一个暂存输出损坏时，解码回退只淘汰坏文件。
+decode_resources="$test_dir/decode-fallback-resources"
+mkdir -p "$decode_resources/tools" "$decode_resources/models" "$test_dir/batch-decode-fallback-output"
+ln -s "$actual_realesrgan" "$decode_resources/tools/realesrgan-ncnn-vulkan"
+ln -s "$actual_realesrgan_models" "$decode_resources/models/realesrgan"
+printf '%s\n' \
+  '#!/bin/bash' \
+  'input_count=0' \
+  'has_scale=0' \
+  'for argument in "$@"; do' \
+  '  if [[ "$argument" == "-i" ]]; then input_count=$((input_count + 1)); fi' \
+  '  if [[ "$argument" == scale=* ]]; then has_scale=1; fi' \
+  'done' \
+  "'$actual_ffmpeg' \"\$@\" || exit \$?" \
+  'if [[ "$input_count" -gt 1 && "$has_scale" == "1" ]]; then' \
+  '  previous=""' \
+  '  for argument in "$@"; do' \
+  '    if [[ "$argument" == *.png && "$previous" != "-i" ]]; then' \
+  '      output="$argument"' \
+  '      size=$(/usr/bin/stat -f %z "$output")' \
+  '      /bin/dd if="$output" of="$output.truncated" bs=1 count=$((size / 2)) status=none' \
+  '      /bin/mv "$output.truncated" "$output"' \
+  '      break' \
+  '    fi' \
+  '    previous="$argument"' \
+  '  done' \
+  'fi' \
+  > "$decode_resources/tools/ffmpeg"
+chmod +x "$decode_resources/tools/ffmpeg"
+set +e
+JGV_RESOURCES_DIR="$decode_resources" "$cli" batch-image \
+  "$test_dir/batch-a.png" "$test_dir/batch-c.png" -- \
+  --scale 2 --model realesrgan-x4plus --output "$test_dir/batch-decode-fallback-output" \
+  >"$test_dir/batch-decode-fallback.log" 2>&1
+batch_decode_fallback_status=$?
+set -e
+assert_equal "$batch_decode_fallback_status" "2" "损坏暂存输出的部分成功退出码"
+assert_equal "$(find "$test_dir/batch-decode-fallback-output" -type f -name '*-AI-2x.png' | wc -l | tr -d ' ')" "1" "损坏暂存输出只淘汰对应文件"
+[[ ! -e "$test_dir/batch-decode-fallback-output/batch-a-AI-2x.png" ]] || fail "损坏暂存输出被错误交付"
+[[ -f "$test_dir/batch-decode-fallback-output/batch-c-AI-2x.png" ]] || fail "正常暂存输出没有在解码回退后交付"
+rg -q "合并验收失败，正在逐文件定位并隔离损坏输出" "$test_dir/batch-decode-fallback.log" || fail "损坏暂存输出没有触发逐文件解码隔离"
+
+# 超过单组上限时必须稳定分组，进度不能因进入下一组而倒退。
+mkdir -p "$test_dir/batch-chunk-input" "$test_dir/batch-chunk-output"
+for index in $(seq -w 0 32); do
+  ln "$test_dir/batch-a.png" "$test_dir/batch-chunk-input/image-$index.png"
+done
+"$cli" batch-image "$test_dir"/batch-chunk-input/*.png -- \
+  --scale 2 --model realesrgan-x4plus --output "$test_dir/batch-chunk-output" \
+  >"$test_dir/batch-chunk.log" 2>&1
+assert_equal "$(find "$test_dir/batch-chunk-output" -type f -name '*-AI-2x.png' | wc -l | tr -d ' ')" "33" "批量图片跨组输出数"
+assert_equal "$(rg -c '批量生成目标倍率 第 .*合并处理' "$test_dir/batch-chunk.log")" "2" "目标倍率缩放按上限分为两组"
+assert_equal "$(rg -c '批量解码验收 第 .*一次完整解码' "$test_dir/batch-chunk.log")" "2" "完整解码按上限分为两组"
+rg -o '^\[[0-9]+%' "$test_dir/batch-chunk.log" | tr -d '[%' \
+  | awk 'NR > 1 && $1 < previous { exit 1 } { previous = $1 }' \
+  || fail "批量图片跨组进度发生倒退"
 
 # 全部输入都损坏时必须返回普通失败码 1，且不能生成伪成功文件。
 printf 'broken one' > "$test_dir/batch-broken-1.png"
@@ -264,4 +355,4 @@ if "$cli" image "$test_dir/input.png" --scale 5 --output "$test_dir" >/dev/null 
 fi
 
 elapsed="$(( $(date +%s) - started_at ))"
-echo "回归测试通过：原子输出/同名编号/暂存清理、后台文件发现过滤、批量模型单次加载/逐文件失败隔离/全部失败、视频分段即时释放、FFmpeg 结构化进度、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/交替黑帧/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"
+echo "回归测试通过：原子输出/同名编号/暂存清理、后台文件发现过滤、批量模型单次加载/合并缩放与解码/逐文件回退隔离/全部失败、视频分段即时释放、FFmpeg 结构化进度、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/交替黑帧/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"
