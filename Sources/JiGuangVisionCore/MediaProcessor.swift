@@ -216,6 +216,8 @@ public final class MediaProcessor: @unchecked Sendable {
         let stagedOutput: URL
     }
 
+    private static let imageSubprocessBatchLimit = 32
+
     /// Real-ESRGAN can consume a directory, so images that share an output
     /// volume reuse one model/GPU initialization. Preparation and validation
     /// stay per-file: malformed inputs and missing/bad outputs are isolated in
@@ -229,9 +231,8 @@ public final class MediaProcessor: @unchecked Sendable {
     ) async throws -> BatchProcessingReport {
         guard let realESRGAN = tools.realESRGAN,
               let realESRGANModels = tools.realESRGANModels,
-              let ffmpeg = tools.ffmpeg,
-              let ffprobe = tools.ffprobe else {
-            throw ProcessorError.missingTools(tools.missingSummary)
+              let ffmpeg = tools.ffmpeg else {
+            throw ProcessorError.missingTools(tools.missingSummary(for: .imageUpscale, options: options))
         }
         try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-batch-\(UUID().uuidString)", isDirectory: true)
@@ -379,52 +380,108 @@ public final class MediaProcessor: @unchecked Sendable {
             }
         }
 
+        var inferenceReadyItems: [FaithfulImageBatchItem] = []
         for item in items {
             try checkCancellation()
-            let base = 0.8 + 0.2 * Double(item.index) / Double(inputs.count)
-            let end = 0.8 + 0.2 * Double(item.index + 1) / Double(inputs.count)
-            do {
-                guard FileManager.default.fileExists(atPath: item.inferenceOutput.path) else {
-                    throw ProcessorError.invalidMedia("超分工具没有生成输出文件")
-                }
-                if inferenceScale != options.scale {
-                    progress(ProgressUpdate(
-                        fraction: base,
-                        stage: "生成目标倍率 · \(item.index + 1)/\(inputs.count)",
-                        detail: "原生 \(inferenceScale)x 推理 → 高质量 \(options.scale)x",
-                        input: item.input
-                    ))
-                    _ = try await runner.run(
-                        executable: ffmpeg,
-                        arguments: [
-                            "-hide_banner", "-loglevel", "warning", "-y",
-                            "-i", item.inferenceOutput.path,
-                            "-frames:v", "1", "-update", "1",
-                            "-vf", resizeFilter(from: inferenceScale, to: options.scale),
-                            item.stagedOutput.path,
-                        ],
-                        maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                        onOutput: logForwarder(stage: "生成目标倍率", progress: progress)
-                    )
-                }
+            guard FileManager.default.fileExists(atPath: item.inferenceOutput.path) else {
+                let message = ProcessorError.invalidMedia("超分工具没有生成输出文件").localizedDescription
+                failuresByIndex[item.index] = message
                 progress(ProgressUpdate(
-                    fraction: max(base, end - 0.01),
-                    stage: "质量闸门 · \(item.index + 1)/\(inputs.count)",
-                    detail: "检查尺寸、解码与结构",
+                    fraction: 0.8,
+                    stage: "文件处理失败",
+                    detail: "\(item.input.lastPathComponent)：\(message)",
+                    kind: .failedFile,
                     input: item.input
                 ))
-                let quality = try await validateImageOutput(
+                continue
+            }
+            inferenceReadyItems.append(item)
+        }
+
+        if inferenceScale != options.scale, !inferenceReadyItems.isEmpty {
+            let resizeFailures = try await batchImageResizeFailures(
+                items: inferenceReadyItems,
+                inferenceScale: inferenceScale,
+                requestedScale: options.scale,
+                ffmpeg: ffmpeg,
+                progress: progress
+            )
+            for item in inferenceReadyItems {
+                guard let message = resizeFailures[item.index] else { continue }
+                failuresByIndex[item.index] = message
+                progress(ProgressUpdate(
+                    fraction: 0.88,
+                    stage: "文件处理失败",
+                    detail: "\(item.input.lastPathComponent)：\(message)",
+                    kind: .failedFile,
+                    input: item.input
+                ))
+            }
+        }
+
+        var validationItems: [FaithfulImageBatchItem] = []
+        for item in inferenceReadyItems where failuresByIndex[item.index] == nil {
+            try checkCancellation()
+            do {
+                try validateImageOutputMetadata(
                     item.stagedOutput,
-                    input: item.preparedInput,
                     expectedWidth: item.inputWidth * options.scale,
-                    expectedHeight: item.inputHeight * options.scale,
-                    profile: .faithful,
-                    ffmpeg: ffmpeg,
-                    ffprobe: ffprobe
+                    expectedHeight: item.inputHeight * options.scale
                 )
+                validationItems.append(item)
+            } catch {
+                try rethrowIfCancelled(error)
+                failuresByIndex[item.index] = error.localizedDescription
+                progress(ProgressUpdate(
+                    fraction: 0.9,
+                    stage: "文件处理失败",
+                    detail: "\(item.input.lastPathComponent)：\(error.localizedDescription)",
+                    kind: .failedFile,
+                    input: item.input
+                ))
+            }
+        }
+
+        if !validationItems.isEmpty {
+            let decodeFailures = try await batchImageDecodeFailures(
+                items: validationItems,
+                ffmpeg: ffmpeg,
+                progress: progress
+            )
+            for item in validationItems {
+                guard let message = decodeFailures[item.index] else { continue }
+                failuresByIndex[item.index] = message
+                progress(ProgressUpdate(
+                    fraction: 0.92,
+                    stage: "文件处理失败",
+                    detail: "\(item.input.lastPathComponent)：\(message)",
+                    kind: .failedFile,
+                    input: item.input
+                ))
+            }
+        }
+
+        for item in validationItems where failuresByIndex[item.index] == nil {
+            try checkCancellation()
+            let base = 0.92 + 0.08 * Double(item.index) / Double(inputs.count)
+            let end = 0.92 + 0.08 * Double(item.index + 1) / Double(inputs.count)
+            do {
+                progress(ProgressUpdate(
+                    fraction: base,
+                    stage: "结构质量闸门 · \(item.index + 1)/\(inputs.count)",
+                    detail: "检查空白、透明、结构失配与重复拼块",
+                    input: item.input
+                ))
+                let quality = try await Task.detached(priority: .utility) {
+                    try ImageQualityAuditor.audit(
+                        input: item.preparedInput,
+                        output: item.stagedOutput,
+                        profile: .faithful
+                    )
+                }.value
                 progress(ProgressUpdate(
                     fraction: max(base, end - 0.005),
-                    stage: "质量闸门 · \(item.index + 1)/\(inputs.count)",
+                    stage: "结构质量闸门 · \(item.index + 1)/\(inputs.count)",
                     detail: quality.summary,
                     kind: .log,
                     input: item.input
@@ -626,9 +683,8 @@ public final class MediaProcessor: @unchecked Sendable {
     ) async throws -> URL {
         guard let realESRGAN = tools.realESRGAN,
               let realESRGANModels = tools.realESRGANModels,
-              let ffmpeg = tools.ffmpeg,
-              let ffprobe = tools.ffprobe else {
-            throw ProcessorError.missingTools(tools.missingSummary)
+              let ffmpeg = tools.ffmpeg else {
+            throw ProcessorError.missingTools(tools.missingSummary(for: .imageUpscale, options: options))
         }
         let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory)
         let output = uniqueOutputURL(
@@ -671,8 +727,8 @@ public final class MediaProcessor: @unchecked Sendable {
                 onOutput: logForwarder(stage: "转换图片格式", progress: progress)
             )
         }
-        let inputProbe = try await probe(preparedInput, ffprobe: ffprobe)
-        guard inputProbe.width > 0, inputProbe.height > 0 else {
+        let inputSize = try ImageQualityAuditor.orientedPixelSize(at: preparedInput)
+        guard inputSize.width > 0, inputSize.height > 0 else {
             throw ProcessorError.invalidMedia("无法读取图片尺寸：\(input.lastPathComponent)")
         }
 
@@ -740,11 +796,10 @@ public final class MediaProcessor: @unchecked Sendable {
             let quality = try await validateImageOutput(
                 stagedOutput,
                 input: preparedInput,
-                expectedWidth: inputProbe.width * options.scale,
-                expectedHeight: inputProbe.height * options.scale,
+                expectedWidth: inputSize.width * options.scale,
+                expectedHeight: inputSize.height * options.scale,
                 profile: .faithful,
-                ffmpeg: ffmpeg,
-                ffprobe: ffprobe
+                ffmpeg: ffmpeg
             )
             progress(ProgressUpdate(
                 fraction: 0.99,
@@ -1418,24 +1473,179 @@ public final class MediaProcessor: @unchecked Sendable {
         "scale=iw*\(requestedScale)/\(inferenceScale):ih*\(requestedScale)/\(inferenceScale):flags=lanczos"
     }
 
-    private func validateImageOutput(
-        _ output: URL,
-        input: URL,
-        expectedWidth: Int,
-        expectedHeight: Int,
-        profile: ImageQualityProfile,
+    private func batchImageResizeFailures(
+        items: [FaithfulImageBatchItem],
+        inferenceScale: Int,
+        requestedScale: Int,
         ffmpeg: URL,
-        ffprobe: URL
-    ) async throws -> ImageQualityMetrics {
-        let result = try await probe(output, ffprobe: ffprobe)
-        guard result.width == expectedWidth, result.height == expectedHeight else {
-            throw ProcessorError.outputValidationFailed(
-                "图片尺寸应为 \(expectedWidth)x\(expectedHeight)，实际为 \(result.width)x\(result.height)"
-            )
+        progress: @escaping ProgressHandler
+    ) async throws -> [Int: String] {
+        var failures: [Int: String] = [:]
+        let batchLimit = Self.imageSubprocessBatchLimit
+        let batchCount = (items.count + batchLimit - 1) / batchLimit
+        for start in stride(from: 0, to: items.count, by: batchLimit) {
+            try checkCancellation()
+            let end = min(items.count, start + batchLimit)
+            let chunk = Array(items[start..<end])
+            let batchIndex = start / batchLimit + 1
+            let groupStart = 0.82 + 0.06 * Double(batchIndex - 1) / Double(max(1, batchCount))
+            let groupEnd = 0.82 + 0.06 * Double(batchIndex) / Double(max(1, batchCount))
+            progress(ProgressUpdate(
+                fraction: groupStart,
+                stage: "批量生成目标倍率",
+                detail: "第 \(batchIndex)/\(batchCount) 组 · 合并处理 \(chunk.count) 张 · 原生 \(inferenceScale)x → \(requestedScale)x"
+            ))
+            do {
+                _ = try await runner.run(
+                    executable: ffmpeg,
+                    arguments: batchImageResizeArguments(
+                        items: chunk,
+                        inferenceScale: inferenceScale,
+                        requestedScale: requestedScale
+                    ),
+                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                    onOutput: logForwarder(stage: "批量生成目标倍率", progress: progress)
+                )
+            } catch {
+                try rethrowIfCancelled(error)
+                progress(ProgressUpdate(
+                    fraction: max(groupStart, groupEnd - 0.001),
+                    stage: "批量生成目标倍率",
+                    detail: "合并处理失败，正在逐文件定位并隔离问题",
+                    kind: .log
+                ))
+                for item in chunk {
+                    try checkCancellation()
+                    do {
+                        _ = try await runner.run(
+                            executable: ffmpeg,
+                            arguments: [
+                                "-hide_banner", "-loglevel", "warning", "-y",
+                                "-i", item.inferenceOutput.path,
+                                "-frames:v", "1", "-update", "1",
+                                "-vf", resizeFilter(from: inferenceScale, to: requestedScale),
+                                item.stagedOutput.path,
+                            ],
+                            maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                            onOutput: logForwarder(stage: "生成目标倍率", progress: progress)
+                        )
+                    } catch {
+                        try rethrowIfCancelled(error)
+                        try? FileManager.default.removeItem(at: item.stagedOutput)
+                        failures[item.index] = error.localizedDescription
+                    }
+                }
+            }
         }
+        return failures
+    }
+
+    private func batchImageResizeArguments(
+        items: [FaithfulImageBatchItem],
+        inferenceScale: Int,
+        requestedScale: Int
+    ) -> [String] {
+        var arguments = ["-hide_banner", "-loglevel", "warning", "-y"]
+        for item in items {
+            arguments.append(contentsOf: ["-i", item.inferenceOutput.path])
+        }
+        for (offset, item) in items.enumerated() {
+            arguments.append(contentsOf: [
+                "-map", "\(offset):v:0",
+                "-frames:v", "1",
+                "-update", "1",
+                "-vf", resizeFilter(from: inferenceScale, to: requestedScale),
+                item.stagedOutput.path,
+            ])
+        }
+        return arguments
+    }
+
+    private func batchImageDecodeFailures(
+        items: [FaithfulImageBatchItem],
+        ffmpeg: URL,
+        progress: @escaping ProgressHandler
+    ) async throws -> [Int: String] {
+        var failures: [Int: String] = [:]
+        let batchLimit = Self.imageSubprocessBatchLimit
+        let batchCount = (items.count + batchLimit - 1) / batchLimit
+        for start in stride(from: 0, to: items.count, by: batchLimit) {
+            try checkCancellation()
+            let end = min(items.count, start + batchLimit)
+            let chunk = Array(items[start..<end])
+            let batchIndex = start / batchLimit + 1
+            let groupStart = 0.9 + 0.02 * Double(batchIndex - 1) / Double(max(1, batchCount))
+            let groupEnd = 0.9 + 0.02 * Double(batchIndex) / Double(max(1, batchCount))
+            progress(ProgressUpdate(
+                fraction: groupStart,
+                stage: "批量解码验收",
+                detail: "第 \(batchIndex)/\(batchCount) 组 · 一次完整解码 \(chunk.count) 张输出"
+            ))
+            do {
+                _ = try await runner.run(
+                    executable: ffmpeg,
+                    arguments: batchImageDecodeArguments(items: chunk),
+                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                    onOutput: logForwarder(stage: "批量解码验收", progress: progress)
+                )
+            } catch {
+                try rethrowIfCancelled(error)
+                if chunk.count == 1, let item = chunk.first {
+                    failures[item.index] = error.localizedDescription
+                    continue
+                }
+                progress(ProgressUpdate(
+                    fraction: max(groupStart, groupEnd - 0.001),
+                    stage: "批量解码验收",
+                    detail: "合并验收失败，正在逐文件定位并隔离损坏输出",
+                    kind: .log
+                ))
+                for item in chunk {
+                    try checkCancellation()
+                    do {
+                        try await validateImageDecodability(item.stagedOutput, ffmpeg: ffmpeg)
+                    } catch {
+                        try rethrowIfCancelled(error)
+                        failures[item.index] = error.localizedDescription
+                    }
+                }
+            }
+        }
+        return failures
+    }
+
+    private func batchImageDecodeArguments(items: [FaithfulImageBatchItem]) -> [String] {
+        var arguments = ["-hide_banner", "-loglevel", "error"]
+        for item in items {
+            arguments.append(contentsOf: ["-i", item.stagedOutput.path])
+        }
+        for offset in items.indices {
+            arguments.append(contentsOf: [
+                "-map", "\(offset):v:0",
+                "-frames:v:\(offset)", "1",
+            ])
+        }
+        arguments.append(contentsOf: ["-f", "null", "-"])
+        return arguments
+    }
+
+    private func validateImageOutputMetadata(
+        _ output: URL,
+        expectedWidth: Int,
+        expectedHeight: Int
+    ) throws {
         guard fileSize(of: output) > 0 else {
             throw ProcessorError.outputValidationFailed("图片文件为空")
         }
+        let size = try ImageQualityAuditor.orientedPixelSize(at: output)
+        guard size.width == expectedWidth, size.height == expectedHeight else {
+            throw ProcessorError.outputValidationFailed(
+                "图片尺寸应为 \(expectedWidth)x\(expectedHeight)，实际为 \(size.width)x\(size.height)"
+            )
+        }
+    }
+
+    private func validateImageDecodability(_ output: URL, ffmpeg: URL) async throws {
         _ = try await runner.run(
             executable: ffmpeg,
             arguments: [
@@ -1444,6 +1654,22 @@ public final class MediaProcessor: @unchecked Sendable {
             ],
             maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
         )
+    }
+
+    private func validateImageOutput(
+        _ output: URL,
+        input: URL,
+        expectedWidth: Int,
+        expectedHeight: Int,
+        profile: ImageQualityProfile,
+        ffmpeg: URL
+    ) async throws -> ImageQualityMetrics {
+        try validateImageOutputMetadata(
+            output,
+            expectedWidth: expectedWidth,
+            expectedHeight: expectedHeight
+        )
+        try await validateImageDecodability(output, ffmpeg: ffmpeg)
         return try await Task.detached(priority: .utility) {
             try ImageQualityAuditor.audit(input: input, output: output, profile: profile)
         }.value
