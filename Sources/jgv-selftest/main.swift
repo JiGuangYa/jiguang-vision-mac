@@ -55,6 +55,44 @@ struct SelfTest {
         }
         check(coalescedReportedPercents == [0, 25, 50, 100], "重复工具百分比不会重复刷新", into: &failures)
 
+        let durationProgressParser = FFmpegProgressParser(expectedDuration: 10, minimumStep: 0.1)
+        let partialProgressEvents = durationProgressParser.consume(
+            "frame=12\nout_time_us=2500000\npro"
+        ) + durationProgressParser.consume(
+            "gress=continue\nframe=24\nout_time=00:00:03.000000\nprogress=continue\n"
+        ) + durationProgressParser.consume(
+            "frame=80\nout_time_ms=8000000\nprogress=end\n"
+        )
+        let durationSamples = partialProgressEvents.compactMap { event -> FFmpegProgressSample? in
+            if case .progress(let sample) = event { return sample }
+            return nil
+        }
+        check(
+            durationSamples.map(\.fraction) == [0.25, 1]
+                && durationSamples.last?.isFinished == true,
+            "FFmpeg 时长进度支持任意分块、步长合并与强制完成",
+            into: &failures
+        )
+        let frameProgressParser = FFmpegProgressParser(expectedFrameCount: 240, minimumStep: 0.01)
+        let frameProgressEvents = frameProgressParser.consume(
+            "frame=1\nprogress=continue\nframe=2\nprogress=continue\nwarning without key\nframe=4\nprogress=continue\nframe=240\nprogress=end\n"
+        )
+        let parsedFrameSamples = frameProgressEvents.compactMap { event -> FFmpegProgressSample? in
+            if case .progress(let sample) = event { return sample }
+            return nil
+        }
+        let parsedWarnings = frameProgressEvents.compactMap { event -> String? in
+            if case .log(let line) = event { return line }
+            return nil
+        }
+        check(
+            parsedFrameSamples.map(\.frame) == [1, 4, 240]
+                && parsedFrameSamples.last?.fraction == 1
+                && parsedWarnings == ["warning without key"],
+            "FFmpeg 帧进度单调合并且保留非结构化警告",
+            into: &failures
+        )
+
         let progressMailbox = ProgressUpdateMailbox()
         let scheduledDrainCount = (0..<10_000).reduce(into: 0) { count, index in
             if progressMailbox.submit(ProgressUpdate(

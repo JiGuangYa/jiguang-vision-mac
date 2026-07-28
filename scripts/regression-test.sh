@@ -136,6 +136,14 @@ cleanup_line="$(rg -n '分段 1/1 临时帧已释放' "$test_dir/enhance.log" | 
 merge_line="$(rg -n '合并视频分段' "$test_dir/enhance.log" | head -1 | cut -d: -f1)"
 [[ -n "$cleanup_line" && -n "$merge_line" && "$cleanup_line" -lt "$merge_line" ]] \
   || fail "视频分段临时帧没有在最终合并前释放"
+rg -q '提取画面 · 分段 1/1 已处理 .* · 100%' "$test_dir/enhance.log" \
+  || fail "FFmpeg 提取阶段没有报告结构化时长进度"
+rg -q '编码视频 · 分段 1/1 已处理 [0-9]+/[0-9]+ 帧 · 100%' "$test_dir/enhance.log" \
+  || fail "FFmpeg 编码阶段没有报告结构化帧进度"
+rg -q '合并视频分段 已处理 .* · 100%' "$test_dir/enhance.log" \
+  || fail "FFmpeg 分段合并阶段没有报告结构化时长进度"
+rg -q '合并原始音轨 已处理 .* · 100%' "$test_dir/enhance.log" \
+  || fail "FFmpeg 音轨合并阶段没有报告结构化时长进度"
 
 video_json="$(ffprobe -v error -show_streams -show_format -of json "$test_dir/input-AI-2x-RIFE-2xFPS.mp4")"
 assert_equal "$(jq -r '.streams[] | select(.codec_type == "video") | .codec_name' <<<"$video_json")" "hevc" "HEVC 编码"
@@ -217,4 +225,4 @@ if .build/debug/jgv-cli image "$test_dir/input.png" --scale 5 --output "$test_di
 fi
 
 elapsed="$(( $(date +%s) - started_at ))"
-echo "回归测试通过：原子输出/同名编号/暂存清理、后台文件发现过滤、批量逐文件失败隔离/全部失败、视频分段即时释放、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"
+echo "回归测试通过：原子输出/同名编号/暂存清理、后台文件发现过滤、批量逐文件失败隔离/全部失败、视频分段即时释放、FFmpeg 结构化进度、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"

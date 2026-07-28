@@ -564,13 +564,19 @@ public final class MediaProcessor: @unchecked Sendable {
             _ = try await runner.run(
                 executable: ffmpeg,
                 arguments: [
-                    "-hide_banner", "-loglevel", "warning", "-y",
+                    "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
                     "-ss", formatDecimal(startTime), "-i", input.path,
                     "-t", formatDecimal(duration), "-map", "0:v:0", "-fps_mode", "passthrough",
                     sourceFrames.appendingPathComponent("%08d.png").path,
                 ],
                 maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                onOutput: logForwarder(stage: "提取画面", progress: progress)
+                onOutput: ffmpegProgressForwarder(
+                    start: chunkBase,
+                    end: chunkBase + chunkSpan * 0.15,
+                    stage: "提取画面 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                    expectedDuration: duration,
+                    progress: progress
+                )
             )
             let sourceCount = countFrames(in: sourceFrames)
             guard sourceCount > 0 else { throw ProcessorError.noFrames }
@@ -626,13 +632,19 @@ public final class MediaProcessor: @unchecked Sendable {
                     _ = try await runner.run(
                         executable: ffmpeg,
                         arguments: [
-                            "-hide_banner", "-loglevel", "warning", "-y",
+                            "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
                             "-i", upscaledFrames.appendingPathComponent("%08d.png").path,
                             "-vf", resizeFilter(from: inferenceScale, to: options.scale),
                             resizedFrames.appendingPathComponent("%08d.png").path,
                         ],
                         maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                        onOutput: logForwarder(stage: "生成目标倍率", progress: progress)
+                        onOutput: ffmpegProgressForwarder(
+                            start: chunkBase + chunkSpan * (mode.performsInterpolation ? 0.53 : 0.71),
+                            end: chunkBase + chunkSpan * (mode.performsInterpolation ? 0.59 : 0.80),
+                            stage: "生成目标倍率 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                            expectedFrameCount: sourceCount,
+                            progress: progress
+                        )
                     )
                     let resizedCount = countFrames(in: resizedFrames)
                     guard resizedCount == sourceCount else {
@@ -697,7 +709,13 @@ public final class MediaProcessor: @unchecked Sendable {
                 executable: ffmpeg,
                 arguments: encodeArguments(frames: processedFrames, fps: targetFPS, encoder: encoder, output: segmentURL),
                 maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                onOutput: logForwarder(stage: "编码视频", progress: progress)
+                onOutput: ffmpegProgressForwarder(
+                    start: chunkBase + chunkSpan * 0.82,
+                    end: chunkBase + chunkSpan * 0.89,
+                    stage: "编码视频 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                    expectedFrameCount: outputFrameCount,
+                    progress: progress
+                )
             )
             segmentURLs.append(segmentURL)
             do {
@@ -724,17 +742,24 @@ public final class MediaProcessor: @unchecked Sendable {
         let manifestText = segmentURLs.map { "file '\($0.lastPathComponent)'" }.joined(separator: "\n") + "\n"
         try manifestText.write(to: manifest, atomically: true, encoding: .utf8)
         let silentVideo = workRoot.appendingPathComponent("video.mp4")
+        let outputDuration = Double(totalOutputFrames) / targetFPS
+        let needsMux = probe.hasAudio || options.preserveMetadata
         _ = try await runner.run(
             executable: ffmpeg,
-            arguments: ["-hide_banner", "-loglevel", "warning", "-y", "-f", "concat", "-safe", "0", "-i", manifest.path, "-c", "copy", silentVideo.path],
+            arguments: ["-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y", "-f", "concat", "-safe", "0", "-i", manifest.path, "-c", "copy", silentVideo.path],
             currentDirectory: segmentsDirectory,
             maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-            onOutput: logForwarder(stage: "合并视频分段", progress: progress)
+            onOutput: ffmpegProgressForwarder(
+                start: 0.93,
+                end: needsMux ? 0.96 : 0.98,
+                stage: "合并视频分段",
+                expectedDuration: outputDuration,
+                progress: progress
+            )
         )
 
         let finalTemporary = workRoot.appendingPathComponent("final.mp4")
-        let outputDuration = Double(totalOutputFrames) / targetFPS
-        if probe.hasAudio || options.preserveMetadata {
+        if needsMux {
             let muxStage = probe.hasAudio ? "合并原始音轨" : "保留媒体信息"
             let audioPlan = Self.audioMuxPlan(for: probe, bitrate: options.videoQuality.audioBitrate)
             let muxDetail: String
@@ -751,7 +776,7 @@ public final class MediaProcessor: @unchecked Sendable {
             }
             progress(ProgressUpdate(fraction: 0.965, stage: muxStage, detail: muxDetail))
             var muxArguments = [
-                "-hide_banner", "-loglevel", "warning", "-y",
+                "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
                 "-i", silentVideo.path, "-i", input.path,
                 "-map", "0:v:0", "-map", "1:a?",
                 "-c:v", "copy",
@@ -771,7 +796,13 @@ public final class MediaProcessor: @unchecked Sendable {
                 executable: ffmpeg,
                 arguments: muxArguments,
                 maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                onOutput: logForwarder(stage: muxStage, progress: progress)
+                onOutput: ffmpegProgressForwarder(
+                    start: 0.965,
+                    end: 0.98,
+                    stage: muxStage,
+                    expectedDuration: outputDuration,
+                    progress: progress
+                )
             )
         } else {
             try FileManager.default.moveItem(at: silentVideo, to: finalTemporary)
@@ -1048,7 +1079,7 @@ public final class MediaProcessor: @unchecked Sendable {
 
     private func encodeArguments(frames: URL, fps: Double, encoder: VideoEncoder, output: URL) -> [String] {
         [
-            "-hide_banner", "-loglevel", "warning", "-y",
+            "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
             "-framerate", formatDecimal(fps),
             "-i", frames.appendingPathComponent("%08d.png").path,
             "-an", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
@@ -1562,6 +1593,50 @@ public final class MediaProcessor: @unchecked Sendable {
         { text in
             for line in text.split(whereSeparator: \Character.isNewline) where !line.isEmpty {
                 progress(ProgressUpdate(fraction: 0, stage: stage, detail: String(line), kind: .log))
+            }
+        }
+    }
+
+    private func ffmpegProgressForwarder(
+        start: Double,
+        end: Double,
+        stage: String,
+        expectedDuration: Double? = nil,
+        expectedFrameCount: Int? = nil,
+        progress: @escaping ProgressHandler
+    ) -> @Sendable (String) -> Void {
+        let parser = FFmpegProgressParser(
+            expectedDuration: expectedDuration,
+            expectedFrameCount: expectedFrameCount
+        )
+        return { text in
+            for event in parser.consume(text) {
+                switch event {
+                case .progress(let sample):
+                    let fraction = start + (end - start) * sample.fraction
+                    let percent = sample.fraction * 100
+                    let detail: String
+                    if let expectedFrameCount, let frame = sample.frame {
+                        detail = String(
+                            format: "已处理 %d/%d 帧 · %.0f%%",
+                            min(frame, expectedFrameCount),
+                            expectedFrameCount,
+                            percent
+                        )
+                    } else if let expectedDuration, let elapsed = sample.elapsedSeconds {
+                        detail = String(
+                            format: "已处理 %.1f/%.1f 秒 · %.0f%%",
+                            min(elapsed, expectedDuration),
+                            expectedDuration,
+                            percent
+                        )
+                    } else {
+                        detail = String(format: "%.0f%%", percent)
+                    }
+                    progress(ProgressUpdate(fraction: fraction, stage: stage, detail: detail))
+                case .log(let line):
+                    progress(ProgressUpdate(fraction: start, stage: stage, detail: line, kind: .log))
+                }
             }
         }
     }
