@@ -49,7 +49,7 @@ struct ContentView: View {
                         if model.showsModelRecommendation { modelRecommendationPanel }
                         settings
                         environment
-                        if model.isProcessing || model.progress > 0 || !model.completedOutputs.isEmpty || !model.failedItems.isEmpty { progressPanel }
+                        if model.isProcessing || model.progress > 0 || !model.completedOutputs.isEmpty || !model.failedItems.isEmpty || model.recoveryWarning != nil { progressPanel }
                         actionBar
                         attribution
                     }
@@ -652,6 +652,25 @@ struct ContentView: View {
             }
             ProgressView(value: model.progress)
                 .tint(model.failedItems.isEmpty ? .green : .orange)
+
+            if let recoveryWarning = model.recoveryWarning {
+                HStack(alignment: .top, spacing: 9) {
+                    Image(systemName: "externaldrive.badge.exclamationmark")
+                        .foregroundStyle(.orange)
+                    Text(recoveryWarning)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    Spacer()
+                    if model.canRetryRecoveryCleanup {
+                        Button("重试清理", action: model.retryRecoveryCleanup)
+                            .buttonStyle(.bordered)
+                            .tint(.orange)
+                    }
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
+            }
 
             if !model.completedOutputs.isEmpty || !model.failedItems.isEmpty {
                 HStack {

@@ -967,8 +967,82 @@ struct SelfTest {
             "暂时读取失败保持原恢复记录不变且允许下次重试",
             into: &failures
         )
-        recoveryStore.cleanupWorkDirectories(for: pendingSession)
-        check(!FileManager.default.fileExists(atPath: recoveryWorkDirectory.path), "恢复时只清理记录内的隐藏暂存目录", into: &failures)
+        let cleanupFailures = recoveryStore.cleanupWorkDirectories(for: pendingSession)
+        check(
+            cleanupFailures.isEmpty && !FileManager.default.fileExists(atPath: recoveryWorkDirectory.path),
+            "恢复时只清理记录内的隐藏暂存目录",
+            into: &failures
+        )
+
+        let blockedClearParent = recoveryFixture.appendingPathComponent("blocked-clear", isDirectory: true)
+        let blockedClearStore = ProcessingSessionStore(
+            fileURL: blockedClearParent.appendingPathComponent("pending-session.json")
+        )
+        try? blockedClearStore.save(pendingSession)
+        try? blockedClearStore.append([
+            .completed(input: pendingInputB, output: preferredOutput),
+        ], to: pendingSession.identifier)
+        let blockedClearBaseline = try? Data(contentsOf: blockedClearStore.fileURL)
+        let blockedClearJournal = try? Data(contentsOf: blockedClearStore.journalFileURL)
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o500],
+            ofItemAtPath: blockedClearParent.path
+        )
+        let blockedClearWasRejected: Bool
+        do {
+            try blockedClearStore.clear()
+            blockedClearWasRejected = false
+        } catch {
+            blockedClearWasRejected = true
+        }
+        let blockedClearPreservedBoth = blockedClearBaseline != nil
+            && blockedClearJournal != nil
+            && (try? Data(contentsOf: blockedClearStore.fileURL)) == blockedClearBaseline
+            && (try? Data(contentsOf: blockedClearStore.journalFileURL)) == blockedClearJournal
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o700],
+            ofItemAtPath: blockedClearParent.path
+        )
+        try? blockedClearStore.clear()
+        check(
+            blockedClearWasRejected
+                && blockedClearPreservedBoth
+                && !FileManager.default.fileExists(atPath: blockedClearStore.fileURL.path)
+                && !FileManager.default.fileExists(atPath: blockedClearStore.journalFileURL.path),
+            "基线无法清除时逐字节保留恢复证据且权限恢复后可重试",
+            into: &failures
+        )
+
+        let blockedCleanupParent = recoveryFixture.appendingPathComponent("blocked-cleanup", isDirectory: true)
+        let blockedWorkDirectory = blockedCleanupParent.appendingPathComponent(".jgv-image-blocked", isDirectory: true)
+        try? FileManager.default.createDirectory(at: blockedWorkDirectory, withIntermediateDirectories: true)
+        let blockedCleanupSession = PendingProcessingSession(
+            startedAt: Date(timeIntervalSince1970: 4_567),
+            mode: .imageUpscale,
+            options: ProcessingOptions(scale: 2, outputDirectory: blockedCleanupParent),
+            remainingInputs: [pendingInputB],
+            workDirectories: [blockedWorkDirectory]
+        )
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o500],
+            ofItemAtPath: blockedCleanupParent.path
+        )
+        let blockedCleanupFailures = recoveryStore.cleanupWorkDirectories(for: blockedCleanupSession)
+        let blockedWorkDirectoryRemains = FileManager.default.fileExists(atPath: blockedWorkDirectory.path)
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o700],
+            ofItemAtPath: blockedCleanupParent.path
+        )
+        let cleanupAfterPermissionRestore = recoveryStore.cleanupWorkDirectories(for: blockedCleanupSession)
+        check(
+            blockedCleanupFailures == [blockedWorkDirectory.standardizedFileURL]
+                && blockedWorkDirectoryRemains
+                && cleanupAfterPermissionRestore.isEmpty
+                && !FileManager.default.fileExists(atPath: blockedWorkDirectory.path),
+            "暂存目录清理失败返回精确路径且权限恢复后可重试",
+            into: &failures
+        )
+        try? FileManager.default.removeItem(at: blockedCleanupParent)
         try? recoveryStore.clear()
         try? journalStore.clear()
         try? validTailStore.clear()

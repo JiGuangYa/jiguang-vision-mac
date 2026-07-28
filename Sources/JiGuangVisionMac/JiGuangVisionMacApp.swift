@@ -23,7 +23,17 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let model, model.isProcessing else { return .terminateNow }
+        guard let model else { return .terminateNow }
+        if model.canRetryRecoveryCleanup {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "恢复记录尚未清理"
+            alert.informativeText = "任务已经结束，但恢复记录仍留在磁盘。建议返回应用点击“重试清理”；若现在退出，下次启动可能再次显示旧任务，已完成输出不会受影响。"
+            alert.addButton(withTitle: "返回并重试清理")
+            alert.addButton(withTitle: "仍然退出")
+            return alert.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
+        }
+        guard model.isProcessing else { return .terminateNow }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "任务仍在处理"
@@ -31,8 +41,7 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "继续处理")
         alert.addButton(withTitle: "退出并稍后恢复")
         if alert.runModal() == .alertSecondButtonReturn {
-            model.prepareForRecoveryTermination()
-            return .terminateNow
+            return model.prepareForRecoveryTermination() ? .terminateNow : .terminateCancel
         }
         return .terminateCancel
     }
