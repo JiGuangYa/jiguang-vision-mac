@@ -16,8 +16,51 @@ if [[ -z "$declared_version" || "$declared_version" != "$plist_version" ]]; then
   exit 1
 fi
 
+# Swift/Clang module caches are vulnerable to File Provider evictions when a
+# checkout lives in Documents/iCloud. Keep build products in a local temporary
+# directory by default; callers can provide a persistent local cache explicitly.
+build_scratch_owned=0
+if [[ -n "${JGV_SWIFT_SCRATCH_PATH:-}" ]]; then
+  build_scratch="$JGV_SWIFT_SCRATCH_PATH"
+  mkdir -p "$build_scratch"
+else
+  build_scratch="$(mktemp -d /tmp/jgv-release-build.XXXXXX)"
+  build_scratch_owned=1
+fi
+
+cleanup() {
+  if [[ "$build_scratch_owned" == "1" ]]; then
+    rm -rf "$build_scratch"
+  fi
+}
+trap cleanup EXIT
+
+# Reuse the last verified self-contained package when File Provider has evicted
+# loose vendor binaries or model weights. Packaging still performs all normal
+# existence, signature, extraction, and isolated-PATH checks below.
+packaged_resources="$app_bundle/Contents/Resources"
+using_packaged_resources=0
+for candidate in \
+  "$tools_dir/realesrgan-ncnn-vulkan" \
+  "$tools_dir/rife-ncnn-vulkan" \
+  "$models_dir/realesrgan/realesrgan-x4plus.bin" \
+  "$models_dir/realesrgan/realesrnet-x4plus.bin" \
+  "$models_dir/rife-v4.6/flownet.bin"; do
+  if [[ -e "$candidate" && "$(ls -ldO "$candidate")" == *dataless* ]]; then
+    tools_dir="$packaged_resources/tools"
+    models_dir="$packaged_resources/models"
+    using_packaged_resources=1
+    echo "检测到未下载的 vendor 资源；改用上一版已验证应用中的完整 AI 资源。"
+    break
+  fi
+done
+
 ffmpeg_source="$(command -v ffmpeg || true)"
 ffprobe_source="$(command -v ffprobe || true)"
+if [[ "$using_packaged_resources" == "1" ]]; then
+  ffmpeg_source="$tools_dir/ffmpeg"
+  ffprobe_source="$tools_dir/ffprobe"
+fi
 if [[ -z "$ffmpeg_source" || -z "$ffprobe_source" ]]; then
   echo "缺少 FFmpeg/FFprobe。请先运行：brew install ffmpeg" >&2
   exit 1
@@ -40,17 +83,28 @@ for required in \
 done
 
 cd "$project_dir"
-swift build -c release --product JiGuangVisionMac
-swift build -c release --product jgv-cli
+build_product() {
+  local product="$1"
+  if swift build --scratch-path "$build_scratch" -c release --product "$product"; then
+    return 0
+  fi
+  echo "首次构建受文件提供器影响，重试 $product…" >&2
+  swift build --scratch-path "$build_scratch" -c release --product "$product"
+}
+build_product JiGuangVisionMac
+build_product jgv-cli
 
 mkdir -p "$dist_dir"
 stage_dir="$(mktemp -d /tmp/jgv-app-stage.XXXXXX)"
 stage_app="$stage_dir/$app_name"
 stage_zip="$stage_dir/JiGuang-Vision-Mac.zip"
 mkdir -p "$stage_app/Contents/MacOS" "$stage_app/Contents/Frameworks" "$stage_app/Contents/Resources/tools" "$stage_app/Contents/Resources/models/realesrgan" "$stage_app/Contents/Resources/models/rife-v4.6" "$stage_app/Contents/Resources/licenses"
+if [[ "$using_packaged_resources" == "1" ]]; then
+  ditto "$app_bundle/Contents/Frameworks" "$stage_app/Contents/Frameworks"
+fi
 
-install -m 755 "$project_dir/.build/release/JiGuangVisionMac" "$stage_app/Contents/MacOS/JiGuangVisionMac"
-install -m 755 "$project_dir/.build/release/jgv-cli" "$stage_app/Contents/Resources/jgv-cli"
+install -m 755 "$build_scratch/release/JiGuangVisionMac" "$stage_app/Contents/MacOS/JiGuangVisionMac"
+install -m 755 "$build_scratch/release/jgv-cli" "$stage_app/Contents/Resources/jgv-cli"
 install -m 755 "$tools_dir/realesrgan-ncnn-vulkan" "$stage_app/Contents/Resources/tools/realesrgan-ncnn-vulkan"
 install -m 755 "$tools_dir/rife-ncnn-vulkan" "$stage_app/Contents/Resources/tools/rife-ncnn-vulkan"
 install -m 755 "$ffmpeg_source" "$stage_app/Contents/Resources/tools/ffmpeg"
@@ -150,4 +204,4 @@ echo "版本：$declared_version"
 echo "可分发压缩包：$zip_bundle"
 echo "ZIP 已在隔离 PATH 下通过签名与包内工具验证，松散应用也已通过无扩展属性副本复核。"
 echo "提示：若项目位于 iCloud/文稿，文件提供器稍后可能给松散 app 添加 FinderInfo；分发请使用 ZIP，安装脚本会清理后重新签名。"
-echo "命令行工具：$project_dir/.build/release/jgv-cli"
+echo "命令行工具：$app_bundle/Contents/Resources/jgv-cli"

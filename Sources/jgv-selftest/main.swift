@@ -54,6 +54,20 @@ struct SelfTest {
             reportedProgress.consume(reportedPercent: $0)
         }
         check(coalescedReportedPercents == [0, 25, 50, 100], "重复工具百分比不会重复刷新", into: &failures)
+        check(
+            MediaProcessor.realESRGANDiagnosticIssue(
+                in: "parse magic failed\nnetwork graph not ready\n0.00%"
+            )?.contains("模型加载失败") == true,
+            "Real-ESRGAN 退出码为零时仍拒绝模型加载伪成功",
+            into: &failures
+        )
+        check(
+            MediaProcessor.realESRGANDiagnosticIssue(
+                in: "[0 Apple M5] queueC=0\n0.00%\n100.00%"
+            ) == nil,
+            "Real-ESRGAN 正常设备与进度日志不会被误判",
+            into: &failures
+        )
 
         let durationProgressParser = FFmpegProgressParser(expectedDuration: 10, minimumStep: 0.1)
         let partialProgressEvents = durationProgressParser.consume(

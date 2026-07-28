@@ -122,6 +122,36 @@ public final class MediaProcessor: @unchecked Sendable {
         let tools = try validatedTools(for: mode, options: options)
         guard !inputs.isEmpty else { return BatchProcessingReport(outputs: [], failures: []) }
 
+        if mode == .imageUpscale,
+           options.imageEngine == .faithful,
+           inputs.count > 1,
+           let outputDirectory = commonOutputDirectory(for: inputs, override: options.outputDirectory) {
+            return try await processFaithfulImageBatch(
+                inputs: inputs,
+                options: options,
+                tools: tools,
+                outputDirectory: outputDirectory,
+                progress: progress
+            )
+        }
+        return try await processBatchIndividually(
+            inputs: inputs,
+            mode: mode,
+            options: options,
+            tools: tools,
+            encoderFallbackHandler: encoderFallbackHandler,
+            progress: progress
+        )
+    }
+
+    private func processBatchIndividually(
+        inputs: [URL],
+        mode: TaskMode,
+        options: ProcessingOptions,
+        tools: ToolchainStatus,
+        encoderFallbackHandler: EncoderFallbackHandler?,
+        progress: @escaping ProgressHandler
+    ) async throws -> BatchProcessingReport {
         var outputs: [URL] = []
         var failures: [BatchProcessingFailure] = []
         let encoderSelections = EncoderSelectionCache()
@@ -171,6 +201,262 @@ public final class MediaProcessor: @unchecked Sendable {
                     kind: .failedFile
                 ))
             }
+        }
+        return BatchProcessingReport(outputs: outputs, failures: failures)
+    }
+
+    private struct FaithfulImageBatchItem {
+        let index: Int
+        let input: URL
+        let preparedInput: URL
+        let inputWidth: Int
+        let inputHeight: Int
+        let preferredOutput: URL
+        let inferenceOutput: URL
+        let stagedOutput: URL
+    }
+
+    /// Real-ESRGAN can consume a directory, so images that share an output
+    /// volume reuse one model/GPU initialization. Preparation and validation
+    /// stay per-file: malformed inputs and missing/bad outputs are isolated in
+    /// the same report rather than aborting valid neighbors.
+    private func processFaithfulImageBatch(
+        inputs: [URL],
+        options: ProcessingOptions,
+        tools: ToolchainStatus,
+        outputDirectory: URL,
+        progress: @escaping ProgressHandler
+    ) async throws -> BatchProcessingReport {
+        guard let realESRGAN = tools.realESRGAN,
+              let realESRGANModels = tools.realESRGANModels,
+              let ffmpeg = tools.ffmpeg,
+              let ffprobe = tools.ffprobe else {
+            throw ProcessorError.missingTools(tools.missingSummary)
+        }
+        try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        let workRoot = outputDirectory.appendingPathComponent(".jgv-image-batch-\(UUID().uuidString)", isDirectory: true)
+        let preparedDirectory = workRoot.appendingPathComponent("prepared", isDirectory: true)
+        let inferenceDirectory = workRoot.appendingPathComponent("inference", isDirectory: true)
+        let finalDirectory = workRoot.appendingPathComponent("final", isDirectory: true)
+        try FileManager.default.createDirectory(at: preparedDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: inferenceDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: finalDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workRoot) }
+        progress(ProgressUpdate(
+            fraction: 0,
+            stage: "记录暂存目录",
+            detail: workRoot.path,
+            kind: .workingDirectory,
+            input: inputs.first
+        ))
+
+        let inferenceScale = options.model.inferenceScale(for: options.scale)
+        var items: [FaithfulImageBatchItem] = []
+        var outputsByIndex = Array<URL?>(repeating: nil, count: inputs.count)
+        var failuresByIndex = Array<String?>(repeating: nil, count: inputs.count)
+
+        for (index, input) in inputs.enumerated() {
+            try checkCancellation()
+            let fraction = 0.1 * Double(index + 1) / Double(inputs.count)
+            do {
+                guard SupportedMedia.accepts(input, for: .imageUpscale) else {
+                    throw ProcessorError.unsupportedInput(input)
+                }
+                let orientedSize = try ImageQualityAuditor.orientedPixelSize(at: input)
+                guard orientedSize.width > 0, orientedSize.height > 0 else {
+                    throw ProcessorError.invalidMedia("无法读取图片尺寸：\(input.lastPathComponent)")
+                }
+                let identifier = String(format: "%08d", index)
+                let orientation = ImageQualityAuditor.orientation(at: input)
+                let preparedInput: URL
+                if orientation != 1 {
+                    progress(ProgressUpdate(
+                        fraction: fraction,
+                        stage: "准备批量图片 · \(index + 1)/\(inputs.count)",
+                        detail: "应用 EXIF 方向 \(orientation)：\(input.lastPathComponent)",
+                        input: input
+                    ))
+                    preparedInput = preparedDirectory.appendingPathComponent(identifier).appendingPathExtension("png")
+                    try await Task.detached(priority: .userInitiated) {
+                        try ImageQualityAuditor.writeOrientationNormalizedPNG(from: input, to: preparedInput)
+                    }.value
+                } else if SupportedMedia.nativeUpscaleExtensions.contains(input.pathExtension.lowercased()) {
+                    preparedInput = preparedDirectory.appendingPathComponent(identifier)
+                        .appendingPathExtension(input.pathExtension.lowercased())
+                    try stageBatchInput(from: input, to: preparedInput)
+                } else {
+                    progress(ProgressUpdate(
+                        fraction: fraction,
+                        stage: "准备批量图片 · \(index + 1)/\(inputs.count)",
+                        detail: "转换图片格式：\(input.lastPathComponent)",
+                        input: input
+                    ))
+                    preparedInput = preparedDirectory.appendingPathComponent(identifier).appendingPathExtension("png")
+                    _ = try await runner.run(
+                        executable: ffmpeg,
+                        arguments: [
+                            "-hide_banner", "-loglevel", "warning", "-y",
+                            "-i", input.path, "-frames:v", "1", preparedInput.path,
+                        ],
+                        maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                        onOutput: logForwarder(stage: "转换图片格式", progress: progress)
+                    )
+                }
+                let preferredOutput = uniqueOutputURL(
+                    directory: outputDirectory,
+                    baseName: "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x",
+                    extension: "png"
+                )
+                let inferenceOutput = inferenceDirectory.appendingPathComponent(identifier).appendingPathExtension("png")
+                let stagedOutput = inferenceScale == options.scale
+                    ? inferenceOutput
+                    : finalDirectory.appendingPathComponent(identifier).appendingPathExtension("png")
+                items.append(FaithfulImageBatchItem(
+                    index: index,
+                    input: input,
+                    preparedInput: preparedInput,
+                    inputWidth: orientedSize.width,
+                    inputHeight: orientedSize.height,
+                    preferredOutput: preferredOutput,
+                    inferenceOutput: inferenceOutput,
+                    stagedOutput: stagedOutput
+                ))
+            } catch {
+                try rethrowIfCancelled(error)
+                failuresByIndex[index] = error.localizedDescription
+                progress(ProgressUpdate(
+                    fraction: fraction,
+                    stage: "文件处理失败",
+                    detail: "\(input.lastPathComponent)：\(error.localizedDescription)",
+                    kind: .failedFile,
+                    input: input
+                ))
+            }
+        }
+
+        if !items.isEmpty {
+            try checkCancellation()
+            progress(ProgressUpdate(
+                fraction: 0.1,
+                stage: "AI 批量图片超分",
+                detail: "一次加载 \(options.model.title) · \(items.count) 张 · \(options.scale)x"
+            ))
+            do {
+                let engineOutput = try await runner.run(
+                    executable: realESRGAN,
+                    arguments: realESRGANArguments(
+                        input: preparedDirectory,
+                        output: inferenceDirectory,
+                        models: realESRGANModels,
+                        options: options,
+                        inferenceScale: inferenceScale
+                    ),
+                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                    onOutput: percentForwarder(
+                        start: 0.1,
+                        end: 0.78,
+                        stage: "AI 批量图片超分",
+                        expectedItemCount: items.count,
+                        progress: progress
+                    )
+                )
+                if let issue = Self.realESRGANDiagnosticIssue(in: engineOutput) {
+                    throw ProcessorError.missingTools(issue)
+                }
+            } catch {
+                try rethrowIfCancelled(error)
+                for item in items {
+                    failuresByIndex[item.index] = error.localizedDescription
+                    progress(ProgressUpdate(
+                        fraction: 0.8,
+                        stage: "文件处理失败",
+                        detail: "\(item.input.lastPathComponent)：\(error.localizedDescription)",
+                        kind: .failedFile,
+                        input: item.input
+                    ))
+                }
+                items.removeAll()
+            }
+        }
+
+        for item in items {
+            try checkCancellation()
+            let base = 0.8 + 0.2 * Double(item.index) / Double(inputs.count)
+            let end = 0.8 + 0.2 * Double(item.index + 1) / Double(inputs.count)
+            do {
+                guard FileManager.default.fileExists(atPath: item.inferenceOutput.path) else {
+                    throw ProcessorError.invalidMedia("超分工具没有生成输出文件")
+                }
+                if inferenceScale != options.scale {
+                    progress(ProgressUpdate(
+                        fraction: base,
+                        stage: "生成目标倍率 · \(item.index + 1)/\(inputs.count)",
+                        detail: "原生 \(inferenceScale)x 推理 → 高质量 \(options.scale)x",
+                        input: item.input
+                    ))
+                    _ = try await runner.run(
+                        executable: ffmpeg,
+                        arguments: [
+                            "-hide_banner", "-loglevel", "warning", "-y",
+                            "-i", item.inferenceOutput.path,
+                            "-frames:v", "1", "-update", "1",
+                            "-vf", resizeFilter(from: inferenceScale, to: options.scale),
+                            item.stagedOutput.path,
+                        ],
+                        maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                        onOutput: logForwarder(stage: "生成目标倍率", progress: progress)
+                    )
+                }
+                progress(ProgressUpdate(
+                    fraction: max(base, end - 0.01),
+                    stage: "质量闸门 · \(item.index + 1)/\(inputs.count)",
+                    detail: "检查尺寸、解码与结构",
+                    input: item.input
+                ))
+                let quality = try await validateImageOutput(
+                    item.stagedOutput,
+                    input: item.preparedInput,
+                    expectedWidth: item.inputWidth * options.scale,
+                    expectedHeight: item.inputHeight * options.scale,
+                    profile: .faithful,
+                    ffmpeg: ffmpeg,
+                    ffprobe: ffprobe
+                )
+                progress(ProgressUpdate(
+                    fraction: max(base, end - 0.005),
+                    stage: "质量闸门 · \(item.index + 1)/\(inputs.count)",
+                    detail: quality.summary,
+                    kind: .log,
+                    input: item.input
+                ))
+                let output = try AtomicOutputCommitter.commit(
+                    stagedOutput: item.stagedOutput,
+                    preferredDestination: item.preferredOutput
+                )
+                outputsByIndex[item.index] = output
+                progress(ProgressUpdate(
+                    fraction: end,
+                    stage: "已完成",
+                    detail: output.path,
+                    kind: .completedFile,
+                    input: item.input
+                ))
+            } catch {
+                try rethrowIfCancelled(error)
+                failuresByIndex[item.index] = error.localizedDescription
+                progress(ProgressUpdate(
+                    fraction: end,
+                    stage: "文件处理失败",
+                    detail: "\(item.input.lastPathComponent)：\(error.localizedDescription)",
+                    kind: .failedFile,
+                    input: item.input
+                ))
+            }
+        }
+
+        let outputs = outputsByIndex.compactMap { $0 }
+        let failures = inputs.enumerated().compactMap { index, input -> BatchProcessingFailure? in
+            failuresByIndex[index].map { BatchProcessingFailure(input: input, message: $0) }
         }
         return BatchProcessingReport(outputs: outputs, failures: failures)
     }
@@ -396,7 +682,7 @@ public final class MediaProcessor: @unchecked Sendable {
             ? stagedOutput
             : workRoot.appendingPathComponent("native-\(inferenceScale)x.png")
         do {
-            _ = try await runner.run(
+            let engineOutput = try await runner.run(
                 executable: realESRGAN,
                 arguments: realESRGANArguments(
                     input: preparedInput,
@@ -413,6 +699,9 @@ public final class MediaProcessor: @unchecked Sendable {
                     progress: progress
                 )
             )
+            if let issue = Self.realESRGANDiagnosticIssue(in: engineOutput) {
+                throw ProcessorError.missingTools(issue)
+            }
 
             if inferenceScale != options.scale {
                 try checkCancellation()
@@ -593,7 +882,7 @@ public final class MediaProcessor: @unchecked Sendable {
                     stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
                     detail: "\(options.model.title) · \(options.scale)x"
                 ))
-                _ = try await runner.run(
+                let engineOutput = try await runner.run(
                     executable: realESRGAN,
                     arguments: realESRGANArguments(
                         input: sourceFrames,
@@ -611,6 +900,9 @@ public final class MediaProcessor: @unchecked Sendable {
                         progress: progress
                     )
                 )
+                if let issue = Self.realESRGANDiagnosticIssue(in: engineOutput) {
+                    throw ProcessorError.missingTools(issue)
+                }
                 let upscaledCount = countFrames(in: upscaledFrames)
                 guard upscaledCount == sourceCount else {
                     throw ProcessorError.outputValidationFailed(
@@ -1107,6 +1399,21 @@ public final class MediaProcessor: @unchecked Sendable {
         return arguments
     }
 
+    /// The upstream executable can return exit code 0 even when its model
+    /// graph did not load. Treat these diagnostics as a hard failure so a
+    /// fallback resize is never mistaken for valid AI output.
+    public static func realESRGANDiagnosticIssue(in output: String) -> String? {
+        let normalized = output.lowercased()
+        let fatalMarkers = [
+            "parse magic failed",
+            "network graph not ready",
+            "find_blob_index_by_name data failed",
+            "find_blob_index_by_name output failed",
+        ]
+        guard fatalMarkers.contains(where: normalized.contains) else { return nil }
+        return "Real-ESRGAN 模型加载失败；请重新运行环境准备或重新安装应用，确认模型文件已完整下载"
+    }
+
     private func resizeFilter(from inferenceScale: Int, to requestedScale: Int) -> String {
         "scale=iw*\(requestedScale)/\(inferenceScale):ih*\(requestedScale)/\(inferenceScale):flags=lanczos"
     }
@@ -1562,6 +1869,26 @@ public final class MediaProcessor: @unchecked Sendable {
         return directory
     }
 
+    private func commonOutputDirectory(for inputs: [URL], override: URL?) -> URL? {
+        guard let firstInput = inputs.first else { return nil }
+        let first = (override ?? firstInput.deletingLastPathComponent()
+            .appendingPathComponent("JiGuang Vision Output", isDirectory: true)).standardizedFileURL
+        let allShareDirectory = inputs.dropFirst().allSatisfy { input in
+            let candidate = (override ?? input.deletingLastPathComponent()
+                .appendingPathComponent("JiGuang Vision Output", isDirectory: true)).standardizedFileURL
+            return candidate.path == first.path
+        }
+        return allShareDirectory ? first : nil
+    }
+
+    private func stageBatchInput(from source: URL, to destination: URL) throws {
+        do {
+            try FileManager.default.linkItem(at: source, to: destination)
+        } catch {
+            try FileManager.default.copyItem(at: source, to: destination)
+        }
+    }
+
     public func suggestedOutputURL(for input: URL, mode: TaskMode, options: ProcessingOptions) -> URL {
         let directory = options.outputDirectory ?? input.deletingLastPathComponent().appendingPathComponent("JiGuang Vision Output", isDirectory: true)
         let base: String
@@ -1718,5 +2045,15 @@ public final class MediaProcessor: @unchecked Sendable {
         let cancelled = cancellationRequested
         cancellationLock.unlock()
         if cancelled || Task.isCancelled { throw ProcessorError.cancelled }
+    }
+
+    private func rethrowIfCancelled(_ error: Error) throws {
+        if error is CancellationError {
+            throw CancellationError()
+        }
+        if let processorError = error as? ProcessorError,
+           case .cancelled = processorError {
+            throw processorError
+        }
     }
 }
