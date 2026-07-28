@@ -426,6 +426,21 @@ struct SelfTest {
             into: &failures
         )
         check(MediaProcessor.longestFreezeDuration(in: "", analyzedDuration: 4) == 0, "允许正常运动画面", into: &failures)
+        let batchedFreezeOutput = """
+        [freezedetect@jgv0 @ 0x1] lavfi.freezedetect.freeze_start: 0.25
+        [freezedetect@jgv0 @ 0x1] lavfi.freezedetect.freeze_duration: 1.75
+        [freezedetect@jgv0 @ 0x1] lavfi.freezedetect.freeze_end: 2
+        [freezedetect@jgv1 @ 0x2] lavfi.freezedetect.freeze_start: 0.5
+        [freezedetect@jgv7 @ 0x3] lavfi.freezedetect.freeze_duration: 99
+        """
+        check(
+            MediaProcessor.longestFreezeDurations(
+                in: batchedFreezeOutput,
+                analyzedDurations: [3, 2]
+            ) == [1.75, 1.5],
+            "单进程冻结审计按窗口隔离检测结果",
+            into: &failures
+        )
         check(MediaProcessor.temporalSampleStarts(duration: 60) == [0, 14.25, 28.5, 42.75, 57], "长视频抽查五个时段", into: &failures)
 
         let processor = MediaProcessor()

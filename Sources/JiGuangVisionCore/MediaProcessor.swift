@@ -1191,33 +1191,35 @@ public final class MediaProcessor: @unchecked Sendable {
         guard result.frameCount > 0, fileSize(of: output) > 0 else {
             throw ProcessorError.outputValidationFailed("视频没有有效画面或文件为空")
         }
-        let lumaSamples = try await firstFrameLumaSamples(output, ffmpeg: ffmpeg)
-        if Self.hasAlternatingBlackPattern(lumaSamples) {
+        let duration = min(inputProbe.duration, result.duration)
+        let windows = Self.temporalSampleStarts(duration: duration).map { start in
+            TemporalSampleWindow(start: start, duration: min(3, max(0, duration - start)))
+        }.filter { $0.duration > 0 }
+        let outputAnalysis = try await analyzeTemporalWindows(
+            in: output,
+            windows: windows,
+            includesLumaSamples: true,
+            ffmpeg: ffmpeg
+        )
+        if Self.hasAlternatingBlackPattern(outputAnalysis.lumaSamples) {
             throw ProcessorError.outputValidationFailed("检测到交替黑帧，已阻止保存异常视频")
         }
         try await validateTemporalContinuity(
             input: input,
-            output: output,
-            duration: min(inputProbe.duration, result.duration),
+            windows: windows,
+            outputFreezeDurations: outputAnalysis.freezeDurations,
             ffmpeg: ffmpeg
         )
     }
 
-    private func firstFrameLumaSamples(_ output: URL, ffmpeg: URL) async throws -> [Double] {
-        let text = try await runner.run(
-            executable: ffmpeg,
-            arguments: [
-                "-hide_banner", "-loglevel", "error",
-                "-i", output.path,
-                "-vf", "select=lt(n\\,16),signalstats,metadata=print:file=-",
-                "-an", "-f", "null", "-",
-            ]
-        )
-        return text.split(whereSeparator: \Character.isNewline).compactMap { line in
-            let prefix = "lavfi.signalstats.YAVG="
-            guard line.hasPrefix(prefix) else { return nil }
-            return Double(line.dropFirst(prefix.count))
-        }
+    private struct TemporalSampleWindow {
+        let start: Double
+        let duration: Double
+    }
+
+    private struct TemporalWindowAnalysis {
+        let lumaSamples: [Double]
+        let freezeDurations: [Double]
     }
 
     public static func hasAlternatingBlackPattern(_ lumaSamples: [Double]) -> Bool {
@@ -1336,21 +1338,43 @@ public final class MediaProcessor: @unchecked Sendable {
     }
 
     public static func longestFreezeDuration(in detectorOutput: String, analyzedDuration: Double) -> Double {
-        var longest = 0.0
-        var openFreezeStart: Double?
-        for line in detectorOutput.split(whereSeparator: \Character.isNewline).map(String.init) {
+        longestFreezeDurations(in: detectorOutput, analyzedDurations: [analyzedDuration]).first ?? 0
+    }
+
+    /// Parses independently named `freezedetect@jgvN` filters from one FFmpeg
+    /// process. A single unlabeled stream remains supported for diagnostics and
+    /// backwards-compatible self-tests.
+    public static func longestFreezeDurations(
+        in detectorOutput: String,
+        analyzedDurations: [Double]
+    ) -> [Double] {
+        guard !analyzedDurations.isEmpty else { return [] }
+        var longest = Array(repeating: 0.0, count: analyzedDurations.count)
+        var openFreezeStarts = Array<Double?>(repeating: nil, count: analyzedDurations.count)
+        for lineSlice in detectorOutput.split(whereSeparator: \Character.isNewline) {
+            let line = String(lineSlice)
+            let index = freezeWindowIndex(in: line) ?? (analyzedDurations.count == 1 ? 0 : nil)
+            guard let index, analyzedDurations.indices.contains(index) else { continue }
             if let value = freezeValue(in: line, marker: "lavfi.freezedetect.freeze_start:") {
-                openFreezeStart = value
+                openFreezeStarts[index] = value
             }
             if let value = freezeValue(in: line, marker: "lavfi.freezedetect.freeze_duration:") {
-                longest = max(longest, value)
+                longest[index] = max(longest[index], value)
             }
-            if line.contains("lavfi.freezedetect.freeze_end:") { openFreezeStart = nil }
+            if line.contains("lavfi.freezedetect.freeze_end:") { openFreezeStarts[index] = nil }
         }
-        if let openFreezeStart {
-            longest = max(longest, max(0, analyzedDuration - openFreezeStart))
+        for index in analyzedDurations.indices {
+            if let openFreezeStart = openFreezeStarts[index] {
+                longest[index] = max(longest[index], max(0, analyzedDurations[index] - openFreezeStart))
+            }
         }
         return longest
+    }
+
+    private static func freezeWindowIndex(in line: String) -> Int? {
+        guard let range = line.range(of: "[freezedetect@jgv") else { return nil }
+        let digits = line[range.upperBound...].prefix(while: { $0.isNumber })
+        return digits.isEmpty ? nil : Int(digits)
     }
 
     private static func freezeValue(in line: String, marker: String) -> Double? {
@@ -1362,54 +1386,91 @@ public final class MediaProcessor: @unchecked Sendable {
 
     private func validateTemporalContinuity(
         input: URL,
-        output: URL,
-        duration: Double,
+        windows: [TemporalSampleWindow],
+        outputFreezeDurations: [Double],
         ffmpeg: URL
     ) async throws {
-        let window = 3.0
-        for start in Self.temporalSampleStarts(duration: duration, window: window) {
-            try checkCancellation()
-            let analyzedDuration = min(window, max(0, duration - start))
-            guard analyzedDuration > 0 else { continue }
-            let outputFreeze = try await longestFreeze(
-                in: output,
-                start: start,
-                duration: analyzedDuration,
-                ffmpeg: ffmpeg
-            )
-            guard outputFreeze >= 1.25 else { continue }
-            let inputFreeze = try await longestFreeze(
-                in: input,
-                start: start,
-                duration: analyzedDuration,
-                ffmpeg: ffmpeg
-            )
+        let suspiciousIndices = windows.indices.filter {
+            outputFreezeDurations.indices.contains($0) && outputFreezeDurations[$0] >= 1.25
+        }
+        guard !suspiciousIndices.isEmpty else { return }
+        try checkCancellation()
+        let suspiciousWindows = suspiciousIndices.map { windows[$0] }
+        let inputAnalysis = try await analyzeTemporalWindows(
+            in: input,
+            windows: suspiciousWindows,
+            includesLumaSamples: false,
+            ffmpeg: ffmpeg
+        )
+        for (position, outputIndex) in suspiciousIndices.enumerated() {
+            let outputFreeze = outputFreezeDurations[outputIndex]
+            let inputFreeze = inputAnalysis.freezeDurations.indices.contains(position)
+                ? inputAnalysis.freezeDurations[position] : 0
             if outputFreeze > inputFreeze + 0.75 {
                 throw ProcessorError.outputValidationFailed(String(
                     format: "在 %.1f 秒附近检测到新增长冻结：输出 %.2f 秒，原片 %.2f 秒",
-                    start, outputFreeze, inputFreeze
+                    windows[outputIndex].start, outputFreeze, inputFreeze
                 ))
             }
         }
     }
 
-    private func longestFreeze(
+    private func analyzeTemporalWindows(
         in video: URL,
-        start: Double,
-        duration: Double,
+        windows: [TemporalSampleWindow],
+        includesLumaSamples: Bool,
         ffmpeg: URL
-    ) async throws -> Double {
+    ) async throws -> TemporalWindowAnalysis {
+        guard !windows.isEmpty else { return TemporalWindowAnalysis(lumaSamples: [], freezeDurations: []) }
+        var arguments = ["-hide_banner", "-loglevel", "info", "-nostats"]
+        for window in windows {
+            arguments += [
+                "-ss", formatDecimal(window.start),
+                "-t", formatDecimal(window.duration),
+                "-i", video.path,
+            ]
+        }
+
+        var filters: [String] = []
+        var outputLabels: [String] = []
+        for index in windows.indices {
+            let freezeInput: String
+            if index == 0, includesLumaSamples {
+                filters.append("[0:v]split=2[jgv_luma_input][jgv_freeze_input]")
+                filters.append("[jgv_luma_input]select=lt(n\\,16),signalstats,metadata=print:file=-[jgv_luma]")
+                outputLabels.append("jgv_luma")
+                freezeInput = "jgv_freeze_input"
+            } else {
+                freezeInput = "\(index):v"
+            }
+            let outputLabel = "jgv_freeze_\(index)"
+            filters.append(
+                "[\(freezeInput)]scale=320:-2:force_original_aspect_ratio=decrease," +
+                "freezedetect@jgv\(index)=n=-50dB:d=1[\(outputLabel)]"
+            )
+            outputLabels.append(outputLabel)
+        }
+        arguments += ["-filter_complex", filters.joined(separator: ";")]
+        for outputLabel in outputLabels { arguments += ["-map", "[\(outputLabel)]"] }
+        arguments += ["-an", "-f", "null", "-"]
+
         let text = try await runner.run(
             executable: ffmpeg,
-            arguments: [
-                "-hide_banner", "-loglevel", "info",
-                "-ss", formatDecimal(start), "-i", video.path,
-                "-t", formatDecimal(duration),
-                "-vf", "scale=320:-2:force_original_aspect_ratio=decrease,freezedetect=n=-50dB:d=1",
-                "-an", "-f", "null", "-",
-            ]
+            arguments: arguments,
+            maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
         )
-        return Self.longestFreezeDuration(in: text, analyzedDuration: duration)
+        let lumaPrefix = "lavfi.signalstats.YAVG="
+        let lumaSamples = text.split(whereSeparator: \Character.isNewline).compactMap { line -> Double? in
+            guard line.hasPrefix(lumaPrefix) else { return nil }
+            return Double(line.dropFirst(lumaPrefix.count))
+        }
+        return TemporalWindowAnalysis(
+            lumaSamples: lumaSamples,
+            freezeDurations: Self.longestFreezeDurations(
+                in: text,
+                analyzedDurations: windows.map(\.duration)
+            )
+        )
     }
 
     private func probe(_ input: URL, ffprobe: URL) async throws -> MediaProbe {

@@ -203,6 +203,11 @@ ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i "sine=frequency=440:duration=4" \
   -map 0:v:0 -map 1:a:0 -c:v libx264 -pix_fmt yuv420p -c:a aac "$test_dir/qa-frozen.mp4"
 ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "color=c=black:size=64x48:rate=8:duration=4" \
+  -f lavfi -i "sine=frequency=440:duration=4" \
+  -map 0:v:0 -map 1:a:0 -vf "drawbox=color=white:t=fill:enable='mod(n,2)'" \
+  -c:v libx264 -pix_fmt yuv420p -c:a aac "$test_dir/qa-alternating.mp4"
+ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i "testsrc2=size=64x48:rate=8:duration=4" \
   -f lavfi -i "sine=frequency=440:duration=2" \
   -map 0:v:0 -map 1:a:0 -c:v libx264 -pix_fmt yuv420p -c:a aac "$test_dir/qa-audio-short.mp4"
@@ -214,6 +219,11 @@ if .build/debug/jgv-cli audit-video "$test_dir/qa-source.mp4" "$test_dir/qa-froz
   fail "新增长冻结没有被拒绝"
 fi
 rg -q "新增长冻结" "$test_dir/freeze-audit.log" || fail "冻结审计没有返回明确原因"
+if .build/debug/jgv-cli audit-video "$test_dir/qa-source.mp4" "$test_dir/qa-alternating.mp4" \
+  --scale 1 --expected-fps 8 --expected-frames 32 >"$test_dir/alternating-audit.log" 2>&1; then
+  fail "交替黑帧没有被拒绝"
+fi
+rg -q "交替黑帧" "$test_dir/alternating-audit.log" || fail "交替黑帧审计没有返回明确原因"
 if .build/debug/jgv-cli audit-video "$test_dir/qa-source.mp4" "$test_dir/qa-audio-short.mp4" \
   --scale 1 --expected-fps 8 --expected-frames 32 >"$test_dir/audio-audit.log" 2>&1; then
   fail "音轨时长漂移没有被拒绝"
@@ -225,4 +235,4 @@ if .build/debug/jgv-cli image "$test_dir/input.png" --scale 5 --output "$test_di
 fi
 
 elapsed="$(( $(date +%s) - started_at ))"
-echo "回归测试通过：原子输出/同名编号/暂存清理、后台文件发现过滤、批量逐文件失败隔离/全部失败、视频分段即时释放、FFmpeg 结构化进度、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"
+echo "回归测试通过：原子输出/同名编号/暂存清理、后台文件发现过滤、批量逐文件失败隔离/全部失败、视频分段即时释放、FFmpeg 结构化进度、图片空白/透明/网格/结构错位质量闸门、EXIF 方向规则、自动推荐、智能局部对比、冻结/交替黑帧/音画漂移审计、兼容音轨无损复制、混合音轨按需转码、延迟音轨、照片增强/保真、补帧、双音轨、元数据、HEVC/H.264、参数校验（${elapsed}s）"
