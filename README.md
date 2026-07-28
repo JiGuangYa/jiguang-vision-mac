@@ -92,10 +92,11 @@ swift run jgv-selftest
 ./scripts/regression-test.sh
 ./scripts/regression-generative.sh
 ./scripts/build-app.sh
+./scripts/ui-smoke-test.sh
 ./scripts/package-generative-models.sh
 ```
 
-当前机器如果只安装 Apple Command Line Tools，通常不包含 XCTest/Testing 模块，因此项目提供了不依赖 Xcode 测试框架的 `jgv-selftest`。安装完整 Xcode 并不会改变应用功能。
+当前机器如果只安装 Apple Command Line Tools，通常不包含 XCTest/Testing 模块，因此项目提供了不依赖 Xcode 测试框架的 `jgv-selftest`。`ui-smoke-test.sh` 会启动已经打包的应用，通过 macOS Accessibility API 验证关键控件的可读名称、选中/禁用状态，以及图片、视频和高级设置切换。测试实例使用独立的临时用户目录，不会读取或修改真实设置与任务恢复记录；若检测到应用已在运行则直接拒绝测试。运行前需在“系统设置 → 隐私与安全性 → 辅助功能”中授权当前终端。安装完整 Xcode 并不会改变应用功能。
 
 性能实测与硬件基准记录见 [BENCHMARKS.md](BENCHMARKS.md)，候选模型的实测取舍见 [MODEL_EVALUATION.md](MODEL_EVALUATION.md)，当前能力与支持边界见 [PRODUCT_STATUS.md](PRODUCT_STATUS.md)。
 

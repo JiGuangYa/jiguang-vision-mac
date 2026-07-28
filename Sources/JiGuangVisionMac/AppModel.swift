@@ -68,7 +68,7 @@ final class AppModel: ObservableObject {
     private var previousModelBeforeRecommendation: UpscaleModel?
     private var isChangingModelFromRecommendation = false
     private var recommendationDismissed = false
-    private let settingsStore: AppSettingsStore
+    private let settingsStore: AppSettingsStore?
     private let processingSessionStore: ProcessingSessionStore
     private var activeProcessingSession: PendingProcessingSession?
     private var completedOutputPaths = Set<String>()
@@ -84,17 +84,28 @@ final class AppModel: ObservableObject {
         defaults: UserDefaults = .standard,
         processingSessionStore: ProcessingSessionStore = ProcessingSessionStore()
     ) {
-        let settingsStore = AppSettingsStore(defaults: defaults)
+        let uiSmokeTestRoot = ProcessInfo.processInfo.environment["JGV_UI_SMOKE_TEST_ROOT"]
+            .map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL }
+        let settingsStore = uiSmokeTestRoot == nil ? AppSettingsStore(defaults: defaults) : nil
+        let activeProcessingSessionStore: ProcessingSessionStore
+        if let uiSmokeTestRoot {
+            let recoveryFile = uiSmokeTestRoot
+                .appendingPathComponent("Library/Application Support/JiGuang Vision Mac/recovery", isDirectory: true)
+                .appendingPathComponent("pending-session.json")
+            activeProcessingSessionStore = ProcessingSessionStore(fileURL: recoveryFile)
+        } else {
+            activeProcessingSessionStore = processingSessionStore
+        }
         self.settingsStore = settingsStore
-        self.processingSessionStore = processingSessionStore
-        if let saved = settingsStore.load() {
+        self.processingSessionStore = activeProcessingSessionStore
+        if let saved = settingsStore?.load() {
             mode = saved.mode
             options = saved.options
         } else {
             mode = .imageUpscale
             options = ProcessingOptions()
         }
-        switch processingSessionStore.loadForLaunch() {
+        switch activeProcessingSessionStore.loadForLaunch() {
         case .noSession:
             break
         case .session(let session):
@@ -303,7 +314,7 @@ final class AppModel: ObservableObject {
         guard !isProcessing else { return }
         mode = .imageUpscale
         options = ProcessingOptions()
-        settingsStore.reset()
+        settingsStore?.reset()
         saveSettings()
     }
 
@@ -953,7 +964,7 @@ final class AppModel: ObservableObject {
     }
 
     private func saveSettings() {
-        settingsStore.save(SavedAppSettings(mode: mode, options: options))
+        settingsStore?.save(SavedAppSettings(mode: mode, options: options))
     }
 
     private func scanDirectories(_ directories: [URL]) {
