@@ -208,7 +208,7 @@ else
   fetch_rife_range 1 1657643 3315285
   fetch_rife_range 2 3315286 4972928
   fetch_rife_range 3 4972929 6630571
-  fetch_rife_range 4 6630572 8288214
+  fetch_rife_range 4 6630572 8288218
   fetch_rife_range 5 341803345 343778000
   fetch_rife_range 6 343778001 345752656
   fetch_rife_range 7 345752657 347727312
@@ -221,6 +221,11 @@ else
     dd if="$temp_rife/part-$index" of="$partial_zip" bs=1 seek="${rife_starts[$index]}" conv=notrunc 2>/dev/null
   done
 
+  unzip -t "$partial_zip" \
+    "rife-ncnn-vulkan-20221029-macos/rife-ncnn-vulkan" \
+    "rife-ncnn-vulkan-20221029-macos/rife-v4.6/flownet.bin" \
+    "rife-ncnn-vulkan-20221029-macos/rife-v4.6/flownet.param" \
+    >/dev/null
   unzip -q "$partial_zip" \
     "rife-ncnn-vulkan-20221029-macos/rife-ncnn-vulkan" \
     "rife-ncnn-vulkan-20221029-macos/rife-v4.6/*" \
