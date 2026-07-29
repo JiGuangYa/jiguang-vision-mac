@@ -16,6 +16,8 @@ fixture_repair=""
 fixture_cancel_fast=""
 fixture_cancel_slow=""
 fixture_shutdown_stubborn=""
+fixture_scan_root=""
+fixture_scan_input=""
 slow_ready_file=""
 slow_release_file=""
 stubborn_pid_file=""
@@ -144,6 +146,8 @@ fixture_repair="$fixture_dir/repaired-source.png"
 fixture_cancel_fast="$fixture_dir/cancel-fast/fast.png"
 fixture_cancel_slow="$fixture_dir/cancel-slow/slow.png"
 fixture_shutdown_stubborn="$fixture_dir/shutdown-stubborn/stubborn.png"
+fixture_scan_root="$fixture_dir/folder-rescan"
+fixture_scan_input="$fixture_scan_root/rescan-source.png"
 slow_ready_file="$test_home/cancel-slow.ready"
 slow_release_file="$test_home/cancel-slow.release"
 stubborn_pid_file="$test_home/shutdown-stubborn.pid"
@@ -160,6 +164,7 @@ mkdir -p \
   "$(dirname "$fixture_cancel_fast")" \
   "$(dirname "$fixture_cancel_slow")" \
   "$(dirname "$fixture_shutdown_stubborn")" \
+  "$fixture_scan_root" \
   "$isolated_home" \
   "$isolated_tmp" \
   "$isolated_cache" \
@@ -177,6 +182,7 @@ cp "$fixture_good" "$fixture_repair"
 cp "$fixture_good" "$fixture_cancel_fast"
 cp "$fixture_good" "$fixture_cancel_slow"
 cp "$fixture_good" "$fixture_shutdown_stubborn"
+cp "$fixture_good" "$fixture_scan_input"
 printf 'not a png' > "$fixture_broken"
 
 HOME="$isolated_home" \
@@ -195,6 +201,8 @@ JGV_UI_TEST_REPAIR_INPUT="$fixture_repair" \
 JGV_UI_TEST_CANCEL_FAST_INPUT="$fixture_cancel_fast" \
 JGV_UI_TEST_CANCEL_SLOW_INPUT="$fixture_cancel_slow" \
 JGV_UI_TEST_SHUTDOWN_STUBBORN_INPUT="$fixture_shutdown_stubborn" \
+JGV_UI_TEST_SCAN_ROOT="$fixture_scan_root" \
+JGV_UI_TEST_SCAN_INPUT="$fixture_scan_input" \
 JGV_UI_TEST_SLOW_READY="$slow_ready_file" \
 JGV_UI_TEST_SLOW_RELEASE="$slow_release_file" \
 JGV_UI_TEST_STUBBORN_PID="$stubborn_pid_file" \
@@ -348,11 +356,31 @@ func imageHasPixelSize(_ url: URL, width: Int, height: Int) -> Bool {
     return image.width == width && image.height == height
 }
 
+func snapshotGeneralPasteboard() -> [[NSPasteboard.PasteboardType: Data]] {
+    (NSPasteboard.general.pasteboardItems ?? []).map { item in
+        Dictionary(uniqueKeysWithValues: item.types.compactMap { type in
+            item.data(forType: type).map { (type, $0) }
+        })
+    }
+}
+
+func restoreGeneralPasteboard(_ snapshot: [[NSPasteboard.PasteboardType: Data]]) {
+    _ = NSPasteboard.general.clearContents()
+    let items = snapshot.map { values -> NSPasteboardItem in
+        let item = NSPasteboardItem()
+        for (type, data) in values { item.setData(data, forType: type) }
+        return item
+    }
+    if !items.isEmpty { _ = NSPasteboard.general.writeObjects(items) }
+}
+
 func runSmokeTest() -> Int32 {
     guard AXIsProcessTrusted() else {
         fputs("界面冒烟测试失败：当前终端没有“辅助功能”权限，请在系统设置 → 隐私与安全性 → 辅助功能中授权后重试\n", stderr)
         return 1
     }
+    let originalPasteboard = snapshotGeneralPasteboard()
+    defer { restoreGeneralPasteboard(originalPasteboard) }
 
     let environment = ProcessInfo.processInfo.environment
     guard let appPath = environment["JGV_UI_TEST_APP_PATH"],
@@ -365,6 +393,8 @@ func runSmokeTest() -> Int32 {
           let cancelFastInputPath = environment["JGV_UI_TEST_CANCEL_FAST_INPUT"],
           let cancelSlowInputPath = environment["JGV_UI_TEST_CANCEL_SLOW_INPUT"],
           let shutdownStubbornInputPath = environment["JGV_UI_TEST_SHUTDOWN_STUBBORN_INPUT"],
+          let scanRootPath = environment["JGV_UI_TEST_SCAN_ROOT"],
+          let scanInputPath = environment["JGV_UI_TEST_SCAN_INPUT"],
           let slowReadyPath = environment["JGV_UI_TEST_SLOW_READY"],
           let slowReleasePath = environment["JGV_UI_TEST_SLOW_RELEASE"],
           let stubbornPIDPath = environment["JGV_UI_TEST_STUBBORN_PID"],
@@ -458,6 +488,8 @@ func runSmokeTest() -> Int32 {
     let cancelFastInput = URL(fileURLWithPath: cancelFastInputPath).standardizedFileURL
     let cancelSlowInput = URL(fileURLWithPath: cancelSlowInputPath).standardizedFileURL
     let shutdownStubbornInput = URL(fileURLWithPath: shutdownStubbornInputPath).standardizedFileURL
+    let scanRoot = URL(fileURLWithPath: scanRootPath, isDirectory: true).standardizedFileURL
+    let scanInput = URL(fileURLWithPath: scanInputPath).standardizedFileURL
     let slowReadyFile = URL(fileURLWithPath: slowReadyPath).standardizedFileURL
     let slowReleaseFile = URL(fileURLWithPath: slowReleasePath).standardizedFileURL
     let stubbornPIDFile = URL(fileURLWithPath: stubbornPIDPath).standardizedFileURL
@@ -469,6 +501,7 @@ func runSmokeTest() -> Int32 {
         .appendingPathComponent("JiGuang Vision Output/fast-AI-2x.png")
     let cancelSlowOutput = cancelSlowInput.deletingLastPathComponent()
         .appendingPathComponent("JiGuang Vision Output/slow-AI-2x.png")
+    let scanOutput = scanRoot.appendingPathComponent("JiGuang Vision Output/rescan-source-AI-2x.png")
     let recoveryFile = URL(fileURLWithPath: testHome, isDirectory: true)
         .appendingPathComponent("Library/Application Support/JiGuang Vision Mac/recovery", isDirectory: true)
         .appendingPathComponent("pending-session.json")
@@ -651,6 +684,91 @@ func runSmokeTest() -> Int32 {
         try require("environment.summary", label: "本机环境状态")
         try require("processing.start", label: "应用设置后开始", enabled: false)
 
+        try press("environment.exportDiagnostics")
+        try waitFor("诊断导出隐私选择", application: application) {
+            find(root, role: kAXButtonRole as String, name: "导出脱敏报告（推荐）") != nil
+                && find(root, role: kAXButtonRole as String, name: "导出完整报告…") != nil
+                && find(root, role: kAXButtonRole as String, name: "取消") != nil
+        }
+        guard let cancelDisclosureChoice = find(root, role: kAXButtonRole as String, name: "取消") else {
+            throw SmokeFailure.message("找不到诊断隐私选择取消按钮")
+        }
+        try press(cancelDisclosureChoice, description: "取消诊断导出")
+
+        try press("environment.exportDiagnostics")
+        try waitFor("再次打开诊断隐私选择", application: application) {
+            find(root, role: kAXButtonRole as String, name: "导出完整报告…") != nil
+        }
+        guard let chooseFullReport = find(
+            root,
+            role: kAXButtonRole as String,
+            name: "导出完整报告…"
+        ) else {
+            throw SmokeFailure.message("找不到完整诊断报告入口")
+        }
+        try press(chooseFullReport, description: "选择完整诊断报告")
+        try waitFor("完整诊断报告二次确认", application: application) {
+            find(root, role: kAXButtonRole as String, name: "继续导出完整报告") != nil
+                && find(root, role: kAXButtonRole as String, name: "返回") != nil
+        }
+        guard let returnFromFullReport = find(root, role: kAXButtonRole as String, name: "返回") else {
+            throw SmokeFailure.message("找不到完整诊断报告返回按钮")
+        }
+        try press(returnFromFullReport, description: "返回脱敏诊断")
+
+        try press("environment.exportDiagnostics")
+        try waitFor("完整报告保存路径测试入口", application: application) {
+            find(root, role: kAXButtonRole as String, name: "导出完整报告…") != nil
+        }
+        guard let chooseFullReportAgain = find(
+            root,
+            role: kAXButtonRole as String,
+            name: "导出完整报告…"
+        ) else {
+            throw SmokeFailure.message("找不到第二次完整报告入口")
+        }
+        try press(chooseFullReportAgain, description: "再次选择完整诊断报告")
+        try waitFor("再次确认完整诊断报告", application: application) {
+            find(root, role: kAXButtonRole as String, name: "继续导出完整报告") != nil
+        }
+        guard let continueFullReport = find(
+            root,
+            role: kAXButtonRole as String,
+            name: "继续导出完整报告"
+        ) else {
+            throw SmokeFailure.message("找不到继续导出完整报告按钮")
+        }
+        try press(continueFullReport, description: "确认完整诊断报告")
+        try waitFor("完整诊断保存面板", application: application) {
+            containsAccessibleText(root, "JiGuang-Vision-Diagnostics-Full-")
+                && find(root, role: kAXButtonRole as String, name: "取消") != nil
+        }
+        guard let cancelFullSave = find(root, role: kAXButtonRole as String, name: "取消") else {
+            throw SmokeFailure.message("找不到完整诊断保存面板取消按钮")
+        }
+        try press(cancelFullSave, description: "取消保存完整诊断")
+
+        try press("environment.exportDiagnostics")
+        try waitFor("打开脱敏诊断选择", application: application) {
+            find(root, role: kAXButtonRole as String, name: "导出脱敏报告（推荐）") != nil
+        }
+        guard let chooseRedactedReport = find(
+            root,
+            role: kAXButtonRole as String,
+            name: "导出脱敏报告（推荐）"
+        ) else {
+            throw SmokeFailure.message("找不到推荐的脱敏诊断入口")
+        }
+        try press(chooseRedactedReport, description: "选择脱敏诊断报告")
+        try waitFor("脱敏诊断保存面板", application: application) {
+            containsAccessibleText(root, "JiGuang-Vision-Diagnostics-Redacted-")
+                && find(root, role: kAXButtonRole as String, name: "取消") != nil
+        }
+        guard let cancelRedactedSave = find(root, role: kAXButtonRole as String, name: "取消") else {
+            throw SmokeFailure.message("找不到脱敏诊断保存面板取消按钮")
+        }
+        try press(cancelRedactedSave, description: "取消保存脱敏诊断")
+
         try press("mode.videoInterpolate")
         try waitFor("视频补帧设置", application: application) {
             isSelected("mode.videoInterpolate") &&
@@ -710,8 +828,49 @@ func runSmokeTest() -> Int32 {
         try require("processing.failure.0.filename", label: "broken.png")
         try require(
             "processing.failure.0.message",
-            label: "无法解码质量审计图片：broken.png"
+            label: "无法读取媒体信息。请确认文件完整且能正常打开。"
         )
+        guard let logDisclosure = find(
+            root,
+            role: kAXDisclosureTriangleRole as String,
+            name: "处理日志"
+        ) else {
+            throw SmokeFailure.message("找不到处理日志折叠按钮")
+        }
+        try press(logDisclosure, description: "处理日志")
+        try waitFor("脱敏与完整复制入口", application: application) {
+            find(root, identifier: "processing.copyLog") != nil
+                && find(root, identifier: "processing.copyFullLog") != nil
+        }
+        NSPasteboard.general.clearContents()
+        try press("processing.copyLog")
+        try waitFor("脱敏摘要复制完成", application: application) {
+            find(root, role: kAXButtonRole as String, name: "好") != nil
+        }
+        let redactedClipboard = NSPasteboard.general.string(forType: .string) ?? ""
+        guard redactedClipboard.contains("JiGuang Vision Mac 脱敏诊断报告"),
+              redactedClipboard.contains("隐私级别：脱敏（默认）"),
+              !redactedClipboard.contains(testHome),
+              !redactedClipboard.contains("broken.png"),
+              !redactedClipboard.contains("无法解码质量审计图片") else {
+            throw SmokeFailure.message("默认复制通道泄漏了文件名、路径或原始日志")
+        }
+        guard let dismissCopiedAlert = find(root, role: kAXButtonRole as String, name: "好") else {
+            throw SmokeFailure.message("找不到脱敏复制完成提示")
+        }
+        try press(dismissCopiedAlert, description: "关闭脱敏复制提示")
+        try press("processing.copyFullLog")
+        try waitFor("完整日志复制二次确认", application: application) {
+            find(root, role: kAXButtonRole as String, name: "复制完整日志") != nil
+                && find(root, role: kAXButtonRole as String, name: "取消") != nil
+        }
+        guard let cancelFullCopy = find(root, role: kAXButtonRole as String, name: "取消") else {
+            throw SmokeFailure.message("找不到完整日志复制取消按钮")
+        }
+        try press(cancelFullCopy, description: "取消完整日志复制")
+        guard NSPasteboard.general.string(forType: .string) == redactedClipboard else {
+            throw SmokeFailure.message("取消完整日志复制后仍改写了系统剪贴板")
+        }
         try require("processing.start", label: "仅重试失败 1 项", enabled: true)
         guard FileManager.default.fileExists(atPath: goodOutput.path),
               !FileManager.default.fileExists(atPath: repairedOutput.path) else {
@@ -765,6 +924,44 @@ func runSmokeTest() -> Int32 {
             )
         }
         try require("processing.start", label: "应用设置后开始", enabled: false)
+
+        guard FileManager.default.fileExists(atPath: scanInput.path) else {
+            throw SmokeFailure.message("文件夹回扫夹具源图不存在")
+        }
+        try openDocuments([scanRoot])
+        try waitFor("首次文件夹扫描只加入源素材", application: application) {
+            guard let queue = find(root, identifier: "queue.list") else { return false }
+            return containsAccessibleText(queue, "rescan-source.png")
+                && containsAccessibleText(queue, "1 个文件")
+                && description("processing.start") == "应用设置后开始"
+        }
+        try press("processing.start")
+        try waitFor("文件夹素材完成处理", application: application, timeout: 180) {
+            description("processing.stage") == "全部完成"
+                && FileManager.default.fileExists(atPath: scanOutput.path)
+                && find(root, identifier: "queue.list") == nil
+        }
+        guard imageHasPixelSize(scanOutput, width: 48, height: 40) else {
+            throw SmokeFailure.message("文件夹扫描素材没有生成可完整解码的 2x 输出")
+        }
+
+        try openDocuments([scanRoot])
+        try waitFor("再次扫描时排除软件自身输出", application: application) {
+            guard let queue = find(root, identifier: "queue.list") else { return false }
+            return containsAccessibleText(queue, "rescan-source.png")
+                && containsAccessibleText(queue, "1 个文件")
+                && !containsAccessibleText(queue, "rescan-source-AI-2x.png")
+        }
+        let nestedGeneratedOutput = scanOutput.deletingLastPathComponent()
+            .appendingPathComponent("JiGuang Vision Output/rescan-source-AI-2x-AI-2x.png")
+        guard !FileManager.default.fileExists(atPath: nestedGeneratedOutput.path) else {
+            throw SmokeFailure.message("再次扫描错误生成了二次 AI 输出")
+        }
+        try press("queue.clear")
+        try waitFor("回扫队列已清空", application: application) {
+            find(root, identifier: "queue.list") == nil
+                && description("processing.start") == "应用设置后开始"
+        }
 
         try openDocuments([cancelFastInput, cancelSlowInput])
         try waitFor("取消续跑素材进入任务列表", application: application) {

@@ -549,10 +549,27 @@ struct SelfTest {
         let hiddenDiscoveryDirectory = discoveryFixture.appendingPathComponent(".hidden", isDirectory: true)
         let packageDirectory = discoveryFixture.appendingPathComponent("Ignored.app", isDirectory: true)
         let fakeImageDirectory = discoveryFixture.appendingPathComponent("fake.jpg", isDirectory: true)
+        let generatedOutputDirectory = discoveryFixture.appendingPathComponent(
+            "JiGuang Vision Output",
+            isDirectory: true
+        )
+        let legacyOutputDirectory = nestedDiscoveryDirectory.appendingPathComponent(
+            "SnowLeopard Output",
+            isDirectory: true
+        )
+        let customOutputDirectory = discoveryFixture.appendingPathComponent("custom-output", isDirectory: true)
+        let similarlyNamedDirectory = discoveryFixture.appendingPathComponent(
+            "custom-output-archive",
+            isDirectory: true
+        )
         try? FileManager.default.createDirectory(at: nestedDiscoveryDirectory, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: hiddenDiscoveryDirectory, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: packageDirectory, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: fakeImageDirectory, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: generatedOutputDirectory, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: legacyOutputDirectory, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: customOutputDirectory, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: similarlyNamedDirectory, withIntermediateDirectories: true)
         let firstImage = discoveryFixture.appendingPathComponent("01.JPG")
         let secondImage = nestedDiscoveryDirectory.appendingPathComponent("02.png")
         try? Data("image-one".utf8).write(to: firstImage)
@@ -560,6 +577,11 @@ struct SelfTest {
         try? Data("video".utf8).write(to: discoveryFixture.appendingPathComponent("03.MKV"))
         try? Data("hidden".utf8).write(to: hiddenDiscoveryDirectory.appendingPathComponent("hidden.png"))
         try? Data("package".utf8).write(to: packageDirectory.appendingPathComponent("inside.png"))
+        try? Data("generated".utf8).write(to: generatedOutputDirectory.appendingPathComponent("source-AI-2x.png"))
+        try? Data("legacy".utf8).write(to: legacyOutputDirectory.appendingPathComponent("source-AI-4x.png"))
+        try? Data("custom".utf8).write(to: customOutputDirectory.appendingPathComponent("custom-result.png"))
+        let similarlyNamedImage = similarlyNamedDirectory.appendingPathComponent("kept.png")
+        try? Data("kept".utf8).write(to: similarlyNamedImage)
         try? Data("text".utf8).write(to: discoveryFixture.appendingPathComponent("notes.txt"))
         try? FileManager.default.createSymbolicLink(
             at: discoveryFixture.appendingPathComponent("linked.png"),
@@ -569,23 +591,256 @@ struct SelfTest {
             at: discoveryFixture.appendingPathComponent("linked-folder"),
             withDestinationURL: nestedDiscoveryDirectory
         )
+        let customOutputAlias = discoveryFixture.appendingPathComponent("aliased-custom-output", isDirectory: true)
+        try? FileManager.default.createSymbolicLink(
+            at: customOutputAlias,
+            withDestinationURL: customOutputDirectory
+        )
         let imageDiscovery = try? MediaFileDiscovery.discover(
             in: [discoveryFixture, discoveryFixture, discoveryFixture.appendingPathComponent("missing")],
-            mode: .imageUpscale
+            mode: .imageUpscale,
+            excludingSubtrees: [customOutputDirectory]
         )
         check(
-            imageDiscovery?.files.map(\.lastPathComponent) == ["01.JPG", "02.png"],
-            "文件夹扫描只加入支持的普通图片",
+            Set(imageDiscovery?.files ?? []) == Set([firstImage, secondImage, similarlyNamedImage].map {
+                $0.standardizedFileURL
+            }),
+            "文件夹扫描排除当前/旧版/自定义输出子树且不误伤同前缀目录",
             into: &failures
         )
         check(
-            (imageDiscovery?.skippedEntryCount ?? 0) >= 3,
-            "文件夹扫描跳过目录伪装、符号链接和缺失目录",
+            (imageDiscovery?.skippedEntryCount ?? 0) >= 6,
+            "文件夹扫描统计输出子树、目录伪装、符号链接和缺失目录",
+            into: &failures
+        )
+        let directOutputDiscovery = try? MediaFileDiscovery.discover(
+            in: [generatedOutputDirectory, customOutputDirectory, customOutputAlias],
+            mode: .imageUpscale,
+            excludingSubtrees: [customOutputDirectory]
+        )
+        check(
+            directOutputDiscovery?.files.isEmpty == true
+                && directOutputDiscovery?.skippedEntryCount == 3,
+            "直接选择当前、自定义或其符号链接输出目录时也不会回扫成新素材",
+            into: &failures
+        )
+        let customGeneratedImage = customOutputDirectory.appendingPathComponent("custom-result.png")
+        let scannedBoundary = MediaFileDiscovery.excludingDiscoveredInputs(
+            [customGeneratedImage, similarlyNamedImage],
+            discoveredPaths: Set([customGeneratedImage, similarlyNamedImage].map {
+                $0.standardizedFileURL.path
+            }),
+            excludedSubtrees: [customOutputDirectory]
+        )
+        let explicitlyReselectedBoundary = MediaFileDiscovery.excludingDiscoveredInputs(
+            [customGeneratedImage, similarlyNamedImage],
+            discoveredPaths: [similarlyNamedImage.standardizedFileURL.path],
+            excludedSubtrees: [customOutputDirectory]
+        )
+        check(
+            scannedBoundary.removed == [customGeneratedImage]
+                && scannedBoundary.kept == [similarlyNamedImage]
+                && explicitlyReselectedBoundary.removed.isEmpty
+                && explicitlyReselectedBoundary.kept == [customGeneratedImage, similarlyNamedImage],
+            "输出目录变更只移除扫描所得子树素材并保留同前缀与手动重选文件",
             into: &failures
         )
         let videoDiscovery = try? MediaFileDiscovery.discover(in: [discoveryFixture], mode: .videoEnhance)
         check(videoDiscovery?.files.map(\.lastPathComponent) == ["03.MKV"], "文件夹扫描按任务过滤视频", into: &failures)
         try? FileManager.default.removeItem(at: discoveryFixture)
+
+        let sensitiveInput = URL(fileURLWithPath: "/Users/alice/客户NDA/病历 身份证.jpg")
+        let encodedSensitiveInput = URL(
+            string: "file:///Volumes/%E7%A7%98%E5%AF%86%E5%8D%B7/title-GPS-secret.heic"
+        )!
+        let sensitiveOptions = ProcessingOptions(
+            imageEngine: .faithful,
+            scale: 3,
+            interpolationFactor: 4,
+            model: .fidelity,
+            tileSize: 128,
+            outputDirectory: URL(fileURLWithPath: "/Users/alice/客户NDA/输出"),
+            chunkStorageLimitGB: 8,
+            useTTA: true,
+            videoCodec: .h264,
+            videoQuality: .high,
+            preserveMetadata: false,
+            generativeSeed: 123,
+            generativeColorAlignment: .none
+        )
+        let sensitiveToolStatus = ToolchainStatus(
+            ffmpeg: URL(fileURLWithPath: "/Users/alice/private-tools/ffmpeg"),
+            ffprobe: URL(fileURLWithPath: "/usr/bin/ffprobe"),
+            realESRGAN: URL(fileURLWithPath: "/Applications/JiGuang Vision Mac.app/Contents/Resources/tools/realesrgan-ncnn-vulkan"),
+            realESRGANModels: URL(fileURLWithPath: "/Volumes/秘密卷/models/realesrgan"),
+            rife: nil,
+            rifeModel: nil,
+            generativeModels: URL(fileURLWithPath: "/Users/alice/Library/secret-models")
+        )
+        let redactedSnapshot = DiagnosticPrivacy.makeSnapshot(
+            generatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            applicationVersion: "1.0.test",
+            applicationBuild: "999",
+            operatingSystem: "macOS Test",
+            mode: .imageUpscale,
+            options: sensitiveOptions,
+            isProcessing: true,
+            isScanning: false,
+            inputSummary: DiagnosticPrivacy.summarizeInputs(
+                [sensitiveInput, encodedSensitiveInput]
+            ),
+            completedOutputCount: 2,
+            failureMessages: [
+                "工具执行失败（退出码 7）\n'/Users/alice/客户NDA/病历 身份证.jpg'\ntitle=secret-tag GPS=31.2",
+                "无法读取媒体信息：/Volumes/秘密卷/title-GPS-secret.heic",
+            ],
+            toolStatus: sensitiveToolStatus,
+            bundleResourceURL: URL(
+                fileURLWithPath: "/Applications/JiGuang Vision Mac.app/Contents/Resources",
+                isDirectory: true
+            ),
+            interruptedRemainingCount: 3,
+            interruptedCompletedCount: 1,
+            recoveryWarningCount: 2,
+            logLineCount: 42
+        )
+        let redactedReport = DiagnosticPrivacy.redactedReport(from: redactedSnapshot)
+        let privacySentinels = [
+            "alice", "客户NDA", "病历", "身份证", "/Users/", "/Volumes/", "file://",
+            "%E7", "secret-tag", "title-GPS-secret", "private-tools", "secret-models",
+        ]
+        check(
+            privacySentinels.allSatisfy { !redactedReport.contains($0) }
+                && redactedReport.contains("隐私级别：脱敏（默认）")
+                && redactedReport.contains("输入 #001.jpg")
+                && redactedReport.contains("输入 #002.heic")
+                && redactedReport.contains("退出码 7")
+                && redactedReport.contains("自定义目录（路径已隐藏）")
+                && redactedReport.contains("已记录行数：42"),
+            "默认诊断只使用结构化白名单且不泄漏路径、文件名、标签或原始日志",
+            into: &failures
+        )
+        let retainedInputSummary = DiagnosticPrivacy.summarizeInputs(
+            [sensitiveInput, encodedSensitiveInput],
+            totalCount: 7
+        )
+        let retainedInputSnapshot = DiagnosticPrivacy.makeSnapshot(
+            generatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            applicationVersion: "1.0.test",
+            applicationBuild: "999",
+            operatingSystem: "macOS Test",
+            mode: .imageUpscale,
+            options: sensitiveOptions,
+            isProcessing: false,
+            isScanning: false,
+            inputSummary: retainedInputSummary,
+            completedOutputCount: 7,
+            failureMessages: [],
+            toolStatus: sensitiveToolStatus,
+            bundleResourceURL: nil,
+            interruptedRemainingCount: 0,
+            interruptedCompletedCount: 0,
+            recoveryWarningCount: 0,
+            logLineCount: 0
+        )
+        let retainedInputReport = DiagnosticPrivacy.redactedReport(from: retainedInputSnapshot)
+        check(
+            retainedInputSnapshot.totalInputCount == 7
+                && retainedInputSnapshot.inputFiles.count == 2
+                && retainedInputReport.contains("匿名输入（展示 2/7）")
+                && retainedInputReport.contains("其余 5 项未展开")
+                && privacySentinels.allSatisfy { !retainedInputReport.contains($0) },
+            "批次完成后仍可用无路径摘要准确报告原始输入总数",
+            into: &failures
+        )
+        let incompleteModelRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jgv-incomplete-model-selftest-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: incompleteModelRoot, withIntermediateDirectories: true)
+        let incompleteModelSnapshot = DiagnosticPrivacy.makeSnapshot(
+            applicationVersion: "1.0.test",
+            applicationBuild: "999",
+            operatingSystem: "macOS Test",
+            mode: .imageUpscale,
+            options: sensitiveOptions,
+            isProcessing: false,
+            isScanning: false,
+            inputSummary: DiagnosticPrivacy.summarizeInputs([]),
+            completedOutputCount: 0,
+            failureMessages: ["处理环境未准备完成。缺少超分模型：照片保真（自然）"],
+            toolStatus: ToolchainStatus(
+                ffmpeg: URL(fileURLWithPath: "/usr/bin/true"),
+                ffprobe: nil,
+                realESRGAN: URL(fileURLWithPath: "/usr/bin/true"),
+                realESRGANModels: incompleteModelRoot,
+                rife: nil,
+                rifeModel: nil
+            ),
+            bundleResourceURL: nil,
+            interruptedRemainingCount: 0,
+            interruptedCompletedCount: 0,
+            recoveryWarningCount: 0,
+            logLineCount: 0
+        )
+        let incompleteModelReport = DiagnosticPrivacy.redactedReport(from: incompleteModelSnapshot)
+        check(
+            incompleteModelReport.contains("Real-ESRGAN 模型（当前选择：照片保真（自然））：缺少")
+                && !incompleteModelReport.contains("Real-ESRGAN 模型（当前选择：照片保真（自然））：已就绪"),
+            "脱敏诊断按当前选择校验具体超分模型权重而非只检查目录",
+            into: &failures
+        )
+        try? FileManager.default.removeItem(at: incompleteModelRoot)
+        let safeFailure = DiagnosticPrivacy.safeFailureSummary(
+            "工具执行失败（退出码 7） /Users/alice/客户NDA/secret.mov"
+        )
+        check(
+            safeFailure.contains("退出码 7")
+                && !safeFailure.contains("alice")
+                && !safeFailure.contains("secret.mov"),
+            "默认失败摘要保留错误类别和退出码但隐藏任意技术文本",
+            into: &failures
+        )
+        check(
+            DiagnosticPrivacy.safeFailureSummary(
+                "无法读取媒体信息：生成式工作画布过大（最多约 4000 万像素）；请先裁切图片"
+            ).contains("裁切")
+                && DiagnosticPrivacy.safeFailureSummary(
+                    "没有从视频中提取到可处理的画面"
+                ).contains("画面轨道"),
+            "安全失败摘要保留生成式大图与无视频画面的可执行建议",
+            into: &failures
+        )
+        let diagnosticWriteRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jgv-diagnostic-write-selftest-\(UUID().uuidString)", isDirectory: true)
+        let diagnosticFile = diagnosticWriteRoot.appendingPathComponent("report.txt")
+        try? FileManager.default.createDirectory(at: diagnosticWriteRoot, withIntermediateDirectories: true)
+        try? Data("old".utf8).write(to: diagnosticFile)
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: 0o644)],
+            ofItemAtPath: diagnosticFile.path
+        )
+        let oldDiagnosticPermissions = ((try? FileManager.default.attributesOfItem(
+            atPath: diagnosticFile.path
+        )[.posixPermissions]) as? NSNumber)?.intValue ?? 0
+        let diagnosticWriteSucceeded: Bool
+        do {
+            try DiagnosticReportFileWriter.write(redactedReport, to: diagnosticFile)
+            let attributes = try FileManager.default.attributesOfItem(atPath: diagnosticFile.path)
+            let permissions = (attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0
+            let temporaryResidue = try FileManager.default.contentsOfDirectory(atPath: diagnosticWriteRoot.path)
+                .contains { $0.hasPrefix(".jgv-diagnostics-") }
+            diagnosticWriteSucceeded = (try String(contentsOf: diagnosticFile, encoding: .utf8)) == redactedReport
+                && oldDiagnosticPermissions & 0o777 == 0o644
+                && permissions & 0o777 == 0o600
+                && !temporaryResidue
+        } catch {
+            diagnosticWriteSucceeded = false
+        }
+        check(
+            diagnosticWriteSucceeded,
+            "诊断报告原子替换并以仅所有者可读写权限落盘",
+            into: &failures
+        )
+        try? FileManager.default.removeItem(at: diagnosticWriteRoot)
         check(UpscaleModel.general.inferenceScale(for: 2) == 4, "通用模型以原生 4x 推理", into: &failures)
         check(UpscaleModel.fidelity.inferenceScale(for: 3) == 4, "照片保真模型以原生 4x 推理", into: &failures)
         check(UpscaleModel.fidelity.requiredModelFilenames == ["realesrnet-x4plus.param", "realesrnet-x4plus.bin"], "照片保真模型文件定义正确", into: &failures)

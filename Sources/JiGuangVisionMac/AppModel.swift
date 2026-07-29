@@ -18,6 +18,7 @@ final class AppModel: ObservableObject {
             }
             cancelFileScan(resetStatus: true)
             selectedFiles.removeAll { !SupportedMedia.accepts($0, for: mode) }
+            retainFolderDiscoveryMarkersForCurrentQueue()
             closePreview()
             saveSettings()
             refreshModelRecommendation()
@@ -42,6 +43,10 @@ final class AppModel: ObservableObject {
             if oldValue.imageEngine != options.imageEngine {
                 closePreview()
                 refreshModelRecommendation()
+            }
+            if !isRevertingFrozenConfiguration,
+               oldValue.outputDirectory?.standardizedFileURL != options.outputDirectory?.standardizedFileURL {
+                applyChangedOutputDirectoryBoundary()
             }
             saveSettings()
         }
@@ -101,6 +106,9 @@ final class AppModel: ObservableObject {
     private var recoveryCleanupPending = false
     private var activeProgressMailbox: ProgressUpdateMailbox?
     private var isRevertingFrozenConfiguration = false
+    private var folderDiscoveredInputPaths = Set<String>()
+    private var terminalDiagnosticFailure: String?
+    private var lastAttemptedDiagnosticInputs: DiagnosticInputSummary?
 
     init(
         defaults: UserDefaults = .standard,
@@ -363,26 +371,41 @@ final class AppModel: ObservableObject {
             return
         }
         guard allowTaskConfigurationEditing() else { return }
-        guard let firstSupported = urls.first(where: {
-            SupportedMedia.accepts($0, for: .imageUpscale) || SupportedMedia.accepts($0, for: .videoUpscale)
-        }) else {
+        let directories = urls.filter { url in
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
+                && isDirectory.boolValue
+        }
+        let directoryPaths = Set(directories.map { $0.standardizedFileURL.path })
+        let firstSupported = urls.first(where: {
+            !directoryPaths.contains($0.standardizedFileURL.path)
+                && (SupportedMedia.accepts($0, for: .imageUpscale)
+                    || SupportedMedia.accepts($0, for: .videoUpscale))
+        })
+        guard firstSupported != nil || !directories.isEmpty else {
             alertMessage = urls.count == 1
                 ? "不支持的素材格式：\(urls[0].lastPathComponent)"
                 : "所选文件中没有支持的图片或视频。"
             return
         }
 
-        let targetMode: TaskMode
-        if SupportedMedia.accepts(firstSupported, for: .imageUpscale) {
-            targetMode = .imageUpscale
+        let targetMode: TaskMode = if let firstSupported {
+            if SupportedMedia.accepts(firstSupported, for: .imageUpscale) {
+                .imageUpscale
+            } else {
+                mode.expectsImages ? .videoUpscale : mode
+            }
         } else {
-            targetMode = mode.expectsImages ? .videoUpscale : mode
+            mode
         }
         if mode != targetMode { mode = targetMode }
 
-        let accepted = urls.filter { SupportedMedia.accepts($0, for: targetMode) }
-        addURLs(accepted)
-        let skippedCount = urls.count - accepted.count
+        let accepted = urls.filter {
+            !directoryPaths.contains($0.standardizedFileURL.path)
+                && SupportedMedia.accepts($0, for: targetMode)
+        }
+        addURLs(accepted + directories)
+        let skippedCount = urls.count - accepted.count - directories.count
         if skippedCount > 0 {
             alertMessage = "已添加 \(accepted.count) 个素材；另有 \(skippedCount) 个与当前任务类型不兼容，已跳过。"
         }
@@ -443,6 +466,9 @@ final class AppModel: ObservableObject {
                 directories.append(url)
             } else {
                 let standardized = url.standardizedFileURL
+                // An explicitly selected file is intentional even if the same
+                // path was previously found by a folder scan.
+                folderDiscoveredInputPaths.remove(standardized.path)
                 if SupportedMedia.accepts(standardized, for: mode), existing.insert(standardized).inserted {
                     filesToAdd.append(standardized)
                 }
@@ -469,6 +495,7 @@ final class AppModel: ObservableObject {
     func remove(_ url: URL) {
         guard allowTaskConfigurationEditing() else { return }
         selectedFiles.removeAll { $0 == url }
+        folderDiscoveredInputPaths.remove(url.standardizedFileURL.path)
         closePreview()
         refreshModelRecommendation()
     }
@@ -477,9 +504,12 @@ final class AppModel: ObservableObject {
         guard !isProcessing, allowTaskConfigurationEditing() else { return }
         cancelFileScan(resetStatus: true)
         selectedFiles.removeAll()
+        folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
         completedOutputs.removeAll()
         completedOutputPaths.removeAll(keepingCapacity: true)
         failedItems.removeAll()
+        terminalDiagnosticFailure = nil
+        lastAttemptedDiagnosticInputs = nil
         preservesRecoveredOutputsOnNextStart = false
         restoredSessionPendingTakeover = nil
         continuationSavePending = false
@@ -573,12 +603,18 @@ final class AppModel: ObservableObject {
         mode = session.mode
         options = session.options
         selectedFiles = remaining
+        folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
         completedOutputs = outputs
         completedOutputPaths = Set(outputs.map { $0.standardizedFileURL.path })
         interruptedSession = preparedSession
         restoredSessionPendingTakeover = preparedSession
         preservesRecoveredOutputsOnNextStart = !outputs.isEmpty
         failedItems.removeAll()
+        terminalDiagnosticFailure = nil
+        lastAttemptedDiagnosticInputs = DiagnosticPrivacy.summarizeInputs(
+            remaining,
+            totalCount: remaining.count + outputs.count
+        )
         progress = outputs.isEmpty ? 0 : Double(outputs.count) / Double(max(1, outputs.count + remaining.count))
         stage = remaining.isEmpty ? "已恢复完成结果" : "已恢复上次未完成任务"
         stageDetail = remaining.isEmpty
@@ -646,6 +682,7 @@ final class AppModel: ObservableObject {
         recoveryWorkDirectoryWarning = nil
         if discardingPreparedContinuation {
             selectedFiles.removeAll()
+            folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
             progress = retainedOutputCount > 0 ? 1 : 0
             stage = "剩余任务已放弃"
             stageDetail = retainedOutputCount > 0
@@ -806,6 +843,7 @@ final class AppModel: ObservableObject {
         guard !isProcessing, !isScanningFiles, !failedItems.isEmpty else { return }
         let retryInputs = failedItems.map(\.input)
         selectedFiles = retryInputs
+        retainFolderDiscoveryMarkersForCurrentQueue()
         closePreview()
         refreshModelRecommendation()
         beginProcessing(inputs: retryInputs, preservingCompletedOutputs: true)
@@ -886,6 +924,12 @@ final class AppModel: ObservableObject {
             stageDetail = "请解决恢复记录写入问题后重试"
             return false
         }
+        if !preservingCompletedOutputs || lastAttemptedDiagnosticInputs == nil {
+            lastAttemptedDiagnosticInputs = DiagnosticPrivacy.summarizeInputs(
+                inputs,
+                totalCount: inputs.count + existingOutputs.count
+            )
+        }
         if resumedSession != nil {
             interruptedSession = nil
             restoredSessionPendingTakeover = nil
@@ -907,6 +951,7 @@ final class AppModel: ObservableObject {
             completedOutputPaths.removeAll(keepingCapacity: true)
         }
         failedItems.removeAll()
+        terminalDiagnosticFailure = nil
         softwareEncoderFallbackDecision = nil
         let progressMailbox = ProgressUpdateMailbox()
         activeProgressMailbox = progressMailbox
@@ -946,6 +991,7 @@ final class AppModel: ObservableObject {
                 self.completedOutputPaths = Set(self.completedOutputs.map { $0.standardizedFileURL.path })
                 self.failedItems = report.failures
                 self.selectedFiles = report.failures.map(\.input)
+                self.retainFolderDiscoveryMarkersForCurrentQueue()
                 self.progress = 1
                 if report.failures.isEmpty {
                     self.stage = "全部完成"
@@ -972,11 +1018,18 @@ final class AppModel: ObservableObject {
                 self.applyInterruptedSessionState(terminalStage: "任务已取消")
             } catch {
                 self.drainProgressUpdates(from: progressMailbox)
-                self.alertMessage = error.localizedDescription
-                self.appendLog(error.localizedDescription)
+                if let processorError = error as? ProcessorError,
+                   case .missingTools = processorError {
+                    self.refreshTools()
+                }
+                let technicalDetail = error.localizedDescription
+                let safeSummary = DiagnosticPrivacy.safeFailureSummary(technicalDetail)
+                self.terminalDiagnosticFailure = technicalDetail
+                self.alertMessage = "\(safeSummary)\n\n完整技术信息已保留在折叠的处理日志中。"
+                self.appendLog(technicalDetail)
                 self.applyInterruptedSessionState(
                     terminalStage: "处理已暂停",
-                    failureDetail: error.localizedDescription
+                    failureDetail: safeSummary
                 )
             }
             self.isProcessing = false
@@ -996,6 +1049,7 @@ final class AppModel: ObservableObject {
     ) {
         guard let session = activeProcessingSession else {
             selectedFiles.removeAll()
+            folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
             preservesRecoveredOutputsOnNextStart = false
             continuationSavePending = false
             stage = terminalStage
@@ -1020,6 +1074,7 @@ final class AppModel: ObservableObject {
         let completedCount = completedOutputs.count
         if remaining.isEmpty {
             selectedFiles.removeAll()
+            folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
             preservesRecoveredOutputsOnNextStart = false
             continuationSavePending = false
             progress = 1
@@ -1048,6 +1103,7 @@ final class AppModel: ObservableObject {
         interruptedSession = session
         restoredSessionPendingTakeover = session
         selectedFiles = remaining
+        retainFolderDiscoveryMarkersForCurrentQueue()
         preservesRecoveredOutputsOnNextStart = !completedOutputs.isEmpty
         progress = completedOutputs.isEmpty
             ? 0
@@ -1198,26 +1254,76 @@ final class AppModel: ObservableObject {
     }
 
     func copyLog() {
+        let report = diagnosticReport()
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(report, forType: .string)
+        alertMessage = "已复制脱敏诊断摘要。文件名、路径、工具命令与原始日志均未进入剪贴板。"
+    }
+
+    func copyFullLog() {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "复制包含隐私信息的完整日志？"
+        alert.informativeText = "完整日志可能包含文件名、绝对路径、用户名、工具命令及原始输出。系统剪贴板还可能被其他应用或跨设备同步读取。"
+        alert.addButton(withTitle: "复制完整日志")
+        alert.addButton(withTitle: "取消")
+        alert.buttons.last?.keyEquivalent = "\u{1b}"
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(logLines.joined(separator: "\n"), forType: .string)
+        alertMessage = "已按你的选择复制完整日志。"
     }
 
     func exportDiagnostics() {
+        let disclosureAlert = NSAlert()
+        disclosureAlert.alertStyle = .informational
+        disclosureAlert.messageText = "导出哪一种诊断报告？"
+        disclosureAlert.informativeText = "脱敏报告会保留版本、设置、工具状态、匿名素材与错误分类，同时隐藏文件名、绝对路径、工具命令和原始日志。建议先发送脱敏报告。"
+        disclosureAlert.addButton(withTitle: "导出脱敏报告（推荐）")
+        disclosureAlert.addButton(withTitle: "导出完整报告…")
+        disclosureAlert.addButton(withTitle: "取消")
+        disclosureAlert.buttons.last?.keyEquivalent = "\u{1b}"
+
+        let disclosure: DiagnosticDisclosure
+        switch disclosureAlert.runModal() {
+        case .alertFirstButtonReturn:
+            disclosure = .redacted
+        case .alertSecondButtonReturn:
+            guard confirmFullDiagnosticExport() else { return }
+            disclosure = .full
+        default:
+            return
+        }
+
         let panel = NSSavePanel()
-        panel.title = "导出诊断报告"
+        panel.title = disclosure == .redacted ? "导出脱敏诊断报告" : "导出完整诊断报告"
         panel.prompt = "导出"
         panel.allowedContentTypes = [.plainText]
         panel.canCreateDirectories = true
-        panel.nameFieldStringValue = "JiGuang-Vision-Diagnostics-\(Self.fileTimestamp()).txt"
+        let privacySuffix = disclosure == .redacted ? "Redacted" : "Full"
+        panel.nameFieldStringValue = "JiGuang-Vision-Diagnostics-\(privacySuffix)-\(Self.fileTimestamp()).txt"
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
         do {
-            try diagnosticReport().write(to: url, atomically: true, encoding: .utf8)
+            try DiagnosticReportFileWriter.write(diagnosticReport(disclosure: disclosure), to: url)
             NSWorkspace.shared.activateFileViewerSelecting([url])
-            alertMessage = "诊断报告已导出到：\n\(url.path)"
+            let privacyLabel = disclosure == .redacted ? "脱敏诊断报告" : "完整诊断报告"
+            alertMessage = "\(privacyLabel)已导出到：\n\(url.path)"
         } catch {
             alertMessage = "诊断报告导出失败：\(error.localizedDescription)"
         }
+    }
+
+    private func confirmFullDiagnosticExport() -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "确认导出完整诊断报告？"
+        alert.informativeText = "报告将包含文件与文件夹名、绝对路径、工具位置、完整命令、错误输出和逐行日志。仅在可信支持人员明确需要时分享。"
+        alert.addButton(withTitle: "继续导出完整报告")
+        alert.addButton(withTitle: "返回")
+        alert.buttons.last?.keyEquivalent = "\u{1b}"
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     private func drainProgressUpdates(from mailbox: ProgressUpdateMailbox) {
@@ -1385,6 +1491,26 @@ final class AppModel: ObservableObject {
 
     private func scanDirectories(_ directories: [URL]) {
         guard !directories.isEmpty, !isProcessing, !isScanningFiles else { return }
+        let selectedOutputDirectory = options.outputDirectory?.standardizedFileURL
+        let scannableDirectories: [URL]
+        let blockedDirectoryCount: Int
+        if let selectedOutputDirectory {
+            scannableDirectories = directories.filter {
+                !MediaFileDiscovery.isInsideExcludedSubtree(
+                    $0,
+                    excludedSubtrees: [selectedOutputDirectory]
+                )
+            }
+            blockedDirectoryCount = directories.count - scannableDirectories.count
+        } else {
+            scannableDirectories = directories
+            blockedDirectoryCount = 0
+        }
+        guard !scannableDirectories.isEmpty else {
+            fileScanDetail = "素材文件夹位于自定义输出目录内，已阻止回扫"
+            alertMessage = "所选素材文件夹位于自定义输出目录内。为避免把生成结果再次加入队列，请改选输出目录之外的素材文件夹，或先恢复为素材旁默认输出。手动选择单个文件仍可继续。"
+            return
+        }
         closePreview()
         recommendationTask?.cancel()
         recommendationTask = nil
@@ -1394,14 +1520,19 @@ final class AppModel: ObservableObject {
         fileScanGeneration += 1
         let generation = fileScanGeneration
         let selectedMode = mode
-        let directoryNames = directories.map(\.lastPathComponent)
+        let excludedOutputSubtrees = selectedOutputDirectory.map { [$0] } ?? []
+        let directoryNames = scannableDirectories.map(\.lastPathComponent)
         isScanningFiles = true
-        fileScanDetail = directories.count == 1
+        fileScanDetail = scannableDirectories.count == 1
             ? "正在扫描 \(directoryNames[0])…"
-            : "正在扫描 \(directories.count) 个文件夹…"
+            : "正在扫描 \(scannableDirectories.count) 个文件夹…"
 
         let discoveryTask = Task.detached(priority: .utility) {
-            try MediaFileDiscovery.discover(in: directories, mode: selectedMode)
+            try MediaFileDiscovery.discover(
+                in: scannableDirectories,
+                mode: selectedMode,
+                excludingSubtrees: excludedOutputSubtrees
+            )
         }
         fileScanTask = Task { [weak self] in
             do {
@@ -1413,18 +1544,27 @@ final class AppModel: ObservableObject {
                 guard let self,
                       !Task.isCancelled,
                       generation == self.fileScanGeneration,
-                      selectedMode == self.mode else { return }
+                      selectedMode == self.mode,
+                      selectedOutputDirectory == self.options.outputDirectory?.standardizedFileURL else { return }
 
                 var existing = Set(self.selectedFiles.map(\.standardizedFileURL))
                 let filesToAdd = result.files.filter { existing.insert($0.standardizedFileURL).inserted }
                 let addedCount = filesToAdd.count
-                if !filesToAdd.isEmpty { self.selectedFiles.append(contentsOf: filesToAdd) }
+                if !filesToAdd.isEmpty {
+                    self.selectedFiles.append(contentsOf: filesToAdd)
+                    self.folderDiscoveredInputPaths.formUnion(
+                        filesToAdd.map { $0.standardizedFileURL.path }
+                    )
+                }
                 self.isScanningFiles = false
                 self.fileScanTask = nil
                 let skippedSuffix = result.skippedEntryCount > 0
                     ? "，跳过 \(result.skippedEntryCount) 个非普通或不可读项目"
                     : ""
-                self.fileScanDetail = "已检查 \(result.examinedEntryCount) 项，新增 \(addedCount) 个素材\(skippedSuffix)"
+                let blockedSuffix = blockedDirectoryCount > 0
+                    ? "，另阻止回扫 \(blockedDirectoryCount) 个输出目录内文件夹"
+                    : ""
+                self.fileScanDetail = "已检查 \(result.examinedEntryCount) 项，新增 \(addedCount) 个素材\(skippedSuffix)\(blockedSuffix)"
                 if !self.selectedFiles.isEmpty {
                     self.refreshModelRecommendation()
                 } else {
@@ -1457,6 +1597,44 @@ final class AppModel: ObservableObject {
         fileScanTask = nil
         isScanningFiles = false
         fileScanDetail = resetStatus ? "" : "文件夹扫描已取消"
+    }
+
+    private func applyChangedOutputDirectoryBoundary() {
+        let interruptedScan = fileScanTask != nil || isScanningFiles
+        if interruptedScan { cancelFileScan(resetStatus: true) }
+
+        var removedCount = 0
+        if let outputDirectory = options.outputDirectory?.standardizedFileURL {
+            let filtered = MediaFileDiscovery.excludingDiscoveredInputs(
+                selectedFiles,
+                discoveredPaths: folderDiscoveredInputPaths,
+                excludedSubtrees: [outputDirectory]
+            )
+            selectedFiles = filtered.kept
+            removedCount = filtered.removed.count
+            folderDiscoveredInputPaths.subtract(
+                filtered.removed.map { $0.standardizedFileURL.path }
+            )
+        }
+        retainFolderDiscoveryMarkersForCurrentQueue()
+
+        guard interruptedScan || removedCount > 0 else { return }
+        closePreview()
+        refreshModelRecommendation()
+        var notices: [String] = []
+        if interruptedScan {
+            notices.append("输出目录已改变，正在进行的文件夹扫描已取消；请重新扫描以应用新边界。")
+        }
+        if removedCount > 0 {
+            notices.append("已从队列移除位于新输出目录内的 \(removedCount) 个扫描素材，避免再次处理软件输出。手动选择的文件不受影响。")
+        }
+        fileScanDetail = notices.joined(separator: " ")
+        alertMessage = notices.joined(separator: "\n\n")
+    }
+
+    private func retainFolderDiscoveryMarkersForCurrentQueue() {
+        let currentPaths = Set(selectedFiles.map { $0.standardizedFileURL.path })
+        folderDiscoveredInputPaths.formIntersection(currentPaths)
     }
 
     private func refreshModelRecommendation() {
@@ -1499,7 +1677,51 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func diagnosticReport() -> String {
+    private func diagnosticReport(disclosure: DiagnosticDisclosure = .redacted) -> String {
+        switch disclosure {
+        case .redacted:
+            return DiagnosticPrivacy.redactedReport(from: redactedDiagnosticSnapshot())
+        case .full:
+            return fullDiagnosticReport()
+        }
+    }
+
+    private func redactedDiagnosticSnapshot() -> RedactedDiagnosticSnapshot {
+        let processInfo = ProcessInfo.processInfo
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知"
+        let recoveryWarnings = [
+            recoveryPersistenceWarning,
+            recoveryRecordCleanupWarning,
+            recoveryWorkDirectoryWarning,
+        ].compactMap { $0 }.count
+        var diagnosticFailures = failedItems.map(\.message)
+        if let terminalDiagnosticFailure, diagnosticFailures.isEmpty {
+            diagnosticFailures.append(terminalDiagnosticFailure)
+        }
+        let inputSummary = lastAttemptedDiagnosticInputs
+            ?? DiagnosticPrivacy.summarizeInputs(selectedFiles)
+        return DiagnosticPrivacy.makeSnapshot(
+            applicationVersion: version,
+            applicationBuild: build,
+            operatingSystem: processInfo.operatingSystemVersionString,
+            mode: mode,
+            options: options,
+            isProcessing: isProcessing,
+            isScanning: isScanningFiles,
+            inputSummary: inputSummary,
+            completedOutputCount: completedOutputs.count,
+            failureMessages: diagnosticFailures,
+            toolStatus: toolStatus,
+            bundleResourceURL: Bundle.main.resourceURL,
+            interruptedRemainingCount: interruptedSession?.remainingInputs.count ?? 0,
+            interruptedCompletedCount: interruptedSession?.completedOutputs.count ?? 0,
+            recoveryWarningCount: recoveryWarnings,
+            logLineCount: logLines.count
+        )
+    }
+
+    private func fullDiagnosticReport() -> String {
         let processInfo = ProcessInfo.processInfo
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知"
@@ -1517,8 +1739,10 @@ final class AppModel: ObservableObject {
         let failures = failedItems.map { "- \($0.input.path)\n  \($0.message)" }.joined(separator: "\n")
 
         return """
-        JiGuang Vision Mac 诊断报告
+        JiGuang Vision Mac 完整诊断报告
         ========================================
+        隐私级别：完整（用户已明确确认）
+        隐私说明：包含文件名、绝对路径、工具命令与原始日志；仅与可信支持人员分享。
         生成时间：\(ISO8601DateFormatter().string(from: Date()))
         应用版本：\(version) (\(build))
         macOS：\(processInfo.operatingSystemVersionString)
