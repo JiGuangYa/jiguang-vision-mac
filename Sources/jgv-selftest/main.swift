@@ -7,26 +7,27 @@ struct SelfTest {
     static var checkCount = 0
 
     static func main() async {
-        if CommandLine.arguments.count == 5,
-           CommandLine.arguments[1] == "--guarded-recovery-child" {
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.count == 5,
+           arguments[1] == "--guarded-recovery-child" {
             let lease = ProcessLifetimeLease(
-                fileURL: URL(fileURLWithPath: CommandLine.arguments[2])
+                fileURL: URL(fileURLWithPath: arguments[2])
             )
             let store = ProcessingSessionStore(
-                fileURL: URL(fileURLWithPath: CommandLine.arguments[3])
+                fileURL: URL(fileURLWithPath: arguments[3])
             )
             if lease.isHeld {
                 _ = store.loadForLaunch()
             }
             try? Data(lease.isHeld ? "held".utf8 : "blocked".utf8).write(
-                to: URL(fileURLWithPath: CommandLine.arguments[4])
+                to: URL(fileURLWithPath: arguments[4])
             )
             return
         }
-        if CommandLine.arguments.count == 3,
-           CommandLine.arguments[1] == "--clear-recovery-child" {
+        if arguments.count == 3,
+           arguments[1] == "--clear-recovery-child" {
             let store = ProcessingSessionStore(
-                fileURL: URL(fileURLWithPath: CommandLine.arguments[2])
+                fileURL: URL(fileURLWithPath: arguments[2])
             )
             try? store.clear()
             return

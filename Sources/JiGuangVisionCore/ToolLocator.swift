@@ -91,7 +91,7 @@ public enum ToolLocator {
         if let override = ProcessInfo.processInfo.environment["JGV_RESOURCES_DIR"], !override.isEmpty {
             roots.append(URL(fileURLWithPath: override).appendingPathComponent(relativePath, isDirectory: true))
         }
-        if let executable = CommandLine.arguments.first, !executable.isEmpty {
+        if let executable = ProcessInfo.processInfo.arguments.first, !executable.isEmpty {
             let executableDirectory = URL(fileURLWithPath: executable).standardizedFileURL.deletingLastPathComponent()
             roots.append(executableDirectory.appendingPathComponent(relativePath, isDirectory: true))
         }

@@ -16,7 +16,7 @@ struct JiGuangVisionCLI {
     }
 
     private static func run() async throws {
-        var arguments = Array(CommandLine.arguments.dropFirst())
+        var arguments = Array(ProcessInfo.processInfo.arguments.dropFirst())
         guard let command = arguments.first else {
             printUsage()
             return
@@ -396,7 +396,7 @@ struct JiGuangVisionCLI {
     }
 
     private static func versionString() -> String {
-        let executableDirectory = URL(fileURLWithPath: CommandLine.arguments[0])
+        let executableDirectory = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0])
             .standardizedFileURL
             .deletingLastPathComponent()
         let packagedInfo = executableDirectory

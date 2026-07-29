@@ -2046,7 +2046,7 @@ public final class MediaProcessor: @unchecked Sendable {
         guard !analyzedDurations.isEmpty else { return [] }
         var longest = Array(repeating: 0.0, count: analyzedDurations.count)
         var openFreezeStarts = Array<Double?>(repeating: nil, count: analyzedDurations.count)
-        for lineSlice in detectorOutput.split(whereSeparator: \Character.isNewline) {
+        for lineSlice in detectorOutput.split(whereSeparator: { $0.isNewline }) {
             let line = String(lineSlice)
             let index = freezeWindowIndex(in: line) ?? (analyzedDurations.count == 1 ? 0 : nil)
             guard let index, analyzedDurations.indices.contains(index) else { continue }
@@ -2155,7 +2155,7 @@ public final class MediaProcessor: @unchecked Sendable {
             maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
         )
         let lumaPrefix = "lavfi.signalstats.YAVG="
-        let lumaSamples = text.split(whereSeparator: \Character.isNewline).compactMap { line -> Double? in
+        let lumaSamples = text.split(whereSeparator: { $0.isNewline }).compactMap { line -> Double? in
             guard line.hasPrefix(lumaPrefix) else { return nil }
             return Double(line.dropFirst(lumaPrefix.count))
         }
@@ -2526,7 +2526,7 @@ public final class MediaProcessor: @unchecked Sendable {
     ) -> @Sendable (String) -> Void {
         let coalescer = LockedPercentProgressCoalescer(expectedItemCount: expectedItemCount)
         return { text in
-            let lines = text.split(whereSeparator: \Character.isNewline)
+            let lines = text.split(whereSeparator: { $0.isNewline })
             var foundPercent = false
             for lineSlice in lines {
                 let line = String(lineSlice)
@@ -2559,7 +2559,7 @@ public final class MediaProcessor: @unchecked Sendable {
 
     func logForwarder(stage: String, progress: @escaping ProgressHandler) -> @Sendable (String) -> Void {
         { text in
-            for line in text.split(whereSeparator: \Character.isNewline) where !line.isEmpty {
+            for line in text.split(whereSeparator: { $0.isNewline }) where !line.isEmpty {
                 progress(ProgressUpdate(fraction: 0, stage: stage, detail: String(line), kind: .log))
             }
         }

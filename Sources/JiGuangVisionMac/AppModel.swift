@@ -1207,7 +1207,7 @@ final class AppModel: ObservableObject {
 
     private func appendLogs(_ entries: [String]) {
         let newLines = entries.flatMap { text in
-            text.split(whereSeparator: \Character.isNewline).map(String.init)
+            text.split(whereSeparator: { $0.isNewline }).map(String.init)
         }
         guard !newLines.isEmpty else { return }
         if newLines.count >= 800 {
