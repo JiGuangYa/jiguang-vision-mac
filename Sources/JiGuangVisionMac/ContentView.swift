@@ -49,7 +49,15 @@ struct ContentView: View {
                         if model.showsModelRecommendation { modelRecommendationPanel }
                         settings
                         environment
-                        if model.isProcessing || model.progress > 0 || !model.completedOutputs.isEmpty || !model.failedItems.isEmpty || model.recoveryWarning != nil { progressPanel }
+                        if model.isProcessing
+                            || model.progress > 0
+                            || !model.completedOutputs.isEmpty
+                            || !model.failedItems.isEmpty
+                            || model.recoveryWarning != nil
+                            || model.interruptedSession != nil
+                            || (model.stage == "处理已暂停" && !model.logLines.isEmpty) {
+                            progressPanel
+                        }
                         attribution
                     }
                     .padding(24)
@@ -883,12 +891,20 @@ struct ContentView: View {
                                     Text(failure.input.lastPathComponent)
                                         .font(.caption.weight(.semibold))
                                         .accessibilityIdentifier("processing.failure.\(index).filename")
-                                    Text(failure.message)
+                                    Text(DiagnosticPrivacy.safeFailureSummary(failure.message))
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
-                                        .textSelection(.enabled)
                                         .accessibilityIdentifier("processing.failure.\(index).message")
+                                    DisclosureGroup("完整技术详情（可能含路径）") {
+                                        Text(failure.message)
+                                            .font(.system(.caption2, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .textSelection(.enabled)
+                                            .accessibilityIdentifier("processing.failure.\(index).technicalDetails")
+                                    }
+                                    .font(.caption2)
                                 }
                                 Spacer()
                             }
@@ -920,9 +936,14 @@ struct ContentView: View {
                         .font(.caption)
                         .accessibilityLabel("导出处理诊断")
                         .accessibilityIdentifier("processing.exportDiagnostics")
-                    Button("复制日志", action: model.copyLog)
+                    Button("复制脱敏摘要", action: model.copyLog)
                         .font(.caption)
+                        .accessibilityLabel("复制脱敏诊断摘要")
                         .accessibilityIdentifier("processing.copyLog")
+                    Button("复制完整日志…", action: model.copyFullLog)
+                        .font(.caption)
+                        .accessibilityLabel("复制包含隐私信息的完整日志")
+                        .accessibilityIdentifier("processing.copyFullLog")
                 }
             }
             .font(.caption)
