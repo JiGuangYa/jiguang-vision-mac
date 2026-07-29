@@ -271,7 +271,7 @@ JGV_RESOURCES_DIR="$pixel_resources" "$cli" batch-image \
   >"$test_dir/pixel-budget.log" 2>&1
 assert_equal "$(find "$test_dir/pixel-budget-output" -type f -name '*-AI-4x.png' | wc -l | tr -d ' ')" "7" "像素预算批量输出数"
 assert_equal "$(rg -c '批量解码验收 第 .*一次完整解码' "$test_dir/pixel-budget.log")" "2" "96 MP 解码预算自动拆组"
-rg -q "并行结构质量闸门.*最多 4 路 · 共 7 张 · 保持原顺序提交" "$test_dir/pixel-budget.log" \
+rg -q "并行结构质量闸门.*最多 4 路 / 96 MP · 2 波 · 共 7 张 · 保持原顺序提交" "$test_dir/pixel-budget.log" \
   || fail "批量图片没有启用有界并行结构审计"
 
 # 并行审计中的质量失败必须只淘汰对应文件，并按原输入顺序提交正常项。

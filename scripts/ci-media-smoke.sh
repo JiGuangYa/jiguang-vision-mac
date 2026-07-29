@@ -1,0 +1,166 @@
+#!/bin/bash
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+project_dir="$(cd "$script_dir/.." && pwd)"
+app_path="${1:-$project_dir/dist/JiGuang Vision Mac.app}"
+resources="$app_path/Contents/Resources"
+test_dir="$(mktemp -d /tmp/jgv-ci-media.XXXXXX)"
+cli="$test_dir/jgv-cli"
+
+fail() {
+  echo "CI 媒体冒烟失败：$1" >&2
+  exit 1
+}
+
+cleanup() {
+  if [[ "${JGV_KEEP_TEST_ARTIFACTS:-0}" == "1" ]]; then
+    echo "媒体冒烟产物保留在：$test_dir"
+  elif [[ "$test_dir" == /tmp/jgv-ci-media.* && -d "$test_dir" ]]; then
+    rm -rf -- "$test_dir"
+  fi
+}
+trap cleanup EXIT
+
+[[ "$(uname -s)" == "Darwin" ]] || fail "只能在 macOS 上运行"
+[[ -x "$resources/jgv-cli" ]] || fail "应用包缺少 jgv-cli：$resources/jgv-cli"
+[[ -x "$resources/tools/ffmpeg" ]] || fail "应用包缺少 FFmpeg"
+[[ -x "$resources/tools/ffprobe" ]] || fail "应用包缺少 FFprobe"
+install -m 755 "$resources/jgv-cli" "$cli"
+
+fixture_resources="$test_dir/resources"
+mkdir -p "$fixture_resources/tools" \
+  "$fixture_resources/models/realesrgan" \
+  "$fixture_resources/models/rife-v4.6" \
+  "$test_dir/output"
+for model_file in realesrgan-x4plus.bin realesrgan-x4plus.param; do
+  : > "$fixture_resources/models/realesrgan/$model_file"
+done
+for model_file in flownet.bin flownet.param; do
+  : > "$fixture_resources/models/rife-v4.6/$model_file"
+done
+ln -s "$(cd "$(dirname "$resources/tools/ffmpeg")" && pwd)/ffmpeg" "$fixture_resources/tools/ffmpeg"
+ln -s "$(cd "$(dirname "$resources/tools/ffprobe")" && pwd)/ffprobe" "$fixture_resources/tools/ffprobe"
+
+cat > "$fixture_resources/tools/realesrgan-ncnn-vulkan" <<'REAL'
+#!/bin/bash
+set -euo pipefail
+input=""
+output=""
+scale="4"
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    -i) input="$2"; shift 2 ;;
+    -o) output="$2"; shift 2 ;;
+    -s) scale="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[[ -n "$input" && -n "$output" ]]
+ffmpeg="$(cd "$(dirname "$0")" && pwd)/ffmpeg"
+render() {
+  "$ffmpeg" -hide_banner -loglevel error -y -i "$1" \
+    -vf "scale=iw*${scale}:ih*${scale}:flags=lanczos" -frames:v 1 "$2"
+}
+if [[ -d "$input" ]]; then
+  mkdir -p "$output"
+  for source in "$input"/*; do
+    [[ -f "$source" ]] || continue
+    render "$source" "$output/$(basename "${source%.*}").png"
+  done
+else
+  mkdir -p "$(dirname "$output")"
+  render "$input" "$output"
+fi
+echo 'CI_REAL_FIXTURE 100.00%'
+REAL
+chmod +x "$fixture_resources/tools/realesrgan-ncnn-vulkan"
+
+cat > "$fixture_resources/tools/rife-ncnn-vulkan" <<'RIFE'
+#!/bin/bash
+set -euo pipefail
+input=""
+output=""
+count=""
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    -i) input="$2"; shift 2 ;;
+    -o) output="$2"; shift 2 ;;
+    -n) count="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[[ -d "$input" && -n "$output" && "$count" =~ ^[1-9][0-9]*$ ]]
+sources=("$input"/*.png)
+[[ -f "${sources[0]}" ]]
+mkdir -p "$output"
+source_count="${#sources[@]}"
+for ((index=0; index<count; index++)); do
+  source_index=$((index * source_count / count))
+  printf -v output_name '%08d.png' "$index"
+  cp "${sources[$source_index]}" "$output/$output_name"
+done
+echo 'CI_RIFE_FIXTURE 100.00%'
+RIFE
+chmod +x "$fixture_resources/tools/rife-ncnn-vulkan"
+
+ffmpeg="$resources/tools/ffmpeg"
+ffprobe="$resources/tools/ffprobe"
+"$ffmpeg" -hide_banner -loglevel error -y \
+  -f lavfi -i 'testsrc2=size=32x24:rate=1' -frames:v 1 "$test_dir/input.png"
+
+JGV_RESOURCES_DIR="$fixture_resources" "$cli" image "$test_dir/input.png" \
+  --scale 2 --model realesrgan-x4plus --output "$test_dir/output" \
+  | tee "$test_dir/image.log"
+grep -q 'CI_REAL_FIXTURE' "$test_dir/image.log" || fail "图片管线未使用确定性 CI 后端"
+image_output="$test_dir/output/input-AI-2x.png"
+[[ -f "$image_output" ]] || fail "图片处理没有交付输出"
+[[ "$("$ffprobe" -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$image_output")" == "64x48" ]] \
+  || fail "图片输出尺寸不正确"
+JGV_RESOURCES_DIR="$fixture_resources" "$cli" audit-image \
+  "$test_dir/input.png" "$image_output" --scale 2 --engine faithful >/dev/null
+
+"$ffmpeg" -hide_banner -loglevel error -y \
+  -f lavfi -i 'testsrc2=size=64x48:rate=4:duration=2' \
+  -f lavfi -i 'sine=frequency=440:duration=2' \
+  -map 0:v:0 -map 1:a:0 -c:v libx264 -pix_fmt yuv420p -c:a aac \
+  "$test_dir/input.mp4"
+JGV_RESOURCES_DIR="$fixture_resources" "$cli" interpolate "$test_dir/input.mp4" \
+  --fps-factor 2 --codec h264 --video-quality compact --output "$test_dir/output" \
+  | tee "$test_dir/video.log"
+grep -q 'CI_RIFE_FIXTURE' "$test_dir/video.log" || fail "视频管线未使用确定性 CI 后端"
+video_output="$test_dir/output/input-RIFE-2xFPS.mp4"
+[[ -f "$video_output" ]] || fail "视频补帧没有交付输出"
+[[ "$("$ffprobe" -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$video_output")" == "64x48" ]] \
+  || fail "视频输出尺寸不正确"
+[[ "$("$ffprobe" -v error -select_streams v:0 -show_entries stream=r_frame_rate -of default=nw=1:nk=1 "$video_output")" == "8/1" ]] \
+  || fail "视频输出帧率不正确"
+[[ "$("$ffprobe" -v error -select_streams a -show_entries stream=index -of csv=p=0 "$video_output" | wc -l | tr -d ' ')" == "1" ]] \
+  || fail "视频输出没有保留音轨"
+JGV_RESOURCES_DIR="$fixture_resources" "$cli" audit-video \
+  "$test_dir/input.mp4" "$video_output" --scale 1 --expected-fps 8 --expected-frames 16 >/dev/null
+
+# A low-frame-rate CFR source must remain valid, while duplicate presentation
+# timestamps must be rejected even when stream-level rates both claim 30 FPS.
+"$ffmpeg" -hide_banner -loglevel error -y \
+  -f lavfi -i 'color=s=64x64:r=1:d=20' -c:v ffv1 \
+  "$test_dir/cfr-1fps.mkv"
+JGV_RESOURCES_DIR="$fixture_resources" "$cli" probe "$test_dir/cfr-1fps.mkv" \
+  | grep -q '1.000000 fps' || fail "合法 1 FPS CFR 视频被错误拒绝"
+
+"$ffmpeg" -hide_banner -loglevel error -y \
+  -f lavfi -i 'testsrc2=size=64x48:rate=30:duration=4' \
+  -vf 'setpts=floor(N/2)*2/(30*TB)' -fps_mode passthrough -c:v ffv1 \
+  "$test_dir/duplicate-pts.mkv"
+set +e
+JGV_RESOURCES_DIR="$fixture_resources" "$cli" probe "$test_dir/duplicate-pts.mkv" \
+  >"$test_dir/duplicate-pts.stdout.log" 2>"$test_dir/duplicate-pts.stderr.log"
+duplicate_pts_status=$?
+set -e
+[[ "$duplicate_pts_status" -ne 0 ]] || fail "重复 PTS 的 VFR 视频被静默接受"
+grep -Eiq '可变帧率|VFR|恒定帧率|CFR' \
+  "$test_dir/duplicate-pts.stdout.log" "$test_dir/duplicate-pts.stderr.log" \
+  || fail "重复 PTS 的拒绝信息不明确"
+
+echo "CI 媒体冒烟通过：真实 FFmpeg 解码/编码、图片/RIFE 管线、尺寸/帧率/音轨/质量闸门，以及低帧率 CFR 与重复 PTS VFR 边界均已执行"
+echo "说明：推理后端由确定性夹具替代；真实 GPU 推理由 hardware-media-regression 门禁负责。"

@@ -13,6 +13,7 @@
 - DINOv2 ViT-B/14 — Apache 2.0，Copyright © Meta Platforms, Inc. and affiliates：<https://github.com/facebookresearch/dinov2>
 - Stable Diffusion 2.1 VAE — CreativeML Open RAIL++-M，Copyright © 2022 Stability AI and contributors：<https://huggingface.co/stabilityai/stable-diffusion-2-1-base>
 - Core ML / coremltools — Apple 平台框架及 BSD-3-Clause 工具：<https://github.com/apple/coremltools>
+- Sparkle 2 — MIT 及随附外部组件许可证，Copyright © Sparkle Project contributors：<https://github.com/sparkle-project/Sparkle>
 
 Real-ESRGAN 与 RIFE 二进制和模型来自各项目的官方 GitHub Releases。完整许可证随下载工具一同保存在 `vendor/licenses`，打包后位于应用的 `Contents/Resources/licenses`。
 

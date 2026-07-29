@@ -4,10 +4,29 @@
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-07-29
+
+### 新增
+
+- 集成 Sparkle 2.9.2 自动更新：支持每日/手动检查、Ed25519 更新签名、私有 GitHub feed 与 API release asset 鉴权；用户提供的只读 token 仅保存到本机 macOS 钥匙串，更新检查不发送系统画像。
+- 新增完整发行链：本地包会嵌入并验证 Sparkle.framework；`v*` 标签和手动工作流强制等待全平台严格构建，再执行 Developer ID、Hardened Runtime、公证、Stapling、Gatekeeper、签名 appcast 与同版本 VOSR 资产校验。发布使用不可覆盖的新 draft Release，appcast 安全写入 `main` 后才公开 Release；任何既有 Release/资产、tag 与工作流提交不一致或凭据预检失败都会关闭发布。公证密码通过临时 keychain profile 使用，不进入 `notarytool` 参数或日志。
+- 新增确定性打包媒体冒烟与系统压力脚本；后者覆盖真实 4K→8K 图片、批量照片、1080p→4K 视频，以及 HDR/高位深、字幕和 VFR 的安全拒绝，并提供快速与长时 soak 两种档位。
+
+### 修复
+
+- 视频输入现在会在推理前拒绝 HDR/BT.2020、高于 8-bit、字幕轨和可变帧率，避免当前 8-bit SDR/CFR MP4 管线静默丢失动态范围、色彩、字幕或原始时间戳。VFR 除比较流元数据外还会分窗口抽样真实 PTS，识别重复时间戳和长间隔，并保留合法 1 FPS 低帧率 CFR。
+
 ### 改进
 
 - 新增统一的快速发布前门禁，自动核对版本、构建号、更新记录、Info.plist、VOSR 模型清单、全部 Shell 语法与 Swift 包清单；GUI 冒烟测试的内嵌 Swift 驱动会被真实提取并以警告即错误完成 typecheck，提取不到代码也会明确失败。
-- GitHub Actions 改为原生 Apple Silicon 上的 Debug/Release 双配置矩阵，两个配置都启用警告即错误与完整严格并发检查并运行全部自检；源码/发布元数据检查成为独立门禁，并会自动取消同一分支已经过时的运行。
+- GitHub Actions 扩展为 macOS 14/15/26 原生 Apple Silicon × Debug/Release 矩阵，各配置启用警告即错误、完整严格并发检查和全部自检；macOS 26 另执行源码/发布元数据、打包、ZIP、嵌套 Mach-O、隔离 PATH、Sparkle 运行时与媒体 smoke 门禁，并可按需调度自托管 GPU、VOSR 和 Accessibility 回归。
+- 忠实图片跨输出目录采用确定性有界调度。16 GB 设备仍保持一个 Real-ESRGAN 进程；≥32 GiB 且 ≥8 CPU 的设备最多两路，Real-ESRGAN、FFmpeg 子批和 ImageIO 质量审计共同服从 96 MP 总像素预算与每目录单写者约束。未创建输出目录也会从最深已存在祖先解析符号链接，阻止路径别名绕过单写者；取消传播到所有子处理器，成品完成事件在原子提交边界立即持久化，最终报告保持输入顺序。
+- 将 AppModel 的诊断、生成式模型和预览职责，ContentView 的设置/环境与预览 sheet，以及 MediaProcessor 的忠实图片调度拆到独立文件；`jgv-selftest` 的 3481 行入口拆为 65 行调度入口和五个职责测试文件，降低后续改动耦合。
+
+### 验证
+
+- Debug/Release 警告即错误、完整严格并发构建和 189/189 自检通过；真实 FFprobe 夹具验证 30 FPS 与 1 FPS CFR 接受、元数据伪装为 30 FPS 的重复 PTS VFR 拒绝。完整媒体回归 76 秒通过，原生 VOSR Core ML 回归 73 秒通过，质量指标保持结构 0.989、边缘 0.834、RGB 误差 2.4%。
+- Apple M5 / 16 GB 的 quick 压力实测完成真实 4K→8K 图片、8 张批量图片和 2 秒 1080p→4K 视频，峰值常驻内存分别约 1.02 GiB、269 MiB、241 MiB，无 swap 与温控警告；详见 `BENCHMARKS.md`。正式公开发行的 Developer ID、公证与全新用户自动更新仍等待 JiGuang 的 Apple 凭据和外部设备验证。
 
 ## [1.0.26] - 2026-07-29
 

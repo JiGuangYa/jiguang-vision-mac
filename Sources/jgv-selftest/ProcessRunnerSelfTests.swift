@@ -1,0 +1,168 @@
+import Foundation
+import JiGuangVisionCore
+
+extension SelfTest {
+    static func runProcessRunnerTests(into failures: inout [String]) async {
+        let boundedOutput = try? await ProcessRunner().run(
+            executable: URL(fileURLWithPath: "/usr/bin/printf"),
+            arguments: [String(repeating: "z", count: 4_096)],
+            maximumCapturedOutputBytes: 128
+        )
+        check(
+            boundedOutput.map(ProcessRunner.capturedOutputWasTruncated) == true
+                && boundedOutput?.hasSuffix(String(repeating: "z", count: 128)) == true,
+            "外部进程诊断输出有界并保留末尾",
+            into: &failures
+        )
+        let detachedStandardInput = try? await ProcessRunner().run(
+            executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "if IFS= read -r _; then exit 9; else printf closed; fi"]
+        )
+        check(
+            detachedStandardInput == "closed",
+            "外部媒体工具使用关闭的标准输入且不会被控制终端挂起",
+            into: &failures
+        )
+        let cancellationStarted = Date()
+        let cancellationTask = Task {
+            try await ProcessRunner().run(
+                executable: URL(fileURLWithPath: "/bin/sleep"),
+                arguments: ["5"]
+            )
+        }
+        cancellationTask.cancel()
+        let cancellationWasImmediate: Bool
+        do {
+            _ = try await cancellationTask.value
+            cancellationWasImmediate = false
+        } catch {
+            cancellationWasImmediate = Date().timeIntervalSince(cancellationStarted) < 2
+        }
+        check(cancellationWasImmediate, "启动窗口取消不会继续运行子进程", into: &failures)
+
+        let stubbornRunner = ProcessRunner(cancellationEscalationDelay: 0.1)
+        let stubbornReady = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jgv-stubborn-ready-\(UUID().uuidString)")
+        let stubbornTask = Task {
+            try await stubbornRunner.run(
+                executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: [
+                    "-c",
+                    "trap '' TERM; printf ready > \"$1\"; exec /bin/sleep 30",
+                    "jgv-selftest",
+                    stubbornReady.path,
+                ]
+            )
+        }
+        let stubbornProcessStarted = await waitForFile(at: stubbornReady, timeout: 2)
+        let stubbornCancellationStarted = Date()
+        stubbornRunner.cancel()
+        let stubbornProcessWasCancelled: Bool
+        do {
+            _ = try await stubbornTask.value
+            stubbornProcessWasCancelled = false
+        } catch ProcessorError.cancelled {
+            stubbornProcessWasCancelled = true
+        } catch {
+            stubbornProcessWasCancelled = false
+        }
+        check(
+            stubbornProcessStarted
+                && stubbornProcessWasCancelled
+                && Date().timeIntervalSince(stubbornCancellationStarted) < 1.5,
+            "忽略温和信号的外部进程会在宽限期后强制取消",
+            into: &failures
+        )
+        try? FileManager.default.removeItem(at: stubbornReady)
+
+        let shutdownRunner = ProcessRunner(cancellationEscalationDelay: 0.1)
+        let shutdownPIDFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jgv-shutdown-pid-\(UUID().uuidString)")
+        let shutdownTask = Task {
+            try await shutdownRunner.run(
+                executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: [
+                    "-c",
+                    "trap '' TERM; printf '%d' \"$$\" > \"$1\"; exec /bin/sleep 30",
+                    "jgv-selftest",
+                    shutdownPIDFile.path,
+                ]
+            )
+        }
+        let shutdownProcessStarted = await waitForFile(at: shutdownPIDFile, timeout: 2)
+        let shutdownPID = (try? String(contentsOf: shutdownPIDFile, encoding: .utf8))
+            .flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let shutdownStarted = Date()
+        await shutdownRunner.cancelAndWait()
+        let shutdownProcessIsGone: Bool
+        if let shutdownPID, shutdownPID > 1 {
+            errno = 0
+            shutdownProcessIsGone = Darwin.kill(shutdownPID, 0) == -1 && errno == ESRCH
+        } else {
+            shutdownProcessIsGone = false
+        }
+        let shutdownTaskWasCancelled: Bool
+        do {
+            _ = try await shutdownTask.value
+            shutdownTaskWasCancelled = false
+        } catch ProcessorError.cancelled {
+            shutdownTaskWasCancelled = true
+        } catch {
+            shutdownTaskWasCancelled = false
+        }
+        check(
+            shutdownProcessStarted
+                && shutdownProcessIsGone
+                && shutdownTaskWasCancelled
+                && Date().timeIntervalSince(shutdownStarted) < 1.5,
+            "可等待取消在返回前确认忽略 SIGTERM 的子进程已经退出",
+            into: &failures
+        )
+        try? FileManager.default.removeItem(at: shutdownPIDFile)
+
+        let reuseRunner = ProcessRunner(cancellationEscalationDelay: 0.15)
+        let firstProcessReady = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jgv-reuse-ready-\(UUID().uuidString)")
+        let firstProcessTask = Task {
+            try await reuseRunner.run(
+                executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: [
+                    "-c",
+                    "printf ready > \"$1\"; exec /bin/sleep 30",
+                    "jgv-selftest",
+                    firstProcessReady.path,
+                ]
+            )
+        }
+        let firstProcessStarted = await waitForFile(at: firstProcessReady, timeout: 2)
+        reuseRunner.cancel()
+        let firstProcessWasCancelled: Bool
+        do {
+            _ = try await firstProcessTask.value
+            firstProcessWasCancelled = false
+        } catch ProcessorError.cancelled {
+            firstProcessWasCancelled = true
+        } catch {
+            firstProcessWasCancelled = false
+        }
+        let nextProcessCompleted = (try? await reuseRunner.run(
+            executable: URL(fileURLWithPath: "/bin/sleep"),
+            arguments: ["0.3"]
+        )) != nil
+        check(
+            firstProcessStarted && firstProcessWasCancelled && nextProcessCompleted,
+            "上一进程的延迟强制终止不会误伤下一任务",
+            into: &failures
+        )
+        try? FileManager.default.removeItem(at: firstProcessReady)
+    }
+
+    private static func waitForFile(at url: URL, timeout: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if FileManager.default.fileExists(atPath: url.path) { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+}

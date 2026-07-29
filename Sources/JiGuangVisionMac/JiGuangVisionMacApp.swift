@@ -114,6 +114,7 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
 struct JiGuangVisionMacApp: App {
     @NSApplicationDelegateAdaptor(JiGuangApplicationDelegate.self) private var appDelegate
     @StateObject private var model = AppModel()
+    @StateObject private var updateController = UpdateController()
 
     var body: some Scene {
         Window("JiGuang Vision Mac", id: "main") {
@@ -123,6 +124,10 @@ struct JiGuangVisionMacApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("检查更新…") { updateController.checkForUpdates() }
+                    .disabled(!updateController.canCheckForUpdates)
+            }
             CommandGroup(after: .newItem) {
                 Button("选择文件…") { model.chooseFiles() }
                     .keyboardShortcut("o")
@@ -154,6 +159,10 @@ struct JiGuangVisionMacApp: App {
                 Button("安装 VOSR 模型包…") { model.chooseAndInstallGenerativeModels() }
                     .disabled(model.isProcessing || model.isGeneratingPreview || model.isInstallingGenerativeModels || model.isScanningFiles)
             }
+        }
+
+        Settings {
+            UpdateSettingsView(updateController: updateController)
         }
     }
 }

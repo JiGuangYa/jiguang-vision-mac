@@ -125,6 +125,12 @@ public final class ProcessRunner: @unchecked Sendable {
             : ProcessRunner.defaultCancellationEscalationDelay
     }
 
+    /// Parallel media workers need independent process state while preserving
+    /// the caller's cancellation escalation policy.
+    public func makeIndependentRunner() -> ProcessRunner {
+        ProcessRunner(cancellationEscalationDelay: cancellationEscalationDelay)
+    }
+
     public func cancel() {
         guard let (process, token) = requestCancellation() else { return }
         terminateCancelledProcess(process, token: token)

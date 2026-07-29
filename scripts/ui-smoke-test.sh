@@ -790,6 +790,7 @@ func runSmokeTest() -> Int32 {
         )
         try pressAdvancedDisclosure()
 
+        try scrollMainContentToTop()
         try press("mode.imageUpscale")
         try waitFor("图片超分设置", application: application) {
             isSelected("mode.imageUpscale") &&

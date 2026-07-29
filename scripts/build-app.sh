@@ -105,6 +105,47 @@ fi
 
 install -m 755 "$build_scratch/release/JiGuangVisionMac" "$stage_app/Contents/MacOS/JiGuangVisionMac"
 install -m 755 "$build_scratch/release/jgv-cli" "$stage_app/Contents/Resources/jgv-cli"
+main_executable="$stage_app/Contents/MacOS/JiGuangVisionMac"
+sparkle_dependency="$(
+  otool -L "$main_executable" \
+    | awk '/@rpath\/Sparkle\.framework\// { print $1; exit }'
+)"
+if [[ -z "$sparkle_dependency" ]]; then
+  echo "主程序没有链接 Sparkle.framework；拒绝生成缺少更新运行时的发行包。" >&2
+  exit 1
+fi
+sparkle_source="$build_scratch/release/Sparkle.framework"
+if [[ ! -d "$sparkle_source" ]]; then
+  echo "SwiftPM 构建产物缺少 Sparkle.framework：$sparkle_source" >&2
+  exit 1
+fi
+ditto "$sparkle_source" "$stage_app/Contents/Frameworks/Sparkle.framework"
+if ! otool -l "$main_executable" \
+  | awk '/cmd LC_RPATH/{wanted=1; next} wanted && /path /{print $2; wanted=0}' \
+  | grep -Fx '@executable_path/../Frameworks' >/dev/null; then
+  install_name_tool -add_rpath '@executable_path/../Frameworks' "$main_executable"
+fi
+sparkle_relative="${sparkle_dependency#@rpath/}"
+if [[ ! -f "$stage_app/Contents/Frameworks/$sparkle_relative" ]]; then
+  echo "嵌入后的 Sparkle.framework 无法满足运行时依赖：$sparkle_dependency" >&2
+  exit 1
+fi
+sparkle_framework="$stage_app/Contents/Frameworks/Sparkle.framework"
+sparkle_version_dir="$stage_app/Contents/Frameworks/$(dirname "$sparkle_relative")"
+sparkle_installer="$sparkle_version_dir/XPCServices/Installer.xpc"
+sparkle_downloader="$sparkle_version_dir/XPCServices/Downloader.xpc"
+sparkle_autoupdate="$sparkle_version_dir/Autoupdate"
+sparkle_updater="$sparkle_version_dir/Updater.app"
+for sparkle_component in \
+  "$sparkle_installer" \
+  "$sparkle_downloader" \
+  "$sparkle_autoupdate" \
+  "$sparkle_updater"; do
+  if [[ ! -e "$sparkle_component" ]]; then
+    echo "Sparkle 发行结构不完整：$sparkle_component" >&2
+    exit 1
+  fi
+done
 install -m 755 "$tools_dir/realesrgan-ncnn-vulkan" "$stage_app/Contents/Resources/tools/realesrgan-ncnn-vulkan"
 install -m 755 "$tools_dir/rife-ncnn-vulkan" "$stage_app/Contents/Resources/tools/rife-ncnn-vulkan"
 install -m 755 "$ffmpeg_source" "$stage_app/Contents/Resources/tools/ffmpeg"
@@ -119,6 +160,7 @@ install -m 644 "$project_dir/Resources/VOSR-DINOV2-APACHE-2.0.txt" "$stage_app/C
 install -m 644 "$project_dir/Resources/STABLE-DIFFUSION-2.1-OPENRAIL++-M.txt" "$stage_app/Contents/Resources/licenses/STABLE-DIFFUSION-2.1-OPENRAIL++-M.txt"
 install -m 644 "$project_dir/Resources/VOSR-COREML-README.md" "$stage_app/Contents/Resources/licenses/VOSR-COREML-README.md"
 install -m 644 "$project_dir/Resources/VOSR-COREML-MANIFEST.json" "$stage_app/Contents/Resources/licenses/VOSR-COREML-MANIFEST.json"
+install -m 644 "$project_dir/Resources/SPARKLE-LICENSE.txt" "$stage_app/Contents/Resources/licenses/SPARKLE-LICENSE.txt"
 
 if [[ -d "$project_dir/vendor/licenses" ]]; then
   ditto "$project_dir/vendor/licenses" "$stage_app/Contents/Resources/licenses"
@@ -144,18 +186,57 @@ fi
 
 xattr -cr "$stage_app"
 xattr -d com.apple.FinderInfo "$stage_app" 2>/dev/null || true
-# codesign --deep 不会把 Resources 目录下的任意命令行工具视为嵌套代码，
-# Apple Silicon 又要求被改写过的 Mach-O 至少具备 ad-hoc 签名，因此逐个签名。
+# 显式由内向外签名，覆盖 Sparkle.framework 中的 Updater.app、Autoupdate、
+# XPC Services，以及 Resources 下不会被 codesign --deep 自动识别的命令行工具。
 while IFS= read -r candidate; do
   if file "$candidate" | grep -q "Mach-O"; then
-    codesign --force --sign - "$candidate"
+    case "$candidate" in
+      */Sparkle.framework/*)
+        # Sparkle helpers follow the framework's documented per-component
+        # signing sequence below; their entitlement rules are not uniform.
+        continue
+        ;;
+      "$main_executable"|*/Contents/MacOS/*|*/Sparkle.framework/Versions/*/Sparkle)
+        # codesign treats bundle executables as their enclosing bundle. Their
+        # wrapper is signed in the depth-sorted pass below after inner code.
+        continue
+        ;;
+    esac
+    codesign --force \
+      --sign - \
+      --preserve-metadata=entitlements \
+      "$candidate"
   fi
-done < <(find \
-  "$stage_app/Contents/Frameworks" \
-  "$stage_app/Contents/Resources/tools" \
-  -type f)
-codesign --force --sign - "$stage_app/Contents/Resources/jgv-cli"
-codesign --force --deep --sign - "$stage_app"
+done < <(find "$stage_app/Contents" -type f)
+while IFS=$'\t' read -r _depth nested_bundle; do
+  [[ -n "$nested_bundle" ]] || continue
+  case "$nested_bundle" in
+    "$sparkle_framework"|"$sparkle_framework"/*) continue ;;
+  esac
+  codesign --force \
+    --sign - \
+    --preserve-metadata=entitlements \
+    "$nested_bundle"
+done < <(
+  find "$stage_app/Contents" -type d \( \
+    -name '*.framework' -o -name '*.xpc' -o -name '*.appex' -o \
+    -name '*.app' -o -name '*.bundle' \
+  \) -print \
+    | awk '{ path=$0; depth=gsub("/", "/", path); print depth "\t" $0 }' \
+    | sort -rn
+)
+# Sparkle's official manual signing order deliberately preserves entitlements
+# only for Downloader.xpc. In particular, preserving Autoupdate's ad-hoc
+# application-identifier would leave an identifier not owned by our signing
+# identity and can make Developer ID/notarization builds invalid later.
+codesign --force --sign - "$sparkle_installer"
+codesign --force --sign - \
+  --preserve-metadata=entitlements \
+  "$sparkle_downloader"
+codesign --force --sign - "$sparkle_autoupdate"
+codesign --force --sign - "$sparkle_updater"
+codesign --force --sign - "$sparkle_framework"
+codesign --force --sign - "$stage_app"
 codesign --verify --deep --strict "$stage_app"
 ditto -c -k --norsrc --keepParent "$stage_app" "$stage_zip"
 
@@ -173,6 +254,7 @@ done
 env PATH="/usr/bin:/bin" "$verify_dir/$app_name/Contents/Resources/tools/ffmpeg" -version >/dev/null
 env PATH="/usr/bin:/bin" "$verify_dir/$app_name/Contents/Resources/tools/ffprobe" -version >/dev/null
 env PATH="/usr/bin:/bin" "$verify_dir/$app_name/Contents/Resources/jgv-cli" check
+"$script_dir/verify-app-runtime.sh" "$verify_dir/$app_name"
 rm -rf "$verify_dir"
 
 if [[ -e "$app_bundle" ]]; then
