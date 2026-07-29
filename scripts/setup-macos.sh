@@ -58,14 +58,16 @@ if real_models_ready; then
   echo "Real-ESRGAN 模型已准备。"
 else
   temp_models="$(mktemp -d /tmp/jgv-real-models.XXXXXX)"
-  model_zip="$temp_models/realesrgan-ncnn-vulkan-v0.2.0-macos.zip"
-  package_url="https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan/releases/download/v0.2.0/realesrgan-ncnn-vulkan-v0.2.0-macos.zip"
-  echo "正在从 Real-ESRGAN 官方发行包下载模型（约 9 MB）…"
+  model_zip="$temp_models/realesrgan-ncnn-vulkan-20220424-macos.zip"
+  package_url="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-macos.zip"
+  echo "正在从 Real-ESRGAN 官方发行包下载模型（约 52 MB）…"
   curl --http1.1 -L --fail --retry 5 --retry-all-errors --silent --show-error \
     "$package_url" --output "$model_zip"
+  unzip -t "$model_zip" >/dev/null
   unzip -q "$model_zip" -d "$temp_models/unpacked"
-  model_root="$(find "$temp_models/unpacked" -type d -name models -print -quit)"
-  [[ -n "$model_root" ]] || { echo "Real-ESRGAN 官方包中没有模型目录。" >&2; exit 1; }
+  model_probe="$(find "$temp_models/unpacked" -type f -name realesrgan-x4plus.bin -print -quit)"
+  [[ -n "$model_probe" ]] || { echo "Real-ESRGAN 官方包中没有预期模型。" >&2; exit 1; }
+  model_root="$(dirname "$model_probe")"
 
   model_files=(
     realesr-animevideov3-x2.bin realesr-animevideov3-x2.param
