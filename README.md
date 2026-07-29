@@ -88,6 +88,7 @@
 ## 开发与测试
 
 ```bash
+./scripts/validate-project.sh
 swift run jgv-selftest
 ./scripts/regression-test.sh
 ./scripts/regression-generative.sh
@@ -95,6 +96,8 @@ swift run jgv-selftest
 ./scripts/ui-smoke-test.sh
 ./scripts/package-generative-models.sh
 ```
+
+`validate-project.sh` 是不依赖 AI 模型的快速发布前门禁：核对 `VERSION`、Info.plist 与更新记录，验证模型清单和全部 Shell 语法，真实提取并 typecheck GUI 冒烟测试的内嵌 Swift 驱动，再检查 Swift 包解析与行尾空白。GitHub Actions 会在原生 Apple Silicon Runner 上执行这套检查，并分别以 Debug/Release、警告即错误和完整严格并发模式构建及运行全部自检。
 
 当前机器如果只安装 Apple Command Line Tools，通常不包含 XCTest/Testing 模块，因此项目提供了不依赖 Xcode 测试框架的 `jgv-selftest`。`ui-smoke-test.sh` 会启动已经打包的应用，通过 macOS Accessibility API 验证关键控件与任务设置，并真实执行“部分失败 → 仅重试失败项”、“首项完成 → 取消 → 只续跑剩余项”和“顽固外部进程忽略 TERM → 退出等待并确认 PID 消失”三条完整链路。测试实例使用独立的临时用户目录，不会读取或修改真实设置与任务恢复记录；若检测到应用已在运行则直接拒绝测试。运行前需在“系统设置 → 隐私与安全性 → 辅助功能”中授权当前终端。安装完整 Xcode 并不会改变应用功能。
 
