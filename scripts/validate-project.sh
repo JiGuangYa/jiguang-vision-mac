@@ -40,7 +40,7 @@ plutil -lint "$info_plist" >/dev/null
 plist_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info_plist")"
 plist_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$info_plist")"
 [[ "$plist_version" == "$declared_version" ]] \
-  || fail "VERSION（$declared_version）与 Info.plist（$plist_version）不一致"
+  || fail "VERSION（${declared_version}）与 Info.plist（${plist_version}）不一致"
 [[ "$plist_build" =~ ^[1-9][0-9]*$ ]] \
   || fail "CFBundleVersion 必须是正整数：$plist_build"
 

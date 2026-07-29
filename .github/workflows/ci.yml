@@ -91,7 +91,7 @@ jobs:
             release_tag="$INPUT_RELEASE_TAG"
           fi
           [[ "$release_tag" == "$expected_tag" ]] || {
-            echo "发布标签必须精确等于 $expected_tag，实际为 ${release_tag:-<空>}。" >&2
+            echo "发布标签必须精确等于 ${expected_tag}，实际为 ${release_tag:-<空>}。" >&2
             exit 1
           }
           git fetch --no-tags --force origin \

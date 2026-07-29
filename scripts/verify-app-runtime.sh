@@ -57,7 +57,7 @@ for _attempt in $(seq 1 20); do
     process_status="$?"
     set -e
     cat "$probe_log" >&2
-    fail "主程序在启动探针期间提前退出（退出码 $process_status）"
+    fail "主程序在启动探针期间提前退出（退出码 ${process_status}）"
   fi
   sleep 0.1
 done

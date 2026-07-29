@@ -64,7 +64,7 @@ resolve_dependency() {
       ;;
   esac
 
-  echo "无法解析动态库：$dependency（引用者：$owner）" >&2
+  echo "无法解析动态库：${dependency}（引用者：${owner}）" >&2
   return 2
 }
 

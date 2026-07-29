@@ -45,7 +45,7 @@ build_product() {
   if swift build --scratch-path "$build_scratch" --product "$product" >/dev/null; then
     return 0
   fi
-  echo "首次构建受文件提供器影响，重试 $product…" >&2
+  echo "首次构建受文件提供器影响，重试 ${product}…" >&2
   swift build --scratch-path "$build_scratch" --product "$product" >/dev/null
 }
 

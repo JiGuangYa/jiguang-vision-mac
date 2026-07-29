@@ -90,7 +90,7 @@ verify_app() {
 
   plist_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
   [[ "$plist_version" == "$declared_version" ]] \
-    || fail "$label 版本为 $plist_version，与 VERSION $declared_version 不一致"
+    || fail "${label} 版本为 ${plist_version}，与 VERSION $declared_version 不一致"
   feed_url="$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$app/Contents/Info.plist")"
   [[ "$feed_url" == "https://raw.githubusercontent.com/JiGuangYa/jiguang-vision-mac/main/appcast.xml" ]] \
     || fail "$label 的私有仓库更新源不正确：$feed_url"
@@ -142,7 +142,7 @@ verify_app() {
       while IFS= read -r dependency; do
         case "$dependency" in
           /System/Library/*|/usr/lib/*|@rpath/*|@loader_path/*|@executable_path/*) ;;
-          *) fail "$label 包含未打包的动态库依赖：$dependency（$candidate）" ;;
+          *) fail "${label} 包含未打包的动态库依赖：${dependency}（${candidate}）" ;;
         esac
       done < <(otool -L "$candidate" | awk '/^\t/{print $1}' | sort -u)
     fi

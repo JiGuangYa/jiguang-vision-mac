@@ -28,7 +28,7 @@ fi
 required_formulae=(ffmpeg cmake ncnn molten-vk webp glslang libomp)
 for formula in "${required_formulae[@]}"; do
   if ! brew list --versions "$formula" >/dev/null 2>&1; then
-    echo "正在安装 $formula…"
+    echo "正在安装 ${formula}…"
     brew install "$formula"
   fi
 done

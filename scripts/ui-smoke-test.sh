@@ -115,7 +115,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-[[ -d "$app_path" ]] || fail "找不到应用：$app_path（请先运行 ./scripts/build-app.sh）"
+[[ -d "$app_path" ]] || fail "找不到应用：${app_path}（请先运行 ./scripts/build-app.sh）"
 source_app_path="$(cd "$app_path" && pwd -P)"
 app_executable="$source_app_path/Contents/MacOS/JiGuangVisionMac"
 [[ -x "$app_executable" ]] || fail "应用主程序不可执行：$source_app_path"

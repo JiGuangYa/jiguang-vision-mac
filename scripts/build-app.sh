@@ -12,7 +12,7 @@ zip_bundle="$dist_dir/JiGuang-Vision-Mac.zip"
 declared_version="$(tr -d '[:space:]' < "$project_dir/VERSION")"
 plist_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$project_dir/packaging/Info.plist")"
 if [[ -z "$declared_version" || "$declared_version" != "$plist_version" ]]; then
-  echo "VERSION（$declared_version）与 Info.plist（$plist_version）不一致" >&2
+  echo "VERSION（${declared_version}）与 Info.plist（${plist_version}）不一致" >&2
   exit 1
 fi
 
@@ -88,7 +88,7 @@ build_product() {
   if swift build --scratch-path "$build_scratch" -c release --product "$product"; then
     return 0
   fi
-  echo "首次构建受文件提供器影响，重试 $product…" >&2
+  echo "首次构建受文件提供器影响，重试 ${product}…" >&2
   swift build --scratch-path "$build_scratch" -c release --product "$product"
 }
 build_product JiGuangVisionMac
