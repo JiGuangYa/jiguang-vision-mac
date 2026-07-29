@@ -2,6 +2,13 @@
 
 本文档遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的结构，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 改进
+
+- 新增统一的快速发布前门禁，自动核对版本、构建号、更新记录、Info.plist、VOSR 模型清单、全部 Shell 语法与 Swift 包清单；GUI 冒烟测试的内嵌 Swift 驱动会被真实提取并以警告即错误完成 typecheck，提取不到代码也会明确失败。
+- GitHub Actions 改为原生 Apple Silicon 上的 Debug/Release 双配置矩阵，两个配置都启用警告即错误与完整严格并发检查并运行全部自检；源码/发布元数据检查成为独立门禁，并会自动取消同一分支已经过时的运行。
+
 ## [1.0.26] - 2026-07-29
 
 ### 修复

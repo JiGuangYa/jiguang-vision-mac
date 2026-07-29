@@ -1,0 +1,99 @@
+#!/bin/bash
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+project_dir="$(cd "$script_dir/.." && pwd)"
+
+fail() {
+  echo "项目验证失败：$1" >&2
+  exit 1
+}
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  fail "当前验证包含 AppKit 与 macOS Info.plist 检查，必须在 macOS 运行"
+fi
+
+for command_name in git swift swiftc plutil awk; do
+  command -v "$command_name" >/dev/null 2>&1 || fail "缺少命令：$command_name"
+done
+[[ -x /usr/libexec/PlistBuddy ]] || fail "缺少 /usr/libexec/PlistBuddy"
+
+version_file="$project_dir/VERSION"
+info_plist="$project_dir/packaging/Info.plist"
+changelog="$project_dir/CHANGELOG.md"
+model_manifest="$project_dir/Resources/VOSR-COREML-MANIFEST.json"
+ui_smoke_script="$project_dir/scripts/ui-smoke-test.sh"
+
+[[ -f "$version_file" ]] || fail "缺少 VERSION"
+[[ -f "$info_plist" ]] || fail "缺少 packaging/Info.plist"
+[[ -f "$changelog" ]] || fail "缺少 CHANGELOG.md"
+[[ -f "$model_manifest" ]] || fail "缺少 Resources/VOSR-COREML-MANIFEST.json"
+[[ -f "$ui_smoke_script" ]] || fail "缺少 scripts/ui-smoke-test.sh"
+
+declared_version="$(tr -d '[:space:]' < "$version_file")"
+[[ "$declared_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+  || fail "VERSION 不是三段式语义版本：$declared_version"
+
+plutil -lint "$info_plist" >/dev/null
+plist_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info_plist")"
+plist_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$info_plist")"
+[[ "$plist_version" == "$declared_version" ]] \
+  || fail "VERSION（$declared_version）与 Info.plist（$plist_version）不一致"
+[[ "$plist_build" =~ ^[1-9][0-9]*$ ]] \
+  || fail "CFBundleVersion 必须是正整数：$plist_build"
+
+changelog_heading_count="$(grep -Fc "## [$declared_version] - " "$changelog" || true)"
+[[ "$changelog_heading_count" == "1" ]] \
+  || fail "CHANGELOG 必须且只能包含一个 $declared_version 发布标题"
+
+if ! swift -e '
+import Foundation
+
+let manifestURL = URL(fileURLWithPath: CommandLine.arguments[1])
+let data = try Data(contentsOf: manifestURL)
+guard let manifest = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+      manifest["schemaVersion"] is Int,
+      manifest["packageVersion"] is String,
+      let sources = manifest["sources"] as? [[String: Any]], !sources.isEmpty,
+      let artifacts = manifest["artifacts"] as? [[String: Any]], !artifacts.isEmpty else {
+  throw NSError(domain: "ProjectValidation", code: 1)
+}
+' "$model_manifest"; then
+  fail "VOSR Core ML 模型清单不是有效且完整的 JSON"
+fi
+
+find "$project_dir/scripts" -type f -name '*.sh' -exec bash -n {} +
+
+if ! awk '
+  /^swift - <<.SWIFT.$/ {
+    blockCount += 1
+    inBlock = 1
+    next
+  }
+  inBlock && $0 == "SWIFT" {
+    endCount += 1
+    inBlock = 0
+    next
+  }
+  inBlock {
+    lineCount += 1
+    print
+  }
+  END {
+    if (blockCount != 1 || endCount != 1 || inBlock || lineCount == 0) exit 42
+  }
+' "$ui_smoke_script" | swiftc -warnings-as-errors -typecheck -; then
+  fail "GUI 冒烟测试的内嵌 Swift 提取失败或无法通过 typecheck"
+fi
+
+(
+  cd "$project_dir"
+  swift package dump-package >/dev/null
+  git diff --check
+  if git grep -nI -E '[[:blank:]]+$' -- \
+    '*.swift' '*.sh' '*.md' '*.yml' '*.yaml' '*.plist' '*.json'; then
+    fail "发现行尾空白"
+  fi
+)
+
+echo "项目验证通过：版本/构建一致、清单有效、Shell 语法正确、GUI 驱动可编译、Swift 包可解析"
