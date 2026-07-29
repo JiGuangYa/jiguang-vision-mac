@@ -711,14 +711,14 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     /// denial and I/O failures are thrown so recovery callers never mistake a
     /// temporarily unreadable file for one the user intentionally removed.
     public static func readableRegularFileExists(at url: URL) throws -> Bool {
-        let descriptor: Int32
-        while true {
+        var descriptor: Int32 = -1
+        while descriptor < 0 {
             let result = url.path.withCString { path in
                 Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
             }
             if result >= 0 {
                 descriptor = result
-                break
+                continue
             }
             let code = errno
             if code == EINTR { continue }
