@@ -15,8 +15,8 @@ extension AppModel {
                     input: input,
                     family: family,
                     processor: previewProcessor
-                ) { [weak self] detail in
-                    Task { @MainActor in self?.previewStage = detail }
+                ) { detail in
+                    Task { @MainActor in self.previewStage = detail }
                 }
                 guard !Task.isCancelled else {
                     try? FileManager.default.removeItem(at: comparison.workingDirectory)
@@ -54,8 +54,8 @@ extension AppModel {
                     seed: seed,
                     colorAlignment: colorAlignment,
                     processor: previewProcessor
-                ) { [weak self] detail in
-                    Task { @MainActor in self?.previewStage = detail }
+                ) { detail in
+                    Task { @MainActor in self.previewStage = detail }
                 }
                 guard !Task.isCancelled else {
                     try? FileManager.default.removeItem(at: comparison.workingDirectory)

@@ -28,11 +28,11 @@ extension AppModel {
         modelInstallTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let result = try await generativeModelInstaller.install(from: source) { [weak self] update in
+                let result = try await generativeModelInstaller.install(from: source) { update in
                     Task { @MainActor in
-                        self?.modelInstallProgress = update.fraction
-                        self?.modelInstallStage = update.stage
-                        self?.modelInstallDetail = update.detail
+                        self.modelInstallProgress = update.fraction
+                        self.modelInstallStage = update.stage
+                        self.modelInstallDetail = update.detail
                     }
                 }
                 // A successful return means the installer crossed its
