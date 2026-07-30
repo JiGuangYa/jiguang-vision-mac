@@ -53,7 +53,7 @@ cd "$project_dir"
 build_product jgv-cli
 build_product jgv-selftest
 "$selftest" >/dev/null
-assert_equal "$("$cli" version)" "JiGuang Vision Mac $(cat VERSION)" "CLI 版本与发布清单一致"
+assert_equal "$("$cli" version)" "JiGuang Vision $(cat VERSION)" "CLI 版本与发布清单一致"
 
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i "testsrc2=size=24x20:rate=1" -frames:v 1 "$test_dir/input.png"
@@ -407,7 +407,7 @@ assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio") | .tags.lang
 assert_equal "$(jq -r '.format.tags.title' <<<"$video_json")" "JGV Regression Source" "媒体标题保留"
 
 # 正常路径只做目标尺寸硬件预检；若目标失败，才补做 720p 诊断并回退 CPU。
-packaged_resources="$project_dir/dist/JiGuang Vision Mac.app/Contents/Resources"
+packaged_resources="$project_dir/dist/JiGuang Vision.app/Contents/Resources"
 encoder_failure_resources="$test_dir/encoder-failure-resources"
 encoder_failure_output="$test_dir/encoder-failure-output"
 mkdir -p "$encoder_failure_resources/tools" "$encoder_failure_output"

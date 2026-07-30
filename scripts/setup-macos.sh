@@ -248,14 +248,18 @@ echo "工具准备完成。"
 "$script_dir/build-app.sh"
 
 if [[ "${1:-}" == "--install" ]]; then
-  source_app="$project_dir/dist/JiGuang Vision Mac.app"
-  target_app="/Applications/JiGuang Vision Mac.app"
-  if [[ -e "$target_app" ]]; then
-    backup="$HOME/Applications/JiGuang Vision Mac.previous.$(date +%Y%m%d-%H%M%S).app"
-    mkdir -p "$HOME/Applications"
-    mv "$target_app" "$backup"
-    echo "旧版本已备份到：$backup"
-  fi
+  source_app="$project_dir/dist/JiGuang Vision.app"
+  target_app="/Applications/JiGuang Vision.app"
+  legacy_target_app="/Applications/JiGuang Vision Mac.app"
+  mkdir -p "$HOME/Applications"
+  for existing_app in "$target_app" "$legacy_target_app"; do
+    if [[ -e "$existing_app" ]]; then
+      existing_name="$(basename "$existing_app" .app)"
+      backup="$HOME/Applications/${existing_name}.previous.$(date +%Y%m%d-%H%M%S).app"
+      mv "$existing_app" "$backup"
+      echo "旧版本已备份到：$backup"
+    fi
+  done
   ditto --noextattr --noqtn "$source_app" "$target_app"
   xattr -cr "$target_app"
   xattr -d com.apple.FinderInfo "$target_app" 2>/dev/null || true

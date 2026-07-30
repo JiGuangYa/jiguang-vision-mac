@@ -6,14 +6,28 @@ project_dir="$(cd "$script_dir/.." && pwd)"
 tools_dir="$project_dir/vendor/tools"
 models_dir="$project_dir/vendor/models"
 dist_dir="$project_dir/dist"
-app_name="JiGuang Vision Mac.app"
+app_name="JiGuang Vision.app"
 app_bundle="$dist_dir/$app_name"
-zip_bundle="$dist_dir/JiGuang-Vision-Mac.zip"
+zip_bundle="$dist_dir/JiGuang-Vision.zip"
+legacy_app_bundle="$dist_dir/JiGuang Vision Mac.app"
+legacy_zip_bundle="$dist_dir/JiGuang-Vision-Mac.zip"
 declared_version="$(tr -d '[:space:]' < "$project_dir/VERSION")"
 plist_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$project_dir/packaging/Info.plist")"
 if [[ -z "$declared_version" || "$declared_version" != "$plist_version" ]]; then
   echo "VERSION（${declared_version}）与 Info.plist（${plist_version}）不一致" >&2
   exit 1
+fi
+
+# Command Line Tools 27 currently ships a SwiftUI SDK whose @State macro plugin
+# is absent. Prefer the bundled 26.5 SDK in that specific local-only setup;
+# full Xcode and CI continue using their selected SDK normally.
+swift_sdkroot="${JGV_SDKROOT:-}"
+if [[ -z "$swift_sdkroot" \
+   && "$(xcode-select -p 2>/dev/null || true)" == "/Library/Developer/CommandLineTools" \
+   && -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" \
+   && ! -e "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]]; then
+  swift_sdkroot="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+  echo "Command Line Tools 缺少 SwiftUIMacros；本次构建使用 macOS 26.5 SDK。"
 fi
 
 # Swift/Clang module caches are vulnerable to File Provider evictions when a
@@ -38,7 +52,11 @@ trap cleanup EXIT
 # Reuse the last verified self-contained package when File Provider has evicted
 # loose vendor binaries or model weights. Packaging still performs all normal
 # existence, signature, extraction, and isolated-PATH checks below.
-packaged_resources="$app_bundle/Contents/Resources"
+packaged_app_bundle="$app_bundle"
+if [[ ! -d "$packaged_app_bundle" && -d "$legacy_app_bundle" ]]; then
+  packaged_app_bundle="$legacy_app_bundle"
+fi
+packaged_resources="$packaged_app_bundle/Contents/Resources"
 using_packaged_resources=0
 for candidate in \
   "$tools_dir/realesrgan-ncnn-vulkan" \
@@ -85,6 +103,14 @@ done
 cd "$project_dir"
 build_product() {
   local product="$1"
+  if [[ -n "$swift_sdkroot" ]]; then
+    if SDKROOT="$swift_sdkroot" swift build --scratch-path "$build_scratch" -c release --product "$product"; then
+      return 0
+    fi
+    echo "首次构建受文件提供器影响，重试 ${product}…" >&2
+    SDKROOT="$swift_sdkroot" swift build --scratch-path "$build_scratch" -c release --product "$product"
+    return 0
+  fi
   if swift build --scratch-path "$build_scratch" -c release --product "$product"; then
     return 0
   fi
@@ -97,10 +123,10 @@ build_product jgv-cli
 mkdir -p "$dist_dir"
 stage_dir="$(mktemp -d /tmp/jgv-app-stage.XXXXXX)"
 stage_app="$stage_dir/$app_name"
-stage_zip="$stage_dir/JiGuang-Vision-Mac.zip"
+stage_zip="$stage_dir/JiGuang-Vision.zip"
 mkdir -p "$stage_app/Contents/MacOS" "$stage_app/Contents/Frameworks" "$stage_app/Contents/Resources/tools" "$stage_app/Contents/Resources/models/realesrgan" "$stage_app/Contents/Resources/models/rife-v4.6" "$stage_app/Contents/Resources/licenses"
 if [[ "$using_packaged_resources" == "1" ]]; then
-  ditto "$app_bundle/Contents/Frameworks" "$stage_app/Contents/Frameworks"
+  ditto "$packaged_app_bundle/Contents/Frameworks" "$stage_app/Contents/Frameworks"
 fi
 
 install -m 755 "$build_scratch/release/JiGuangVisionMac" "$stage_app/Contents/MacOS/JiGuangVisionMac"
@@ -154,6 +180,10 @@ ditto "$models_dir/realesrgan" "$stage_app/Contents/Resources/models/realesrgan"
 install -m 644 "$models_dir/rife-v4.6/flownet.bin" "$stage_app/Contents/Resources/models/rife-v4.6/flownet.bin"
 install -m 644 "$models_dir/rife-v4.6/flownet.param" "$stage_app/Contents/Resources/models/rife-v4.6/flownet.param"
 install -m 644 "$project_dir/packaging/Info.plist" "$stage_app/Contents/Info.plist"
+"$script_dir/generate-app-icon.sh" \
+  "$project_dir/Resources/Brand/AppIcon.png" \
+  "$stage_app/Contents/Resources/AppIcon.icns"
+install -m 644 "$project_dir/Resources/Brand/AppIcon.png" "$stage_app/Contents/Resources/AppIcon.png"
 install -m 644 "$project_dir/Resources/THIRD_PARTY_NOTICES.md" "$stage_app/Contents/Resources/THIRD_PARTY_NOTICES.md"
 install -m 644 "$project_dir/LICENSE" "$stage_app/Contents/Resources/licenses/JIGUANG-VISION-LICENSE"
 install -m 644 "$project_dir/Resources/VOSR-DINOV2-APACHE-2.0.txt" "$stage_app/Contents/Resources/licenses/VOSR-DINOV2-APACHE-2.0.txt"
@@ -257,13 +287,22 @@ env PATH="/usr/bin:/bin" "$verify_dir/$app_name/Contents/Resources/jgv-cli" chec
 "$script_dir/verify-app-runtime.sh" "$verify_dir/$app_name"
 rm -rf "$verify_dir"
 
+previous_app_bundle="$dist_dir/JiGuang Vision.previous.app"
+if [[ -d "$previous_app_bundle" ]]; then
+  find "$previous_app_bundle" -depth -delete
+fi
 if [[ -e "$app_bundle" ]]; then
-  backup="$dist_dir/JiGuang Vision Mac.previous.$(date +%Y%m%d-%H%M%S).app"
-  mv "$app_bundle" "$backup"
-  echo "旧版本已备份到：$backup"
+  mv "$app_bundle" "$previous_app_bundle"
+  echo "上一构建已替换为单份备份：$previous_app_bundle"
+elif [[ -e "$legacy_app_bundle" ]]; then
+  mv "$legacy_app_bundle" "$previous_app_bundle"
+  echo "旧名称应用已保留为单份备份：$previous_app_bundle"
 fi
 mv "$stage_app" "$app_bundle"
 mv -f "$stage_zip" "$zip_bundle"
+if [[ -f "$legacy_zip_bundle" ]]; then
+  find "$legacy_zip_bundle" -delete
+fi
 rmdir "$stage_dir"
 
 # 文稿/iCloud 等文件提供器可能在任何时刻给松散 app 重新附加 FinderInfo，

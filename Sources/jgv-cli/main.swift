@@ -25,7 +25,7 @@ struct JiGuangVisionCLI {
 
         switch command {
         case "version", "--version", "-V":
-            print("JiGuang Vision Mac \(versionString())")
+            print("JiGuang Vision \(versionString())")
 
         case "install-generative-models":
             guard arguments.count == 1 else {
@@ -365,7 +365,7 @@ struct JiGuangVisionCLI {
 
     private static func printUsage() {
         print("""
-        JiGuang Vision Mac 命令行工具
+        JiGuang Vision 命令行工具
 
           jgv-cli version
           jgv-cli check

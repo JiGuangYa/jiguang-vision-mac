@@ -109,8 +109,8 @@ verify_bundle "$target" || { echo "安装后校验失败：$target" >&2; exit 1;
 echo "VOSR Core ML 模型已安装：$target"
 du -sh "$target"
 
-if [[ -x "/Applications/JiGuang Vision Mac.app/Contents/Resources/jgv-cli" ]]; then
-  "/Applications/JiGuang Vision Mac.app/Contents/Resources/jgv-cli" check
+if [[ -x "/Applications/JiGuang Vision.app/Contents/Resources/jgv-cli" ]]; then
+  "/Applications/JiGuang Vision.app/Contents/Resources/jgv-cli" check
 elif [[ -x "$project_dir/.build/debug/jgv-cli" ]]; then
   "$project_dir/.build/debug/jgv-cli" check
 fi

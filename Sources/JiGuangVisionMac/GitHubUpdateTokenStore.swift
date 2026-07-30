@@ -42,7 +42,7 @@ struct GitHubUpdateTokenStore {
         let attributes: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            kSecAttrLabel as String: "JiGuang Vision Mac GitHub update token",
+            kSecAttrLabel as String: "JiGuang Vision GitHub update token",
             kSecAttrDescription as String: "Read-only token for private update downloads",
         ]
         let status = SecItemUpdate(lookup as CFDictionary, attributes as CFDictionary)

@@ -101,7 +101,7 @@ public enum ToolLocator {
         // vendor weights as dataless placeholders, while build-app materializes
         // and verifies every packaged tool and model.
         roots.append(cwd.appendingPathComponent(
-            "dist/JiGuang Vision Mac.app/Contents/Resources/\(relativePath)",
+            "dist/JiGuang Vision.app/Contents/Resources/\(relativePath)",
             isDirectory: true
         ))
         roots.append(cwd.appendingPathComponent("vendor/\(relativePath)", isDirectory: true))

@@ -1,6 +1,6 @@
-# JiGuang Vision Mac
+# JiGuang Vision
 
-**JiGuang Vision Mac** 是由 **JiGuang** 开发的原生 macOS 本地 AI 图片与视频增强工具，提供四类核心任务：
+**JiGuang Vision** 是由 **JiGuang** 开发的原生 macOS 本地 AI 影像增强工作室，提供四类核心任务：
 
 - 图片超分
 - 视频超分
@@ -25,7 +25,7 @@
 2. 下载 Real-ESRGAN 模型，并用当前版 ncnn/MoltenVK 构建原生 arm64 后端（兼容 M5 与 macOS 26）；
 3. 只下载 RIFE 4.6 所需的通用二进制和模型，跳过压缩包中约 400 MB 的旧模型；
 4. 校验所有 AI 二进制和模型的 SHA-256；
-5. 构建自包含的应用和 ZIP 发布包、临时签名，并安装 `JiGuang Vision Mac.app` 到 `/Applications`。最终用户运行应用不需要 Homebrew。
+5. 构建自包含的应用和 ZIP 发布包、临时签名，并安装 `JiGuang Vision.app` 到 `/Applications`。最终用户运行应用不需要 Homebrew。
 
 默认应用包不内置 681 MB 的生成式模型。同版本 GitHub Release 会同时提供应用 ZIP 与 `JiGuang-VOSR-CoreML.zip`；若要使用“生成式重绘（实验）”，可在应用的“本机环境”中直接打开 Release 下载页，下载后点击“安装 VOSR 模型包…”选择该 ZIP，不需要打开终端。应用会在解压前拒绝路径穿越、符号链接和异常体积，逐个核对 16 个 Core ML 图与权重的大小及 SHA-256，安装后再次复核，并在替换旧模型时保留带时间戳的安全备份。GUI 与 CLI 通过同一把目标锁串行化安装；旧模型使用内核原子交换替换，不会出现目标目录短暂缺失。复制与校验阶段可以安全取消；进入交换后会完整复核，并以持久化 marker 在崩溃后继续备份或原子回滚。若极端故障令回滚也失败，界面和 CLI 会明确显示警告及实际生效的模型状态。
 
@@ -35,7 +35,7 @@
 .build/release/jgv-cli install-generative-models /path/to/JiGuang-VOSR-CoreML.zip
 ```
 
-模型最终安装到 `~/Library/Application Support/JiGuang Vision Mac/models/vosr-coreml`。模型来源、转换说明和使用限制都随模型包提供；`scripts/install-generative-models.sh` 仍作为开发环境的兼容入口保留。
+模型最终安装到 `~/Library/Application Support/JiGuang Vision Mac/models/vosr-coreml`。为兼容既有模型、设置和任务恢复记录，1.1.x 继续沿用这个内部数据目录；界面和应用包名称已统一为 JiGuang Vision。模型来源、转换说明和使用限制都随模型包提供；`scripts/install-generative-models.sh` 仍作为开发环境的兼容入口保留。
 
 ## 自动更新
 
@@ -45,7 +45,7 @@
 
 ## 使用
 
-1. 打开“应用程序”中的 JiGuang Vision Mac。
+1. 打开“应用程序”中的 JiGuang Vision。
 2. 选择任务，拖入图片或视频，也可以扫描文件夹；多文件拖放会保持原始顺序并一次更新队列，文件夹会在可取消的后台任务中递归扫描，不会阻塞界面。Finder 中多选素材后使用“打开方式”同样会一次加入完整队列。
 3. 选择模型、倍率、补帧倍数和输出目录。
 4. 点击“应用设置后开始”。
@@ -99,8 +99,8 @@ swift run jgv-selftest
 ./scripts/regression-test.sh
 ./scripts/regression-generative.sh
 ./scripts/build-app.sh
-./scripts/verify-release-artifacts.sh --signature ad-hoc "dist/JiGuang Vision Mac.app" dist/JiGuang-Vision-Mac.zip
-./scripts/ci-media-smoke.sh "dist/JiGuang Vision Mac.app"
+./scripts/verify-release-artifacts.sh --signature ad-hoc "dist/JiGuang Vision.app" dist/JiGuang-Vision.zip
+./scripts/ci-media-smoke.sh "dist/JiGuang Vision.app"
 ./scripts/ui-smoke-test.sh
 ./scripts/system-stress-test.sh quick
 ./scripts/package-generative-models.sh
@@ -112,4 +112,4 @@ swift run jgv-selftest
 
 性能实测与硬件基准记录见 [BENCHMARKS.md](BENCHMARKS.md)，候选模型的实测取舍见 [MODEL_EVALUATION.md](MODEL_EVALUATION.md)，当前能力与支持边界见 [PRODUCT_STATUS.md](PRODUCT_STATUS.md)。
 
-构建结果位于 `dist/JiGuang Vision Mac.app`，适合分发的应用压缩包为 `dist/JiGuang-Vision-Mac.zip`；生成式模型包为 `dist/JiGuang-VOSR-CoreML.zip`，发布时应与同版本应用一并上传。普通本地构建使用明确的 ad-hoc 签名；正式 `v*` 标签只有在 GitHub Secrets 提供 Developer ID 证书和 Apple 公证凭据后才会通过签名、公证、Stapling、Gatekeeper、Sparkle EdDSA appcast 和 Release 发布门禁。发布链拒绝覆盖既有 Release 或资产：所有预检完成后建立新的 draft，安全更新 `main` 上的 appcast 后才公开，避免失败重跑让旧下载 URL 失效。测试与打包脚本默认把 Swift 模块缓存放在 `/tmp` 的本地临时目录，避免 iCloud 文件提供器驱逐 `.build` 内容后让编译随机停滞；可用 `JGV_SWIFT_SCRATCH_PATH` 指定持久的本地缓存。项目若放在 iCloud 同步的“文稿”目录，文件提供器可能稍后给松散 `.app` 重新附加 FinderInfo；ZIP 已在临时目录解压并通过严格签名验证，分发时应以 ZIP 为准，`setup-macos.sh --install` 也会在复制到 `/Applications` 后清理扩展属性并重新签名。第三方版权信息见 [THIRD_PARTY_NOTICES.md](Resources/THIRD_PARTY_NOTICES.md)。
+构建结果位于 `dist/JiGuang Vision.app`，适合分发的应用压缩包为 `dist/JiGuang-Vision.zip`；生成式模型包为 `dist/JiGuang-VOSR-CoreML.zip`，发布时应与同版本应用一并上传。普通本地构建使用明确的 ad-hoc 签名；正式 `v*` 标签只有在 GitHub Secrets 提供 Developer ID 证书和 Apple 公证凭据后才会通过签名、公证、Stapling、Gatekeeper、Sparkle EdDSA appcast 和 Release 发布门禁。发布链拒绝覆盖既有 Release 或资产：所有预检完成后建立新的 draft，安全更新 `main` 上的 appcast 后才公开，避免失败重跑让旧下载 URL 失效。测试与打包脚本默认把 Swift 模块缓存放在 `/tmp` 的本地临时目录，避免 iCloud 文件提供器驱逐 `.build` 内容后让编译随机停滞；可用 `JGV_SWIFT_SCRATCH_PATH` 指定持久的本地缓存。项目若放在 iCloud 同步的“文稿”目录，文件提供器可能稍后给松散 `.app` 重新附加 FinderInfo；ZIP 已在临时目录解压并通过严格签名验证，分发时应以 ZIP 为准，`setup-macos.sh --install` 也会在复制到 `/Applications` 后清理扩展属性并重新签名。第三方版权信息见 [THIRD_PARTY_NOTICES.md](Resources/THIRD_PARTY_NOTICES.md)。

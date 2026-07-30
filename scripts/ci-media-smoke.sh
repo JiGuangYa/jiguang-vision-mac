@@ -3,7 +3,7 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 project_dir="$(cd "$script_dir/.." && pwd)"
-app_path="${1:-$project_dir/dist/JiGuang Vision Mac.app}"
+app_path="${1:-$project_dir/dist/JiGuang Vision.app}"
 resources="$app_path/Contents/Resources"
 test_dir="$(mktemp -d /tmp/jgv-ci-media.XXXXXX)"
 cli="$test_dir/jgv-cli"

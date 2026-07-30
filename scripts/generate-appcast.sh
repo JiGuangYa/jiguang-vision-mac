@@ -128,7 +128,7 @@ fi
 
 archives_dir="$work_dir/archives"
 mkdir -p "$archives_dir"
-public_zip="$archives_dir/JiGuang-Vision-Mac.zip"
+public_zip="$archives_dir/JiGuang-Vision.zip"
 install -m 644 "$notarized_zip" "$public_zip"
 if [[ -n "$previous_appcast" && -f "$previous_appcast" ]]; then
   install -m 644 "$previous_appcast" "$archives_dir/appcast.xml"
@@ -138,7 +138,7 @@ archive_signature="$($sign_update --ed-key-file "$key_file" -p "$public_zip")"
 [[ "$archive_signature" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] \
   || fail "sign_update 没有生成有效的 EdDSA 签名"
 
-placeholder_url="https://invalid.invalid/jgv/JiGuang-Vision-Mac.zip"
+placeholder_url="https://invalid.invalid/jgv/JiGuang-Vision.zip"
 appcast_path="$archives_dir/appcast.xml"
 "$generate_appcast" \
   --ed-key-file "$key_file" \
@@ -173,7 +173,7 @@ if grep -F 'invalid.invalid' "$appcast_path" >/dev/null; then
 fi
 
 mkdir -p "$output_dir"
-install -m 644 "$public_zip" "$output_dir/JiGuang-Vision-Mac.zip"
+install -m 644 "$public_zip" "$output_dir/JiGuang-Vision.zip"
 install -m 644 "$appcast_path" "$output_dir/appcast.xml"
 echo "Sparkle appcast 已生成：私钥/公钥匹配、ZIP EdDSA 签名有效、API asset URL 可鉴权"
-shasum -a 256 "$output_dir/JiGuang-Vision-Mac.zip" "$output_dir/appcast.xml"
+shasum -a 256 "$output_dir/JiGuang-Vision.zip" "$output_dir/appcast.xml"

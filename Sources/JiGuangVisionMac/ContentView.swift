@@ -20,6 +20,15 @@ private final class DropURLCollector: @unchecked Sendable {
     }
 }
 
+private enum BrandAssets {
+    static let appIcon: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "AppIcon", withExtension: "png") else {
+            return nil
+        }
+        return NSImage(contentsOf: url)
+    }()
+}
+
 struct ContentView: View {
     @ObservedObject var model: AppModel
     @State private var isDropTarget = false
@@ -31,7 +40,11 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             LinearGradient(
-                colors: [Color(nsColor: .windowBackgroundColor), Color.green.opacity(0.055)],
+                colors: [
+                    Color(nsColor: .windowBackgroundColor),
+                    Color.indigo.opacity(0.055),
+                    Color.cyan.opacity(0.025)
+                ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
@@ -73,7 +86,7 @@ struct ContentView: View {
                     .background(.bar)
             }
         }
-        .alert("JiGuang Vision Mac", isPresented: Binding(
+        .alert("JiGuang Vision", isPresented: Binding(
             get: { model.alertMessage != nil },
             set: { if !$0 { model.alertMessage = nil } }
         )) {
@@ -103,33 +116,65 @@ struct ContentView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(LinearGradient(colors: [.green.opacity(0.85), .teal], startPoint: .topLeading, endPoint: .bottomTrailing))
-                Image(systemName: "sparkles.rectangle.stack.fill")
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .accessibilityHidden(true)
+        HStack(spacing: 16) {
+            Group {
+                if let appIcon = BrandAssets.appIcon {
+                    Image(nsImage: appIcon)
+                        .resizable()
+                        .interpolation(.high)
+                } else {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [.indigo, .cyan],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                        Image(systemName: "sparkles.rectangle.stack.fill")
+                            .font(.system(size: 24, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                }
             }
-            .frame(width: 44, height: 44)
+            .frame(width: 66, height: 66)
+            .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text("JiGuang Vision Mac")
-                    .font(.title2.weight(.semibold))
-                Text("JiGuang 制作 · 本地 AI 图片与视频增强")
-                    .font(.caption)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("JiGuang Vision")
+                    .font(.system(size: 26, weight: .semibold))
+                Text("本地 AI 影像增强工作室")
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
+            .accessibilityElement(children: .combine)
+
             Spacer()
-            Label("Apple Silicon", systemImage: "apple.logo")
-                .font(.caption.weight(.medium))
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .background(.thinMaterial, in: Capsule())
+
+            HStack(spacing: 8) {
+                brandBadge("完全本地", systemImage: "lock.shield.fill")
+                brandBadge("Apple Silicon", systemImage: "apple.logo")
+            }
         }
         .padding(.horizontal, 24)
-        .padding(.vertical, 14)
+        .padding(.vertical, 12)
+        .background {
+            LinearGradient(
+                colors: [Color.indigo.opacity(0.10), Color.cyan.opacity(0.035), .clear],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+    }
+
+    private func brandBadge(_ title: String, systemImage: String) -> some View {
+        Label(title, systemImage: systemImage)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .background(.thinMaterial, in: Capsule())
     }
 
     private var modePicker: some View {

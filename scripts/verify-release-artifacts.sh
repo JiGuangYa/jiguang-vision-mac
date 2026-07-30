@@ -85,12 +85,18 @@ xattr -cr "$loose_app" "$zip_app"
 verify_app() {
   local app="$1"
   local label="$2"
-  local plist_version signature_info candidate_signature feed_url public_key sparkle_version
+  local plist_version plist_display_name plist_icon_file signature_info candidate_signature feed_url public_key sparkle_version
   local verify_before_extraction require_signed_feed signed_feed_expiration
 
   plist_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
   [[ "$plist_version" == "$declared_version" ]] \
     || fail "${label} 版本为 ${plist_version}，与 VERSION $declared_version 不一致"
+  plist_display_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$app/Contents/Info.plist")"
+  plist_icon_file="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$app/Contents/Info.plist")"
+  [[ "$plist_display_name" == "JiGuang Vision" ]] || fail "$label 的产品名称不正确：$plist_display_name"
+  [[ "$plist_icon_file" == "AppIcon.icns" ]] || fail "$label 的图标声明不正确：$plist_icon_file"
+  [[ -f "$app/Contents/Resources/AppIcon.icns" ]] || fail "$label 缺少 AppIcon.icns"
+  [[ -f "$app/Contents/Resources/AppIcon.png" ]] || fail "$label 缺少标题栏品牌图标"
   feed_url="$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$app/Contents/Info.plist")"
   [[ "$feed_url" == "https://raw.githubusercontent.com/JiGuangYa/jiguang-vision-mac/main/appcast.xml" ]] \
     || fail "$label 的私有仓库更新源不正确：$feed_url"

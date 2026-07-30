@@ -151,7 +151,7 @@ extension AppModel {
         let failures = failedItems.map { "- \($0.input.path)\n  \($0.message)" }.joined(separator: "\n")
 
         return """
-        JiGuang Vision Mac 完整诊断报告
+        JiGuang Vision 完整诊断报告
         ========================================
         隐私级别：完整（用户已明确确认）
         隐私说明：包含文件名、绝对路径、工具命令与原始日志；仅与可信支持人员分享。

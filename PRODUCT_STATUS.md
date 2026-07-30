@@ -1,6 +1,6 @@
-# JiGuang Vision Mac 产品状态
+# JiGuang Vision 产品状态
 
-JiGuang Vision Mac 是面向 Apple Silicon 的原生 macOS 本地 AI 图片与视频增强工具。产品代码、界面和工作流由 JiGuang 独立维护；推理能力来自各自按许可证使用的开源模型与框架。
+JiGuang Vision 是面向 Apple Silicon 的原生 macOS 本地 AI 影像增强工作室。产品代码、界面和工作流由 JiGuang 独立维护；推理能力来自各自按许可证使用的开源模型与框架。
 
 ## 当前能力
 

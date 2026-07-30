@@ -3,7 +3,7 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 project_dir="$(cd "$script_dir/.." && pwd)"
-app_path="${JGV_UI_TEST_APP:-${1:-$project_dir/dist/JiGuang Vision Mac.app}}"
+app_path="${JGV_UI_TEST_APP:-${1:-$project_dir/dist/JiGuang Vision.app}}"
 source_app_path=""
 app_executable=""
 current_uid="$(id -u)"
@@ -121,13 +121,13 @@ app_executable="$source_app_path/Contents/MacOS/JiGuangVisionMac"
 [[ -x "$app_executable" ]] || fail "应用主程序不可执行：$source_app_path"
 
 if pgrep -x -U "$current_uid" JiGuangVisionMac >/dev/null; then
-  fail "检测到 JiGuang Vision Mac 已在运行；为避免干扰当前任务，请退出应用后重试"
+  fail "检测到 JiGuang Vision 已在运行；为避免干扰当前任务，请退出应用后重试"
 fi
 
 test_home="$(mktemp -d /tmp/jgv-ui-smoke-home.XXXXXX)"
 test_token="$(uuidgen)"
 pid_file="$test_home/test-app.pid"
-app_path="$test_home/JiGuang Vision Mac.app"
+app_path="$test_home/JiGuang Vision.app"
 ditto --noextattr "$source_app_path" "$app_path"
 mv \
   "$app_path/Contents/Resources/tools/realesrgan-ncnn-vulkan" \
@@ -467,7 +467,7 @@ func runSmokeTest() -> Int32 {
     }
     if !conflictingApplications.isEmpty {
         _ = terminate(application)
-        fputs("界面冒烟测试失败：启动测试实例时检测到另一个 JiGuang Vision Mac 进程\n", stderr)
+        fputs("界面冒烟测试失败：启动测试实例时检测到另一个 JiGuang Vision 进程\n", stderr)
         return 1
     }
 
@@ -849,7 +849,7 @@ func runSmokeTest() -> Int32 {
             find(root, role: kAXButtonRole as String, name: "好") != nil
         }
         let redactedClipboard = NSPasteboard.general.string(forType: .string) ?? ""
-        guard redactedClipboard.contains("JiGuang Vision Mac 脱敏诊断报告"),
+        guard redactedClipboard.contains("JiGuang Vision 脱敏诊断报告"),
               redactedClipboard.contains("隐私级别：脱敏（默认）"),
               !redactedClipboard.contains(testHome),
               !redactedClipboard.contains("broken.png"),

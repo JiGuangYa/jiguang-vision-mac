@@ -674,7 +674,7 @@ extension SelfTest {
         let sensitiveToolStatus = ToolchainStatus(
             ffmpeg: URL(fileURLWithPath: "/Users/alice/private-tools/ffmpeg"),
             ffprobe: URL(fileURLWithPath: "/usr/bin/ffprobe"),
-            realESRGAN: URL(fileURLWithPath: "/Applications/JiGuang Vision Mac.app/Contents/Resources/tools/realesrgan-ncnn-vulkan"),
+            realESRGAN: URL(fileURLWithPath: "/Applications/JiGuang Vision.app/Contents/Resources/tools/realesrgan-ncnn-vulkan"),
             realESRGANModels: URL(fileURLWithPath: "/Volumes/秘密卷/models/realesrgan"),
             rife: nil,
             rifeModel: nil,
@@ -699,7 +699,7 @@ extension SelfTest {
             ],
             toolStatus: sensitiveToolStatus,
             bundleResourceURL: URL(
-                fileURLWithPath: "/Applications/JiGuang Vision Mac.app/Contents/Resources",
+                fileURLWithPath: "/Applications/JiGuang Vision.app/Contents/Resources",
                 isDirectory: true
             ),
             interruptedRemainingCount: 3,

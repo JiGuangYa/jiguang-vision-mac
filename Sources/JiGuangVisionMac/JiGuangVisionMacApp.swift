@@ -35,7 +35,7 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
         guard let instanceLeaseError = instanceLease.acquisitionError else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "JiGuang Vision Mac 已在运行"
+        alert.messageText = "JiGuang Vision 已在运行"
         alert.informativeText = instanceLeaseError
         alert.addButton(withTitle: "退出此实例")
         alert.runModal()
@@ -117,7 +117,7 @@ struct JiGuangVisionMacApp: App {
     @StateObject private var updateController = UpdateController()
 
     var body: some Scene {
-        Window("JiGuang Vision Mac", id: "main") {
+        Window("JiGuang Vision", id: "main") {
             ContentView(model: model)
                 .frame(minWidth: 940, minHeight: 680)
                 .onAppear { appDelegate.connect(to: model) }

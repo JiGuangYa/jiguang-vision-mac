@@ -1,4 +1,4 @@
-# JiGuang Vision Mac 基准记录
+# JiGuang Vision 基准记录
 
 ## 2026-07-27 · Apple M5 MacBook Air
 

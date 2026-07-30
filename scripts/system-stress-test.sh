@@ -4,7 +4,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 project_dir="$(cd "$script_dir/.." && pwd)"
 profile="${1:-quick}"
-app_path="${2:-$project_dir/dist/JiGuang Vision Mac.app}"
+app_path="${2:-$project_dir/dist/JiGuang Vision.app}"
 report_dir="${3:-$project_dir/dist/stress-report-$profile}"
 
 fail() {
