@@ -167,6 +167,7 @@ else
   temp_rife="$(mktemp -d /tmp/jgv-rife-setup.XXXXXX)"
   partial_zip="$temp_rife/rife-partial.zip"
   rife_asset="https://api.github.com/repos/nihui/rife-ncnn-vulkan/releases/assets/82696419"
+  rife_browser_asset="https://github.com/nihui/rife-ncnn-vulkan/releases/download/20221029/rife-ncnn-vulkan-20221029-macos.zip"
   echo "正在按需下载 RIFE 通用二进制和 4.6 模型（约 18 MB）…"
   mkfile -n 436537917 "$partial_zip"
 
@@ -176,9 +177,15 @@ else
     local end="$3"
     local expected_size=$((end - start + 1))
     local part_file="$temp_rife/part-$index"
-    curl --http1.1 -L --fail --retry 3 --retry-all-errors --silent --show-error \
-      -H "Accept: application/octet-stream" \
-      --range "$start-$end" "$rife_asset" --output "$part_file"
+    local download_url="$rife_browser_asset"
+    local curl_headers=()
+    if [[ -n "${GH_TOKEN:-}" ]]; then
+      download_url="$rife_asset"
+      curl_headers=(-H "Accept: application/octet-stream" -H "Authorization: Bearer $GH_TOKEN")
+    fi
+    curl --http1.1 -L --fail --retry 5 --retry-all-errors --retry-delay 2 \
+      --silent --show-error "${curl_headers[@]}" \
+      --range "$start-$end" "$download_url" --output "$part_file"
     local actual_size
     actual_size="$(wc -c < "$part_file" | tr -d '[:space:]')"
     [[ "$actual_size" -eq "$expected_size" ]] || {

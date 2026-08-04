@@ -168,6 +168,7 @@ jobs:
       - name: Prepare pinned backends and build ad-hoc package
         run: ./scripts/setup-macos.sh
         env:
+          GH_TOKEN: ${{ github.token }}
           JGV_SWIFT_SCRATCH_PATH: ${{ runner.temp }}/jgv-package-build
 
       - name: Verify loose app and ZIP
