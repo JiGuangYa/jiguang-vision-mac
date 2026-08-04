@@ -95,31 +95,14 @@ if fidelity_model_ready; then
 else
   temp_fidelity="$(mktemp -d /tmp/jgv-fidelity-model.XXXXXX)"
   fidelity_zip="$temp_fidelity/realesrgan-20211212-macos.zip"
-  fidelity_asset="https://api.github.com/repos/xinntao/Real-ESRGAN/releases/assets/51594075"
-  mkfile -n 80633283 "$fidelity_zip"
-  echo "正在从 Real-ESRGAN 官方发行包并行提取照片保真模型（约 31 MB）…"
-
-  fidelity_ranges=(
-    "41607778-45483306" "45483307-49358835" "49358836-53234364" "53234365-57109893"
-    "57109894-60985422" "60985423-64860951" "64860952-68736480" "68736481-72612005"
-  )
-  fidelity_starts=(41607778 45483307 49358836 53234365 57109894 60985423 64860952 68736481)
-  for index in {0..7}; do
-    curl --http1.1 -L --fail --retry 3 --silent --show-error \
-      -H "Accept: application/octet-stream" \
-      --range "${fidelity_ranges[$index]}" "$fidelity_asset" \
-      --output "$temp_fidelity/part-$index" &
-  done
-  curl --http1.1 -L --fail --retry 3 --silent --show-error \
-    -H "Accept: application/octet-stream" \
-    --range "80502211-80633282" "$fidelity_asset" \
-    --output "$temp_fidelity/central-directory" &
-  wait
-
-  for index in {0..7}; do
-    dd if="$temp_fidelity/part-$index" of="$fidelity_zip" bs=1 seek="${fidelity_starts[$index]}" conv=notrunc 2>/dev/null
-  done
-  dd if="$temp_fidelity/central-directory" of="$fidelity_zip" bs=1 seek=80502211 conv=notrunc 2>/dev/null
+  fidelity_url="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.3.0/realesrgan-ncnn-vulkan-20211212-macos.zip"
+  echo "正在从 Real-ESRGAN 官方发行包下载照片保真模型（约 81 MB）…"
+  # The unauthenticated GitHub assets API is rate-limited per runner IP and can
+  # reject parallel range requests with HTTP 403. The stable browser download
+  # URL obtains a fresh signed redirect in one request; extracted model hashes
+  # below remain the authoritative supply-chain check.
+  curl --http1.1 -L --fail --retry 5 --retry-all-errors --retry-delay 2 \
+    --silent --show-error "$fidelity_url" --output "$fidelity_zip"
   unzip -t "$fidelity_zip" "models/realesrnet-x4plus.bin" "models/realesrnet-x4plus.param" >/dev/null
   unzip -q "$fidelity_zip" "models/realesrnet-x4plus.bin" "models/realesrnet-x4plus.param" -d "$temp_fidelity/unpacked"
   install -m 644 "$temp_fidelity/unpacked/models/realesrnet-x4plus.bin" "$real_models_dir/realesrnet-x4plus.bin"
