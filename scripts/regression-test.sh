@@ -45,7 +45,7 @@ build_product() {
   if swift build --scratch-path "$build_scratch" --product "$product" >/dev/null; then
     return 0
   fi
-  echo "首次构建受文件提供器影响，重试 $product…" >&2
+  echo "首次构建受文件提供器影响，重试 ${product}…" >&2
   swift build --scratch-path "$build_scratch" --product "$product" >/dev/null
 }
 
@@ -53,7 +53,7 @@ cd "$project_dir"
 build_product jgv-cli
 build_product jgv-selftest
 "$selftest" >/dev/null
-assert_equal "$("$cli" version)" "JiGuang Vision Mac $(cat VERSION)" "CLI 版本与发布清单一致"
+assert_equal "$("$cli" version)" "JiGuang Vision $(cat VERSION)" "CLI 版本与发布清单一致"
 
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i "testsrc2=size=24x20:rate=1" -frames:v 1 "$test_dir/input.png"
@@ -271,7 +271,7 @@ JGV_RESOURCES_DIR="$pixel_resources" "$cli" batch-image \
   >"$test_dir/pixel-budget.log" 2>&1
 assert_equal "$(find "$test_dir/pixel-budget-output" -type f -name '*-AI-4x.png' | wc -l | tr -d ' ')" "7" "像素预算批量输出数"
 assert_equal "$(rg -c '批量解码验收 第 .*一次完整解码' "$test_dir/pixel-budget.log")" "2" "96 MP 解码预算自动拆组"
-rg -q "并行结构质量闸门.*最多 4 路 · 共 7 张 · 保持原顺序提交" "$test_dir/pixel-budget.log" \
+rg -q "并行结构质量闸门.*最多 4 路 / 96 MP · 2 波 · 共 7 张 · 保持原顺序提交" "$test_dir/pixel-budget.log" \
   || fail "批量图片没有启用有界并行结构审计"
 
 # 并行审计中的质量失败必须只淘汰对应文件，并按原输入顺序提交正常项。
@@ -407,7 +407,7 @@ assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio") | .tags.lang
 assert_equal "$(jq -r '.format.tags.title' <<<"$video_json")" "JGV Regression Source" "媒体标题保留"
 
 # 正常路径只做目标尺寸硬件预检；若目标失败，才补做 720p 诊断并回退 CPU。
-packaged_resources="$project_dir/dist/JiGuang Vision Mac.app/Contents/Resources"
+packaged_resources="$project_dir/dist/JiGuang Vision.app/Contents/Resources"
 encoder_failure_resources="$test_dir/encoder-failure-resources"
 encoder_failure_output="$test_dir/encoder-failure-output"
 mkdir -p "$encoder_failure_resources/tools" "$encoder_failure_output"

@@ -256,7 +256,7 @@ public enum DiagnosticPrivacy {
             : "\n其余 \(omittedInputCount) 项未展开，以保持报告有界。"
 
         return """
-        JiGuang Vision Mac 脱敏诊断报告
+        JiGuang Vision 脱敏诊断报告
         ========================================
         隐私级别：脱敏（默认）
         隐私说明：文件名、绝对路径、工具命令、原始输出、媒体标签及逐行日志均未写入。

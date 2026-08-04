@@ -65,14 +65,14 @@ final class AppModel: ObservableObject {
     @Published private(set) var isScanningFiles = false
     @Published private(set) var fileScanDetail = ""
     @Published private(set) var recommendationWasApplied = false
-    @Published private(set) var previewComparison: PreviewComparison?
-    @Published private(set) var enginePreviewComparison: EnginePreviewComparison?
-    @Published private(set) var isGeneratingPreview = false
-    @Published private(set) var previewStage = ""
-    @Published private(set) var isInstallingGenerativeModels = false
-    @Published private(set) var modelInstallProgress = 0.0
-    @Published private(set) var modelInstallStage = ""
-    @Published private(set) var modelInstallDetail = ""
+    @Published var previewComparison: PreviewComparison?
+    @Published var enginePreviewComparison: EnginePreviewComparison?
+    @Published var isGeneratingPreview = false
+    @Published var previewStage = ""
+    @Published var isInstallingGenerativeModels = false
+    @Published var modelInstallProgress = 0.0
+    @Published var modelInstallStage = ""
+    @Published var modelInstallDetail = ""
     @Published private(set) var interruptedSession: PendingProcessingSession?
     @Published private(set) var recoveryPersistenceWarning: String?
     @Published private(set) var recoveryRecordCleanupWarning: String?
@@ -80,13 +80,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var continuationSavePending = false
 
     private let processor = MediaProcessor()
-    private let previewProcessor = MediaProcessor()
-    private let generativeModelInstaller = GenerativeModelInstaller()
+    let previewProcessor = MediaProcessor()
+    let generativeModelInstaller = GenerativeModelInstaller()
     private var processingTask: Task<Void, Never>?
     private var recommendationTask: Task<Void, Never>?
     private var fileScanTask: Task<Void, Never>?
-    private var previewTask: Task<Void, Never>?
-    private var modelInstallTask: Task<Void, Never>?
+    var previewTask: Task<Void, Never>?
+    var modelInstallTask: Task<Void, Never>?
     private var recommendationGeneration = 0
     private var fileScanGeneration = 0
     private var previousModelBeforeRecommendation: UpscaleModel?
@@ -107,8 +107,8 @@ final class AppModel: ObservableObject {
     private var activeProgressMailbox: ProgressUpdateMailbox?
     private var isRevertingFrozenConfiguration = false
     private var folderDiscoveredInputPaths = Set<String>()
-    private var terminalDiagnosticFailure: String?
-    private var lastAttemptedDiagnosticInputs: DiagnosticInputSummary?
+    var terminalDiagnosticFailure: String?
+    var lastAttemptedDiagnosticInputs: DiagnosticInputSummary?
 
     init(
         defaults: UserDefaults = .standard,
@@ -277,80 +277,6 @@ final class AppModel: ObservableObject {
     func openReleaseDownloads() {
         guard let url = URL(string: "https://github.com/JiGuangYa/jiguang-vision-mac/releases/latest") else { return }
         NSWorkspace.shared.open(url)
-    }
-
-    func chooseAndInstallGenerativeModels() {
-        guard !isProcessing, !isGeneratingPreview, !isInstallingGenerativeModels, !isScanningFiles else { return }
-        let panel = NSOpenPanel()
-        panel.title = "选择 VOSR Core ML 模型包"
-        panel.message = "可选择 JiGuang-VOSR-CoreML.zip，或包含 models/vosr-coreml 的已解压目录。安装前会进行完整 SHA-256 校验。"
-        panel.prompt = "校验并安装"
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = true
-        panel.allowedContentTypes = [.zip]
-        if panel.runModal() == .OK, let source = panel.url {
-            installGenerativeModels(from: source)
-        }
-    }
-
-    func installGenerativeModels(from source: URL) {
-        guard !isProcessing, !isGeneratingPreview, !isInstallingGenerativeModels, !isScanningFiles else { return }
-        isInstallingGenerativeModels = true
-        modelInstallProgress = 0
-        modelInstallStage = "准备模型安装"
-        modelInstallDetail = source.lastPathComponent
-        modelInstallTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let result = try await generativeModelInstaller.install(from: source) { [weak self] update in
-                    Task { @MainActor in
-                        self?.modelInstallProgress = update.fraction
-                        self?.modelInstallStage = update.stage
-                        self?.modelInstallDetail = update.detail
-                    }
-                }
-                // A successful return means the installer crossed its
-                // non-cancellable atomic replacement boundary and completed
-                // post-install validation. Do not relabel that durable success
-                // as cancelled merely because the UI task was cancelled late.
-                self.refreshTools()
-                let successMessage: String
-                if result.wasAlreadyInstalled {
-                    successMessage = "VOSR Core ML 模型已经完整安装，无需重复复制。"
-                } else if let backup = result.backupURL {
-                    successMessage = "VOSR Core ML 模型安装并复核完成。\n旧模型已安全备份到：\n\(backup.path)"
-                } else {
-                    successMessage = "VOSR Core ML 模型安装并复核完成，现在可以使用生成式重绘和双引擎局部对比。"
-                }
-                if let warning = result.warning {
-                    self.modelInstallStage = "模型安装完成（有警告）"
-                    self.modelInstallDetail = "⚠️ \(warning)"
-                    self.alertMessage = "\(successMessage)\n\n⚠️ 安装警告\n\(warning)"
-                } else {
-                    self.alertMessage = successMessage
-                }
-            } catch is CancellationError {
-                self.modelInstallStage = "模型安装已取消"
-                self.modelInstallDetail = "临时文件已清理"
-            } catch ProcessorError.cancelled {
-                self.modelInstallStage = "模型安装已取消"
-                self.modelInstallDetail = "临时文件已清理"
-            } catch {
-                self.modelInstallStage = "模型安装失败"
-                self.modelInstallDetail = error.localizedDescription
-                self.alertMessage = error.localizedDescription
-            }
-            self.isInstallingGenerativeModels = false
-            self.modelInstallTask = nil
-        }
-    }
-
-    func cancelGenerativeModelInstall() {
-        guard isInstallingGenerativeModels else { return }
-        generativeModelInstaller.cancel()
-        modelInstallTask?.cancel()
-        modelInstallStage = "正在取消模型安装…"
     }
 
     func chooseFiles() {
@@ -721,113 +647,6 @@ final class AppModel: ObservableObject {
         recommendationDismissed = true
     }
 
-    func generatePreview() {
-        guard canGeneratePreview, let input = selectedFiles.first else { return }
-        closePreview()
-        isGeneratingPreview = true
-        previewStage = "准备智能裁切"
-        let family = modelRecommendation?.family ?? options.model.contentFamily
-        previewTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let comparison = try await PreviewComparisonGenerator.generate(
-                    input: input,
-                    family: family,
-                    processor: previewProcessor
-                ) { [weak self] detail in
-                    Task { @MainActor in self?.previewStage = detail }
-                }
-                guard !Task.isCancelled else {
-                    try? FileManager.default.removeItem(at: comparison.workingDirectory)
-                    return
-                }
-                self.previewComparison = comparison
-                self.previewStage = "局部对比已完成"
-            } catch is CancellationError {
-                self.previewStage = "预览已取消"
-            } catch ProcessorError.cancelled {
-                self.previewStage = "预览已取消"
-            } catch {
-                self.previewStage = "预览失败"
-                self.alertMessage = "局部对比生成失败：\(error.localizedDescription)"
-            }
-            self.isGeneratingPreview = false
-            self.previewTask = nil
-        }
-    }
-
-    func generateEnginePreview() {
-        guard canGenerateEnginePreview, let input = selectedFiles.first else { return }
-        closePreview()
-        isGeneratingPreview = true
-        previewStage = "准备双引擎局部对比"
-        let faithfulModel = options.model
-        let seed = options.generativeSeed
-        let colorAlignment = options.generativeColorAlignment
-        previewTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let comparison = try await EnginePreviewComparisonGenerator.generate(
-                    input: input,
-                    faithfulModel: faithfulModel,
-                    seed: seed,
-                    colorAlignment: colorAlignment,
-                    processor: previewProcessor
-                ) { [weak self] detail in
-                    Task { @MainActor in self?.previewStage = detail }
-                }
-                guard !Task.isCancelled else {
-                    try? FileManager.default.removeItem(at: comparison.workingDirectory)
-                    return
-                }
-                self.enginePreviewComparison = comparison
-                self.previewStage = "双引擎局部对比已完成"
-            } catch is CancellationError {
-                self.previewStage = "预览已取消"
-            } catch ProcessorError.cancelled {
-                self.previewStage = "预览已取消"
-            } catch {
-                self.previewStage = "预览失败"
-                self.alertMessage = "双引擎局部对比生成失败：\(error.localizedDescription)"
-            }
-            self.isGeneratingPreview = false
-            self.previewTask = nil
-        }
-    }
-
-    func cancelPreview() {
-        guard isGeneratingPreview else { return }
-        previewProcessor.cancel()
-        previewTask?.cancel()
-        previewTask = nil
-        isGeneratingPreview = false
-        previewStage = "预览已取消"
-    }
-
-    func choosePreviewModel(_ selectedModel: UpscaleModel) {
-        guard allowTaskConfigurationEditing() else { return }
-        options.model = selectedModel
-        closePreview()
-    }
-
-    func choosePreviewEngine(_ engine: ImageProcessingEngine) {
-        guard allowTaskConfigurationEditing() else { return }
-        options.imageEngine = engine
-        closePreview()
-    }
-
-    func closePreview() {
-        if isGeneratingPreview { cancelPreview() }
-        if let directory = previewComparison?.workingDirectory {
-            try? FileManager.default.removeItem(at: directory)
-        }
-        if let directory = enginePreviewComparison?.workingDirectory {
-            try? FileManager.default.removeItem(at: directory)
-        }
-        previewComparison = nil
-        enginePreviewComparison = nil
-    }
-
     func start() {
         if isRetryingFailedQueue {
             retryFailed()
@@ -1124,7 +943,7 @@ final class AppModel: ObservableObject {
         applyInterruptedSessionState(terminalStage: "任务已暂停")
     }
 
-    private func allowTaskConfigurationEditing() -> Bool {
+    func allowTaskConfigurationEditing() -> Bool {
         guard !isTaskConfigurationFrozen else {
             alertMessage = continuationSavePending
                 ? "最新续跑点尚未保存。请先点击“重试保存续跑点”，避免已完成素材被重复处理。"
@@ -1239,91 +1058,6 @@ final class AppModel: ObservableObject {
         } catch {
             reportRecoveryCleanupFailure("仍无法清除残留恢复记录，可修复权限或磁盘问题后重试", error: error)
         }
-    }
-
-    func openOutputFolder() {
-        if !completedOutputs.isEmpty {
-            NSWorkspace.shared.activateFileViewerSelecting(completedOutputs)
-        } else if let directory = options.outputDirectory {
-            NSWorkspace.shared.open(directory)
-        }
-    }
-
-    func revealOutput(_ output: URL) {
-        NSWorkspace.shared.activateFileViewerSelecting([output])
-    }
-
-    func copyLog() {
-        let report = diagnosticReport()
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(report, forType: .string)
-        alertMessage = "已复制脱敏诊断摘要。文件名、路径、工具命令与原始日志均未进入剪贴板。"
-    }
-
-    func copyFullLog() {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "复制包含隐私信息的完整日志？"
-        alert.informativeText = "完整日志可能包含文件名、绝对路径、用户名、工具命令及原始输出。系统剪贴板还可能被其他应用或跨设备同步读取。"
-        alert.addButton(withTitle: "复制完整日志")
-        alert.addButton(withTitle: "取消")
-        alert.buttons.last?.keyEquivalent = "\u{1b}"
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(logLines.joined(separator: "\n"), forType: .string)
-        alertMessage = "已按你的选择复制完整日志。"
-    }
-
-    func exportDiagnostics() {
-        let disclosureAlert = NSAlert()
-        disclosureAlert.alertStyle = .informational
-        disclosureAlert.messageText = "导出哪一种诊断报告？"
-        disclosureAlert.informativeText = "脱敏报告会保留版本、设置、工具状态、匿名素材与错误分类，同时隐藏文件名、绝对路径、工具命令和原始日志。建议先发送脱敏报告。"
-        disclosureAlert.addButton(withTitle: "导出脱敏报告（推荐）")
-        disclosureAlert.addButton(withTitle: "导出完整报告…")
-        disclosureAlert.addButton(withTitle: "取消")
-        disclosureAlert.buttons.last?.keyEquivalent = "\u{1b}"
-
-        let disclosure: DiagnosticDisclosure
-        switch disclosureAlert.runModal() {
-        case .alertFirstButtonReturn:
-            disclosure = .redacted
-        case .alertSecondButtonReturn:
-            guard confirmFullDiagnosticExport() else { return }
-            disclosure = .full
-        default:
-            return
-        }
-
-        let panel = NSSavePanel()
-        panel.title = disclosure == .redacted ? "导出脱敏诊断报告" : "导出完整诊断报告"
-        panel.prompt = "导出"
-        panel.allowedContentTypes = [.plainText]
-        panel.canCreateDirectories = true
-        let privacySuffix = disclosure == .redacted ? "Redacted" : "Full"
-        panel.nameFieldStringValue = "JiGuang-Vision-Diagnostics-\(privacySuffix)-\(Self.fileTimestamp()).txt"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-
-        do {
-            try DiagnosticReportFileWriter.write(diagnosticReport(disclosure: disclosure), to: url)
-            NSWorkspace.shared.activateFileViewerSelecting([url])
-            let privacyLabel = disclosure == .redacted ? "脱敏诊断报告" : "完整诊断报告"
-            alertMessage = "\(privacyLabel)已导出到：\n\(url.path)"
-        } catch {
-            alertMessage = "诊断报告导出失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func confirmFullDiagnosticExport() -> Bool {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "确认导出完整诊断报告？"
-        alert.informativeText = "报告将包含文件与文件夹名、绝对路径、工具位置、完整命令、错误输出和逐行日志。仅在可信支持人员明确需要时分享。"
-        alert.addButton(withTitle: "继续导出完整报告")
-        alert.addButton(withTitle: "返回")
-        alert.buttons.last?.keyEquivalent = "\u{1b}"
-        return alert.runModal() == .alertFirstButtonReturn
     }
 
     private func drainProgressUpdates(from mailbox: ProgressUpdateMailbox) {
@@ -1473,7 +1207,7 @@ final class AppModel: ObservableObject {
 
     private func appendLogs(_ entries: [String]) {
         let newLines = entries.flatMap { text in
-            text.split(whereSeparator: \Character.isNewline).map(String.init)
+            text.split(whereSeparator: { $0.isNewline }).map(String.init)
         }
         guard !newLines.isEmpty else { return }
         if newLines.count >= 800 {
@@ -1677,131 +1411,4 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func diagnosticReport(disclosure: DiagnosticDisclosure = .redacted) -> String {
-        switch disclosure {
-        case .redacted:
-            return DiagnosticPrivacy.redactedReport(from: redactedDiagnosticSnapshot())
-        case .full:
-            return fullDiagnosticReport()
-        }
-    }
-
-    private func redactedDiagnosticSnapshot() -> RedactedDiagnosticSnapshot {
-        let processInfo = ProcessInfo.processInfo
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知"
-        let recoveryWarnings = [
-            recoveryPersistenceWarning,
-            recoveryRecordCleanupWarning,
-            recoveryWorkDirectoryWarning,
-        ].compactMap { $0 }.count
-        var diagnosticFailures = failedItems.map(\.message)
-        if let terminalDiagnosticFailure, diagnosticFailures.isEmpty {
-            diagnosticFailures.append(terminalDiagnosticFailure)
-        }
-        let inputSummary = lastAttemptedDiagnosticInputs
-            ?? DiagnosticPrivacy.summarizeInputs(selectedFiles)
-        return DiagnosticPrivacy.makeSnapshot(
-            applicationVersion: version,
-            applicationBuild: build,
-            operatingSystem: processInfo.operatingSystemVersionString,
-            mode: mode,
-            options: options,
-            isProcessing: isProcessing,
-            isScanning: isScanningFiles,
-            inputSummary: inputSummary,
-            completedOutputCount: completedOutputs.count,
-            failureMessages: diagnosticFailures,
-            toolStatus: toolStatus,
-            bundleResourceURL: Bundle.main.resourceURL,
-            interruptedRemainingCount: interruptedSession?.remainingInputs.count ?? 0,
-            interruptedCompletedCount: interruptedSession?.completedOutputs.count ?? 0,
-            recoveryWarningCount: recoveryWarnings,
-            logLineCount: logLines.count
-        )
-    }
-
-    private func fullDiagnosticReport() -> String {
-        let processInfo = ProcessInfo.processInfo
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知"
-        let optionsText: String
-        if let data = try? JSONEncoder.pretty.encode(options), let text = String(data: data, encoding: .utf8) {
-            optionsText = text
-        } else {
-            optionsText = "无法序列化设置"
-        }
-        let files = selectedFiles.map { url -> String in
-            let values = try? url.resourceValues(forKeys: [.fileSizeKey])
-            return "- \(url.path)（\(values?.fileSize ?? 0) bytes）"
-        }.joined(separator: "\n")
-        let outputs = completedOutputs.map { "- \($0.path)" }.joined(separator: "\n")
-        let failures = failedItems.map { "- \($0.input.path)\n  \($0.message)" }.joined(separator: "\n")
-
-        return """
-        JiGuang Vision Mac 完整诊断报告
-        ========================================
-        隐私级别：完整（用户已明确确认）
-        隐私说明：包含文件名、绝对路径、工具命令与原始日志；仅与可信支持人员分享。
-        生成时间：\(ISO8601DateFormatter().string(from: Date()))
-        应用版本：\(version) (\(build))
-        macOS：\(processInfo.operatingSystemVersionString)
-        CPU 核心：\(processInfo.processorCount)
-        内存：\(String(format: "%.1f GB", Double(processInfo.physicalMemory) / 1_000_000_000))
-
-        当前任务：\(mode.title)
-        是否处理中：\(isProcessing ? "是" : "否")
-        是否扫描文件夹：\(isScanningFiles ? "是（\(fileScanDetail)）" : "否")
-        当前阶段：\(stage)
-        阶段详情：\(stageDetail)
-        素材建议：\(modelRecommendation.map { "\($0.family.title) / \($0.recommendedModel.title) / \($0.confidenceTitle)" } ?? "未生成")
-        待恢复任务：\(interruptedSession.map { "待处理 \($0.remainingInputs.count) 个 / 已完成 \($0.completedOutputs.count) 个" } ?? "无")
-        恢复记录警告：\(recoveryWarning ?? "无")
-
-        处理设置
-        ----------------------------------------
-        \(optionsText)
-
-        工具链
-        ----------------------------------------
-        FFmpeg：\(toolStatus.ffmpeg?.path ?? "缺少")
-        FFprobe：\(toolStatus.ffprobe?.path ?? "缺少")
-        Real-ESRGAN：\(toolStatus.realESRGAN?.path ?? "缺少")
-        Real-ESRGAN 模型：\(toolStatus.realESRGANModels?.path ?? "缺少")
-        RIFE：\(toolStatus.rife?.path ?? "缺少")
-        RIFE 模型：\(toolStatus.rifeModel?.path ?? "缺少")
-        VOSR Core ML：\(toolStatus.generativeModels?.path ?? "缺少（可选模型包）")
-
-        输入文件
-        ----------------------------------------
-        \(files.isEmpty ? "无" : files)
-
-        成功输出
-        ----------------------------------------
-        \(outputs.isEmpty ? "无" : outputs)
-
-        批量失败项
-        ----------------------------------------
-        \(failures.isEmpty ? "无" : failures)
-
-        处理日志
-        ----------------------------------------
-        \(logLines.isEmpty ? "无" : logLines.joined(separator: "\n"))
-        """
-    }
-
-    private static func fileTimestamp() -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        return formatter.string(from: Date())
-    }
-}
-
-private extension JSONEncoder {
-    static var pretty: JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        return encoder
-    }
 }

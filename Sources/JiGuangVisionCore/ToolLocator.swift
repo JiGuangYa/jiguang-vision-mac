@@ -91,7 +91,7 @@ public enum ToolLocator {
         if let override = ProcessInfo.processInfo.environment["JGV_RESOURCES_DIR"], !override.isEmpty {
             roots.append(URL(fileURLWithPath: override).appendingPathComponent(relativePath, isDirectory: true))
         }
-        if let executable = CommandLine.arguments.first, !executable.isEmpty {
+        if let executable = ProcessInfo.processInfo.arguments.first, !executable.isEmpty {
             let executableDirectory = URL(fileURLWithPath: executable).standardizedFileURL.deletingLastPathComponent()
             roots.append(executableDirectory.appendingPathComponent(relativePath, isDirectory: true))
         }
@@ -101,7 +101,7 @@ public enum ToolLocator {
         // vendor weights as dataless placeholders, while build-app materializes
         // and verifies every packaged tool and model.
         roots.append(cwd.appendingPathComponent(
-            "dist/JiGuang Vision Mac.app/Contents/Resources/\(relativePath)",
+            "dist/JiGuang Vision.app/Contents/Resources/\(relativePath)",
             isDirectory: true
         ))
         roots.append(cwd.appendingPathComponent("vendor/\(relativePath)", isDirectory: true))

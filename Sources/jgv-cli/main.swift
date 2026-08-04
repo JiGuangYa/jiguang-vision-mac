@@ -16,7 +16,7 @@ struct JiGuangVisionCLI {
     }
 
     private static func run() async throws {
-        var arguments = Array(CommandLine.arguments.dropFirst())
+        var arguments = Array(ProcessInfo.processInfo.arguments.dropFirst())
         guard let command = arguments.first else {
             printUsage()
             return
@@ -25,7 +25,7 @@ struct JiGuangVisionCLI {
 
         switch command {
         case "version", "--version", "-V":
-            print("JiGuang Vision Mac \(versionString())")
+            print("JiGuang Vision \(versionString())")
 
         case "install-generative-models":
             guard arguments.count == 1 else {
@@ -365,7 +365,7 @@ struct JiGuangVisionCLI {
 
     private static func printUsage() {
         print("""
-        JiGuang Vision Mac 命令行工具
+        JiGuang Vision 命令行工具
 
           jgv-cli version
           jgv-cli check
@@ -396,7 +396,7 @@ struct JiGuangVisionCLI {
     }
 
     private static func versionString() -> String {
-        let executableDirectory = URL(fileURLWithPath: CommandLine.arguments[0])
+        let executableDirectory = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0])
             .standardizedFileURL
             .deletingLastPathComponent()
         let packagedInfo = executableDirectory

@@ -28,7 +28,7 @@ fi
 required_formulae=(ffmpeg cmake ncnn molten-vk webp glslang libomp)
 for formula in "${required_formulae[@]}"; do
   if ! brew list --versions "$formula" >/dev/null 2>&1; then
-    echo "正在安装 $formula…"
+    echo "正在安装 ${formula}…"
     brew install "$formula"
   fi
 done
@@ -58,14 +58,16 @@ if real_models_ready; then
   echo "Real-ESRGAN 模型已准备。"
 else
   temp_models="$(mktemp -d /tmp/jgv-real-models.XXXXXX)"
-  model_zip="$temp_models/realesrgan-ncnn-vulkan-v0.2.0-macos.zip"
-  package_url="https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan/releases/download/v0.2.0/realesrgan-ncnn-vulkan-v0.2.0-macos.zip"
-  echo "正在从 Real-ESRGAN 官方发行包下载模型（约 9 MB）…"
+  model_zip="$temp_models/realesrgan-ncnn-vulkan-20220424-macos.zip"
+  package_url="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-macos.zip"
+  echo "正在从 Real-ESRGAN 官方发行包下载模型（约 52 MB）…"
   curl --http1.1 -L --fail --retry 5 --retry-all-errors --silent --show-error \
     "$package_url" --output "$model_zip"
+  unzip -t "$model_zip" >/dev/null
   unzip -q "$model_zip" -d "$temp_models/unpacked"
-  model_root="$(find "$temp_models/unpacked" -type d -name models -print -quit)"
-  [[ -n "$model_root" ]] || { echo "Real-ESRGAN 官方包中没有模型目录。" >&2; exit 1; }
+  model_probe="$(find "$temp_models/unpacked" -type f -name realesrgan-x4plus.bin -print -quit)"
+  [[ -n "$model_probe" ]] || { echo "Real-ESRGAN 官方包中没有预期模型。" >&2; exit 1; }
+  model_root="$(dirname "$model_probe")"
 
   model_files=(
     realesr-animevideov3-x2.bin realesr-animevideov3-x2.param
@@ -181,7 +183,7 @@ if hash_matches "$tools_dir/rife-ncnn-vulkan" "$rife_sha" && \
 else
   temp_rife="$(mktemp -d /tmp/jgv-rife-setup.XXXXXX)"
   partial_zip="$temp_rife/rife-partial.zip"
-  rife_url="https://github.com/nihui/rife-ncnn-vulkan/releases/download/20221029/rife-ncnn-vulkan-20221029-macos.zip"
+  rife_asset="https://api.github.com/repos/nihui/rife-ncnn-vulkan/releases/assets/82696419"
   echo "正在按需下载 RIFE 通用二进制和 4.6 模型（约 18 MB）…"
   mkfile -n 436537917 "$partial_zip"
 
@@ -189,27 +191,41 @@ else
     local index="$1"
     local start="$2"
     local end="$3"
-    curl -L --fail --retry 3 --silent --show-error --range "$start-$end" "$rife_url" --output "$temp_rife/part-$index"
+    local expected_size=$((end - start + 1))
+    local part_file="$temp_rife/part-$index"
+    curl --http1.1 -L --fail --retry 3 --retry-all-errors --silent --show-error \
+      -H "Accept: application/octet-stream" \
+      --range "$start-$end" "$rife_asset" --output "$part_file"
+    local actual_size
+    actual_size="$(wc -c < "$part_file" | tr -d '[:space:]')"
+    [[ "$actual_size" -eq "$expected_size" ]] || {
+      echo "RIFE 分段 $index 长度错误：预期 $expected_size，实际 $actual_size。" >&2
+      return 1
+    }
   }
 
-  fetch_rife_range 0 0 1657642 &
-  fetch_rife_range 1 1657643 3315285 &
-  fetch_rife_range 2 3315286 4972928 &
-  fetch_rife_range 3 4972929 6630571 &
-  fetch_rife_range 4 6630572 8288214 &
-  fetch_rife_range 5 341803345 343778000 &
-  fetch_rife_range 6 343778001 345752656 &
-  fetch_rife_range 7 345752657 347727312 &
-  fetch_rife_range 8 347727313 349701968 &
-  fetch_rife_range 9 349701969 351676582 &
-  fetch_rife_range 10 436529010 436537916 &
-  wait
+  fetch_rife_range 0 0 1657642
+  fetch_rife_range 1 1657643 3315285
+  fetch_rife_range 2 3315286 4972928
+  fetch_rife_range 3 4972929 6630571
+  fetch_rife_range 4 6630572 8288218
+  fetch_rife_range 5 341803345 343778000
+  fetch_rife_range 6 343778001 345752656
+  fetch_rife_range 7 345752657 347727312
+  fetch_rife_range 8 347727313 349701968
+  fetch_rife_range 9 349701969 351676582
+  fetch_rife_range 10 436529010 436537916
 
   rife_starts=(0 1657643 3315286 4972929 6630572 341803345 343778001 345752657 347727313 349701969 436529010)
   for index in {0..10}; do
     dd if="$temp_rife/part-$index" of="$partial_zip" bs=1 seek="${rife_starts[$index]}" conv=notrunc 2>/dev/null
   done
 
+  unzip -t "$partial_zip" \
+    "rife-ncnn-vulkan-20221029-macos/rife-ncnn-vulkan" \
+    "rife-ncnn-vulkan-20221029-macos/rife-v4.6/flownet.bin" \
+    "rife-ncnn-vulkan-20221029-macos/rife-v4.6/flownet.param" \
+    >/dev/null
   unzip -q "$partial_zip" \
     "rife-ncnn-vulkan-20221029-macos/rife-ncnn-vulkan" \
     "rife-ncnn-vulkan-20221029-macos/rife-v4.6/*" \
@@ -232,18 +248,30 @@ echo "工具准备完成。"
 "$script_dir/build-app.sh"
 
 if [[ "${1:-}" == "--install" ]]; then
-  source_app="$project_dir/dist/JiGuang Vision Mac.app"
-  target_app="/Applications/JiGuang Vision Mac.app"
-  if [[ -e "$target_app" ]]; then
-    backup="$HOME/Applications/JiGuang Vision Mac.previous.$(date +%Y%m%d-%H%M%S).app"
-    mkdir -p "$HOME/Applications"
-    mv "$target_app" "$backup"
-    echo "旧版本已备份到：$backup"
-  fi
+  source_app="$project_dir/dist/JiGuang Vision.app"
+  target_app="/Applications/JiGuang Vision.app"
+  legacy_target_app="/Applications/JiGuang Vision Mac.app"
+  install_backups=()
+  mkdir -p "$HOME/Applications"
+  for existing_app in "$target_app" "$legacy_target_app"; do
+    if [[ -e "$existing_app" ]]; then
+      existing_name="$(basename "$existing_app" .app)"
+      backup="$HOME/Applications/${existing_name}.previous.$(date +%Y%m%d-%H%M%S).app"
+      mv "$existing_app" "$backup"
+      install_backups+=("$backup")
+      echo "旧版本已备份到：$backup"
+    fi
+  done
   ditto --noextattr --noqtn "$source_app" "$target_app"
   xattr -cr "$target_app"
   xattr -d com.apple.FinderInfo "$target_app" 2>/dev/null || true
   codesign --force --deep --sign - "$target_app"
   codesign --verify --deep --strict "$target_app"
+  for backup in "${install_backups[@]}"; do
+    if [[ -d "$backup" ]]; then
+      find "$backup" -depth -delete
+      echo "新版本验证通过；已删除安装备份：$backup"
+    fi
+  done
   echo "已安装到：$target_app"
 fi

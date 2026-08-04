@@ -130,10 +130,12 @@ public final class MediaProcessor: @unchecked Sendable {
         )
     }
 
-    private let runner: ProcessRunner
+    let runner: ProcessRunner
     private let generativeProcessor: GenerativeImageProcessor
     private let cancellationLock = NSLock()
     private var cancellationRequested = false
+    private let childProcessorsLock = NSLock()
+    private var activeChildProcessors: [UUID: MediaProcessor] = [:]
 
     public init(
         runner: ProcessRunner = ProcessRunner(),
@@ -146,6 +148,7 @@ public final class MediaProcessor: @unchecked Sendable {
     public func cancel() {
         markCancellationRequested()
         runner.cancel()
+        snapshotChildProcessors().forEach { $0.cancel() }
     }
 
     /// Cancels the active external tool and does not return until that child
@@ -154,12 +157,57 @@ public final class MediaProcessor: @unchecked Sendable {
     public func cancelAndWait() async {
         markCancellationRequested()
         await runner.cancelAndWait()
+        let children = snapshotChildProcessors()
+        await withTaskGroup(of: Void.self) { group in
+            for child in children {
+                group.addTask { await child.cancelAndWait() }
+            }
+        }
     }
 
     private func markCancellationRequested() {
         cancellationLock.lock()
         cancellationRequested = true
         cancellationLock.unlock()
+    }
+
+    private func snapshotChildProcessors() -> [MediaProcessor] {
+        childProcessorsLock.lock()
+        let children = Array(activeChildProcessors.values)
+        childProcessorsLock.unlock()
+        return children
+    }
+
+    func registerChildProcessor(_ processor: MediaProcessor, identifier: UUID) -> Bool {
+        cancellationLock.lock()
+        let cancelled = cancellationRequested
+        cancellationLock.unlock()
+        guard !cancelled, !Task.isCancelled else {
+            processor.cancel()
+            return false
+        }
+        childProcessorsLock.lock()
+        activeChildProcessors[identifier] = processor
+        childProcessorsLock.unlock()
+
+        // Close the registration race with cancel(): if cancellation arrived
+        // after the first check, the child is now visible and is also stopped
+        // directly here.
+        cancellationLock.lock()
+        let cancelledAfterRegistration = cancellationRequested
+        cancellationLock.unlock()
+        if cancelledAfterRegistration || Task.isCancelled {
+            processor.cancel()
+            unregisterChildProcessor(identifier: identifier)
+            return false
+        }
+        return true
+    }
+
+    func unregisterChildProcessor(identifier: UUID) {
+        childProcessorsLock.lock()
+        activeChildProcessors.removeValue(forKey: identifier)
+        childProcessorsLock.unlock()
     }
 
     public func process(
@@ -233,7 +281,7 @@ public final class MediaProcessor: @unchecked Sendable {
         )
     }
 
-    private func processBatchIndividually(
+    func processBatchIndividually(
         inputs: [URL],
         mode: TaskMode,
         options: ProcessingOptions,
@@ -294,159 +342,11 @@ public final class MediaProcessor: @unchecked Sendable {
         return BatchProcessingReport(outputs: outputs, failures: failures)
     }
 
-    /// Processes adjacent inputs that share an output directory with one
-    /// Real-ESRGAN invocation per group. Keeping groups contiguous preserves
-    /// the user-visible completion order even when a selection spans folders.
-    private func processFaithfulImageGroups(
-        inputs: [URL],
-        options: ProcessingOptions,
-        tools: ToolchainStatus,
-        progress: @escaping ProgressHandler
-    ) async throws -> BatchProcessingReport {
-        let ranges = Self.faithfulImageBatchRanges(
-            inputs: inputs,
-            outputDirectory: options.outputDirectory
-        )
-        var outputs: [URL] = []
-        var failures: [BatchProcessingFailure] = []
-
-        for (groupIndex, range) in ranges.enumerated() {
-            try checkCancellation()
-            let groupInputs = Array(inputs[range])
-            guard let firstInput = groupInputs.first else { continue }
-            let base = Double(range.lowerBound) / Double(inputs.count)
-            let span = Double(range.count) / Double(inputs.count)
-            let groupedProgress: ProgressHandler = { update in
-                progress(ProgressUpdate(
-                    fraction: base + update.fraction * span,
-                    stage: update.stage,
-                    detail: update.detail,
-                    kind: update.kind,
-                    input: update.input
-                ))
-            }
-
-            let report: BatchProcessingReport
-            if groupInputs.count > 1 {
-                groupedProgress(ProgressUpdate(
-                    fraction: 0,
-                    stage: "批量图片分组 \(groupIndex + 1)/\(ranges.count)",
-                    detail: "同一输出目录复用一次模型 · \(groupInputs.count) 张",
-                    kind: .log,
-                    input: firstInput
-                ))
-                report = try await processFaithfulImageBatch(
-                    inputs: groupInputs,
-                    options: options,
-                    tools: tools,
-                    outputDirectory: Self.outputDirectory(for: firstInput, override: options.outputDirectory),
-                    progress: groupedProgress
-                )
-            } else {
-                report = try await processBatchIndividually(
-                    inputs: groupInputs,
-                    mode: .imageUpscale,
-                    options: options,
-                    tools: tools,
-                    encoderFallbackHandler: nil,
-                    progress: groupedProgress
-                )
-            }
-            outputs.append(contentsOf: report.outputs)
-            failures.append(contentsOf: report.failures)
-        }
-        return BatchProcessingReport(outputs: outputs, failures: failures)
-    }
-
-    private struct FaithfulImageBatchItem: Sendable {
-        let index: Int
-        let input: URL
-        let preparedInput: URL
-        let inputWidth: Int
-        let inputHeight: Int
-        let preferredOutput: URL
-        let inferenceOutput: URL
-        let stagedOutput: URL
-    }
-
-    private struct FaithfulImageAuditOutcome: Sendable {
-        let position: Int
-        let metrics: ImageQualityMetrics?
-        let failure: String?
-    }
-
-    /// ImageIO may internally parallelize decoding, so quality audits use at
-    /// most half of the active CPUs and never more than four workers. This
-    /// removes the serial batch tail without allowing large PNGs to create an
-    /// unbounded decompression or memory spike.
-    public static func imageQualityAuditConcurrency(activeProcessorCount: Int) -> Int {
-        min(4, max(1, activeProcessorCount / 2))
-    }
-
-    /// Returns stable contiguous groups whose inputs resolve to the same output
-    /// directory. Groups are intentionally not reordered: completion events,
-    /// atomic commits, failures, and the final report remain in input order.
-    public static func faithfulImageBatchRanges(
-        inputs: [URL],
-        outputDirectory override: URL?
-    ) -> [Range<Int>] {
-        guard !inputs.isEmpty else { return [] }
-        if override != nil { return [0..<inputs.count] }
-
-        var ranges: [Range<Int>] = []
-        var start = 0
-        var previousDirectory = outputDirectory(for: inputs[0], override: nil).path
-        for index in inputs.indices.dropFirst() {
-            let directory = outputDirectory(for: inputs[index], override: nil).path
-            if directory != previousDirectory {
-                ranges.append(start..<index)
-                start = index
-                previousDirectory = directory
-            }
-        }
-        ranges.append(start..<inputs.count)
-        return ranges
-    }
-
-    /// Builds stable, contiguous subprocess groups constrained by both item
-    /// count and decoded pixel volume. A single oversized image is still
-    /// admitted so callers always make progress.
-    public static func imageSubprocessBatchRanges(
-        pixelCounts: [Int64],
-        maximumItems: Int = 32,
-        maximumPixels: Int64 = 96_000_000
-    ) -> [Range<Int>] {
-        guard !pixelCounts.isEmpty else { return [] }
-        let itemLimit = max(1, maximumItems)
-        let pixelLimit = max(1, maximumPixels)
-        var ranges: [Range<Int>] = []
-        var start = 0
-        var accumulatedPixels: Int64 = 0
-
-        for index in pixelCounts.indices {
-            let pixels = max(1, pixelCounts[index])
-            let wouldOverflow = accumulatedPixels > Int64.max - pixels
-            let exceedsItemLimit = index - start >= itemLimit
-            let exceedsPixelLimit = accumulatedPixels > 0
-                && (wouldOverflow || accumulatedPixels + pixels > pixelLimit)
-            if exceedsItemLimit || exceedsPixelLimit {
-                ranges.append(start..<index)
-                start = index
-                accumulatedPixels = 0
-            }
-            accumulatedPixels = accumulatedPixels > Int64.max - pixels
-                ? Int64.max
-                : accumulatedPixels + pixels
-        }
-        ranges.append(start..<pixelCounts.count)
-        return ranges
-    }
-
     /// Real-ESRGAN can consume a directory, so images that share an output
     /// volume reuse one model/GPU initialization. Preparation and validation
     /// stay per-file: malformed inputs and missing/bad outputs are isolated in
     /// the same report rather than aborting valid neighbors.
-    private func processFaithfulImageBatch(
+    func processFaithfulImageBatch(
         inputs: [URL],
         options: ProcessingOptions,
         tools: ToolchainStatus,
@@ -688,24 +588,35 @@ public final class MediaProcessor: @unchecked Sendable {
 
         let qualityItems = validationItems.filter { failuresByIndex[$0.index] == nil }
         if !qualityItems.isEmpty {
-            let concurrency = min(
+            let processorConcurrency = min(
                 qualityItems.count,
                 Self.imageQualityAuditConcurrency(
                     activeProcessorCount: ProcessInfo.processInfo.activeProcessorCount
                 )
             )
+            let auditWaves = Self.imageQualityAuditExecutionWaves(
+                pixelCounts: qualityItems.map {
+                    Self.scaledPixelCount(
+                        width: $0.inputWidth,
+                        height: $0.inputHeight,
+                        scale: options.scale
+                    )
+                },
+                maximumConcurrentTasks: processorConcurrency
+            )
+            let concurrency = auditWaves.map(\.count).max() ?? 1
             progress(ProgressUpdate(
                 fraction: 0.92,
                 stage: "并行结构质量闸门",
-                detail: "最多 \(concurrency) 路 · 共 \(qualityItems.count) 张 · 保持原顺序提交"
+                detail: "最多 \(concurrency) 路 / 96 MP · \(auditWaves.count) 波 · 共 \(qualityItems.count) 张 · 保持原顺序提交"
             ))
 
-            try await withThrowingTaskGroup(of: FaithfulImageAuditOutcome.self) { group in
-                var nextToSchedule = 0
-                var nextToCommit = 0
-                var pending: [Int: FaithfulImageAuditOutcome] = [:]
-
-                func schedule(_ position: Int) {
+            var nextToCommit = 0
+            var pending: [Int: FaithfulImageAuditOutcome] = [:]
+            for wave in auditWaves {
+                try checkCancellation()
+                try await withThrowingTaskGroup(of: FaithfulImageAuditOutcome.self) { group in
+                    for position in wave {
                     let item = qualityItems[position]
                     group.addTask(priority: .utility) {
                         do {
@@ -731,71 +642,63 @@ public final class MediaProcessor: @unchecked Sendable {
                             )
                         }
                     }
-                }
-
-                while nextToSchedule < concurrency {
-                    schedule(nextToSchedule)
-                    nextToSchedule += 1
-                }
-
-                while let outcome = try await group.next() {
-                    try checkCancellation()
-                    pending[outcome.position] = outcome
-                    if nextToSchedule < qualityItems.count {
-                        schedule(nextToSchedule)
-                        nextToSchedule += 1
                     }
 
-                    while let ready = pending.removeValue(forKey: nextToCommit) {
+                    while let outcome = try await group.next() {
                         try checkCancellation()
-                        let item = qualityItems[nextToCommit]
-                        let base = 0.92 + 0.08 * Double(nextToCommit) / Double(qualityItems.count)
-                        let end = 0.92 + 0.08 * Double(nextToCommit + 1) / Double(qualityItems.count)
+                        pending[outcome.position] = outcome
 
-                        if let quality = ready.metrics {
-                            do {
-                                progress(ProgressUpdate(
-                                    fraction: max(base, end - 0.005),
-                                    stage: "结构质量闸门 · \(nextToCommit + 1)/\(qualityItems.count)",
-                                    detail: quality.summary,
-                                    kind: .log,
-                                    input: item.input
-                                ))
-                                let output = try commitValidatedOutput(
-                                    stagedOutput: item.stagedOutput,
-                                    preferredDestination: item.preferredOutput
-                                )
-                                outputsByIndex[item.index] = output
-                                progress(ProgressUpdate(
-                                    fraction: end,
-                                    stage: "已完成",
-                                    detail: output.path,
-                                    kind: .completedFile,
-                                    input: item.input
-                                ))
-                            } catch {
-                                try rethrowIfCancelled(error)
-                                failuresByIndex[item.index] = error.localizedDescription
+                        while let ready = pending.removeValue(forKey: nextToCommit) {
+                            try checkCancellation()
+                            let item = qualityItems[nextToCommit]
+                            let base = 0.92 + 0.08 * Double(nextToCommit) / Double(qualityItems.count)
+                            let end = 0.92 + 0.08 * Double(nextToCommit + 1) / Double(qualityItems.count)
+
+                            if let quality = ready.metrics {
+                                do {
+                                    progress(ProgressUpdate(
+                                        fraction: max(base, end - 0.005),
+                                        stage: "结构质量闸门 · \(nextToCommit + 1)/\(qualityItems.count)",
+                                        detail: quality.summary,
+                                        kind: .log,
+                                        input: item.input
+                                    ))
+                                    let output = try commitValidatedOutput(
+                                        stagedOutput: item.stagedOutput,
+                                        preferredDestination: item.preferredOutput
+                                    )
+                                    outputsByIndex[item.index] = output
+                                    progress(ProgressUpdate(
+                                        fraction: end,
+                                        stage: "已完成",
+                                        detail: output.path,
+                                        kind: .completedFile,
+                                        input: item.input
+                                    ))
+                                } catch {
+                                    try rethrowIfCancelled(error)
+                                    failuresByIndex[item.index] = error.localizedDescription
+                                    progress(ProgressUpdate(
+                                        fraction: end,
+                                        stage: "文件处理失败",
+                                        detail: "\(item.input.lastPathComponent)：\(error.localizedDescription)",
+                                        kind: .failedFile,
+                                        input: item.input
+                                    ))
+                                }
+                            } else {
+                                let message = ready.failure ?? "图片质量审计失败"
+                                failuresByIndex[item.index] = message
                                 progress(ProgressUpdate(
                                     fraction: end,
                                     stage: "文件处理失败",
-                                    detail: "\(item.input.lastPathComponent)：\(error.localizedDescription)",
+                                    detail: "\(item.input.lastPathComponent)：\(message)",
                                     kind: .failedFile,
                                     input: item.input
                                 ))
                             }
-                        } else {
-                            let message = ready.failure ?? "图片质量审计失败"
-                            failuresByIndex[item.index] = message
-                            progress(ProgressUpdate(
-                                fraction: end,
-                                stage: "文件处理失败",
-                                detail: "\(item.input.lastPathComponent)：\(message)",
-                                kind: .failedFile,
-                                input: item.input
-                            ))
+                            nextToCommit += 1
                         }
-                        nextToCommit += 1
                     }
                 }
             }
@@ -1915,207 +1818,6 @@ public final class MediaProcessor: @unchecked Sendable {
         return "Real-ESRGAN 模型加载失败；请重新运行环境准备或重新安装应用，确认模型文件已完整下载"
     }
 
-    private func resizeFilter(from inferenceScale: Int, to requestedScale: Int) -> String {
-        "scale=iw*\(requestedScale)/\(inferenceScale):ih*\(requestedScale)/\(inferenceScale):flags=lanczos"
-    }
-
-    private func batchImageResizeFailures(
-        items: [FaithfulImageBatchItem],
-        inferenceScale: Int,
-        requestedScale: Int,
-        ffmpeg: URL,
-        progress: @escaping ProgressHandler
-    ) async throws -> [Int: String] {
-        var failures: [Int: String] = [:]
-        let groups = Self.imageSubprocessBatchRanges(pixelCounts: items.map {
-            Self.scaledPixelCount(for: $0, scale: max(inferenceScale, requestedScale))
-        })
-        let batchCount = groups.count
-        for (groupOffset, range) in groups.enumerated() {
-            try checkCancellation()
-            let chunk = Array(items[range])
-            let batchIndex = groupOffset + 1
-            let groupStart = 0.82 + 0.06 * Double(batchIndex - 1) / Double(max(1, batchCount))
-            let groupEnd = 0.82 + 0.06 * Double(batchIndex) / Double(max(1, batchCount))
-            progress(ProgressUpdate(
-                fraction: groupStart,
-                stage: "批量生成目标倍率",
-                detail: "第 \(batchIndex)/\(batchCount) 组 · 合并处理 \(chunk.count) 张 · 原生 \(inferenceScale)x → \(requestedScale)x"
-            ))
-            do {
-                _ = try await runner.run(
-                    executable: ffmpeg,
-                    arguments: batchImageResizeArguments(
-                        items: chunk,
-                        inferenceScale: inferenceScale,
-                        requestedScale: requestedScale
-                    ),
-                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                    onOutput: logForwarder(stage: "批量生成目标倍率", progress: progress)
-                )
-            } catch {
-                try rethrowIfCancelled(error)
-                progress(ProgressUpdate(
-                    fraction: max(groupStart, groupEnd - 0.001),
-                    stage: "批量生成目标倍率",
-                    detail: "合并处理失败，正在逐文件定位并隔离问题",
-                    kind: .log
-                ))
-                for item in chunk {
-                    try checkCancellation()
-                    do {
-                        _ = try await runner.run(
-                            executable: ffmpeg,
-                            arguments: [
-                                "-hide_banner", "-loglevel", "warning", "-y",
-                                "-i", item.inferenceOutput.path,
-                                "-frames:v", "1", "-update", "1",
-                                "-vf", resizeFilter(from: inferenceScale, to: requestedScale),
-                                item.stagedOutput.path,
-                            ],
-                            maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                            onOutput: logForwarder(stage: "生成目标倍率", progress: progress)
-                        )
-                    } catch {
-                        try rethrowIfCancelled(error)
-                        try? FileManager.default.removeItem(at: item.stagedOutput)
-                        failures[item.index] = error.localizedDescription
-                    }
-                }
-            }
-        }
-        return failures
-    }
-
-    private func batchImageResizeArguments(
-        items: [FaithfulImageBatchItem],
-        inferenceScale: Int,
-        requestedScale: Int
-    ) -> [String] {
-        var arguments = ["-hide_banner", "-loglevel", "warning", "-y"]
-        for item in items {
-            arguments.append(contentsOf: ["-i", item.inferenceOutput.path])
-        }
-        for (offset, item) in items.enumerated() {
-            arguments.append(contentsOf: [
-                "-map", "\(offset):v:0",
-                "-frames:v", "1",
-                "-update", "1",
-                "-vf", resizeFilter(from: inferenceScale, to: requestedScale),
-                item.stagedOutput.path,
-            ])
-        }
-        return arguments
-    }
-
-    private func batchImageDecodeFailures(
-        items: [FaithfulImageBatchItem],
-        requestedScale: Int,
-        ffmpeg: URL,
-        progress: @escaping ProgressHandler
-    ) async throws -> [Int: String] {
-        var failures: [Int: String] = [:]
-        let groups = Self.imageSubprocessBatchRanges(pixelCounts: items.map {
-            Self.scaledPixelCount(for: $0, scale: requestedScale)
-        })
-        let batchCount = groups.count
-        for (groupOffset, range) in groups.enumerated() {
-            try checkCancellation()
-            let chunk = Array(items[range])
-            let batchIndex = groupOffset + 1
-            let groupStart = 0.9 + 0.02 * Double(batchIndex - 1) / Double(max(1, batchCount))
-            let groupEnd = 0.9 + 0.02 * Double(batchIndex) / Double(max(1, batchCount))
-            progress(ProgressUpdate(
-                fraction: groupStart,
-                stage: "批量解码验收",
-                detail: "第 \(batchIndex)/\(batchCount) 组 · 一次完整解码 \(chunk.count) 张输出"
-            ))
-            do {
-                _ = try await runner.run(
-                    executable: ffmpeg,
-                    arguments: batchImageDecodeArguments(items: chunk),
-                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                    onOutput: logForwarder(stage: "批量解码验收", progress: progress)
-                )
-            } catch {
-                try rethrowIfCancelled(error)
-                if chunk.count == 1, let item = chunk.first {
-                    failures[item.index] = error.localizedDescription
-                    continue
-                }
-                progress(ProgressUpdate(
-                    fraction: max(groupStart, groupEnd - 0.001),
-                    stage: "批量解码验收",
-                    detail: "合并验收失败，正在逐文件定位并隔离损坏输出",
-                    kind: .log
-                ))
-                for item in chunk {
-                    try checkCancellation()
-                    do {
-                        try await validateImageDecodability(item.stagedOutput, ffmpeg: ffmpeg)
-                    } catch {
-                        try rethrowIfCancelled(error)
-                        failures[item.index] = error.localizedDescription
-                    }
-                }
-            }
-        }
-        return failures
-    }
-
-    private static func scaledPixelCount(for item: FaithfulImageBatchItem, scale: Int) -> Int64 {
-        let width = Int64(max(1, item.inputWidth))
-        let height = Int64(max(1, item.inputHeight))
-        let scale = Int64(max(1, scale))
-        let (basePixels, baseOverflow) = width.multipliedReportingOverflow(by: height)
-        let (scaleSquared, scaleOverflow) = scale.multipliedReportingOverflow(by: scale)
-        guard !baseOverflow, !scaleOverflow else { return Int64.max }
-        let (scaledPixels, scaledOverflow) = basePixels.multipliedReportingOverflow(by: scaleSquared)
-        return scaledOverflow ? Int64.max : scaledPixels
-    }
-
-    private func batchImageDecodeArguments(items: [FaithfulImageBatchItem]) -> [String] {
-        var arguments = ["-hide_banner", "-loglevel", "error"]
-        for item in items {
-            arguments.append(contentsOf: ["-i", item.stagedOutput.path])
-        }
-        for offset in items.indices {
-            arguments.append(contentsOf: [
-                "-map", "\(offset):v:0",
-                "-frames:v:\(offset)", "1",
-            ])
-        }
-        arguments.append(contentsOf: ["-f", "null", "-"])
-        return arguments
-    }
-
-    private func validateImageOutputMetadata(
-        _ output: URL,
-        expectedWidth: Int,
-        expectedHeight: Int
-    ) throws {
-        guard fileSize(of: output) > 0 else {
-            throw ProcessorError.outputValidationFailed("图片文件为空")
-        }
-        let size = try ImageQualityAuditor.orientedPixelSize(at: output)
-        guard size.width == expectedWidth, size.height == expectedHeight else {
-            throw ProcessorError.outputValidationFailed(
-                "图片尺寸应为 \(expectedWidth)x\(expectedHeight)，实际为 \(size.width)x\(size.height)"
-            )
-        }
-    }
-
-    private func validateImageDecodability(_ output: URL, ffmpeg: URL) async throws {
-        _ = try await runner.run(
-            executable: ffmpeg,
-            arguments: [
-                "-hide_banner", "-loglevel", "error",
-                "-i", output.path, "-frames:v", "1", "-f", "null", "-",
-            ],
-            maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
-        )
-    }
-
     private func validateImageOutput(
         _ output: URL,
         input: URL,
@@ -2344,7 +2046,7 @@ public final class MediaProcessor: @unchecked Sendable {
         guard !analyzedDurations.isEmpty else { return [] }
         var longest = Array(repeating: 0.0, count: analyzedDurations.count)
         var openFreezeStarts = Array<Double?>(repeating: nil, count: analyzedDurations.count)
-        for lineSlice in detectorOutput.split(whereSeparator: \Character.isNewline) {
+        for lineSlice in detectorOutput.split(whereSeparator: { $0.isNewline }) {
             let line = String(lineSlice)
             let index = freezeWindowIndex(in: line) ?? (analyzedDurations.count == 1 ? 0 : nil)
             guard let index, analyzedDurations.indices.contains(index) else { continue }
@@ -2453,7 +2155,7 @@ public final class MediaProcessor: @unchecked Sendable {
             maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
         )
         let lumaPrefix = "lavfi.signalstats.YAVG="
-        let lumaSamples = text.split(whereSeparator: \Character.isNewline).compactMap { line -> Double? in
+        let lumaSamples = text.split(whereSeparator: { $0.isNewline }).compactMap { line -> Double? in
             guard line.hasPrefix(lumaPrefix) else { return nil }
             return Double(line.dropFirst(lumaPrefix.count))
         }
@@ -2480,7 +2182,11 @@ public final class MediaProcessor: @unchecked Sendable {
         let format = json["format"] as? [String: Any]
         let width = numberInt(video["width"])
         let height = numberInt(video["height"])
-        let fps = Self.parseRate((video["avg_frame_rate"] as? String) ?? (video["r_frame_rate"] as? String) ?? "0/1")
+        let averageFrameRate = (video["avg_frame_rate"] as? String) ?? "0/1"
+        let realFrameRate = (video["r_frame_rate"] as? String) ?? averageFrameRate
+        let fps = Self.parseRate(averageFrameRate) > 0
+            ? Self.parseRate(averageFrameRate)
+            : Self.parseRate(realFrameRate)
         let duration = numberDouble(video["duration"]) ?? numberDouble(format?["duration"]) ?? 0
         let reportedFrames = numberInt(video["nb_frames"])
         let estimatedFrames = max(1, Int((duration * fps).rounded()))
@@ -2500,6 +2206,35 @@ public final class MediaProcessor: @unchecked Sendable {
         }
         let audioStartTimes = audioStreams.map { numberDouble($0["start_time"]) ?? videoStartTime }
         let audioCodecs = audioStreams.map { ($0["codec_name"] as? String) ?? "" }
+        let subtitleStreamCount = streams.filter { ($0["codec_type"] as? String) == "subtitle" }.count
+        let metadataReportsVFR = Self.isVariableFrameRate(
+            averageFrameRate: averageFrameRate,
+            realFrameRate: realFrameRate
+        )
+        let sampledTimestampsReportVFR = metadataReportsVFR
+            ? false
+            : try await sampledVideoHasVariableFrameRate(
+                input,
+                ffprobe: ffprobe,
+                nominalFrameRate: fps,
+                duration: duration,
+                expectedFrameCount: frameCount
+            )
+        if let issue = Self.videoInputCompatibilityIssue(
+            pixelFormat: (video["pix_fmt"] as? String) ?? "",
+            bitsPerRawSample: max(
+                numberInt(video["bits_per_raw_sample"]),
+                numberInt(video["bits_per_component"])
+            ),
+            colorTransfer: (video["color_transfer"] as? String) ?? "",
+            colorPrimaries: (video["color_primaries"] as? String) ?? "",
+            averageFrameRate: averageFrameRate,
+            realFrameRate: realFrameRate,
+            subtitleStreamCount: subtitleStreamCount,
+            hasVariableFrameTimestamps: sampledTimestampsReportVFR
+        ) {
+            throw ProcessorError.invalidMedia(issue)
+        }
         return MediaProbe(
             width: width,
             height: height,
@@ -2513,6 +2248,146 @@ public final class MediaProcessor: @unchecked Sendable {
             audioStreamStartTimes: audioStartTimes,
             audioStreamCodecs: audioCodecs
         )
+    }
+
+    /// The current frame pipeline intentionally emits 8-bit SDR CFR video and
+    /// the MP4 mux maps video plus audio only. Reject sources whose semantics
+    /// would otherwise be silently destroyed. This boundary can be removed
+    /// only after extraction, inference, encoding, muxing, and validation all
+    /// preserve the corresponding capability end to end.
+    public static func videoInputCompatibilityIssue(
+        pixelFormat: String,
+        bitsPerRawSample: Int,
+        colorTransfer: String,
+        colorPrimaries: String,
+        averageFrameRate: String,
+        realFrameRate: String,
+        subtitleStreamCount: Int,
+        hasVariableFrameTimestamps: Bool = false
+    ) -> String? {
+        let format = pixelFormat.lowercased()
+        let transfer = colorTransfer.lowercased()
+        let primaries = colorPrimaries.lowercased()
+        let highBitDepthMarkers = [
+            "p9", "p10", "p12", "p14", "p16", "p010", "p012", "p016",
+            "10le", "12le", "16le",
+        ]
+        let hasHighBitDepth = bitsPerRawSample > 8
+            || highBitDepthMarkers.contains(where: format.contains)
+        let hasHDRTransfer = ["smpte2084", "arib-std-b67", "hlg", "pq"].contains(where: transfer.contains)
+        let hasWideColor = primaries.contains("bt2020")
+        if hasHighBitDepth || hasHDRTransfer || hasWideColor {
+            return "检测到 HDR、广色域或高于 8-bit 的视频。当前增强管线只能可靠输出 8-bit SDR（Rec.709），继续处理会丢失动态范围或色彩。请先用剪辑软件导出 8-bit SDR Rec.709 副本后再处理，并保留原片。"
+        }
+        if subtitleStreamCount > 0 {
+            return "检测到 \(subtitleStreamCount) 条字幕轨。当前 MP4 合成不会保留字幕；请先导出无字幕副本，增强完成后再重新封装原字幕。"
+        }
+        if hasVariableFrameTimestamps
+            || isVariableFrameRate(averageFrameRate: averageFrameRate, realFrameRate: realFrameRate) {
+            return "检测到可变帧率视频。当前逐帧增强会按固定帧率重建，可能改变原始时间戳。请先转为恒定帧率（CFR）副本后再处理。"
+        }
+        return nil
+    }
+
+    public static func isVariableFrameRate(
+        averageFrameRate: String,
+        realFrameRate: String
+    ) -> Bool {
+        let average = parseRate(averageFrameRate)
+        let nominal = parseRate(realFrameRate)
+        guard average.isFinite, nominal.isFinite, average > 0, nominal > 0 else { return false }
+        return abs(average - nominal) / max(average, nominal) > 0.01
+    }
+
+    /// Detects VFR from one contiguous presentation-timestamp window even when
+    /// container metadata reports identical average and nominal rates. The
+    /// caller probes windows separately so repeated PTS and long local gaps are
+    /// evidence rather than being confused with overlap between sample ranges.
+    public static func hasVariableFrameTimestamps(
+        _ timestamps: [Double],
+        nominalFrameRate: Double
+    ) -> Bool {
+        let ordered = timestamps.filter(\.isFinite)
+        guard ordered.count >= 4 else { return false }
+        let nominalInterval = nominalFrameRate.isFinite && nominalFrameRate > 0
+            ? 1 / nominalFrameRate
+            : 0
+        var deltas: [Double] = []
+        deltas.reserveCapacity(ordered.count - 1)
+        for (earlier, later) in zip(ordered, ordered.dropFirst()) {
+            let delta = later - earlier
+            if delta <= 0.000_001 { return true }
+            deltas.append(delta)
+        }
+        deltas.sort()
+        guard deltas.count >= 3 else { return false }
+        let median = deltas[deltas.count / 2]
+        let reference = nominalInterval > 0 ? nominalInterval : median
+        let tolerance = max(0.001, reference * 0.08)
+        if nominalInterval > 0, abs(median - nominalInterval) > tolerance {
+            return true
+        }
+        return deltas.contains { abs($0 - median) > tolerance }
+    }
+
+    private func sampledVideoHasVariableFrameRate(
+        _ input: URL,
+        ffprobe: URL,
+        nominalFrameRate: Double,
+        duration: Double,
+        expectedFrameCount: Int
+    ) async throws -> Bool {
+        guard expectedFrameCount >= 4, duration > 0 else { return false }
+        let minimumFourFrameWindow = nominalFrameRate.isFinite && nominalFrameRate > 0
+            ? 4.25 / nominalFrameRate
+            : 3
+        let windowDuration = min(duration, max(3, minimumFourFrameWindow))
+        let finalStart = max(0, duration - windowDuration)
+        let starts = [0.0, finalStart * 0.25, finalStart * 0.5, finalStart * 0.75, finalStart]
+        var uniqueStarts: [Double] = []
+        for start in starts where uniqueStarts.last.map({ abs(start - $0) >= 0.25 }) ?? true {
+            uniqueStarts.append(start)
+        }
+        var sampledFrameCount = 0
+        var analyzedWindow = false
+        for start in uniqueStarts {
+            let interval = String(
+                format: "%.3f%%+%.3f",
+                locale: Locale(identifier: "en_US_POSIX"),
+                start,
+                windowDuration
+            )
+            let output = try await runner.run(
+                executable: ffprobe,
+                arguments: [
+                    "-v", "error",
+                    "-select_streams", "v:0",
+                    "-read_intervals", interval,
+                    "-show_frames",
+                    "-show_entries", "frame=best_effort_timestamp_time",
+                    "-of", "json",
+                    input.path,
+                ],
+                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
+            )
+            guard let data = output.data(using: .utf8),
+                  let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let frames = object["frames"] as? [[String: Any]] else {
+                throw ProcessorError.invalidMedia("无法验证视频是否为恒定帧率；请先导出 CFR 副本后再处理。")
+            }
+            let timestamps = frames.compactMap { numberDouble($0["best_effort_timestamp_time"]) }
+            sampledFrameCount += timestamps.count
+            guard timestamps.count >= 4 else { continue }
+            analyzedWindow = true
+            if Self.hasVariableFrameTimestamps(timestamps, nominalFrameRate: nominalFrameRate) {
+                return true
+            }
+        }
+        let minimumEvidence = min(expectedFrameCount, 4)
+        guard analyzedWindow, sampledFrameCount >= minimumEvidence else {
+            throw ProcessorError.invalidMedia("视频时间戳不足，无法确认恒定帧率；请先导出 CFR 副本后再处理。")
+        }
+        return false
     }
 
     public static func parseRate(_ value: String) -> Double {
@@ -2555,7 +2430,7 @@ public final class MediaProcessor: @unchecked Sendable {
         return directory
     }
 
-    private static func outputDirectory(for input: URL, override: URL?) -> URL {
+    static func outputDirectory(for input: URL, override: URL?) -> URL {
         (override ?? input.deletingLastPathComponent()
             .appendingPathComponent("JiGuang Vision Output", isDirectory: true)).standardizedFileURL
     }
@@ -2624,7 +2499,7 @@ public final class MediaProcessor: @unchecked Sendable {
         }
     }
 
-    private func fileSize(of url: URL) -> Int64 {
+    func fileSize(of url: URL) -> Int64 {
         let values = try? url.resourceValues(forKeys: [.fileSizeKey])
         return Int64(values?.fileSize ?? 0)
     }
@@ -2651,7 +2526,7 @@ public final class MediaProcessor: @unchecked Sendable {
     ) -> @Sendable (String) -> Void {
         let coalescer = LockedPercentProgressCoalescer(expectedItemCount: expectedItemCount)
         return { text in
-            let lines = text.split(whereSeparator: \Character.isNewline)
+            let lines = text.split(whereSeparator: { $0.isNewline })
             var foundPercent = false
             for lineSlice in lines {
                 let line = String(lineSlice)
@@ -2682,9 +2557,9 @@ public final class MediaProcessor: @unchecked Sendable {
         }
     }
 
-    private func logForwarder(stage: String, progress: @escaping ProgressHandler) -> @Sendable (String) -> Void {
+    func logForwarder(stage: String, progress: @escaping ProgressHandler) -> @Sendable (String) -> Void {
         { text in
-            for line in text.split(whereSeparator: \Character.isNewline) where !line.isEmpty {
+            for line in text.split(whereSeparator: { $0.isNewline }) where !line.isEmpty {
                 progress(ProgressUpdate(fraction: 0, stage: stage, detail: String(line), kind: .log))
             }
         }
@@ -2757,14 +2632,14 @@ public final class MediaProcessor: @unchecked Sendable {
         )
     }
 
-    private func checkCancellation() throws {
+    func checkCancellation() throws {
         cancellationLock.lock()
         let cancelled = cancellationRequested
         cancellationLock.unlock()
         if cancelled || Task.isCancelled { throw ProcessorError.cancelled }
     }
 
-    private func rethrowIfCancelled(_ error: Error) throws {
+    func rethrowIfCancelled(_ error: Error) throws {
         if error is CancellationError {
             throw CancellationError()
         }

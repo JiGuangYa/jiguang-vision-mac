@@ -3,40 +3,125 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_hardware_media:
+        description: Run the complete Real-ESRGAN/RIFE regression on a GPU self-hosted runner
+        required: false
+        type: boolean
+        default: false
+      run_gui_smoke:
+        description: Run Accessibility GUI smoke tests on an interactive self-hosted runner
+        required: false
+        type: boolean
+        default: false
+      run_vosr_regression:
+        description: Download the published VOSR model package and run the Core ML regression
+        required: false
+        type: boolean
+        default: false
+      vosr_release_tag:
+        description: Release tag containing JiGuang-VOSR-CoreML.zip
+        required: false
+        type: string
+        default: v1.0.26
+      run_notarization:
+        description: Require Developer ID signing, Apple notarization, stapling, and Gatekeeper validation
+        required: false
+        type: boolean
+        default: false
+      publish_release:
+        description: Commit the signed appcast to main, then publish a new non-overwriting Release
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: Existing v-prefixed git tag used by manual release publishing
+        required: false
+        type: string
+        default: ''
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: >-
+    ${{
+      (startsWith(github.ref, 'refs/tags/v') ||
+       (github.event_name == 'workflow_dispatch' && (inputs.run_notarization || inputs.publish_release))) &&
+      format('release-{0}', inputs.release_tag || github.ref_name) ||
+      format('ci-{0}-{1}', github.workflow, github.ref)
+    }}
+  cancel-in-progress: >-
+    ${{
+      !(startsWith(github.ref, 'refs/tags/v') ||
+        (github.event_name == 'workflow_dispatch' && (inputs.run_notarization || inputs.publish_release)))
+    }}
 
 permissions:
   contents: read
 
+env:
+  SWIFT_DETERMINISTIC_HASHING: 1
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  PACKAGE_ARTIFACT_NAME: adhoc-package-${{ github.run_id }}-${{ github.run_attempt }}
+  VOSR_COREML_ARCHIVE_SHA256: de31ac9d4d2d8da956a5145a17690036703699c9983eb614da3039c6ed47cdcd
+
 jobs:
   source-validation:
     name: Source and release metadata
-    runs-on: macos-latest
+    runs-on: macos-26
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Validate exact release ref before expensive work
+        if: >-
+          startsWith(github.ref, 'refs/tags/v') ||
+          (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        run: |
+          expected_tag="v$(tr -d '[:space:]' < VERSION)"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            release_tag="$GITHUB_REF_NAME"
+          else
+            [[ "$INPUT_RUN_NOTARIZATION" == "true" ]] || {
+              echo "publish_release 必须与 run_notarization 同时启用。" >&2
+              exit 1
+            }
+            release_tag="$INPUT_RELEASE_TAG"
+          fi
+          [[ "$release_tag" == "$expected_tag" ]] || {
+            echo "发布标签必须精确等于 ${expected_tag}，实际为 ${release_tag:-<空>}。" >&2
+            exit 1
+          }
+          git fetch --no-tags --force origin \
+            "refs/tags/$release_tag:refs/tags/$release_tag"
+          tag_commit="$(git rev-parse "refs/tags/$release_tag^{}")"
+          workflow_commit="$(git rev-parse "$GITHUB_SHA^{}")"
+          [[ "$tag_commit" == "$workflow_commit" ]] || {
+            echo "工作流提交 $workflow_commit 与标签 $release_tag 的提交 $tag_commit 不一致。" >&2
+            exit 1
+          }
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_RUN_NOTARIZATION: ${{ inputs.run_notarization }}
 
       - name: Validate project metadata and scripts
         run: ./scripts/validate-project.sh
 
   build-and-selftest:
-    name: ${{ matrix.configuration }} strict build and self-test
-    runs-on: macos-latest
-    timeout-minutes: 20
+    name: ${{ matrix.os }} ${{ matrix.configuration }} strict build and self-test
+    needs: source-validation
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
+        os: [macos-14, macos-15, macos-26]
         configuration: [debug, release]
-    env:
-      SWIFT_DETERMINISTIC_HASHING: 1
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Show Swift version
         run: swift --version
@@ -54,3 +139,486 @@ jobs:
         run: ".build/$CONFIGURATION/jgv-selftest"
         env:
           CONFIGURATION: ${{ matrix.configuration }}
+
+  package-and-media-smoke:
+    name: Package, ZIP, signature structure, and deterministic media smoke
+    needs: [source-validation, build-and-selftest]
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Restore verified AI tool cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            vendor/tools
+            vendor/models
+          key: jgv-vendor-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup-macos.sh', 'patches/**') }}
+          restore-keys: |
+            jgv-vendor-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install regression command dependencies
+        run: |
+          for formula in jq ripgrep; do
+            brew list --versions "$formula" >/dev/null 2>&1 || brew install "$formula"
+          done
+
+      - name: Prepare pinned backends and build ad-hoc package
+        run: ./scripts/setup-macos.sh
+        env:
+          JGV_SWIFT_SCRATCH_PATH: ${{ runner.temp }}/jgv-package-build
+
+      - name: Verify loose app and ZIP
+        run: >-
+          ./scripts/verify-release-artifacts.sh
+          --signature ad-hoc
+          "dist/JiGuang Vision.app"
+          "dist/JiGuang-Vision.zip"
+
+      - name: Run deterministic packaged-media smoke
+        run: ./scripts/ci-media-smoke.sh "dist/JiGuang Vision.app" | tee "${RUNNER_TEMP}/media-smoke.log"
+
+      - name: Upload package for downstream gated jobs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ${{ env.PACKAGE_ARTIFACT_NAME }}
+          path: dist/JiGuang-Vision.zip
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload package diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: package-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/media-smoke.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  hardware-media-regression:
+    name: Real GPU media regression
+    if: github.event_name == 'workflow_dispatch' && inputs.run_hardware_media
+    needs: package-and-media-smoke
+    runs-on: [self-hosted, macos, arm64]
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download verified ad-hoc package
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: ${{ env.PACKAGE_ARTIFACT_NAME }}
+          path: dist
+
+      - name: Extract packaged resources
+        run: ditto -x -k "dist/JiGuang-Vision.zip" dist
+
+      - name: Verify runner prerequisites
+        run: |
+          for command_name in brew ffmpeg ffprobe jq rg swift; do
+            command -v "$command_name" >/dev/null 2>&1 || {
+              echo "GPU runner 缺少命令：$command_name" >&2
+              exit 1
+            }
+          done
+          system_profiler SPDisplaysDataType
+
+      - name: Run complete Real-ESRGAN and RIFE regression
+        run: ./scripts/regression-test.sh | tee "${RUNNER_TEMP}/hardware-media.log"
+        env:
+          JGV_SWIFT_SCRATCH_PATH: ${{ runner.temp }}/jgv-hardware-media-build
+
+      - name: Upload hardware-media diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: hardware-media-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/hardware-media.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  gui-smoke:
+    name: Interactive Accessibility GUI smoke
+    if: github.event_name == 'workflow_dispatch' && inputs.run_gui_smoke
+    needs: package-and-media-smoke
+    runs-on: [self-hosted, macos, arm64]
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download verified ad-hoc package
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: ${{ env.PACKAGE_ARTIFACT_NAME }}
+          path: dist
+
+      - name: Extract package
+        run: ditto -x -k "dist/JiGuang-Vision.zip" dist
+
+      - name: Require interactive Accessibility authorization
+        run: |
+          if [[ "$(stat -f %Su /dev/console)" == "root" ]]; then
+            echo "GUI runner 没有已登录的桌面用户，不能执行 Accessibility 测试。" >&2
+            exit 1
+          fi
+          echo "runner 必须已在系统设置中授予 Accessibility 权限；未授权时测试会明确失败。"
+
+      - name: Run GUI smoke test
+        run: ./scripts/ui-smoke-test.sh | tee "${RUNNER_TEMP}/gui-smoke.log"
+
+      - name: Upload GUI diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: gui-smoke-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gui-smoke.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  vosr-regression:
+    name: Published VOSR Core ML regression
+    if: github.event_name == 'workflow_dispatch' && inputs.run_vosr_regression
+    needs: build-and-selftest
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install media dependencies
+        run: |
+          for formula in ffmpeg ripgrep; do
+            brew list --versions "$formula" >/dev/null 2>&1 || brew install "$formula"
+          done
+
+      - name: Download exact published model asset
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vosr"
+          gh release download "$VOSR_RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern JiGuang-VOSR-CoreML.zip \
+            --dir "${RUNNER_TEMP}/vosr"
+          actual_sha256="$(shasum -a 256 "${RUNNER_TEMP}/vosr/JiGuang-VOSR-CoreML.zip" | awk '{print $1}')"
+          [[ "$actual_sha256" == "$VOSR_COREML_ARCHIVE_SHA256" ]] || {
+            echo "VOSR ZIP SHA-256 不匹配：$actual_sha256" >&2
+            exit 1
+          }
+          ./scripts/install-generative-models.sh "${RUNNER_TEMP}/vosr/JiGuang-VOSR-CoreML.zip"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VOSR_RELEASE_TAG: ${{ inputs.vosr_release_tag }}
+
+      - name: Run native Core ML regression
+        run: ./scripts/regression-generative.sh | tee "${RUNNER_TEMP}/vosr-regression.log"
+        env:
+          JGV_SWIFT_SCRATCH_PATH: ${{ runner.temp }}/jgv-vosr-build
+
+      - name: Upload VOSR diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: vosr-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/vosr-regression.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  sign-and-notarize:
+    name: Developer ID, notarization, stapling, and Gatekeeper
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_notarization)
+    needs: package-and-media-smoke
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download verified ad-hoc package
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: ${{ env.PACKAGE_ARTIFACT_NAME }}
+          path: dist
+
+      - name: Extract package
+        run: ditto -x -k "dist/JiGuang-Vision.zip" dist
+
+      - name: Import certificate, sign, notarize, staple, and assess
+        run: |
+          keychain_path="${RUNNER_TEMP}/jgv-signing.keychain-db"
+          export JGV_KEYCHAIN_PASSWORD="$(uuidgen)$(uuidgen)"
+          cleanup_keychain() {
+            security delete-keychain "$keychain_path" 2>/dev/null || true
+          }
+          trap cleanup_keychain EXIT
+          ./scripts/import-developer-id.sh "$keychain_path"
+          export JGV_NOTARY_PROFILE="jgv-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export JGV_NOTARY_KEYCHAIN="$keychain_path"
+          ./scripts/store-notary-credentials.sh "$keychain_path" "$JGV_NOTARY_PROFILE"
+          unset JGV_NOTARY_PASSWORD
+          ./scripts/sign-and-notarize.sh \
+            "dist/JiGuang Vision.app" \
+            "dist/JiGuang-Vision-notarized.zip"
+        env:
+          JGV_DEVELOPER_ID_CERTIFICATE_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_BASE64 }}
+          JGV_DEVELOPER_ID_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD }}
+          JGV_DEVELOPER_ID_APPLICATION: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION }}
+          JGV_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          JGV_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          JGV_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+
+      - name: Upload notarized release candidate
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: notarized-package-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/JiGuang-Vision-notarized.zip
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  publish-sparkle-release:
+    name: Publish notarized ZIP and authenticated private-repo appcast
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_notarization && inputs.publish_release)
+    needs: sign-and-notarize
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve tag, bind commit, and load current signed feed
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            release_tag="$GITHUB_REF_NAME"
+          else
+            release_tag="$INPUT_RELEASE_TAG"
+          fi
+          [[ -n "$release_tag" ]] || {
+            echo "手动发布必须提供 release_tag。" >&2
+            exit 1
+          }
+          [[ "$release_tag" == "v$(tr -d '[:space:]' < VERSION)" ]] || {
+            echo "release_tag 与 VERSION 不一致：$release_tag / $(cat VERSION)" >&2
+            exit 1
+          }
+          git fetch --no-tags --force origin \
+            "refs/tags/$release_tag:refs/tags/$release_tag"
+          tag_commit="$(git rev-parse "refs/tags/$release_tag^{}")"
+          workflow_commit="$(git rev-parse "$GITHUB_SHA^{}")"
+          [[ "$tag_commit" == "$workflow_commit" ]] || {
+            echo "工作流提交 $workflow_commit 与标签提交 $tag_commit 不一致。" >&2
+            exit 1
+          }
+          git fetch origin main --depth=1
+          git show origin/main:appcast.xml > "${RUNNER_TEMP}/previous-appcast.xml" || {
+            echo "origin/main 缺少 appcast.xml，禁止发布。" >&2
+            exit 1
+          }
+          echo "RELEASE_TAG=$release_tag" >> "$GITHUB_ENV"
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+
+      - name: Download notarized package
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: notarized-package-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist
+
+      - name: Preflight Sparkle key, archive, version monotonicity, and signed feed
+        run: |
+          : "${SPARKLE_PRIVATE_KEY:?缺少 SPARKLE_PRIVATE_KEY，禁止上传未签名更新。}"
+          preflight_dir="${RUNNER_TEMP}/sparkle-preflight"
+          mkdir -p "$preflight_dir"
+          ./scripts/generate-appcast.sh \
+            dist/JiGuang-Vision-notarized.zip \
+            "$RELEASE_TAG" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/assets/1" \
+            "$preflight_dir" \
+            "${RUNNER_TEMP}/previous-appcast.xml"
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          JGV_SWIFT_SCRATCH_PATH: ${{ runner.temp }}/jgv-appcast-swift
+
+      - name: Download and verify pinned VOSR model package
+        run: |
+          mkdir -p dist/release
+          gh release download "$VOSR_SOURCE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern JiGuang-VOSR-CoreML.zip \
+            --dir dist/release
+          actual_sha256="$(shasum -a 256 dist/release/JiGuang-VOSR-CoreML.zip | awk '{print $1}')"
+          [[ "$actual_sha256" == "$VOSR_COREML_ARCHIVE_SHA256" ]] || {
+            echo "VOSR ZIP SHA-256 不匹配：$actual_sha256" >&2
+            exit 1
+          }
+          ./scripts/install-generative-models.sh dist/release/JiGuang-VOSR-CoreML.zip
+          echo "VOSR ZIP SHA-256 已匹配固定发行摘要：$actual_sha256"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VOSR_SOURCE_TAG: ${{ inputs.vosr_release_tag || 'v1.0.26' }}
+
+      - name: Refuse an existing Release before mutation
+        run: |
+          error_file="${RUNNER_TEMP}/release-lookup-error.log"
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
+            > /dev/null 2> "$error_file"; then
+            echo "Release $RELEASE_TAG 已存在；正式 Release 不允许覆盖或 clobber。" >&2
+            exit 1
+          fi
+          grep -q 'HTTP 404' "$error_file" || {
+            echo "无法可靠确认 Release 是否存在：" >&2
+            cat "$error_file" >&2
+            exit 1
+          }
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Stage draft, commit appcast to main, then publish atomically
+        run: |
+          draft_created=0
+          appcast_pushed=0
+          release_published=0
+          cleanup_failed_release() {
+            status="$?"
+            trap - EXIT
+            if [[ "$status" != "0" && "$draft_created" == "1" ]]; then
+              if [[ "$appcast_pushed" == "0" ]]; then
+                echo "发布失败；删除尚未写入 main feed 的 draft Release。" >&2
+                gh release delete "$RELEASE_TAG" \
+                  --repo "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
+              elif [[ "$release_published" == "0" ]]; then
+                echo "appcast 已安全推送但 draft 发布失败；保留 draft 供立即恢复，禁止删除资产。" >&2
+              fi
+            fi
+            exit "$status"
+          }
+          trap cleanup_failed_release EXIT
+
+          install -m 644 \
+            dist/JiGuang-Vision-notarized.zip \
+            dist/release/JiGuang-Vision.zip
+          gh release create "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --draft \
+            --title "JiGuang Vision $RELEASE_TAG" \
+            --generate-notes
+          draft_created=1
+          gh release upload "$RELEASE_TAG" \
+            dist/release/JiGuang-Vision.zip \
+            dist/release/JiGuang-VOSR-CoreML.zip \
+            --repo "$GITHUB_REPOSITORY"
+
+          asset_id="$(
+            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
+              --jq '[.assets[] | select(.name == "JiGuang-Vision.zip")] | if length == 1 then .[0].id else empty end'
+          )"
+          [[ "$asset_id" =~ ^[1-9][0-9]*$ ]] || {
+            echo "无法取得唯一的 JiGuang-Vision.zip asset id。" >&2
+            exit 1
+          }
+          asset_url="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"
+          ./scripts/generate-appcast.sh \
+            dist/JiGuang-Vision-notarized.zip \
+            "$RELEASE_TAG" "$asset_url" dist/release \
+            "${RUNNER_TEMP}/previous-appcast.xml"
+          gh release upload "$RELEASE_TAG" \
+            dist/release/appcast.xml \
+            --repo "$GITHUB_REPOSITORY"
+
+          app_sha256="$(shasum -a 256 dist/release/JiGuang-Vision.zip | awk '{print $1}')"
+          vosr_sha256="$(shasum -a 256 dist/release/JiGuang-VOSR-CoreML.zip | awk '{print $1}')"
+          appcast_sha256="$(shasum -a 256 dist/release/appcast.xml | awk '{print $1}')"
+          remote_app_digest="$(
+            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
+              --jq '[.assets[] | select(.name == "JiGuang-Vision.zip")] | if length == 1 then .[0].digest else empty end'
+          )"
+          remote_vosr_digest="$(
+            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
+              --jq '[.assets[] | select(.name == "JiGuang-VOSR-CoreML.zip")] | if length == 1 then .[0].digest else empty end'
+          )"
+          remote_appcast_digest="$(
+            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
+              --jq '[.assets[] | select(.name == "appcast.xml")] | if length == 1 then .[0].digest else empty end'
+          )"
+          [[ "$remote_app_digest" == "sha256:$app_sha256" ]] || {
+            echo "GitHub 应用资产摘要不匹配：$remote_app_digest" >&2
+            exit 1
+          }
+          [[ "$remote_vosr_digest" == "sha256:$vosr_sha256" ]] || {
+            echo "GitHub VOSR 资产摘要不匹配：$remote_vosr_digest" >&2
+            exit 1
+          }
+          [[ "$remote_appcast_digest" == "sha256:$appcast_sha256" ]] || {
+            echo "GitHub appcast 资产摘要不匹配：$remote_appcast_digest" >&2
+            exit 1
+          }
+
+          main_worktree="${RUNNER_TEMP}/jgv-main-appcast-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          base_main="$(git rev-parse origin/main)"
+          git worktree add --detach "$main_worktree" "$base_main"
+          install -m 644 dist/release/appcast.xml "$main_worktree/appcast.xml"
+          git -C "$main_worktree" config user.name "github-actions[bot]"
+          git -C "$main_worktree" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$main_worktree" add appcast.xml
+          [[ "$(git -C "$main_worktree" diff --cached --name-only)" == "appcast.xml" ]] || {
+            echo "安全检查失败：appcast 提交必须且只能修改 appcast.xml。" >&2
+            exit 1
+          }
+          if git -C "$main_worktree" diff --cached --quiet; then
+            echo "新 Release 没有产生 appcast 变化，拒绝发布。" >&2
+            exit 1
+          fi
+          git -C "$main_worktree" commit -m "Update Sparkle appcast for $RELEASE_TAG"
+          remote_main="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+          [[ "$remote_main" == "$base_main" ]] || {
+            echo "main 在发布期间发生变化；未覆盖他人提交。" >&2
+            exit 1
+          }
+          git -C "$main_worktree" push origin HEAD:refs/heads/main
+          appcast_pushed=1
+
+          for attempt in 1 2 3; do
+            if gh release edit "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" --draft=false; then
+              release_published=1
+              break
+            fi
+            sleep "$((attempt * 2))"
+          done
+          [[ "$release_published" == "1" ]] || {
+            echo "appcast 已提交 main，但 GitHub draft 连续三次发布失败。" >&2
+            exit 1
+          }
+          [[ "$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" == "false" ]] || {
+            echo "Release 发布后仍处于 draft 状态。" >&2
+            exit 1
+          }
+          trap - EXIT
+          echo "Release 已完成：全预检 → draft 资产 → main appcast → 正式 publish。"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          JGV_SWIFT_SCRATCH_PATH: ${{ runner.temp }}/jgv-appcast-swift
+
+      - name: Upload release evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: sparkle-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            dist/release/JiGuang-Vision.zip
+            dist/release/appcast.xml
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0

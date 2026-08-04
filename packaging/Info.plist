@@ -5,7 +5,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleDisplayName</key>
-    <string>JiGuang Vision Mac</string>
+    <string>JiGuang Vision</string>
     <key>CFBundleExecutable</key>
     <string>JiGuangVisionMac</string>
     <key>CFBundleIdentifier</key>
@@ -13,13 +13,15 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>JiGuang Vision Mac</string>
+    <string>JiGuang Vision</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.26</string>
+	<string>1.1.0</string>
 	<key>CFBundleVersion</key>
-	<string>27</string>
+	<string>28</string>
     <key>NSHumanReadableCopyright</key>
     <string>Copyright © 2026 JiGuang. All rights reserved.</string>
     <key>CFBundleDocumentTypes</key>
@@ -46,5 +48,25 @@
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>SUFeedURL</key>
+    <string>https://raw.githubusercontent.com/JiGuangYa/jiguang-vision-mac/main/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>DjcuOB0mFtjV/BgUT0+THKf3b7U2MDah3VlPnBxCLDk=</string>
+    <key>SUVerifyUpdateBeforeExtraction</key>
+    <true/>
+    <key>SURequireSignedFeed</key>
+    <true/>
+    <key>SUSignedFeedFailureExpirationInterval</key>
+    <integer>0</integer>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUAutomaticallyUpdate</key>
+    <false/>
+    <key>SUAllowsAutomaticUpdates</key>
+    <true/>
+    <key>SUScheduledCheckInterval</key>
+    <integer>86400</integer>
+    <key>SUSendProfileInfo</key>
+    <false/>
 </dict>
 </plist>

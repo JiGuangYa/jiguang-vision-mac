@@ -1,0 +1,650 @@
+import Foundation
+
+/// Resolves every existing ancestor before reattaching a not-yet-created
+/// output suffix. Foundation leaves a symlink unresolved when the final path
+/// does not exist, which is the normal first-run state for an output folder.
+private func canonicalFaithfulImageOutputDirectory(_ directory: URL) -> URL {
+    var ancestor = directory.standardizedFileURL
+    var missingComponents: [String] = []
+    let manager = FileManager.default
+
+    while !manager.fileExists(atPath: ancestor.path) {
+        let parent = ancestor.deletingLastPathComponent()
+        guard parent.path != ancestor.path else { break }
+        missingComponents.append(ancestor.lastPathComponent)
+        ancestor = parent
+    }
+
+    var canonical = ancestor.resolvingSymlinksInPath().standardizedFileURL
+    for component in missingComponents.reversed() {
+        canonical.appendPathComponent(component, isDirectory: true)
+    }
+    return canonical.standardizedFileURL
+}
+
+/// A contiguous faithful-upscale subprocess unit. Jobs retain their original
+/// input range so reports and terminal progress can always be reassembled in
+/// submission order.
+public struct FaithfulImageSchedulingJob: Sendable, Equatable {
+    public let inputRange: Range<Int>
+    public let outputDirectory: URL
+    public let estimatedOutputPixels: Int64
+
+    public init(
+        inputRange: Range<Int>,
+        outputDirectory: URL,
+        estimatedOutputPixels: Int64
+    ) {
+        self.inputRange = inputRange
+        self.outputDirectory = canonicalFaithfulImageOutputDirectory(outputDirectory)
+        self.estimatedOutputPixels = max(1, estimatedOutputPixels)
+    }
+}
+
+struct FaithfulImageJobOutcome: Sendable {
+    let index: Int
+    let report: BatchProcessingReport
+}
+
+struct FaithfulImageBatchItem: Sendable {
+    let index: Int
+    let input: URL
+    let preparedInput: URL
+    let inputWidth: Int
+    let inputHeight: Int
+    let preferredOutput: URL
+    let inferenceOutput: URL
+    let stagedOutput: URL
+}
+
+struct FaithfulImageAuditOutcome: Sendable {
+    let position: Int
+    let metrics: ImageQualityMetrics?
+    let failure: String?
+}
+
+final class OrderedFaithfulProgressSink: @unchecked Sendable {
+    private let lock = NSLock()
+    private let progress: MediaProcessor.ProgressHandler
+    private var lastFraction = 0.0
+
+    init(progress: @escaping MediaProcessor.ProgressHandler) {
+        self.progress = progress
+    }
+
+    /// Lifecycle events are forwarded at the exact commit/failure boundary.
+    /// Delaying a completed-file event to preserve cross-directory display
+    /// order would leave a crash window where the output exists but the
+    /// recovery journal does not know it was committed. Final reports remain
+    /// input ordered through the indexed result array below.
+    func submit(_ update: ProgressUpdate) {
+        lock.lock()
+        emitLocked(update)
+        lock.unlock()
+    }
+
+    private func emitLocked(_ update: ProgressUpdate) {
+        let fraction = max(lastFraction, update.fraction)
+        lastFraction = fraction
+        progress(ProgressUpdate(
+            fraction: fraction,
+            stage: update.stage,
+            detail: update.detail,
+            kind: update.kind,
+            input: update.input
+        ))
+    }
+}
+
+extension MediaProcessor {
+    /// A 96 MP cap bounds decoded output pressure across every concurrently
+    /// active Real-ESRGAN process, rather than applying the limit separately to
+    /// each process. One oversized image is admitted alone to guarantee
+    /// forward progress.
+    public static let maximumConcurrentFaithfulImagePixels: Int64 = 96_000_000
+
+    /// Runs faithful image subprocesses in deterministic, resource-bounded
+    /// waves. Distinct output directories may overlap only on machines with
+    /// enough unified memory; one directory always has a single writer.
+    func processFaithfulImageGroups(
+        inputs: [URL],
+        options: ProcessingOptions,
+        tools: ToolchainStatus,
+        progress: @escaping ProgressHandler
+    ) async throws -> BatchProcessingReport {
+        let inferenceScale = options.model.inferenceScale(for: options.scale)
+        let jobs = Self.faithfulImageSchedulingJobs(
+            inputs: inputs,
+            outputDirectory: options.outputDirectory,
+            scale: max(inferenceScale, options.scale)
+        )
+        let taskLimit = Self.faithfulImageInferenceConcurrency(
+            activeProcessorCount: ProcessInfo.processInfo.activeProcessorCount,
+            physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory
+        )
+        let waves = Self.faithfulImageExecutionWaves(
+            jobs: jobs,
+            maximumConcurrentTasks: taskLimit
+        )
+        let progressSink = OrderedFaithfulProgressSink(progress: progress)
+        var reports = Array<BatchProcessingReport?>(repeating: nil, count: jobs.count)
+        var jobOffset = 0
+
+        progressSink.submit(ProgressUpdate(
+            fraction: 0,
+            stage: "忠实图片有界调度",
+            detail: "最多 \(taskLimit) 路 · 总输出像素预算 96 MP · \(jobs.count) 个稳定任务",
+            kind: .log,
+            input: inputs.first
+        ))
+
+        for (waveOffset, wave) in waves.enumerated() {
+            try checkCancellation()
+            let waveStartIndex = jobOffset
+            let wavePixels = wave.reduce(Int64(0)) { total, job in
+                let cost = max(1, job.estimatedOutputPixels)
+                return total > Int64.max - cost ? Int64.max : total + cost
+            }
+            let waveBudgetDetail = wavePixels <= Self.maximumConcurrentFaithfulImagePixels
+                ? "峰值 \(wavePixels / 1_000_000)/96 MP"
+                : "超大单图 \(wavePixels / 1_000_000) MP 独占运行"
+            progressSink.submit(ProgressUpdate(
+                fraction: Double(wave.first?.inputRange.lowerBound ?? 0) / Double(inputs.count),
+                stage: "忠实图片有界调度",
+                detail: "第 \(waveOffset + 1)/\(waves.count) 波 · \(wave.count) 个进程 · \(waveBudgetDetail)",
+                kind: .log,
+                input: wave.first?.inputRange.first.map { inputs[$0] }
+            ))
+
+            try await withThrowingTaskGroup(of: FaithfulImageJobOutcome.self) { group in
+                for (waveIndex, job) in wave.enumerated() {
+                    let resultIndex = waveStartIndex + waveIndex
+                    let child = MediaProcessor(runner: runner.makeIndependentRunner())
+                    let childIdentifier = UUID()
+                    guard registerChildProcessor(child, identifier: childIdentifier) else {
+                        throw ProcessorError.cancelled
+                    }
+                    group.addTask { [self] in
+                        defer { unregisterChildProcessor(identifier: childIdentifier) }
+                        let groupInputs = Array(inputs[job.inputRange])
+                        guard let firstInput = groupInputs.first else {
+                            return FaithfulImageJobOutcome(
+                                index: resultIndex,
+                                report: BatchProcessingReport(outputs: [], failures: [])
+                            )
+                        }
+                        let base = Double(job.inputRange.lowerBound) / Double(inputs.count)
+                        let span = Double(job.inputRange.count) / Double(inputs.count)
+                        let groupedProgress: ProgressHandler = { update in
+                            progressSink.submit(ProgressUpdate(
+                                fraction: base + update.fraction * span,
+                                stage: update.stage,
+                                detail: update.detail,
+                                kind: update.kind,
+                                input: update.input ?? firstInput
+                            ))
+                        }
+                        groupedProgress(ProgressUpdate(
+                            fraction: 0,
+                            stage: "批量图片分组 \(resultIndex + 1)/\(jobs.count)",
+                            detail: "同一输出目录复用一次模型 · \(groupInputs.count) 张 · 独占写入 · 预算 \(job.estimatedOutputPixels / 1_000_000) MP",
+                            kind: .log,
+                            input: firstInput
+                        ))
+                        let report: BatchProcessingReport
+                        if groupInputs.count > 1 {
+                            report = try await child.processFaithfulImageBatch(
+                                inputs: groupInputs,
+                                options: options,
+                                tools: tools,
+                                outputDirectory: job.outputDirectory,
+                                progress: groupedProgress
+                            )
+                        } else {
+                            report = try await child.processBatchIndividually(
+                                inputs: groupInputs,
+                                mode: .imageUpscale,
+                                options: options,
+                                tools: tools,
+                                encoderFallbackHandler: nil,
+                                progress: groupedProgress
+                            )
+                        }
+                        return FaithfulImageJobOutcome(index: resultIndex, report: report)
+                    }
+                }
+
+                for try await outcome in group {
+                    reports[outcome.index] = outcome.report
+                }
+            }
+            jobOffset += wave.count
+        }
+
+        return BatchProcessingReport(
+            outputs: reports.compactMap { $0 }.flatMap(\.outputs),
+            failures: reports.compactMap { $0 }.flatMap(\.failures)
+        )
+    }
+
+    /// ImageIO may internally parallelize decoding, so quality audits use at
+    /// most half of the active CPUs and never more than four workers.
+    public static func imageQualityAuditConcurrency(activeProcessorCount: Int) -> Int {
+        min(4, max(1, activeProcessorCount / 2))
+    }
+
+    /// Stable audit waves cap both CPU work and aggregate decoded output
+    /// pixels. A single image larger than the budget is admitted alone so
+    /// unusually large valid inputs still make forward progress.
+    public static func imageQualityAuditExecutionWaves(
+        pixelCounts: [Int64],
+        maximumConcurrentTasks: Int,
+        maximumPixels: Int64 = maximumConcurrentFaithfulImagePixels
+    ) -> [[Int]] {
+        guard !pixelCounts.isEmpty else { return [] }
+        let taskLimit = max(1, maximumConcurrentTasks)
+        let pixelLimit = max(1, maximumPixels)
+        var waves: [[Int]] = []
+        var next = 0
+
+        while next < pixelCounts.count {
+            var wave: [Int] = []
+            var pixels: Int64 = 0
+            while next < pixelCounts.count, wave.count < taskLimit {
+                let cost = max(1, pixelCounts[next])
+                let overflows = pixels > Int64.max - cost
+                let exceedsBudget = !wave.isEmpty && (overflows || pixels + cost > pixelLimit)
+                if exceedsBudget { break }
+                wave.append(next)
+                pixels = overflows ? Int64.max : pixels + cost
+                next += 1
+            }
+            if wave.isEmpty {
+                wave.append(next)
+                next += 1
+            }
+            waves.append(wave)
+        }
+        return waves
+    }
+
+    /// Returns stable contiguous groups whose inputs resolve to the same output
+    /// directory. Revisited directories form later jobs and the wave scheduler
+    /// prevents those writers from overlapping.
+    public static func faithfulImageBatchRanges(
+        inputs: [URL],
+        outputDirectory override: URL?
+    ) -> [Range<Int>] {
+        guard !inputs.isEmpty else { return [] }
+        if override != nil { return [0..<inputs.count] }
+
+        var ranges: [Range<Int>] = []
+        var start = 0
+        var previousDirectory = outputDirectory(for: inputs[0], override: nil).path
+        for index in inputs.indices.dropFirst() {
+            let directory = outputDirectory(for: inputs[index], override: nil).path
+            if directory != previousDirectory {
+                ranges.append(start..<index)
+                start = index
+                previousDirectory = directory
+            }
+        }
+        ranges.append(start..<inputs.count)
+        return ranges
+    }
+
+    /// Builds stable, contiguous subprocess groups constrained by both item
+    /// count and decoded pixel volume. A single oversized image is still
+    /// admitted so callers always make progress.
+    public static func imageSubprocessBatchRanges(
+        pixelCounts: [Int64],
+        maximumItems: Int = 32,
+        maximumPixels: Int64 = maximumConcurrentFaithfulImagePixels
+    ) -> [Range<Int>] {
+        guard !pixelCounts.isEmpty else { return [] }
+        let itemLimit = max(1, maximumItems)
+        let pixelLimit = max(1, maximumPixels)
+        var ranges: [Range<Int>] = []
+        var start = 0
+        var accumulatedPixels: Int64 = 0
+
+        for index in pixelCounts.indices {
+            let pixels = max(1, pixelCounts[index])
+            let wouldOverflow = accumulatedPixels > Int64.max - pixels
+            let exceedsItemLimit = index - start >= itemLimit
+            let exceedsPixelLimit = accumulatedPixels > 0
+                && (wouldOverflow || accumulatedPixels + pixels > pixelLimit)
+            if exceedsItemLimit || exceedsPixelLimit {
+                ranges.append(start..<index)
+                start = index
+                accumulatedPixels = 0
+            }
+            accumulatedPixels = accumulatedPixels > Int64.max - pixels
+                ? Int64.max
+                : accumulatedPixels + pixels
+        }
+        ranges.append(start..<pixelCounts.count)
+        return ranges
+    }
+
+    /// Every Real-ESRGAN invocation targets GPU 0 and owns a separate model
+    /// graph. A 16 GB unified-memory Mac therefore remains single-process. Two
+    /// processes are allowed only when both CPU capacity and at least 32 GiB of
+    /// physical memory are available; the pixel budget remains the stronger
+    /// bound for large images.
+    public static func faithfulImageInferenceConcurrency(
+        activeProcessorCount: Int,
+        physicalMemoryBytes: UInt64
+    ) -> Int {
+        let thirtyTwoGiB = UInt64(32) * 1_024 * 1_024 * 1_024
+        guard activeProcessorCount >= 8, physicalMemoryBytes >= thirtyTwoGiB else { return 1 }
+        return 2
+    }
+
+    /// Stable FIFO waves enforce task count, aggregate output pixels, and one
+    /// active writer per output directory. The directory constraint preserves
+    /// deterministic collision numbering even for selections ordered A/B/A.
+    public static func faithfulImageExecutionWaves(
+        jobs: [FaithfulImageSchedulingJob],
+        maximumConcurrentTasks: Int,
+        maximumPixels: Int64 = maximumConcurrentFaithfulImagePixels
+    ) -> [[FaithfulImageSchedulingJob]] {
+        guard !jobs.isEmpty else { return [] }
+        let taskLimit = max(1, maximumConcurrentTasks)
+        let pixelLimit = max(1, maximumPixels)
+        var waves: [[FaithfulImageSchedulingJob]] = []
+        var next = 0
+
+        while next < jobs.count {
+            var wave: [FaithfulImageSchedulingJob] = []
+            var directories = Set<String>()
+            var pixels: Int64 = 0
+
+            while next < jobs.count, wave.count < taskLimit {
+                let job = jobs[next]
+                let directory = faithfulImageOutputDirectoryKey(job.outputDirectory)
+                let cost = max(1, job.estimatedOutputPixels)
+                let overflows = pixels > Int64.max - cost
+                let exceedsPixels = !wave.isEmpty && (overflows || pixels + cost > pixelLimit)
+                let conflictsWithWriter = directories.contains(directory)
+                if exceedsPixels || conflictsWithWriter { break }
+
+                wave.append(job)
+                directories.insert(directory)
+                pixels = overflows ? Int64.max : pixels + cost
+                next += 1
+            }
+
+            // The first job may exceed the budget, but it must run alone so a
+            // very large valid image cannot permanently stall the queue.
+            if wave.isEmpty {
+                wave.append(jobs[next])
+                next += 1
+            }
+            waves.append(wave)
+        }
+        return waves
+    }
+
+    static func faithfulImageSchedulingJobs(
+        inputs: [URL],
+        outputDirectory override: URL?,
+        scale: Int
+    ) -> [FaithfulImageSchedulingJob] {
+        let scale = max(1, scale)
+        var jobs: [FaithfulImageSchedulingJob] = []
+        for directoryRange in faithfulImageBatchRanges(inputs: inputs, outputDirectory: override) {
+            let pixelCounts = directoryRange.map { index -> Int64 in
+                guard let size = try? ImageQualityAuditor.orientedPixelSize(at: inputs[index]) else {
+                    return 1
+                }
+                return scaledPixelCount(width: size.width, height: size.height, scale: scale)
+            }
+            guard let first = directoryRange.first else { continue }
+            // A child may later hand as much as one complete 96 MP subgroup to
+            // FFmpeg. Budget the worst possible active subgroup, not only the
+            // largest Real-ESRGAN input, so two children cannot each consume a
+            // separate 96 MP allowance at the same time. A single oversized
+            // image keeps its true cost and is scheduled alone.
+            let estimatedPeakPixels = faithfulImageConcurrentPixelCost(pixelCounts: pixelCounts)
+            jobs.append(FaithfulImageSchedulingJob(
+                inputRange: directoryRange,
+                outputDirectory: outputDirectory(for: inputs[first], override: override),
+                estimatedOutputPixels: estimatedPeakPixels
+            ))
+        }
+        return jobs
+    }
+
+    /// Conservative peak pixel cost for one directory job. Internal FFmpeg
+    /// work is split at 96 MP, so a multi-image job costs the smaller of its
+    /// aggregate pixels and that cap. An individual oversized image must retain
+    /// its real cost so the wave scheduler runs it alone.
+    public static func faithfulImageConcurrentPixelCost(pixelCounts: [Int64]) -> Int64 {
+        guard !pixelCounts.isEmpty else { return 1 }
+        var total: Int64 = 0
+        var largest: Int64 = 1
+        for rawCount in pixelCounts {
+            let count = max(1, rawCount)
+            largest = max(largest, count)
+            total = total > Int64.max - count ? Int64.max : total + count
+        }
+        if largest > maximumConcurrentFaithfulImagePixels { return largest }
+        return min(total, maximumConcurrentFaithfulImagePixels)
+    }
+
+    /// Writer isolation is intentionally conservative: resolving symlinks and
+    /// folding case serializes aliases on normal case-insensitive APFS. On a
+    /// case-sensitive volume it may serialize two distinct case-only paths,
+    /// which costs concurrency but cannot compromise output correctness.
+    public static func faithfulImageOutputDirectoryKey(_ directory: URL) -> String {
+        canonicalFaithfulImageOutputDirectory(directory).path
+            .precomposedStringWithCanonicalMapping
+            .lowercased()
+    }
+
+    static func scaledPixelCount(width: Int, height: Int, scale: Int) -> Int64 {
+        let width = Int64(max(1, width))
+        let height = Int64(max(1, height))
+        let scale = Int64(max(1, scale))
+        let (basePixels, baseOverflow) = width.multipliedReportingOverflow(by: height)
+        let (scaleSquared, scaleOverflow) = scale.multipliedReportingOverflow(by: scale)
+        guard !baseOverflow, !scaleOverflow else { return Int64.max }
+        let (pixels, overflow) = basePixels.multipliedReportingOverflow(by: scaleSquared)
+        return overflow ? Int64.max : pixels
+    }
+
+    func resizeFilter(from inferenceScale: Int, to requestedScale: Int) -> String {
+        "scale=iw*\(requestedScale)/\(inferenceScale):ih*\(requestedScale)/\(inferenceScale):flags=lanczos"
+    }
+
+    func batchImageResizeFailures(
+        items: [FaithfulImageBatchItem],
+        inferenceScale: Int,
+        requestedScale: Int,
+        ffmpeg: URL,
+        progress: @escaping ProgressHandler
+    ) async throws -> [Int: String] {
+        var failures: [Int: String] = [:]
+        let groups = Self.imageSubprocessBatchRanges(pixelCounts: items.map {
+            Self.scaledPixelCount(for: $0, scale: max(inferenceScale, requestedScale))
+        })
+        let batchCount = groups.count
+        for (groupOffset, range) in groups.enumerated() {
+            try checkCancellation()
+            let chunk = Array(items[range])
+            let batchIndex = groupOffset + 1
+            let groupStart = 0.82 + 0.06 * Double(batchIndex - 1) / Double(max(1, batchCount))
+            let groupEnd = 0.82 + 0.06 * Double(batchIndex) / Double(max(1, batchCount))
+            progress(ProgressUpdate(
+                fraction: groupStart,
+                stage: "批量生成目标倍率",
+                detail: "第 \(batchIndex)/\(batchCount) 组 · 合并处理 \(chunk.count) 张 · 原生 \(inferenceScale)x → \(requestedScale)x"
+            ))
+            do {
+                _ = try await runner.run(
+                    executable: ffmpeg,
+                    arguments: batchImageResizeArguments(
+                        items: chunk,
+                        inferenceScale: inferenceScale,
+                        requestedScale: requestedScale
+                    ),
+                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                    onOutput: logForwarder(stage: "批量生成目标倍率", progress: progress)
+                )
+            } catch {
+                try rethrowIfCancelled(error)
+                progress(ProgressUpdate(
+                    fraction: max(groupStart, groupEnd - 0.001),
+                    stage: "批量生成目标倍率",
+                    detail: "合并处理失败，正在逐文件定位并隔离问题",
+                    kind: .log
+                ))
+                for item in chunk {
+                    try checkCancellation()
+                    do {
+                        _ = try await runner.run(
+                            executable: ffmpeg,
+                            arguments: [
+                                "-hide_banner", "-loglevel", "warning", "-y",
+                                "-i", item.inferenceOutput.path,
+                                "-frames:v", "1", "-update", "1",
+                                "-vf", resizeFilter(from: inferenceScale, to: requestedScale),
+                                item.stagedOutput.path,
+                            ],
+                            maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                            onOutput: logForwarder(stage: "生成目标倍率", progress: progress)
+                        )
+                    } catch {
+                        try rethrowIfCancelled(error)
+                        try? FileManager.default.removeItem(at: item.stagedOutput)
+                        failures[item.index] = error.localizedDescription
+                    }
+                }
+            }
+        }
+        return failures
+    }
+
+    private func batchImageResizeArguments(
+        items: [FaithfulImageBatchItem],
+        inferenceScale: Int,
+        requestedScale: Int
+    ) -> [String] {
+        var arguments = ["-hide_banner", "-loglevel", "warning", "-y"]
+        for item in items {
+            arguments.append(contentsOf: ["-i", item.inferenceOutput.path])
+        }
+        for (offset, item) in items.enumerated() {
+            arguments.append(contentsOf: [
+                "-map", "\(offset):v:0",
+                "-frames:v", "1",
+                "-update", "1",
+                "-vf", resizeFilter(from: inferenceScale, to: requestedScale),
+                item.stagedOutput.path,
+            ])
+        }
+        return arguments
+    }
+
+    func batchImageDecodeFailures(
+        items: [FaithfulImageBatchItem],
+        requestedScale: Int,
+        ffmpeg: URL,
+        progress: @escaping ProgressHandler
+    ) async throws -> [Int: String] {
+        var failures: [Int: String] = [:]
+        let groups = Self.imageSubprocessBatchRanges(pixelCounts: items.map {
+            Self.scaledPixelCount(for: $0, scale: requestedScale)
+        })
+        let batchCount = groups.count
+        for (groupOffset, range) in groups.enumerated() {
+            try checkCancellation()
+            let chunk = Array(items[range])
+            let batchIndex = groupOffset + 1
+            let groupStart = 0.9 + 0.02 * Double(batchIndex - 1) / Double(max(1, batchCount))
+            let groupEnd = 0.9 + 0.02 * Double(batchIndex) / Double(max(1, batchCount))
+            progress(ProgressUpdate(
+                fraction: groupStart,
+                stage: "批量解码验收",
+                detail: "第 \(batchIndex)/\(batchCount) 组 · 一次完整解码 \(chunk.count) 张输出"
+            ))
+            do {
+                _ = try await runner.run(
+                    executable: ffmpeg,
+                    arguments: batchImageDecodeArguments(items: chunk),
+                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                    onOutput: logForwarder(stage: "批量解码验收", progress: progress)
+                )
+            } catch {
+                try rethrowIfCancelled(error)
+                if chunk.count == 1, let item = chunk.first {
+                    failures[item.index] = error.localizedDescription
+                    continue
+                }
+                progress(ProgressUpdate(
+                    fraction: max(groupStart, groupEnd - 0.001),
+                    stage: "批量解码验收",
+                    detail: "合并验收失败，正在逐文件定位并隔离损坏输出",
+                    kind: .log
+                ))
+                for item in chunk {
+                    try checkCancellation()
+                    do {
+                        try await validateImageDecodability(item.stagedOutput, ffmpeg: ffmpeg)
+                    } catch {
+                        try rethrowIfCancelled(error)
+                        failures[item.index] = error.localizedDescription
+                    }
+                }
+            }
+        }
+        return failures
+    }
+
+    private static func scaledPixelCount(for item: FaithfulImageBatchItem, scale: Int) -> Int64 {
+        scaledPixelCount(width: item.inputWidth, height: item.inputHeight, scale: scale)
+    }
+
+    private func batchImageDecodeArguments(items: [FaithfulImageBatchItem]) -> [String] {
+        var arguments = ["-hide_banner", "-loglevel", "error"]
+        for item in items {
+            arguments.append(contentsOf: ["-i", item.stagedOutput.path])
+        }
+        for offset in items.indices {
+            arguments.append(contentsOf: [
+                "-map", "\(offset):v:0",
+                "-frames:v:\(offset)", "1",
+            ])
+        }
+        arguments.append(contentsOf: ["-f", "null", "-"])
+        return arguments
+    }
+
+    func validateImageOutputMetadata(
+        _ output: URL,
+        expectedWidth: Int,
+        expectedHeight: Int
+    ) throws {
+        guard fileSize(of: output) > 0 else {
+            throw ProcessorError.outputValidationFailed("图片文件为空")
+        }
+        let size = try ImageQualityAuditor.orientedPixelSize(at: output)
+        guard size.width == expectedWidth, size.height == expectedHeight else {
+            throw ProcessorError.outputValidationFailed(
+                "图片尺寸应为 \(expectedWidth)x\(expectedHeight)，实际为 \(size.width)x\(size.height)"
+            )
+        }
+    }
+
+    func validateImageDecodability(_ output: URL, ffmpeg: URL) async throws {
+        _ = try await runner.run(
+            executable: ffmpeg,
+            arguments: [
+                "-hide_banner", "-loglevel", "error",
+                "-i", output.path, "-frames:v", "1", "-f", "null", "-",
+            ],
+            maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
+        )
+    }
+}

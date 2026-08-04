@@ -35,7 +35,7 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
         guard let instanceLeaseError = instanceLease.acquisitionError else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "JiGuang Vision Mac 已在运行"
+        alert.messageText = "JiGuang Vision 已在运行"
         alert.informativeText = instanceLeaseError
         alert.addButton(withTitle: "退出此实例")
         alert.runModal()
@@ -114,15 +114,20 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
 struct JiGuangVisionMacApp: App {
     @NSApplicationDelegateAdaptor(JiGuangApplicationDelegate.self) private var appDelegate
     @StateObject private var model = AppModel()
+    @StateObject private var updateController = UpdateController()
 
     var body: some Scene {
-        Window("JiGuang Vision Mac", id: "main") {
+        Window("JiGuang Vision", id: "main") {
             ContentView(model: model)
                 .frame(minWidth: 940, minHeight: 680)
                 .onAppear { appDelegate.connect(to: model) }
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("检查更新…") { updateController.checkForUpdates() }
+                    .disabled(!updateController.canCheckForUpdates)
+            }
             CommandGroup(after: .newItem) {
                 Button("选择文件…") { model.chooseFiles() }
                     .keyboardShortcut("o")
@@ -154,6 +159,10 @@ struct JiGuangVisionMacApp: App {
                 Button("安装 VOSR 模型包…") { model.chooseAndInstallGenerativeModels() }
                     .disabled(model.isProcessing || model.isGeneratingPreview || model.isInstallingGenerativeModels || model.isScanningFiles)
             }
+        }
+
+        Settings {
+            UpdateSettingsView(updateController: updateController)
         }
     }
 }
