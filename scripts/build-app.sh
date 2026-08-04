@@ -319,6 +319,10 @@ if ! codesign --verify --deep --strict "$loose_verify_dir/$app_name"; then
   exit 1
 fi
 rm -rf "$loose_verify_dir"
+if [[ -d "$previous_app_bundle" ]]; then
+  find "$previous_app_bundle" -depth -delete
+  echo "新构建验证通过；已删除上一构建备份。"
+fi
 
 echo "构建完成：$app_bundle"
 echo "版本：$declared_version"

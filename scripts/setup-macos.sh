@@ -251,12 +251,14 @@ if [[ "${1:-}" == "--install" ]]; then
   source_app="$project_dir/dist/JiGuang Vision.app"
   target_app="/Applications/JiGuang Vision.app"
   legacy_target_app="/Applications/JiGuang Vision Mac.app"
+  install_backups=()
   mkdir -p "$HOME/Applications"
   for existing_app in "$target_app" "$legacy_target_app"; do
     if [[ -e "$existing_app" ]]; then
       existing_name="$(basename "$existing_app" .app)"
       backup="$HOME/Applications/${existing_name}.previous.$(date +%Y%m%d-%H%M%S).app"
       mv "$existing_app" "$backup"
+      install_backups+=("$backup")
       echo "旧版本已备份到：$backup"
     fi
   done
@@ -265,5 +267,11 @@ if [[ "${1:-}" == "--install" ]]; then
   xattr -d com.apple.FinderInfo "$target_app" 2>/dev/null || true
   codesign --force --deep --sign - "$target_app"
   codesign --verify --deep --strict "$target_app"
+  for backup in "${install_backups[@]}"; do
+    if [[ -d "$backup" ]]; then
+      find "$backup" -depth -delete
+      echo "新版本验证通过；已删除安装备份：$backup"
+    fi
+  done
   echo "已安装到：$target_app"
 fi

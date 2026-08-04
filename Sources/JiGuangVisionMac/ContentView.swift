@@ -20,6 +20,7 @@ private final class DropURLCollector: @unchecked Sendable {
     }
 }
 
+@MainActor
 private enum BrandAssets {
     static let appIcon: NSImage? = {
         guard let url = Bundle.main.url(forResource: "AppIcon", withExtension: "png") else {
