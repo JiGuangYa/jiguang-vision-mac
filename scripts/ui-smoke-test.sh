@@ -5,8 +5,10 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 project_dir="$(cd "$script_dir/.." && pwd)"
 app_path="${JGV_UI_TEST_APP:-${1:-$project_dir/dist/JiGuang Vision.app}}"
 source_app_path=""
+temporary_app_path=""
 app_executable=""
 current_uid="$(id -u)"
+lsregister_path="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 test_home=""
 test_token=""
 pid_file=""
@@ -30,6 +32,24 @@ isolated_data=""
 fail() {
   echo "界面冒烟测试失败：$1" >&2
   exit 1
+}
+
+unregister_temporary_app() {
+  local attempt
+
+  [[ -n "$test_home" ]] || return 0
+  [[ "$temporary_app_path" == "$test_home/JiGuang Vision.app" ]] || return 0
+  [[ -d "$temporary_app_path" && -x "$lsregister_path" ]] || return 0
+  for attempt in 1 2 3; do
+    if "$lsregister_path" -u "$temporary_app_path" >/dev/null 2>&1; then
+      if [[ -d "$source_app_path" ]]; then
+        "$lsregister_path" -f "$source_app_path" >/dev/null 2>&1 || true
+      fi
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "警告：未能注销临时应用的 LaunchServices 记录：$temporary_app_path" >&2
 }
 
 owns_test_process() {
@@ -102,6 +122,8 @@ cleanup() {
     done
   fi
 
+  unregister_temporary_app
+
   if [[ "$exit_status" != "0" && "${JGV_UI_SMOKE_KEEP_FAILURE:-0}" == "1" ]]; then
     echo "已保留失败现场：$test_home" >&2
     return
@@ -127,7 +149,8 @@ fi
 test_home="$(mktemp -d /tmp/jgv-ui-smoke-home.XXXXXX)"
 test_token="$(uuidgen)"
 pid_file="$test_home/test-app.pid"
-app_path="$test_home/JiGuang Vision.app"
+temporary_app_path="$test_home/JiGuang Vision.app"
+app_path="$temporary_app_path"
 ditto --noextattr "$source_app_path" "$app_path"
 mv \
   "$app_path/Contents/Resources/tools/realesrgan-ncnn-vulkan" \
@@ -211,6 +234,7 @@ JGV_UI_TEST_TMP_DIR="$isolated_tmp" \
 JGV_UI_TEST_CACHE_DIR="$isolated_cache" \
 JGV_UI_TEST_CONFIG_DIR="$isolated_config" \
 JGV_UI_TEST_DATA_DIR="$isolated_data" \
+JGV_UI_TEST_APPEARANCE="${JGV_UI_SMOKE_APPEARANCE:-}" \
 swift - <<'SWIFT'
 import AppKit
 import ApplicationServices
@@ -254,6 +278,33 @@ func accessibleName(_ element: AXUIElement) -> String? {
     (attribute(element, kAXDescriptionAttribute as CFString) as? String)
         ?? (attribute(element, kAXTitleAttribute as CFString) as? String)
         ?? (attribute(element, kAXValueAttribute as CFString) as? String)
+}
+
+func elementSize(_ element: AXUIElement) -> CGSize? {
+    guard let rawValue = attribute(element, kAXSizeAttribute as CFString) else { return nil }
+    let value = rawValue as! AXValue
+    guard AXValueGetType(value) == .cgSize else { return nil }
+    var size = CGSize.zero
+    guard AXValueGetValue(value, .cgSize, &size) else { return nil }
+    return size
+}
+
+func setElementSize(_ element: AXUIElement, _ requestedSize: CGSize) -> Bool {
+    var size = requestedSize
+    guard let value = AXValueCreate(.cgSize, &size) else { return false }
+    return AXUIElementSetAttributeValue(
+        element,
+        kAXSizeAttribute as CFString,
+        value
+    ) == .success
+}
+
+func elementFrame(_ element: AXUIElement) -> CGRect? {
+    guard let size = elementSize(element), let rawOrigin = attribute(element, kAXPositionAttribute as CFString) else { return nil }
+    let origin = rawOrigin as! AXValue
+    var point = CGPoint.zero
+    guard AXValueGetType(origin) == .cgPoint, AXValueGetValue(origin, .cgPoint, &point) else { return nil }
+    return CGRect(origin: point, size: size)
 }
 
 func containsAccessibleText(_ element: AXUIElement, _ expected: String) -> Bool {
@@ -374,6 +425,32 @@ func restoreGeneralPasteboard(_ snapshot: [[NSPasteboard.PasteboardType: Data]])
     if !items.isEmpty { _ = NSPasteboard.general.writeObjects(items) }
 }
 
+func sendKey(
+    _ keyCode: CGKeyCode,
+    flags: CGEventFlags = [],
+    application: NSRunningApplication
+) throws {
+    guard let keyDown = CGEvent(
+        keyboardEventSource: nil,
+        virtualKey: keyCode,
+        keyDown: true
+    ), let keyUp = CGEvent(
+        keyboardEventSource: nil,
+        virtualKey: keyCode,
+        keyDown: false
+    ) else {
+        throw SmokeFailure.message("无法创建键盘回归事件")
+    }
+    keyDown.flags = flags
+    keyUp.flags = flags
+    // Keep synthetic keys within the test-owned app even if another window
+    // becomes foreground while a long regression is running.
+    keyDown.postToPid(application.processIdentifier)
+    usleep(35_000)
+    keyUp.postToPid(application.processIdentifier)
+    usleep(150_000)
+}
+
 func runSmokeTest() -> Int32 {
     guard AXIsProcessTrusted() else {
         fputs("界面冒烟测试失败：当前终端没有“辅助功能”权限，请在系统设置 → 隐私与安全性 → 辅助功能中授权后重试\n", stderr)
@@ -419,6 +496,7 @@ func runSmokeTest() -> Int32 {
         "JGV_UI_SMOKE_SLOW_READY": slowReadyPath,
         "JGV_UI_SMOKE_SLOW_RELEASE": slowReleasePath,
         "JGV_UI_SMOKE_STUBBORN_PID": stubbornPIDPath,
+        "JGV_UI_TEST_APPEARANCE": environment["JGV_UI_TEST_APPEARANCE"] ?? "",
     ]
     let configuration = NSWorkspace.OpenConfiguration()
     configuration.createsNewApplicationInstance = true
@@ -550,6 +628,15 @@ func runSmokeTest() -> Int32 {
         }
     }
 
+    func requireRemoval(_ filename: String, enabled: Bool) throws {
+        try waitFor("队列行 \(filename) 的移除状态为 \(enabled)", application: application) {
+            guard let queue = find(root, identifier: "queue.list"),
+                  let button = find(queue, role: kAXButtonRole as String, name: "移除 \(filename)") else { return false }
+            return (attribute(button, kAXEnabledAttribute as CFString) as? NSNumber)?.boolValue == enabled
+        }
+        print("队列行移除状态通过：\(filename)，enabled=\(enabled)")
+    }
+
     func press(_ target: AXUIElement, description: String) throws {
         let result = AXUIElementPerformAction(target, kAXPressAction as CFString)
         guard result == .success || result == .cannotComplete else {
@@ -572,23 +659,33 @@ func runSmokeTest() -> Int32 {
         try press(disclosure, description: "高级质量与保真设置")
     }
 
-    func scrollMainContentToTop() throws {
-        guard let scrollBar = firstVerticalScrollBar(root) else {
+    func scrollMainContent(to value: Double) throws {
+        let scrollRoot = find(root, identifier: "workspace.inspector") ?? root
+        guard let scrollBar = firstVerticalScrollBar(scrollRoot) else {
             throw SmokeFailure.message("找不到主内容滚动条")
         }
         guard AXUIElementSetAttributeValue(
             scrollBar,
             kAXValueAttribute as CFString,
-            NSNumber(value: 0)
+            NSNumber(value: min(max(value, 0), 1))
         ) == .success else {
-            throw SmokeFailure.message("无法把主内容滚动到顶部")
+            throw SmokeFailure.message("无法滚动主内容")
         }
         RunLoop.current.run(until: Date().addingTimeInterval(0.25))
     }
 
+    func scrollMainContentToTop() throws {
+        try scrollMainContent(to: 0)
+    }
+
     func isSelected(_ identifier: String) -> Bool {
         guard let target = find(root, identifier: identifier) else { return false }
-        return (attribute(target, kAXSelectedAttribute as CFString) as? NSNumber)?.boolValue == true
+        if (attribute(target, kAXSelectedAttribute as CFString) as? NSNumber)?.boolValue == true {
+            return true
+        }
+        let role = attribute(target, kAXRoleAttribute as CFString) as? String
+        return role == kAXRadioButtonRole as String &&
+            (attribute(target, kAXValueAttribute as CFString) as? NSNumber)?.boolValue == true
     }
 
     func openDocuments(_ urls: [URL]) throws {
@@ -669,9 +766,148 @@ func runSmokeTest() -> Int32 {
             find(root, identifier: "mode.imageUpscale") != nil
         }
 
+        guard let mainWindow = (attribute(root, kAXWindowsAttribute as CFString) as? [AXUIElement])?.first,
+              setElementSize(mainWindow, CGSize(width: 760, height: 620)) else {
+            throw SmokeFailure.message("无法将主窗口调整为 760×620 紧凑验收尺寸")
+        }
+        try waitFor("主窗口进入 760×620 紧凑布局", application: application) {
+            guard let size = elementSize(mainWindow) else { return false }
+            return abs(size.width - 760) <= 1 && abs(size.height - 620) <= 1
+                && find(root, identifier: "toolbar.inspector") != nil
+        }
+
+        try require("toolbar.inspector", label: "处理设置")
+        try press("toolbar.inspector")
+        try waitFor("紧凑窗口显示设置面板", application: application) {
+            find(root, identifier: "workspace.inspector.close") != nil
+                && find(root, identifier: "settings.restoreDefaults") != nil
+        }
+        try press("workspace.inspector.close")
+        try waitFor("点击完成后设置面板已关闭", application: application) {
+            find(root, identifier: "workspace.inspector.close") == nil
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        try sendKey(34, flags: [.maskCommand, .maskAlternate], application: application)
+        try waitFor("设置快捷键打开紧凑面板", application: application) {
+            find(root, identifier: "workspace.inspector.close") != nil
+        }
+        try sendKey(53, application: application)
+        try waitFor("Escape 关闭紧凑面板", application: application) {
+            find(root, identifier: "workspace.inspector.close") == nil
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        guard setElementSize(mainWindow, CGSize(width: 1180, height: 820)) else {
+            throw SmokeFailure.message("无法调整为预览工作台尺寸")
+        }
+        try waitFor("宽窗口显示右侧检查器", application: application) {
+            find(root, identifier: "workspace.inspector") != nil
+                && find(root, identifier: "settings.restoreDefaults") != nil
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        try press("toolbar.inspector")
+        try waitFor("用户可主动隐藏检查器", application: application) {
+            find(root, identifier: "workspace.inspector") == nil
+        }
+        guard setElementSize(mainWindow, CGSize(width: 760, height: 620)) else {
+            throw SmokeFailure.message("无法缩小已隐藏检查器的窗口")
+        }
+        try waitFor("隐藏检查器后进入窄窗口", application: application) {
+            elementSize(mainWindow)?.width == 760
+        }
+        guard setElementSize(mainWindow, CGSize(width: 1180, height: 820)) else {
+            throw SmokeFailure.message("无法恢复已隐藏检查器的窗口宽度")
+        }
+        try waitFor("恢复宽窗口保留用户隐藏选择", application: application) {
+            elementSize(mainWindow)?.width == 1180
+                && find(root, identifier: "workspace.inspector") == nil
+        }
+        try press("toolbar.inspector")
+        try waitFor("用户可重新显示检查器", application: application) {
+            find(root, identifier: "workspace.inspector") != nil
+        }
+
         initialMode = modeIdentifiers.first(where: isSelected)
         guard initialMode != nil else {
             throw SmokeFailure.message("四种任务模式均未处于选中状态")
+        }
+
+        try require("mode.group", label: "任务模式", role: kAXRadioGroupRole as String)
+        guard let modeGroup = find(root, identifier: "mode.group"),
+              let groupValue = attribute(modeGroup, kAXValueAttribute as CFString) as? String,
+              groupValue.contains("已选择"),
+              groupValue.contains("共 4 项") else {
+            throw SmokeFailure.message("任务模式组没有暴露当前选择与总项数")
+        }
+        for identifier in modeIdentifiers {
+            let target = try element(identifier)
+            guard attribute(target, kAXRoleAttribute as CFString) as? String == kAXRadioButtonRole as String else {
+                throw SmokeFailure.message("任务控件 \(identifier) 不是原生单选按钮")
+            }
+        }
+
+        for identifier in modeIdentifiers {
+            try press(identifier)
+            try waitFor("切换任务控件 \(identifier)", application: application) {
+                modeIdentifiers.filter(isSelected).count == 1 && isSelected(identifier)
+            }
+        }
+        if let initialMode {
+            try press(initialMode)
+            try waitFor("恢复初始任务模式", application: application) {
+                modeIdentifiers.filter(isSelected).count == 1 && isSelected(initialMode)
+            }
+        }
+
+        try press("mode.imageUpscale")
+        try openDocuments([goodInput])
+        try waitFor("图片队列进入主界面", application: application) {
+            guard let queue = find(root, identifier: "queue.list") else { return false }
+            return containsAccessibleText(queue, "good.png")
+                && find(root, identifier: "workspace.preview.dimensions") != nil
+        }
+        try requireRemoval("good.png", enabled: true)
+        try require("workspace.queue.resize", label: "队列高度")
+        let queueResize = try element("workspace.queue.resize")
+        guard AXUIElementSetAttributeValue(queueResize, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success else {
+            throw SmokeFailure.message("队列高度无法获得键盘焦点")
+        }
+        // AX accepts a focus request before SwiftUI has applied it. Do not
+        // send the first key into the preceding control during that transition.
+        try waitFor("队列分隔条实际获得键盘焦点", application: application) {
+            attribute(queueResize, kAXFocusedAttribute as CFString) as? Bool == true
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        try sendKey(126, application: application)
+        try waitFor("方向键增加队列高度", application: application) {
+            attribute(queueResize, kAXValueDescriptionAttribute as CFString) as? String == "200"
+        }
+        try sendKey(125, application: application)
+        try waitFor("方向键恢复队列高度且不改变浏览素材", application: application) {
+            attribute(queueResize, kAXValueDescriptionAttribute as CFString) as? String == "180"
+                && (find(root, identifier: "workspace.preview.filename").flatMap {
+                    attribute($0, kAXValueAttribute as CFString) as? String
+                } == "good.png")
+        }
+        try press("mode.videoInterpolate")
+        try waitFor("切换视频模式后图片队列安全停放", application: application) {
+            isSelected("mode.videoInterpolate") && find(root, identifier: "queue.list") == nil
+        }
+        try press("mode.imageUpscale")
+        try waitFor("返回图片模式后恢复队列", application: application) {
+            guard isSelected("mode.imageUpscale"),
+                  let queue = find(root, identifier: "queue.list") else { return false }
+            return containsAccessibleText(queue, "good.png")
+        }
+        try press("settings.restoreDefaults")
+        try waitFor("恢复默认参数不清空队列", application: application) {
+            guard isSelected("mode.imageUpscale"),
+                  let queue = find(root, identifier: "queue.list") else { return false }
+            return containsAccessibleText(queue, "good.png")
+        }
+        try press("queue.clear")
+        try waitFor("清空队列测试现场", application: application) {
+            find(root, identifier: "queue.list") == nil
+                && find(root, identifier: "input.chooseFiles") != nil
         }
 
         try require("mode.imageUpscale", label: "图片超分")
@@ -679,6 +915,9 @@ func runSmokeTest() -> Int32 {
         try require("input.chooseFiles", label: description("input.chooseFiles") == "选择图片" ? "选择图片" : "选择视频")
         try require("input.chooseFolder", label: "选择素材文件夹")
         try require("settings.restoreDefaults", label: "恢复默认处理设置")
+        if let environmentDisclosure = find(root, role: kAXDisclosureTriangleRole as String, name: "本机环境") {
+            try press(environmentDisclosure, description: "展开环境详情")
+        }
         try require("environment.refresh", label: "重新检查本机环境")
         try require("environment.ffmpeg", label: "FFmpeg", role: kAXStaticTextRole as String)
         try require("environment.summary", label: "本机环境状态")
@@ -769,13 +1008,20 @@ func runSmokeTest() -> Int32 {
         }
         try press(cancelRedactedSave, description: "取消保存脱敏诊断")
 
+        try scrollMainContentToTop()
         try press("mode.videoInterpolate")
-        try waitFor("视频补帧设置", application: application) {
+        try waitFor("视频补帧模式", application: application) {
             isSelected("mode.videoInterpolate") &&
-                description("input.dropZone") == "视频导入区" &&
-                find(root, identifier: "settings.interpolationFactor") != nil &&
-                find(root, identifier: "settings.videoCodec") != nil &&
-                find(root, identifier: "settings.videoQuality") != nil
+                description("input.dropZone") == "视频导入区"
+        }
+        try scrollMainContentToTop()
+        try waitFor("视频补帧主设置", application: application) {
+            find(root, identifier: "settings.interpolationFactor") != nil &&
+                find(root, identifier: "settings.videoCodec") != nil
+        }
+        try scrollMainContent(to: 0.35)
+        try waitFor("视频质量设置", application: application) {
+            find(root, identifier: "settings.videoQuality") != nil
         }
         try require("input.chooseFiles", label: "选择视频")
         try require("processing.start", enabled: false)
@@ -792,12 +1038,18 @@ func runSmokeTest() -> Int32 {
 
         try scrollMainContentToTop()
         try press("mode.imageUpscale")
-        try waitFor("图片超分设置", application: application) {
+        try waitFor("图片超分模式", application: application) {
             isSelected("mode.imageUpscale") &&
-                description("input.dropZone") == "图片导入区" &&
-                find(root, identifier: "settings.imageEngine") != nil &&
-                find(root, identifier: "settings.upscaleModel") != nil &&
-                find(root, identifier: "settings.upscaleFactor") != nil
+                description("input.dropZone") == "图片导入区"
+        }
+        try scrollMainContentToTop()
+        try waitFor("图片超分主设置", application: application) {
+            find(root, identifier: "settings.imageEngine") != nil &&
+                find(root, identifier: "settings.upscaleModel") != nil
+        }
+        try scrollMainContent(to: 0.35)
+        try waitFor("图片放大倍率设置", application: application) {
+            find(root, identifier: "settings.upscaleFactor") != nil
         }
         try require("input.chooseFiles", label: "选择图片")
         try require("processing.start", enabled: false)
@@ -873,6 +1125,7 @@ func runSmokeTest() -> Int32 {
             throw SmokeFailure.message("取消完整日志复制后仍改写了系统剪贴板")
         }
         try require("processing.start", label: "仅重试失败 1 项", enabled: true)
+        try requireRemoval("broken.png", enabled: true)
         guard FileManager.default.fileExists(atPath: goodOutput.path),
               !FileManager.default.fileExists(atPath: repairedOutput.path) else {
             throw SmokeFailure.message("部分失败阶段的输出隔离不正确")
@@ -933,7 +1186,7 @@ func runSmokeTest() -> Int32 {
         try waitFor("首次文件夹扫描只加入源素材", application: application) {
             guard let queue = find(root, identifier: "queue.list") else { return false }
             return containsAccessibleText(queue, "rescan-source.png")
-                && containsAccessibleText(queue, "1 个文件")
+                && description("workspace.queue.count") == "1 个文件"
                 && description("processing.start") == "应用设置后开始"
         }
         try press("processing.start")
@@ -950,7 +1203,7 @@ func runSmokeTest() -> Int32 {
         try waitFor("再次扫描时排除软件自身输出", application: application) {
             guard let queue = find(root, identifier: "queue.list") else { return false }
             return containsAccessibleText(queue, "rescan-source.png")
-                && containsAccessibleText(queue, "1 个文件")
+                && description("workspace.queue.count") == "1 个文件"
                 && !containsAccessibleText(queue, "rescan-source-AI-2x.png")
         }
         let nestedGeneratedOutput = scanOutput.deletingLastPathComponent()
@@ -970,14 +1223,32 @@ func runSmokeTest() -> Int32 {
                 containsAccessibleText(root, "slow.png") &&
                 description("processing.start") == "应用设置后开始"
         }
+        try requireRemoval("slow.png", enabled: true)
         try press("processing.start")
         try waitFor("首项提交且次项进入可控阻塞", application: application, timeout: 180) {
             FileManager.default.fileExists(atPath: cancelFastOutput.path) &&
                 FileManager.default.fileExists(atPath: slowReadyFile.path) &&
                 find(root, identifier: "processing.cancel") != nil
         }
+        try requireRemoval("slow.png", enabled: false)
+        try require("processing.actionStage")
+        try require("processing.actionProgress")
+        guard let compactProgress = find(root, identifier: "processing.actionProgress"),
+              let compactProgressValue = attribute(
+                compactProgress,
+                kAXValueAttribute as CFString
+              ) as? NSNumber,
+              compactProgressValue.doubleValue > 0,
+              compactProgressValue.doubleValue < 1 else {
+            throw SmokeFailure.message("固定操作栏没有暴露正在进行的可读进度")
+        }
+        try sendKey(53, application: application)
+        guard find(root, identifier: "processing.cancel") != nil,
+              find(root, identifier: "recovery.dismiss") == nil else {
+            throw SmokeFailure.message("Escape 不应取消长时间处理任务")
+        }
         let cancelFastOutputData = try Data(contentsOf: cancelFastOutput)
-        try press("processing.cancel")
+        try sendKey(47, flags: .maskCommand, application: application)
         try waitFor("取消后生成安全续跑点", application: application, timeout: 30) {
             description("processing.stage") == "任务已取消" &&
                 description("processing.start") == "继续处理剩余 1 项" &&
@@ -987,10 +1258,11 @@ func runSmokeTest() -> Int32 {
         try require("processing.successCount", label: "成功 1 个")
         try require("processing.start", label: "继续处理剩余 1 项", enabled: true)
         try require("mode.videoInterpolate", enabled: false)
-        try require("input.chooseFiles", enabled: false)
+        try require("toolbar.addFiles", enabled: false)
         try require("settings.lockedState", label: "续跑配置已锁定")
         try require("settings.restoreDefaults", enabled: false)
         try require("queue.clear", enabled: false)
+        try requireRemoval("slow.png", enabled: false)
         try require(
             "recovery.dismiss",
             label: "放弃剩余任务并保留已完成输出",
@@ -1003,6 +1275,70 @@ func runSmokeTest() -> Int32 {
         }
         guard !(try recoveryResidue()).isEmpty else {
             throw SmokeFailure.message("取消后没有保留可跨启动恢复的安全续跑点")
+        }
+
+        // Display-only refresh must not unlock or consume the paused task.
+        try waitFor("暂停任务允许重新加载素材预览", application: application) {
+            guard let reload = find(root, identifier: "workspace.preview.reload") else { return false }
+            return attribute(reload, kAXEnabledAttribute as CFString) as? Bool == true
+        }
+        try press("workspace.preview.reload")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        try waitFor("刷新预览保留精确剩余队列与续跑入口", application: application) {
+            find(root, identifier: "workspace.preview.dimensions") != nil &&
+                description("processing.start") == "继续处理剩余 1 项"
+        }
+        try require("settings.lockedState", label: "续跑配置已锁定")
+        try require("mode.videoInterpolate", enabled: false)
+        try require("queue.clear", enabled: false)
+        try requireRemoval("slow.png", enabled: false)
+
+        // Recovery banner + completed-output details + queue must still leave
+        // both the preview and the fixed continuation action reachable.
+        guard let recoveryWindow = (attribute(root, kAXWindowsAttribute as CFString) as? [AXUIElement])?.first,
+              let previousSize = elementSize(recoveryWindow),
+              setElementSize(recoveryWindow, CGSize(width: 760, height: 620)) else {
+            throw SmokeFailure.message("无法切换到紧凑续跑布局")
+        }
+        try waitFor("紧凑续跑布局完成", application: application) {
+            find(root, identifier: "workspace.inspector") == nil &&
+                description("processing.start") == "继续处理剩余 1 项"
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        guard let currentWindow = (attribute(root, kAXWindowsAttribute as CFString) as? [AXUIElement])?.first,
+              let windowBounds = elementFrame(currentWindow) else { throw SmokeFailure.message("无法读取续跑窗口边界") }
+        var recoveryGeometry = ["window": NSStringFromRect(windowBounds)]
+        var recoveryFrames: [String: CGRect] = [:]
+        for id in ["workspace.preview", "workspace.preview.reload", "queue.list", "processing.start", "recovery.dismiss"] {
+            guard let control = find(root, identifier: id), let bounds = elementFrame(control),
+                  bounds.width > 0, bounds.height > 0, windowBounds.contains(bounds) else {
+                throw SmokeFailure.message("紧凑续跑布局裁切了 \(id)")
+            }
+            recoveryGeometry[id] = NSStringFromRect(bounds)
+            recoveryFrames[id] = bounds
+        }
+        guard let previewBounds = recoveryFrames["workspace.preview"], let queueBounds = recoveryFrames["queue.list"],
+              let startBounds = recoveryFrames["processing.start"], let dismissBounds = recoveryFrames["recovery.dismiss"],
+              !previewBounds.intersects(queueBounds), !queueBounds.intersects(startBounds),
+              !previewBounds.intersects(dismissBounds) else { throw SmokeFailure.message("紧凑续跑区域相互重叠") }
+        print("紧凑续跑布局边界通过：\(recoveryGeometry)")
+        if let evidencePath = ProcessInfo.processInfo.environment["JGV_UI_SMOKE_EVIDENCE_DIR"], !evidencePath.isEmpty {
+            let evidence = URL(fileURLWithPath: evidencePath, isDirectory: true)
+            try FileManager.default.createDirectory(at: evidence, withIntermediateDirectories: true)
+            try JSONSerialization.data(withJSONObject: recoveryGeometry, options: [.prettyPrinted, .sortedKeys])
+                .write(to: evidence.appendingPathComponent("compact-recovery-geometry.json"))
+            let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], 0) as? [[String: Any]] ?? []
+            if let number = windows.first(where: {
+                ($0[kCGWindowOwnerPID as String] as? Int32) == application.processIdentifier && ($0[kCGWindowLayer as String] as? Int) == 0
+            })?[kCGWindowNumber as String] as? UInt32 {
+                let capture = Process(); capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+                capture.arguments = ["-x", "-o", "-l", String(number), evidence.appendingPathComponent("compact-recovery.png").path]
+                try capture.run(); capture.waitUntilExit()
+            }
+        }
+        guard setElementSize(currentWindow, previousSize) else { throw SmokeFailure.message("无法恢复宽屏续跑布局") }
+        try waitFor("宽屏续跑设置恢复", application: application) {
+            find(root, identifier: "settings.lockedState") != nil
         }
 
         try scrollMainContentToTop()
@@ -1023,6 +1359,7 @@ func runSmokeTest() -> Int32 {
             description("processing.start") == "继续处理剩余 1 项" &&
                 find(root, identifier: "recovery.dismiss") != nil
         }
+        try requireRemoval("slow.png", enabled: false)
         guard !(try recoveryResidue()).isEmpty else {
             throw SmokeFailure.message("取消放弃操作意外删除了续跑恢复记录")
         }
@@ -1105,6 +1442,22 @@ func runSmokeTest() -> Int32 {
         }
     } catch {
         failure = String(describing: error)
+        if let window = (attribute(root, kAXWindowsAttribute as CFString) as? [AXUIElement])?.first {
+            print("失败现场窗口尺寸：\(String(describing: elementSize(window)))")
+        }
+        for identifier in ["toolbar.inspector", "mode.group", "workspace.inspector", "workspace.inspector.close", "workspace.queue.resize", "queue.list"] {
+            if let target = find(root, identifier: identifier) {
+                print("失败现场 \(identifier)：focused=\(String(describing: attribute(target, kAXFocusedAttribute as CFString))) value=\(String(describing: attribute(target, kAXValueAttribute as CFString))) description=\(String(describing: attribute(target, kAXValueDescriptionAttribute as CFString)))")
+            } else { print("失败现场 \(identifier)：不存在") }
+        }
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], 0) as? [[String: Any]] ?? []
+        if let window = windows.first(where: { ($0[kCGWindowOwnerPID as String] as? Int32) == application.processIdentifier }),
+           let number = window[kCGWindowNumber as String] as? UInt32 {
+            let capture = Process()
+            capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            capture.arguments = ["-x", "-o", "-l", String(number), URL(fileURLWithPath: testHome).appendingPathComponent("failure.png").path]
+            try? capture.run(); capture.waitUntilExit()
+        }
     }
 
     if !applicationTerminatedByRecoveryTest, let initialMode, !isSelected(initialMode) {

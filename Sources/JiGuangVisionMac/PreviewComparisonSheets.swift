@@ -2,188 +2,598 @@ import AppKit
 import JiGuangVisionCore
 import SwiftUI
 
-struct EnginePreviewComparisonSheet: View {
-    let comparison: EnginePreviewComparison
-    let chooseEngine: (ImageProcessingEngine) -> Void
-    let close: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("忠实 / 生成式局部对比").font(.title2.weight(.semibold))
-                    Text("\(comparison.inputName) · \(comparison.cropKind) · 同一 128×128 局部、同为 4x")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("关闭", action: close)
-                    .accessibilityLabel("关闭忠实与生成式局部对比")
-                    .accessibilityIdentifier("preview.engineSheet.close")
-            }
-
-            HStack(alignment: .top, spacing: 14) {
-                imageCard(
-                    title: "原始局部",
-                    subtitle: "仅供对照",
-                    url: comparison.originalURL,
-                    engine: nil
-                )
-                imageCard(
-                    title: "忠实超分",
-                    subtitle: comparison.faithfulModel.title,
-                    url: comparison.faithfulURL,
-                    engine: .faithful
-                )
-                imageCard(
-                    title: "生成式重绘",
-                    subtitle: "VOSR · 种子 \(comparison.seed) · \(comparison.colorAlignment.title)",
-                    url: comparison.generativeURL,
-                    engine: .generative
-                )
-            }
-
-            Label("生成式结果可能更锐利，但细节是模型推断而非事实恢复。文字、标志、证件与重要人脸优先选择忠实超分。", systemImage: "exclamationmark.triangle")
-                .font(.caption)
-                .foregroundStyle(.orange)
-        }
-        .padding(22)
-        .frame(minWidth: 1050, minHeight: 620)
-        .background(Color(nsColor: .windowBackgroundColor))
-    }
-
-    private func imageCard(
-        title: String,
-        subtitle: String,
-        url: URL,
-        engine: ImageProcessingEngine?
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text(title).font(.headline)
-            Text(subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .frame(height: 32, alignment: .topLeading)
-            Group {
-                if let image = NSImage(contentsOf: url) {
-                    Image(nsImage: image)
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFit()
-                } else {
-                    Label("无法显示预览", systemImage: "photo.badge.exclamationmark")
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .frame(maxWidth: .infinity, minHeight: 360, maxHeight: 420)
-            .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 10))
-
-            if let engine {
-                Button("使用此处理方式") { chooseEngine(engine) }
-                    .buttonStyle(.borderedProminent)
-                    .tint(engine == .faithful ? .green : .orange)
-                    .frame(maxWidth: .infinity)
-                    .accessibilityLabel("使用\(engine.title)")
-                    .accessibilityIdentifier("preview.chooseEngine.\(engine.rawValue)")
-            }
-        }
-        .padding(13)
-        .frame(maxWidth: .infinity)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 14))
+private enum PreviewSheetLayout {
+    static let threeColumnBreakpoint: CGFloat = 600
+    static let cardSpacing: CGFloat = 14
+    static let cardRadius: CGFloat = 14
+    static let imageRadius: CGFloat = 10
+    // The app's mainWindow can be nil while inference finishes in the
+    // background. Use the owning window, regardless of activation or focus.
+    static func size(for windowSize: CGSize) -> CGSize {
+        CGSize(width: min(1000, max(520, windowSize.width - 80)),
+               height: min(680, max(460, windowSize.height - 100)))
     }
 }
-struct PreviewComparisonSheet: View {
-    let comparison: PreviewComparison
-    let chooseModel: (UpscaleModel) -> Void
-    let close: () -> Void
+
+/// Keep dismissal and model decisions reachable even while inspecting long details.
+private struct PreviewSheetFrame<Header: View, Content: View, Actions: View>: View {
+    let windowSize: CGSize
+    @ViewBuilder let header: () -> Header
+    @ViewBuilder let content: (CGSize) -> Content
+    @ViewBuilder let actions: () -> Actions
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("智能局部对比").font(.title2.weight(.semibold))
-                    Text("\(comparison.inputName) · \(comparison.cropKind)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+        let size = PreviewSheetLayout.size(for: windowSize)
+        VStack(spacing: 0) {
+            header().padding(20)
+            Divider()
+            GeometryReader { geometry in
+                ScrollView {
+                    content(geometry.size)
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
-                Spacer()
-                Button("关闭", action: close)
-                    .accessibilityLabel("关闭智能局部对比")
-                    .accessibilityIdentifier("preview.modelSheet.close")
             }
-
-            HStack(alignment: .top, spacing: 14) {
-                imageCard(
-                    title: "原始局部",
-                    subtitle: "320×320 裁切",
-                    url: comparison.originalURL,
-                    model: nil
-                )
-                imageCard(
-                    title: comparison.leftModel.title,
-                    subtitle: comparison.leftModel.summary,
-                    url: comparison.leftURL,
-                    model: comparison.leftModel
-                )
-                imageCard(
-                    title: comparison.rightModel.title,
-                    subtitle: comparison.rightModel.summary,
-                    url: comparison.rightURL,
-                    model: comparison.rightModel
-                )
-            }
-
-            Label("预览使用同一局部进行原生 4x 推理；选择只会更新模型设置，不会开始整图处理。", systemImage: "info.circle")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Divider()
+            actions()
+                .padding(.horizontal, 20).padding(.vertical, 14)
+                .frame(maxWidth: .infinity)
+                .background(.bar)
         }
-        .padding(22)
-        .frame(minWidth: 1050, minHeight: 620)
+        .frame(width: size.width, height: size.height)
         .background(Color(nsColor: .windowBackgroundColor))
+        // Results contain no unsaved edits. Allow standard Quit to reach the
+        // app delegate so it can release this comparison's temporary files.
+        .visionAllowsAppTermination()
+    }
+}
+
+struct EnginePreviewComparisonSheet: View {
+    let comparison: EnginePreviewComparison
+    let parentWindowSize: CGSize
+    let chooseEngine: (ImageProcessingEngine) -> Void
+    let close: () -> Void
+    @State private var showsIndividualPreviews = false
+
+    var body: some View {
+        PreviewSheetFrame(windowSize: parentWindowSize, header: { header }, content: { size in
+                VStack(alignment: .leading, spacing: 16) {
+                    InteractivePreviewComparison(
+                        leftTitle: "忠实超分",
+                        rightTitle: "生成式重绘",
+                        leftURL: comparison.faithfulURL,
+                        rightURL: comparison.generativeURL,
+                        accessibilityIdentifier: "preview.engineSheet.comparison",
+                        maximumImageHeight: max(140, min(340, size.height - 180))
+                    )
+                    DisclosureGroup("查看原图与独立预览", isExpanded: $showsIndividualPreviews) {
+                        cards(useThreeColumns: size.width >= PreviewSheetLayout.threeColumnBreakpoint)
+                            .padding(.top, 12)
+                    }
+                    .accessibilityIdentifier("preview.engineSheet.details")
+                }
+        }, actions: {
+            VStack(spacing: 10) {
+                GenerativeOutputNotice()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("preview.engineSheet.generativeOutputNotice")
+                VisionGlassEffectGroup(spacing: 12) {
+                    HStack(spacing: 12) {
+                        engineAction(.faithful)
+                        engineAction(.generative)
+                    }
+                }
+            }
+        })
+    }
+
+    private func engineAction(_ engine: ImageProcessingEngine) -> some View {
+        Button { chooseEngine(engine) } label: {
+            Text("使用\(engine.title)").frame(maxWidth: .infinity)
+        }
+        .visionSecondaryButtonStyle()
+        .accessibilityIdentifier("preview.chooseEngine.\(engine.rawValue)")
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("忠实 / 生成式局部对比")
+                    .font(.title2.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Text("\(comparison.inputName) · \(comparison.cropKind) · 同一 128×128 局部、同为 4x")
+                    .accessibilityIdentifier("preview.engineSheet.input")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2).truncationMode(.middle)
+                    .help(comparison.inputName)
+            }
+            Spacer(minLength: 0)
+            Button("关闭", action: close)
+                .visionSecondaryButtonStyle()
+                .fixedSize()
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("关闭忠实与生成式局部对比")
+                .accessibilityIdentifier("preview.engineSheet.close")
+        }
+    }
+
+    @ViewBuilder
+    private func cards(useThreeColumns: Bool) -> some View {
+        if useThreeColumns {
+            HStack(alignment: .top, spacing: PreviewSheetLayout.cardSpacing) {
+                engineCards
+            }
+        } else {
+            VStack(alignment: .leading, spacing: PreviewSheetLayout.cardSpacing) {
+                engineCards
+            }
+            .frame(maxWidth: 680)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private var engineCards: some View {
+        imageCard(
+            title: "原始局部",
+            subtitle: "仅供对照",
+            url: comparison.originalURL,
+            imageAccessibilityLabel: "原始局部预览图",
+            imageAccessibilityValue: "\(comparison.inputName)，\(comparison.cropKind)，128×128 裁切，仅供对照"
+        )
+        imageCard(
+            title: "忠实超分",
+            subtitle: comparison.faithfulModel.title,
+            url: comparison.faithfulURL,
+            imageAccessibilityLabel: "忠实超分预览图",
+            imageAccessibilityValue: "\(comparison.faithfulModel.title)，同一局部的 4 倍忠实超分结果"
+        )
+        imageCard(
+            title: "生成式重绘",
+            subtitle: "VOSR · 种子 \(comparison.seed) · \(comparison.colorAlignment.title)",
+            url: comparison.generativeURL,
+            imageAccessibilityLabel: "生成式重绘预览图",
+            imageAccessibilityValue: "VOSR，同一局部的 4 倍生成式结果，种子 \(comparison.seed)，\(comparison.colorAlignment.title)"
+        )
     }
 
     private func imageCard(
         title: String,
         subtitle: String,
         url: URL,
-        model: UpscaleModel?
+        imageAccessibilityLabel: String,
+        imageAccessibilityValue: String
     ) -> some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text(title).font(.headline)
-            Text(subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .frame(height: 32, alignment: .topLeading)
-            Group {
-                if let image = NSImage(contentsOf: url) {
-                    Image(nsImage: image)
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFit()
-                } else {
-                    VStack(spacing: 8) {
-                        Image(systemName: "photo.badge.exclamationmark").font(.largeTitle)
-                        Text("无法显示预览").font(.caption)
-                    }
+            VStack(alignment: .leading, spacing: 9) {
+                Text(title)
+                    .font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(subtitle)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(minHeight: 60, alignment: .topLeading)
+
+            previewImage(
+                title: title,
+                url: url,
+                accessibilityLabel: imageAccessibilityLabel,
+                accessibilityValue: imageAccessibilityValue
+            )
+
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .previewCardSurface()
+    }
+
+    @ViewBuilder
+    private func previewImage(
+        title: String,
+        url: URL,
+        accessibilityLabel: String,
+        accessibilityValue: String
+    ) -> some View {
+        Group {
+            if let image = NSImage(contentsOf: url) {
+                PreviewImageSurface(image: image)
+                    .accessibilityLabel(Text(accessibilityLabel))
+                    .accessibilityValue(Text(accessibilityValue))
+            } else {
+                Label("无法显示\(title)预览", systemImage: "photo.badge.exclamationmark")
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(Text("\(accessibilityLabel)不可用"))
+                    .accessibilityValue(Text("无法载入图像。\(accessibilityValue)"))
+            }
+        }
+        .frame(height: 220)
+        .frame(maxWidth: .infinity)
+        .background(Color(nsColor: .underPageBackgroundColor), in: RoundedRectangle(cornerRadius: PreviewSheetLayout.imageRadius))
+        .clipped()
+    }
+}
+
+struct PreviewComparisonSheet: View {
+    let comparison: PreviewComparison
+    let parentWindowSize: CGSize
+    let chooseModel: (UpscaleModel) -> Void
+    let close: () -> Void
+    @State private var showsIndividualPreviews = false
+
+    var body: some View {
+        PreviewSheetFrame(windowSize: parentWindowSize, header: { header }, content: { size in
+                VStack(alignment: .leading, spacing: 18) {
+                    InteractivePreviewComparison(
+                        leftTitle: comparison.leftModel.title,
+                        rightTitle: comparison.rightModel.title,
+                        leftURL: comparison.leftURL,
+                        rightURL: comparison.rightURL,
+                        accessibilityIdentifier: "preview.modelSheet.comparison",
+                        maximumImageHeight: max(140, min(340, size.height - 180))
+                    )
+                    DisclosureGroup("查看原图与独立预览", isExpanded: $showsIndividualPreviews) {
+                        cards(useThreeColumns: size.width >= PreviewSheetLayout.threeColumnBreakpoint)
+                            .padding(.top, 12)
+                    }
+                    .accessibilityIdentifier("preview.modelSheet.details")
+                }
+        }, actions: {
+            VStack(spacing: 10) {
+                Text("同一局部 · 原生 4x 对比；选择只更新设置，不会开始整图处理。")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                VisionGlassEffectGroup(spacing: 12) {
+                    HStack(spacing: 12) {
+                        modelAction(comparison.leftModel)
+                        modelAction(comparison.rightModel)
+                    }
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: 360, maxHeight: 420)
-            .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 10))
+        })
+    }
 
-            if let model {
-                Button("使用此模型") { chooseModel(model) }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
+    private func modelAction(_ model: UpscaleModel) -> some View {
+        Button { chooseModel(model) } label: {
+            Text("使用\(model.title)").frame(maxWidth: .infinity)
+        }
+        .visionSecondaryButtonStyle()
+        .accessibilityIdentifier("preview.chooseModel.\(model.rawValue)")
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("智能局部对比")
+                    .font(.title2.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Text("\(comparison.inputName) · \(comparison.cropKind)")
+                    .accessibilityIdentifier("preview.modelSheet.input")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2).truncationMode(.middle)
+                    .help(comparison.inputName)
+            }
+            Spacer(minLength: 0)
+            Button("关闭", action: close)
+                .visionSecondaryButtonStyle()
+                .fixedSize()
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("关闭智能局部对比")
+                .accessibilityIdentifier("preview.modelSheet.close")
+        }
+    }
+
+    @ViewBuilder
+    private func cards(useThreeColumns: Bool) -> some View {
+        if useThreeColumns {
+            HStack(alignment: .top, spacing: PreviewSheetLayout.cardSpacing) {
+                modelCards
+            }
+        } else {
+            VStack(alignment: .leading, spacing: PreviewSheetLayout.cardSpacing) {
+                modelCards
+            }
+            .frame(maxWidth: 680)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private var modelCards: some View {
+        imageCard(
+            title: "原始局部",
+            subtitle: "320×320 裁切",
+            url: comparison.originalURL,
+            imageAccessibilityLabel: "原始局部预览图",
+            imageAccessibilityValue: "\(comparison.inputName)，\(comparison.cropKind)，320×320 裁切"
+        )
+        imageCard(
+            title: comparison.leftModel.title,
+            subtitle: comparison.leftModel.summary,
+            url: comparison.leftURL,
+            imageAccessibilityLabel: "\(comparison.leftModel.title)预览图",
+            imageAccessibilityValue: "\(comparison.leftModel.summary)，同一局部的 4 倍推理结果"
+        )
+        imageCard(
+            title: comparison.rightModel.title,
+            subtitle: comparison.rightModel.summary,
+            url: comparison.rightURL,
+            imageAccessibilityLabel: "\(comparison.rightModel.title)预览图",
+            imageAccessibilityValue: "\(comparison.rightModel.summary)，同一局部的 4 倍推理结果"
+        )
+    }
+
+    private func imageCard(
+        title: String,
+        subtitle: String,
+        url: URL,
+        imageAccessibilityLabel: String,
+        imageAccessibilityValue: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: 9) {
+                Text(title)
+                    .font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(minHeight: 60, alignment: .topLeading)
+
+            previewImage(
+                title: title,
+                url: url,
+                accessibilityLabel: imageAccessibilityLabel,
+                accessibilityValue: imageAccessibilityValue
+            )
+
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .previewCardSurface()
+    }
+
+    @ViewBuilder
+    private func previewImage(
+        title: String,
+        url: URL,
+        accessibilityLabel: String,
+        accessibilityValue: String
+    ) -> some View {
+        Group {
+            if let image = NSImage(contentsOf: url) {
+                PreviewImageSurface(image: image)
+                    .accessibilityLabel(Text(accessibilityLabel))
+                    .accessibilityValue(Text(accessibilityValue))
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .font(.largeTitle)
+                    Text("无法显示\(title)预览")
+                        .font(.caption)
+                }
+                .foregroundStyle(.secondary)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text("\(accessibilityLabel)不可用"))
+                .accessibilityValue(Text("无法载入图像。\(accessibilityValue)"))
+            }
+        }
+        .frame(height: 220)
+        .frame(maxWidth: .infinity)
+        .background(Color(nsColor: .underPageBackgroundColor), in: RoundedRectangle(cornerRadius: PreviewSheetLayout.imageRadius))
+        .clipped()
+    }
+}
+
+private struct InteractivePreviewComparison: View {
+    @VisionAccessibility private var accessibility
+
+    let leftTitle: String
+    let rightTitle: String
+    let accessibilityIdentifier: String
+    let maximumImageHeight: CGFloat
+
+    @State private var splitPosition = 0.5
+
+    private let leftImage: NSImage?
+    private let rightImage: NSImage?
+
+    init(
+        leftTitle: String,
+        rightTitle: String,
+        leftURL: URL,
+        rightURL: URL,
+        accessibilityIdentifier: String,
+        maximumImageHeight: CGFloat
+    ) {
+        self.leftTitle = leftTitle
+        self.rightTitle = rightTitle
+        self.accessibilityIdentifier = accessibilityIdentifier
+        self.maximumImageHeight = maximumImageHeight
+        leftImage = NSImage(contentsOf: leftURL)
+        rightImage = NSImage(contentsOf: rightURL)
+    }
+
+    private var imageAspectRatio: CGFloat {
+        guard let size = leftImage?.size, size.height > 0 else { return 1 }
+        return max(0.5, min(2, size.width / size.height))
+    }
+
+    private var splitPercentage: Int {
+        Int((splitPosition * 100).rounded())
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Label("拖动查看细节差异", systemImage: "rectangle.split.2x1")
+                    .font(.headline)
+                Spacer(minLength: 0)
+                Text("左侧 \(splitPercentage)%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+
+            if let leftImage, let rightImage {
+                comparisonCanvas(leftImage: leftImage, rightImage: rightImage)
+                    .frame(maxWidth: maximumImageHeight * imageAspectRatio)
                     .frame(maxWidth: .infinity)
-                    .accessibilityLabel("使用\(model.title)")
-                    .accessibilityIdentifier("preview.chooseModel.\(model.rawValue)")
+
+                VStack(spacing: 6) {
+                    Slider(value: $splitPosition, in: 0 ... 1)
+                        .focusable()
+                        .onMoveCommand { direction in
+                            if direction == .left { splitPosition = max(0, splitPosition - 0.01) }
+                            if direction == .right { splitPosition = min(1, splitPosition + 0.01) }
+                        }
+                        .accessibilityLabel("对比分隔位置")
+                        .accessibilityValue("左侧\(leftTitle)\(splitPercentage)%，右侧\(rightTitle)\(100 - splitPercentage)%")
+                        .accessibilityHint("聚焦后，使用左右方向键每次调整百分之一。")
+                        .accessibilityIdentifier("\(accessibilityIdentifier).slider")
+
+                    HStack(alignment: .top, spacing: 12) {
+                        Text(leftTitle)
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: 16)
+                        Text(rightTitle)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    .lineLimit(2)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            } else {
+                Label("无法载入交互对比预览", systemImage: "photo.badge.exclamationmark")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 180)
+                    .accessibilityValue("请改用下方的独立预览图进行对比。")
             }
         }
         .padding(13)
+        .frame(maxWidth: 720)
         .frame(maxWidth: .infinity)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 14))
+        .previewCardSurface()
+    }
+
+    private func comparisonCanvas(leftImage: NSImage, rightImage: NSImage) -> some View {
+        GeometryReader { geometry in
+            let width = max(geometry.size.width, 1)
+            let splitWidth = width * splitPosition
+
+            ZStack(alignment: .leading) {
+                PreviewComparisonImageLayers(leftImage: leftImage, rightImage: rightImage,
+                                             size: geometry.size, splitPosition: splitPosition)
+
+                // An opaque black-and-white edge remains visible over either
+                // bright or dark image details, without depending on a shadow.
+                Rectangle()
+                    .fill(.black)
+                    .frame(width: 4)
+                    .overlay { Rectangle().fill(.white).frame(width: 2) }
+                    .offset(x: splitWidth - 2)
+                    .accessibilityHidden(true)
+
+                comparisonHandle
+                    .shadow(color: .black.opacity(accessibility.increasedContrast ? 0 : 0.28), radius: 4, y: 1)
+                    .offset(x: min(max(0, splitWidth - 15), max(0, width - 30)))
+                    .accessibilityHidden(true)
+
+                comparisonLabel(width < 300 ? "左" : leftTitle, alignment: .topLeading)
+                comparisonLabel(width < 300 ? "右" : rightTitle, alignment: .topTrailing)
+            }
+            .contentShape(Rectangle())
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 3)
+                    .onChanged { value in
+                        guard abs(value.translation.width) >= abs(value.translation.height) else { return }
+                        splitPosition = min(1, max(0, value.location.x / width))
+                    }
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isImage)
+            .accessibilityLabel("交互式图像对比")
+            .accessibilityValue("左侧\(leftTitle)\(splitPercentage)%，右侧\(rightTitle)\(100 - splitPercentage)%")
+            .accessibilityHint("可在图像上拖动，也可使用下方的滑块精确调整。")
+            .accessibilityIdentifier(accessibilityIdentifier)
+        }
+        .aspectRatio(imageAspectRatio, contentMode: .fit)
+        .background(Color(nsColor: .underPageBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: PreviewSheetLayout.imageRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: PreviewSheetLayout.imageRadius, style: .continuous)
+                .stroke(accessibility.emphasizesBoundaries ? Color.primary : Color.white.opacity(0.14),
+                        lineWidth: accessibility.emphasizesBoundaries ? 2 : 1)
+        }
+    }
+
+    private var handleSymbol: some View {
+        Image(systemName: "arrow.left.and.right")
+            .font(.caption.weight(.bold))
+            .foregroundStyle(.primary)
+            .padding(7)
+    }
+
+    @ViewBuilder
+    private var comparisonHandle: some View {
+#if compiler(>=6.2)
+        if #available(macOS 26.0, *), !accessibility.reduceTransparency, !accessibility.increasedContrast {
+            handleSymbol
+                .glassEffect(.clear.interactive(!accessibility.reduceMotion), in: Circle())
+                .overlay { handleBorder }
+        } else {
+            fallbackHandle
+        }
+#else
+        fallbackHandle
+#endif
+    }
+
+    private var fallbackHandle: some View {
+        handleSymbol
+            .background {
+                if accessibility.reduceTransparency || accessibility.increasedContrast {
+                    Circle().fill(Color(nsColor: .controlBackgroundColor))
+                } else {
+                    Circle().fill(.regularMaterial)
+                }
+            }
+            .overlay { handleBorder }
+    }
+
+    private var handleBorder: some View {
+        Circle().stroke(
+            accessibility.emphasizesBoundaries ? Color.primary : Color.white.opacity(0.7),
+            lineWidth: accessibility.emphasizesBoundaries ? 2 : 1
+        )
+    }
+
+    private func comparisonLabel(_ title: String, alignment: Alignment) -> some View {
+        Text(title)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(.black.opacity(accessibility.reduceTransparency || accessibility.increasedContrast ? 1 : 0.64), in: Capsule())
+            .padding(10)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
+private extension View {
+    func previewCardSurface() -> some View {
+        let shape = RoundedRectangle(cornerRadius: PreviewSheetLayout.cardRadius, style: .continuous)
+        return background(Color(nsColor: .controlBackgroundColor), in: shape)
+            .overlay {
+                shape.stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+            }
     }
 }

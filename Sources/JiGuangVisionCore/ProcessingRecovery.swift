@@ -949,6 +949,7 @@ public enum AtomicOutputCommitter {
         stagedOutput: URL,
         preferredDestination: URL,
         beforeCommit: () throws -> Void = {},
+        afterCommit: (URL) throws -> Void = { _ in },
         directorySynchronizer: ((URL) throws -> Void)? = nil
     ) throws -> URL {
         let manager = FileManager.default
@@ -987,6 +988,12 @@ public enum AtomicOutputCommitter {
                     // durability-sync error must not turn an already published
                     // output into a reported failure and trigger duplicates.
                 }
+                // A caller that owns recovery state checkpoints the exact
+                // collision-resolved destination here, before this method can
+                // report success or any enclosing scope can delete its work
+                // directory. If the checkpoint throws, the published URL is
+                // carried by that error and the batch must pause globally.
+                try afterCommit(destination)
                 return destination
             }
         }

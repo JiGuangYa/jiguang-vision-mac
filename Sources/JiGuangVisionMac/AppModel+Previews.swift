@@ -3,26 +3,51 @@ import JiGuangVisionCore
 
 extension AppModel {
     func generatePreview() {
-        guard canGeneratePreview, let input = selectedFiles.first else { return }
+        guard canGeneratePreview, let input = browsingURL else { return }
         closePreview()
         isGeneratingPreview = true
+        isCancellingPreview = false
+        previewGeneration += 1
+        let generation = previewGeneration
         previewStage = "准备智能裁切"
-        let family = modelRecommendation?.family ?? options.model.contentFamily
+        let fallbackFamily = options.model.contentFamily
         previewTask = Task { [weak self] in
             guard let self else { return }
+            var unpresentedDirectory: URL?
+            defer {
+                if let unpresentedDirectory { try? FileManager.default.removeItem(at: unpresentedDirectory) }
+                self.isGeneratingPreview = false
+                self.isCancellingPreview = false
+                self.previewTask = nil
+            }
             do {
+                // Revalidate at launch: a source may have changed in another
+                // app since the advisory panel was last rendered.
+                let advice = await WorkspaceRecommendationService.shared.analyze(input, expectsImages: true)
+                try Task.checkCancellation()
+                guard let advice else { throw WorkspaceMediaError.sourceChanged }
                 let comparison = try await PreviewComparisonGenerator.generate(
                     input: input,
-                    family: family,
+                    family: advice.decision?.family ?? fallbackFamily,
                     processor: previewProcessor
                 ) { detail in
-                    Task { @MainActor in self.previewStage = detail }
+                    Task { @MainActor in
+                        guard self.previewGeneration == generation, self.isGeneratingPreview, !self.isCancellingPreview else { return }
+                        self.previewStage = detail
+                    }
                 }
+                unpresentedDirectory = comparison.workingDirectory
                 guard !Task.isCancelled else {
-                    try? FileManager.default.removeItem(at: comparison.workingDirectory)
+                    self.previewStage = "预览已取消"
                     return
                 }
+                let currentRevision = await WorkspaceSourceRevision.read(input)
+                try Task.checkCancellation()
+                guard currentRevision == advice.sourceRevision else {
+                    throw WorkspaceMediaError.sourceChanged
+                }
                 self.previewComparison = comparison
+                unpresentedDirectory = nil
                 self.previewStage = "局部对比已完成"
             } catch is CancellationError {
                 self.previewStage = "预览已取消"
@@ -32,22 +57,33 @@ extension AppModel {
                 self.previewStage = "预览失败"
                 self.alertMessage = "局部对比生成失败：\(error.localizedDescription)"
             }
-            self.isGeneratingPreview = false
-            self.previewTask = nil
         }
     }
 
     func generateEnginePreview() {
-        guard canGenerateEnginePreview, let input = selectedFiles.first else { return }
+        guard canGenerateEnginePreview, let input = browsingURL else { return }
         closePreview()
         isGeneratingPreview = true
+        isCancellingPreview = false
+        previewGeneration += 1
+        let generation = previewGeneration
         previewStage = "准备双引擎局部对比"
         let faithfulModel = options.model
         let seed = options.generativeSeed
         let colorAlignment = options.generativeColorAlignment
         previewTask = Task { [weak self] in
             guard let self else { return }
+            var unpresentedDirectory: URL?
+            defer {
+                if let unpresentedDirectory { try? FileManager.default.removeItem(at: unpresentedDirectory) }
+                self.isGeneratingPreview = false
+                self.isCancellingPreview = false
+                self.previewTask = nil
+            }
             do {
+                let sourceRevision = await WorkspaceSourceRevision.read(input)
+                try Task.checkCancellation()
+                guard let sourceRevision else { throw WorkspaceMediaError.sourceChanged }
                 let comparison = try await EnginePreviewComparisonGenerator.generate(
                     input: input,
                     faithfulModel: faithfulModel,
@@ -55,13 +91,23 @@ extension AppModel {
                     colorAlignment: colorAlignment,
                     processor: previewProcessor
                 ) { detail in
-                    Task { @MainActor in self.previewStage = detail }
+                    Task { @MainActor in
+                        guard self.previewGeneration == generation, self.isGeneratingPreview, !self.isCancellingPreview else { return }
+                        self.previewStage = detail
+                    }
                 }
+                unpresentedDirectory = comparison.workingDirectory
                 guard !Task.isCancelled else {
-                    try? FileManager.default.removeItem(at: comparison.workingDirectory)
+                    self.previewStage = "预览已取消"
                     return
                 }
+                let currentRevision = await WorkspaceSourceRevision.read(input)
+                try Task.checkCancellation()
+                guard currentRevision == sourceRevision else {
+                    throw WorkspaceMediaError.sourceChanged
+                }
                 self.enginePreviewComparison = comparison
+                unpresentedDirectory = nil
                 self.previewStage = "双引擎局部对比已完成"
             } catch is CancellationError {
                 self.previewStage = "预览已取消"
@@ -71,18 +117,26 @@ extension AppModel {
                 self.previewStage = "预览失败"
                 self.alertMessage = "双引擎局部对比生成失败：\(error.localizedDescription)"
             }
-            self.isGeneratingPreview = false
-            self.previewTask = nil
         }
     }
 
     func cancelPreview() {
-        guard isGeneratingPreview else { return }
+        guard isGeneratingPreview, !isCancellingPreview else { return }
+        isCancellingPreview = true
         previewProcessor.cancel()
         previewTask?.cancel()
-        previewTask = nil
-        isGeneratingPreview = false
-        previewStage = "预览已取消"
+        // Keep the launch gate closed until the cancelled worker has unwound.
+        previewStage = "正在取消预览…"
+    }
+
+    /// Keep the application alive until the exact inference process and the
+    /// owning task have both unwound, including their temporary-file cleanup.
+    func prepareForPreviewTermination() async {
+        let task = previewTask
+        cancelPreview()
+        await previewProcessor.cancelAndWait()
+        await task?.value
+        closePreview()
     }
 
     func choosePreviewModel(_ selectedModel: UpscaleModel) {

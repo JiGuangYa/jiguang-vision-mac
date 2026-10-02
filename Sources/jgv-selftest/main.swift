@@ -37,6 +37,7 @@ struct SelfTest {
 
         await runProcessRunnerTests(into: &failures)
         runMediaTests(into: &failures)
+        runPreviewCropTests(into: &failures)
         await runGenerativeModelInstallerTests(into: &failures)
         runSettingsAndMediaTests(into: &failures)
         runRecoveryTests(into: &failures)

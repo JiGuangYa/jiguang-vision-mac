@@ -17,14 +17,25 @@ final class AppModel: ObservableObject {
                 return
             }
             cancelFileScan(resetStatus: true)
-            selectedFiles.removeAll { !SupportedMedia.accepts($0, for: mode) }
-            retainFolderDiscoveryMarkersForCurrentQueue()
+            swapSelectedQueue(from: oldValue, to: mode)
             closePreview()
             saveSettings()
             refreshModelRecommendation()
         }
     }
-    @Published private(set) var selectedFiles: [URL] = []
+    @Published private(set) var selectedFiles: [URL] = [] {
+        didSet { reconcileBrowsingSelection(previousFiles: oldValue) }
+    }
+    @Published private(set) var browsingURL: URL? {
+        didSet {
+            guard browsingURL != oldValue else { return }
+            isLoadingWorkspacePreview = false
+            workspacePreviewInput = nil
+            workspacePreviewSourceRevision = nil
+            unavailableWorkspacePreviewInput = nil
+        }
+    }
+    @Published private(set) var isLoadingWorkspacePreview = false
     @Published var options: ProcessingOptions {
         didSet {
             if !isRevertingFrozenConfiguration,
@@ -69,7 +80,10 @@ final class AppModel: ObservableObject {
     @Published var enginePreviewComparison: EnginePreviewComparison?
     @Published var isGeneratingPreview = false
     @Published var previewStage = ""
+    @Published var isCancellingPreview = false
+    var previewGeneration = 0
     @Published var isInstallingGenerativeModels = false
+    @Published var isCancellingGenerativeModelInstall = false
     @Published var modelInstallProgress = 0.0
     @Published var modelInstallStage = ""
     @Published var modelInstallDetail = ""
@@ -82,12 +96,20 @@ final class AppModel: ObservableObject {
     private let processor = MediaProcessor()
     let previewProcessor = MediaProcessor()
     let generativeModelInstaller = GenerativeModelInstaller()
+    let generativeModelDestinationURL: URL
     private var processingTask: Task<Void, Never>?
     private var recommendationTask: Task<Void, Never>?
     private var fileScanTask: Task<Void, Never>?
     var previewTask: Task<Void, Never>?
     var modelInstallTask: Task<Void, Never>?
+    var modelInstallGeneration = 0
+    var modelInstallTerminationRequested = false
+    var modelInstallRequiresAttention = false
     private var recommendationGeneration = 0
+    private var recommendationSourceRevision: WorkspaceSourceRevision?
+    private var workspacePreviewInput: URL?
+    private var workspacePreviewSourceRevision: WorkspaceSourceRevision?
+    private var unavailableWorkspacePreviewInput: URL?
     private var fileScanGeneration = 0
     private var previousModelBeforeRecommendation: UpscaleModel?
     private var isChangingModelFromRecommendation = false
@@ -107,6 +129,8 @@ final class AppModel: ObservableObject {
     private var activeProgressMailbox: ProgressUpdateMailbox?
     private var isRevertingFrozenConfiguration = false
     private var folderDiscoveredInputPaths = Set<String>()
+    private var parkedImageQueue = ParkedMediaQueue()
+    private var parkedVideoQueue = ParkedMediaQueue()
     var terminalDiagnosticFailure: String?
     var lastAttemptedDiagnosticInputs: DiagnosticInputSummary?
 
@@ -117,6 +141,10 @@ final class AppModel: ObservableObject {
         let processInstanceLease = JiGuangInstanceLease.shared
         let uiSmokeTestRoot = ProcessInfo.processInfo.environment["JGV_UI_SMOKE_TEST_ROOT"]
             .map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL }
+        // Native UI tests must never install into the user's real model store.
+        generativeModelDestinationURL = uiSmokeTestRoot?
+            .appendingPathComponent("Library/Application Support/JiGuang Vision Mac/models/vosr-coreml", isDirectory: true)
+            ?? GenerativeModelInstaller.defaultDestinationURL
         let settingsStore = uiSmokeTestRoot == nil ? AppSettingsStore(defaults: defaults) : nil
         let activeProcessingSessionStore: ProcessingSessionStore
         if !processInstanceLease.isHeld {
@@ -260,12 +288,12 @@ final class AppModel: ObservableObject {
 
     var canGeneratePreview: Bool {
         mode == .imageUpscale && options.imageEngine == .faithful && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview && !isInstallingGenerativeModels &&
-            !isScanningFiles && !isAnalyzingRecommendation && environmentReady
+            !isScanningFiles && !isAnalyzingRecommendation && !isLoadingWorkspacePreview && environmentReady
     }
 
     var canGenerateEnginePreview: Bool {
         mode == .imageUpscale && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview && !isInstallingGenerativeModels &&
-            !isScanningFiles && toolStatus.imageReady && toolStatus.generativeImageReady
+            !isScanningFiles && !isLoadingWorkspacePreview && toolStatus.imageReady && toolStatus.generativeImageReady
     }
 
     var hasPreviewComparison: Bool { previewComparison != nil || enginePreviewComparison != nil }
@@ -367,7 +395,6 @@ final class AppModel: ObservableObject {
 
     func restoreDefaultSettings() {
         guard !isProcessing, allowTaskConfigurationEditing() else { return }
-        mode = .imageUpscale
         options = ProcessingOptions()
         settingsStore?.reset()
         saveSettings()
@@ -619,7 +646,7 @@ final class AppModel: ObservableObject {
     }
 
     func applyModelRecommendation() {
-        guard allowTaskConfigurationEditing(),
+        guard !isAnalyzingRecommendation, !isLoadingWorkspacePreview, allowTaskConfigurationEditing(),
               let recommendation = modelRecommendation,
               options.model != recommendation.recommendedModel else { return }
         previousModelBeforeRecommendation = options.model
@@ -630,7 +657,7 @@ final class AppModel: ObservableObject {
     }
 
     func undoModelRecommendation() {
-        guard allowTaskConfigurationEditing(),
+        guard !isAnalyzingRecommendation, !isLoadingWorkspacePreview, allowTaskConfigurationEditing(),
               recommendationWasApplied,
               let previousModelBeforeRecommendation else { return }
         isChangingModelFromRecommendation = true
@@ -774,6 +801,8 @@ final class AppModel: ObservableObject {
         softwareEncoderFallbackDecision = nil
         let progressMailbox = ProgressUpdateMailbox()
         activeProgressMailbox = progressMailbox
+        let processingSessionIdentifier = activeProcessingSession!.identifier
+        let recoveryStore = processingSessionStore
 
         processingTask = Task { [weak self] in
             guard let self else { return }
@@ -785,6 +814,13 @@ final class AppModel: ObservableObject {
                     encoderFallbackHandler: { [weak self] request in
                         guard let self else { return false }
                         return await self.confirmSoftwareEncoderFallback(request)
+                    },
+                    recoveryCheckpointHandler: { change in
+                        // This synchronous append is the durable acknowledgement
+                        // for a work-directory intent or committed output. Core
+                        // does not create/clean the directory or return from the
+                        // output commit boundary until this call succeeds.
+                        try recoveryStore.append([change], to: processingSessionIdentifier)
                     }
                 ) { [weak self] update in
                     let shouldScheduleDrain = progressMailbox.submit(update)
@@ -835,6 +871,41 @@ final class AppModel: ObservableObject {
                 self.drainProgressUpdates(from: progressMailbox)
                 self.appendLog("硬件视频编码不可用，用户取消了本次 CPU 编码回退")
                 self.applyInterruptedSessionState(terminalStage: "任务已取消")
+            } catch ProcessorError.recoveryCheckpointFailed(let change, let detail) {
+                self.drainProgressUpdates(from: progressMailbox)
+                // A completed change means the output rename has already
+                // linearized. Fold it into memory before rewriting the full
+                // snapshot so retry can never process that input again.
+                self.applyRecoveryCheckpointChange(change)
+                let technicalDetail = ProcessorError.recoveryCheckpointFailed(
+                    change: change,
+                    detail: detail
+                ).localizedDescription
+                let safeSummary = DiagnosticPrivacy.safeFailureSummary(technicalDetail)
+                self.terminalDiagnosticFailure = technicalDetail
+                self.alertMessage = "\(safeSummary)\n\n已立即停止后续文件；完整技术信息已保留在折叠的处理日志中。"
+                self.appendLog(technicalDetail)
+                // Even when this was the final input, never enter the
+                // remaining-is-empty cleanup branch until a full snapshot has
+                // replaced the failed journal append. Otherwise a crash during
+                // record cleanup could resurrect the just-committed input.
+                if self.persistActiveProcessingSession(
+                    failureContext: "恢复检查点写入失败，且无法改写包含已发布输出的完整续跑点"
+                ) {
+                    self.applyInterruptedSessionState(
+                        terminalStage: "处理已暂停",
+                        failureDetail: safeSummary
+                    )
+                } else {
+                    self.restoredSessionPendingTakeover = nil
+                    self.preservesRecoveredOutputsOnNextStart = false
+                    self.continuationSavePending = true
+                    let completedCount = self.completedOutputs.count
+                    let remainingCount = self.activeProcessingSession?.remainingInputs.count ?? 0
+                    self.stage = "续跑点尚未保存"
+                    self.stageDetail = "已完成 \(completedCount) 个，仍有 \(remainingCount) 个；请重试保存后再继续"
+                    if !self.preservesSessionForTermination { self.announceTerminalState() }
+                }
             } catch {
                 self.drainProgressUpdates(from: progressMailbox)
                 if let processorError = error as? ProcessorError,
@@ -1067,27 +1138,6 @@ final class AppModel: ObservableObject {
     private func receive(_ updates: [ProgressUpdate]) {
         guard !updates.isEmpty else { return }
         var newLogEntries: [String] = []
-        let recoveryChanges: [ProcessingSessionChange] = updates.compactMap { update in
-            switch update.kind {
-            case .completedFile:
-                guard let input = update.input else { return nil }
-                return .completed(input: input, output: URL(fileURLWithPath: update.detail))
-            case .workingDirectory:
-                return .workDirectory(URL(fileURLWithPath: update.detail))
-            case .stage, .log, .failedFile:
-                return nil
-            }
-        }
-        if let sessionIdentifier = activeProcessingSession?.identifier,
-           !recoveryChanges.isEmpty,
-           !recoverySnapshotNeedsRewrite {
-            do {
-                try processingSessionStore.append(recoveryChanges, to: sessionIdentifier)
-            } catch {
-                recoverySnapshotNeedsRewrite = true
-                newLogEntries.append("[任务恢复] 无法追加恢复记录，将改写完整快照：\(error.localizedDescription)")
-            }
-        }
 
         for update in updates {
             switch update.kind {
@@ -1099,18 +1149,18 @@ final class AppModel: ObservableObject {
                 newLogEntries.append("[\(update.stage)] \(update.detail)")
             case .completedFile:
                 newLogEntries.append("[完成] \(update.detail)")
-                let output = URL(fileURLWithPath: update.detail).standardizedFileURL
-                if FileManager.default.fileExists(atPath: output.path),
-                   completedOutputPaths.insert(output.path).inserted {
-                    completedOutputs.append(output)
-                }
                 if let input = update.input {
-                    activeProcessingSession?.markCompleted(input: input, output: output)
+                    applyRecoveryCheckpointChange(.completed(
+                        input: input,
+                        output: URL(fileURLWithPath: update.detail)
+                    ))
                 }
             case .failedFile:
                 newLogEntries.append("[失败] \(update.detail)")
             case .workingDirectory:
-                activeProcessingSession?.registerWorkDirectory(URL(fileURLWithPath: update.detail))
+                applyRecoveryCheckpointChange(.workDirectory(
+                    URL(fileURLWithPath: update.detail)
+                ))
             }
         }
         appendLogs(newLogEntries)
@@ -1118,6 +1168,26 @@ final class AppModel: ObservableObject {
             _ = persistActiveProcessingSession(
                 failureContext: "无法更新任务恢复记录；当前任务仍在运行，请勿强制退出"
             )
+        }
+    }
+
+    /// Mirrors a checkpoint that is already durable, or preserves a change
+    /// carried by `recoveryCheckpointFailed` so the full-snapshot fallback can
+    /// safely take over. This method never performs I/O itself.
+    private func applyRecoveryCheckpointChange(_ change: ProcessingSessionChange) {
+        switch change {
+        case .completed(let input, let output):
+            let normalizedOutput = output.standardizedFileURL
+            if FileManager.default.fileExists(atPath: normalizedOutput.path),
+               completedOutputPaths.insert(normalizedOutput.path).inserted {
+                completedOutputs.append(normalizedOutput)
+            }
+            activeProcessingSession?.markCompleted(
+                input: input,
+                output: normalizedOutput
+            )
+        case .workDirectory(let directory):
+            activeProcessingSession?.registerWorkDirectory(directory)
         }
     }
 
@@ -1371,16 +1441,89 @@ final class AppModel: ObservableObject {
         folderDiscoveredInputPaths.formIntersection(currentPaths)
     }
 
-    private func refreshModelRecommendation() {
+    private func swapSelectedQueue(from oldMode: TaskMode, to newMode: TaskMode) {
+        guard oldMode.expectsImages != newMode.expectsImages else {
+            selectedFiles.removeAll { !SupportedMedia.accepts($0, for: newMode) }
+            retainFolderDiscoveryMarkersForCurrentQueue()
+            return
+        }
+
+        let outgoing = ParkedMediaQueue(
+            files: selectedFiles,
+            folderDiscoveredInputPaths: folderDiscoveredInputPaths,
+            browsingURL: browsingURL
+        )
+        let incoming: ParkedMediaQueue
+        if oldMode.expectsImages {
+            parkedImageQueue = outgoing
+            incoming = parkedVideoQueue
+        } else {
+            parkedVideoQueue = outgoing
+            incoming = parkedImageQueue
+        }
+
+        selectedFiles = incoming.files.filter { SupportedMedia.accepts($0, for: newMode) }
+        // Each media family has its own browsing cursor. An index in the
+        // outgoing queue does not identify the user's choice in this queue.
+        browsingURL = incoming.browsingURL.flatMap { selectedFiles.contains($0) ? $0 : nil }
+            ?? selectedFiles.first
+        let selectedPaths = Set(selectedFiles.map { $0.standardizedFileURL.path })
+        folderDiscoveredInputPaths = incoming.folderDiscoveredInputPaths.intersection(selectedPaths)
+    }
+
+    func selectBrowsingFile(_ url: URL) {
+        guard selectedFiles.contains(url), browsingURL != url, !isGeneratingPreview else { return }
+        browsingURL = url
+        refreshModelRecommendation()
+    }
+
+    private func reconcileBrowsingSelection(previousFiles: [URL]) {
+        guard browsingURL == nil || !selectedFiles.contains(browsingURL!) else { return }
+        let index = browsingURL.flatMap { previousFiles.firstIndex(of: $0) } ?? 0
+        browsingURL = selectedFiles.isEmpty ? nil : selectedFiles[min(index, selectedFiles.count - 1)]
+        refreshModelRecommendation()
+    }
+
+    func workspacePreviewDidStart(_ input: URL) {
+        guard browsingURL == input else { return }
+        if workspacePreviewInput != input { workspacePreviewSourceRevision = nil }
+        workspacePreviewInput = input
+        unavailableWorkspacePreviewInput = nil
+        isLoadingWorkspacePreview = true
+    }
+
+    func workspacePreviewDidFinish(_ input: URL, media: WorkspaceMedia?) {
+        guard browsingURL == input, workspacePreviewInput == input else { return }
+        isLoadingWorkspacePreview = false
+        workspacePreviewSourceRevision = media?.sourceRevision
+        guard let media else {
+            unavailableWorkspacePreviewInput = input
+            invalidateModelRecommendation()
+            return
+        }
+        // An unchanged reload is display-only: keep dismissal and undo state.
+        if !isAnalyzingRecommendation, recommendationSourceRevision != media.sourceRevision {
+            refreshModelRecommendation()
+        }
+    }
+
+    private func invalidateModelRecommendation() {
         recommendationTask?.cancel()
         recommendationTask = nil
         recommendationGeneration += 1
-        let generation = recommendationGeneration
+        recommendationSourceRevision = nil
+        modelRecommendation = nil
+        isAnalyzingRecommendation = false
         recommendationDismissed = false
         recommendationWasApplied = false
         previousModelBeforeRecommendation = nil
+    }
 
-        guard !isTaskConfigurationFrozen else {
+    private func refreshModelRecommendation() {
+        invalidateModelRecommendation()
+        let generation = recommendationGeneration
+
+        guard !isTaskConfigurationFrozen, !isProcessing else {
             isAnalyzingRecommendation = false
             modelRecommendation = nil
             return
@@ -1396,19 +1539,35 @@ final class AppModel: ObservableObject {
 
         isAnalyzingRecommendation = true
         modelRecommendation = nil
-        let inputs = Array(selectedFiles.prefix(3))
+        guard let input = browsingURL ?? selectedFiles.first else { isAnalyzingRecommendation = false; return }
         let expectsImages = mode.expectsImages
         recommendationTask = Task { [weak self] in
-            let decision = await VisualContentAnalyzer.analyze(
-                urls: inputs,
-                expectsImages: expectsImages,
-                sampleLimit: 3
-            )
+            var result = await WorkspaceRecommendationService.shared.analyze(input, expectsImages: expectsImages)
             guard let self, !Task.isCancelled, generation == self.recommendationGeneration else { return }
-            self.modelRecommendation = decision
+            // If newer decoded pixels won a race with an older analysis,
+            // retry once only when those pixels still match the actual file.
+            // Never loop trying to match an already-outdated canvas.
+            if let loaded = self.workspacePreviewSourceRevision, self.workspacePreviewInput == input,
+               !self.isLoadingWorkspacePreview, result?.sourceRevision != loaded,
+               await WorkspaceSourceRevision.read(input) == loaded {
+                result = await WorkspaceRecommendationService.shared.analyze(input, expectsImages: expectsImages)
+            }
+            guard !Task.isCancelled, generation == self.recommendationGeneration else { return }
+            let matchesCanvas = self.isLoadingWorkspacePreview || self.workspacePreviewInput != input ||
+                self.workspacePreviewSourceRevision == nil || self.workspacePreviewSourceRevision == result?.sourceRevision
+            if self.unavailableWorkspacePreviewInput != input, matchesCanvas {
+                self.recommendationSourceRevision = result?.sourceRevision
+                self.modelRecommendation = result?.decision
+            }
             self.isAnalyzingRecommendation = false
             self.recommendationTask = nil
         }
     }
 
+}
+
+private struct ParkedMediaQueue {
+    var files: [URL] = []
+    var folderDiscoveredInputPaths = Set<String>()
+    var browsingURL: URL?
 }

@@ -110,6 +110,7 @@ extension MediaProcessor {
         inputs: [URL],
         options: ProcessingOptions,
         tools: ToolchainStatus,
+        recoveryCheckpointHandler: RecoveryCheckpointHandler?,
         progress: @escaping ProgressHandler
     ) async throws -> BatchProcessingReport {
         let inferenceScale = options.model.inferenceScale(for: options.scale)
@@ -198,6 +199,7 @@ extension MediaProcessor {
                                 options: options,
                                 tools: tools,
                                 outputDirectory: job.outputDirectory,
+                                recoveryCheckpointHandler: recoveryCheckpointHandler,
                                 progress: groupedProgress
                             )
                         } else {
@@ -207,6 +209,7 @@ extension MediaProcessor {
                                 options: options,
                                 tools: tools,
                                 encoderFallbackHandler: nil,
+                                recoveryCheckpointHandler: recoveryCheckpointHandler,
                                 progress: groupedProgress
                             )
                         }

@@ -237,13 +237,16 @@ public enum SmartPreviewCropper {
         }
 
         let focus = focusRegion(in: cgImage)
-        let square = squareRegion(around: focus.rect, margin: focus.margin)
         let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-        let sourceRect = NSRect(
-            x: square.minX * image.size.width,
-            y: square.minY * image.size.height,
-            width: square.width * image.size.width,
-            height: square.height * image.size.height
+        // Vision coordinates are normalized independently on each axis. A square
+        // there is not a pixel square in a landscape or portrait image.
+        let sourceRect = squareRegion(
+            around: NSRect(x: focus.rect.minX * image.size.width,
+                           y: focus.rect.minY * image.size.height,
+                           width: focus.rect.width * image.size.width,
+                           height: focus.rect.height * image.size.height),
+            imageSize: image.size,
+            margin: focus.margin
         )
         guard let bitmap = NSBitmapImageRep(
             bitmapDataPlanes: nil,
@@ -299,11 +302,12 @@ public enum SmartPreviewCropper {
         return (CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6), 1, "画面中心区域")
     }
 
-    private static func squareRegion(around rect: CGRect, margin: CGFloat) -> CGRect {
+    private static func squareRegion(around rect: CGRect, imageSize: CGSize, margin: CGFloat) -> CGRect {
         let center = CGPoint(x: rect.midX, y: rect.midY)
-        let side = min(1, max(0.24, max(rect.width, rect.height) * margin))
-        let originX = min(max(0, center.x - side / 2), 1 - side)
-        let originY = min(max(0, center.y - side / 2), 1 - side)
+        let shortestSide = min(imageSize.width, imageSize.height)
+        let side = min(shortestSide, max(shortestSide * 0.24, max(rect.width, rect.height) * margin))
+        let originX = min(max(0, center.x - side / 2), imageSize.width - side)
+        let originY = min(max(0, center.y - side / 2), imageSize.height - side)
         return CGRect(x: originX, y: originY, width: side, height: side)
     }
 

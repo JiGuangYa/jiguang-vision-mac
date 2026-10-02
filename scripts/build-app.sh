@@ -22,12 +22,13 @@ fi
 # is absent. Prefer the bundled 26.5 SDK in that specific local-only setup;
 # full Xcode and CI continue using their selected SDK normally.
 swift_sdkroot="${JGV_SDKROOT:-}"
+selected_developer_dir="${DEVELOPER_DIR:-$(xcode-select -p 2>/dev/null || true)}"
 if [[ -z "$swift_sdkroot" \
-   && "$(xcode-select -p 2>/dev/null || true)" == "/Library/Developer/CommandLineTools" \
+   && "$selected_developer_dir" == "/Library/Developer/CommandLineTools" \
    && -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" \
    && ! -e "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]]; then
   swift_sdkroot="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
-  echo "Command Line Tools 缺少 SwiftUIMacros；本次构建使用 macOS 26.5 SDK。"
+  echo "Command Line Tools 缺少 SwiftUIMacros；本次仅供本机验证的构建使用 macOS 26.5 SDK。"
 fi
 
 # Swift/Clang module caches are vulnerable to File Provider evictions when a
@@ -104,18 +105,18 @@ cd "$project_dir"
 build_product() {
   local product="$1"
   if [[ -n "$swift_sdkroot" ]]; then
-    if SDKROOT="$swift_sdkroot" swift build --scratch-path "$build_scratch" -c release --product "$product"; then
+    if SDKROOT="$swift_sdkroot" xcrun swift build --scratch-path "$build_scratch" -c release --product "$product"; then
       return 0
     fi
-    echo "首次构建受文件提供器影响，重试 ${product}…" >&2
-    SDKROOT="$swift_sdkroot" swift build --scratch-path "$build_scratch" -c release --product "$product"
+    echo "首次构建失败，进行一次有界重试：${product}…" >&2
+    SDKROOT="$swift_sdkroot" xcrun swift build --scratch-path "$build_scratch" -c release --product "$product"
     return 0
   fi
-  if swift build --scratch-path "$build_scratch" -c release --product "$product"; then
+  if xcrun swift build --scratch-path "$build_scratch" -c release --product "$product"; then
     return 0
   fi
-  echo "首次构建受文件提供器影响，重试 ${product}…" >&2
-  swift build --scratch-path "$build_scratch" -c release --product "$product"
+  echo "首次构建失败，进行一次有界重试：${product}…" >&2
+  xcrun swift build --scratch-path "$build_scratch" -c release --product "$product"
 }
 build_product JiGuangVisionMac
 build_product jgv-cli
@@ -132,6 +133,60 @@ fi
 install -m 755 "$build_scratch/release/JiGuangVisionMac" "$stage_app/Contents/MacOS/JiGuangVisionMac"
 install -m 755 "$build_scratch/release/jgv-cli" "$stage_app/Contents/Resources/jgv-cli"
 main_executable="$stage_app/Contents/MacOS/JiGuangVisionMac"
+
+# SwiftPM's executable-product linker currently records the deployment target
+# as both `minos` and `sdk` even when the full Xcode 27 SDK was used. Correct
+# that load-command metadata with Apple's vtool before signing so release
+# inspection reflects the SDK that actually compiled and linked the product.
+if [[ -z "$swift_sdkroot" && "$selected_developer_dir" != "/Library/Developer/CommandLineTools" ]]; then
+  release_sdk_version="$(
+    DEVELOPER_DIR="$selected_developer_dir" \
+      xcrun --sdk macosx --show-sdk-version 2>/dev/null || true
+  )"
+  repair_sdk_build_version() {
+    local executable="$1"
+    local expected_sdk="$2"
+    local build_details observed_sdk minimum_os linker_version repaired
+    build_details="$(
+      DEVELOPER_DIR="$selected_developer_dir" \
+        xcrun vtool -show-build "$executable"
+    )"
+    observed_sdk="$(awk '$1 == "sdk" { print $2; exit }' <<<"$build_details")"
+    [[ "$observed_sdk" == "$expected_sdk" ]] && return 0
+    minimum_os="$(awk '$1 == "minos" { print $2; exit }' <<<"$build_details")"
+    linker_version="$(awk '$1 == "tool" && $2 == "LD" { getline; print $2; exit }' <<<"$build_details")"
+    [[ -n "$minimum_os" && -n "$expected_sdk" ]] || {
+      echo "无法读取 Mach-O 构建版本：$executable" >&2
+      return 1
+    }
+    repaired="${executable}.sdk-version"
+    if [[ -n "$linker_version" ]]; then
+      DEVELOPER_DIR="$selected_developer_dir" xcrun vtool \
+        -set-build-version macos "$minimum_os" "$expected_sdk" \
+        -tool ld "$linker_version" \
+        -replace -output "$repaired" "$executable"
+    else
+      DEVELOPER_DIR="$selected_developer_dir" xcrun vtool \
+        -set-build-version macos "$minimum_os" "$expected_sdk" \
+        -replace -output "$repaired" "$executable"
+    fi
+    chmod 755 "$repaired"
+    mv -f "$repaired" "$executable"
+    observed_sdk="$(
+      DEVELOPER_DIR="$selected_developer_dir" xcrun vtool -show-build "$executable" \
+        | awk '$1 == "sdk" { print $2; exit }'
+    )"
+    [[ "$observed_sdk" == "$expected_sdk" ]] || {
+      echo "Mach-O SDK 版本修复失败：$executable" >&2
+      return 1
+    }
+  }
+  if [[ -n "$release_sdk_version" ]]; then
+    repair_sdk_build_version "$main_executable" "$release_sdk_version"
+    repair_sdk_build_version "$stage_app/Contents/Resources/jgv-cli" "$release_sdk_version"
+  fi
+fi
+
 sparkle_dependency="$(
   otool -L "$main_executable" \
     | awk '/@rpath\/Sparkle\.framework\// { print $1; exit }'

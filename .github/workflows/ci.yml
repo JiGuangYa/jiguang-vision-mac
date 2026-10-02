@@ -106,6 +106,12 @@ jobs:
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           INPUT_RUN_NOTARIZATION: ${{ inputs.run_notarization }}
 
+      - name: Prepare native preview test fixtures
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            brew install ffmpeg
+          fi
+
       - name: Validate project metadata and scripts
         run: ./scripts/validate-project.sh
 

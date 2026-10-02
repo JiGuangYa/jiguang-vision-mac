@@ -12,7 +12,23 @@ fail() {
 app_path="$1"
 main_executable="$app_path/Contents/MacOS/JiGuangVisionMac"
 frameworks_dir="$app_path/Contents/Frameworks"
+lsregister_path="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 [[ -x "$main_executable" ]] || fail "缺少主程序：$main_executable"
+
+unregister_temporary_app() {
+  local attempt
+
+  case "$app_path" in
+    /tmp/jgv-*/*.app|/private/tmp/jgv-*/*.app) ;;
+    *) return 0 ;;
+  esac
+  [[ -d "$app_path" && -x "$lsregister_path" ]] || return 0
+  for attempt in 1 2 3; do
+    "$lsregister_path" -u "$app_path" >/dev/null 2>&1 && return 0
+    sleep 0.1
+  done
+  echo "警告：未能注销临时应用的 LaunchServices 记录：$app_path" >&2
+}
 
 sparkle_dependency="$(
   otool -L "$main_executable" \
@@ -40,6 +56,7 @@ cleanup() {
     kill -TERM "$process_id" 2>/dev/null || true
     wait "$process_id" 2>/dev/null || true
   fi
+  unregister_temporary_app
   if [[ "$probe_root" == /tmp/jgv-launch-probe.* && -d "$probe_root" ]]; then
     rm -rf -- "$probe_root"
   fi

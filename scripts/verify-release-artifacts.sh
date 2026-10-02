@@ -5,10 +5,11 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 project_dir="$(cd "$script_dir/.." && pwd)"
 expected_signature="ad-hoc"
 require_notarization=0
+minimum_sdk=""
 
 usage() {
   cat >&2 <<'EOF'
-用法：verify-release-artifacts.sh [--signature ad-hoc|developer-id] [--require-notarization] <应用.app> <应用.zip>
+用法：verify-release-artifacts.sh [--signature ad-hoc|developer-id] [--minimum-sdk 版本] [--require-notarization] <应用.app> <应用.zip>
 EOF
   exit 2
 }
@@ -28,6 +29,11 @@ while [[ "$#" -gt 0 ]]; do
     --require-notarization)
       require_notarization=1
       shift
+      ;;
+    --minimum-sdk)
+      [[ "$#" -ge 2 ]] || usage
+      minimum_sdk="$2"
+      shift 2
       ;;
     --help|-h)
       usage
@@ -50,7 +56,7 @@ app_name="$(basename "$source_app")"
 declared_version="$(tr -d '[:space:]' < "$project_dir/VERSION")"
 
 [[ "$(uname -s)" == "Darwin" ]] || fail "只能在 macOS 上验证应用签名"
-for command_name in codesign ditto file otool unzip; do
+for command_name in codesign ditto file otool unzip xcrun; do
   command -v "$command_name" >/dev/null 2>&1 || fail "缺少命令：$command_name"
 done
 [[ -d "$source_app" ]] || fail "找不到应用：$source_app"
@@ -87,6 +93,7 @@ verify_app() {
   local label="$2"
   local plist_version plist_display_name plist_icon_file signature_info candidate_signature feed_url public_key sparkle_version
   local verify_before_extraction require_signed_feed signed_feed_expiration
+  local executable build_details platform sdk_version
 
   plist_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
   [[ "$plist_version" == "$declared_version" ]] \
@@ -160,6 +167,22 @@ verify_app() {
   [[ -x "$app/Contents/Resources/tools/realesrgan-ncnn-vulkan" ]] || fail "$label 缺少 Real-ESRGAN"
   [[ -x "$app/Contents/Resources/tools/rife-ncnn-vulkan" ]] || fail "$label 缺少 RIFE"
   [[ -f "$app/Contents/Resources/licenses/SPARKLE-LICENSE.txt" ]] || fail "$label 缺少 Sparkle 完整许可证"
+
+  if [[ -n "$minimum_sdk" ]]; then
+    for executable in \
+      "$app/Contents/MacOS/JiGuangVisionMac" \
+      "$app/Contents/Resources/jgv-cli"; do
+      build_details="$(xcrun vtool -show-build "$executable")"
+      platform="$(awk '$1 == "platform" { print $2; exit }' <<<"$build_details")"
+      sdk_version="$(awk '$1 == "sdk" { print $2; exit }' <<<"$build_details")"
+      [[ "$platform" == "MACOS" ]] \
+        || fail "${label} 的 Mach-O 平台不是 MACOS：$executable"
+      awk -v actual="$sdk_version" -v required="$minimum_sdk" \
+        'BEGIN { exit !((actual + 0) >= (required + 0)) }' \
+        || fail "${label} 的 SDK ${sdk_version} 低于要求 ${minimum_sdk}：$executable"
+    done
+  fi
+
   env PATH="/usr/bin:/bin" "$app/Contents/Resources/tools/ffmpeg" -version >/dev/null
   env PATH="/usr/bin:/bin" "$app/Contents/Resources/tools/ffprobe" -version >/dev/null
   env PATH="/usr/bin:/bin" "$app/Contents/Resources/jgv-cli" check >/dev/null

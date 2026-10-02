@@ -24,6 +24,15 @@ changelog="$project_dir/CHANGELOG.md"
 appcast="$project_dir/appcast.xml"
 model_manifest="$project_dir/Resources/VOSR-COREML-MANIFEST.json"
 ui_smoke_script="$project_dir/scripts/ui-smoke-test.sh"
+preview_lifecycle_script="$project_dir/scripts/preview-lifecycle-test.swift"
+model_install_lifecycle_script="$project_dir/scripts/model-install-lifecycle-test.swift"
+accessibility_workspace_script="$project_dir/scripts/accessibility-workspace-test.swift"
+generative_guidance_script="$project_dir/scripts/generative-guidance-test.swift"
+workspace_state_script="$project_dir/scripts/workspace-state-test.swift"
+workspace_longevity_script="$project_dir/scripts/workspace-longevity-test.swift"
+preview_compositing_script="$project_dir/scripts/preview-compositing-test.sh"
+workspace_media_script="$project_dir/scripts/workspace-media-test.sh"
+workspace_recommendation_script="$project_dir/scripts/workspace-recommendation-test.sh"
 app_icon="$project_dir/Resources/Brand/AppIcon.png"
 
 [[ -f "$version_file" ]] || fail "缺少 VERSION"
@@ -32,6 +41,15 @@ app_icon="$project_dir/Resources/Brand/AppIcon.png"
 [[ -f "$appcast" ]] || fail "缺少 appcast.xml"
 [[ -f "$model_manifest" ]] || fail "缺少 Resources/VOSR-COREML-MANIFEST.json"
 [[ -f "$ui_smoke_script" ]] || fail "缺少 scripts/ui-smoke-test.sh"
+[[ -f "$preview_lifecycle_script" ]] || fail "缺少 scripts/preview-lifecycle-test.swift"
+[[ -f "$model_install_lifecycle_script" ]] || fail "缺少 scripts/model-install-lifecycle-test.swift"
+[[ -f "$accessibility_workspace_script" ]] || fail "缺少 scripts/accessibility-workspace-test.swift"
+[[ -f "$generative_guidance_script" ]] || fail "缺少 scripts/generative-guidance-test.swift"
+[[ -f "$workspace_state_script" ]] || fail "缺少 scripts/workspace-state-test.swift"
+[[ -f "$workspace_longevity_script" ]] || fail "缺少 scripts/workspace-longevity-test.swift"
+[[ -f "$preview_compositing_script" ]] || fail "缺少 scripts/preview-compositing-test.sh"
+[[ -f "$workspace_media_script" ]] || fail "缺少 scripts/workspace-media-test.sh"
+[[ -f "$workspace_recommendation_script" ]] || fail "缺少 scripts/workspace-recommendation-test.sh"
 [[ -f "$app_icon" ]] || fail "缺少 Resources/Brand/AppIcon.png"
 
 declared_version="$(tr -d '[:space:]' < "$version_file")"
@@ -163,6 +181,34 @@ if ! awk '
   fail "GUI 冒烟测试的内嵌 Swift 提取失败或无法通过 typecheck"
 fi
 
+if ! swiftc -swift-version 5 -strict-concurrency=complete -warnings-as-errors -typecheck "$preview_lifecycle_script"; then
+  fail "局部预览退出回归驱动无法通过严格 typecheck"
+fi
+if ! swiftc -swift-version 5 -strict-concurrency=complete -warnings-as-errors -typecheck "$model_install_lifecycle_script"; then
+  fail "模型安装生命周期回归驱动无法通过严格 typecheck"
+fi
+if ! swiftc -swift-version 5 -strict-concurrency=complete -warnings-as-errors -typecheck "$accessibility_workspace_script"; then
+  fail "工作台辅助功能回归驱动无法通过严格 typecheck"
+fi
+if ! swiftc -swift-version 5 -strict-concurrency=complete -warnings-as-errors -typecheck "$generative_guidance_script"; then
+  fail "生成式输出限制回归驱动无法通过严格 typecheck"
+fi
+if ! swiftc -swift-version 5 -strict-concurrency=complete -warnings-as-errors -typecheck "$workspace_state_script"; then
+  fail "工作台浏览状态与紧凑布局回归驱动无法通过严格 typecheck"
+fi
+if ! swiftc -swift-version 5 -strict-concurrency=complete -warnings-as-errors -typecheck "$workspace_longevity_script"; then
+  fail "长队列与窗口生命周期回归驱动无法通过严格 typecheck"
+fi
+if ! bash "$preview_compositing_script"; then
+  fail "预览透明合成的实际视图像素回归失败"
+fi
+if ! bash "$workspace_media_script"; then
+  fail "素材预览解码、缓存失效与并发回归失败"
+fi
+if ! bash "$workspace_recommendation_script"; then
+  fail "当前素材推荐、源文件版本与分析取消回归失败"
+fi
+
 (
   cd "$project_dir"
   swift package dump-package >/dev/null
@@ -173,4 +219,4 @@ fi
   fi
 )
 
-echo "项目验证通过：版本/构建一致、清单有效、Shell 语法正确、GUI 驱动可编译、Swift 包可解析"
+echo "项目验证通过：版本/构建一致、清单有效、Shell 语法正确、GUI 驱动可编译、预览合成、素材缓存与推荐回归通过、Swift 包可解析"

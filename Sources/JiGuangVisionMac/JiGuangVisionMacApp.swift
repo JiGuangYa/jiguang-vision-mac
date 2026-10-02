@@ -28,8 +28,25 @@ enum JiGuangInstanceLease {
 final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
     private weak var model: AppModel?
     private var pendingURLs: [URL] = []
-    private var terminationIsWaitingForProcessing = false
+    private var terminationIsWaitingForWork = false
     private let instanceLease = JiGuangInstanceLease.shared
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["JGV_UI_SMOKE_TEST_ROOT"] != nil else { return }
+        switch environment["JGV_UI_TEST_APPEARANCE"]?.lowercased() {
+        case "dark":
+            NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
+        case "light":
+            NSApplication.shared.appearance = NSAppearance(named: .aqua)
+        case "high-contrast-light":
+            NSApplication.shared.appearance = NSAppearance(named: .accessibilityHighContrastAqua)
+        case "high-contrast-dark":
+            NSApplication.shared.appearance = NSAppearance(named: .accessibilityHighContrastDarkAqua)
+        default:
+            break
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let instanceLeaseError = instanceLease.acquisitionError else { return }
@@ -61,7 +78,7 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if terminationIsWaitingForProcessing { return .terminateLater }
+        if terminationIsWaitingForWork { return .terminateLater }
         guard instanceLease.isHeld else { return .terminateNow }
         guard let model else { return .terminateNow }
         if model.canRetryRecoveryCleanup {
@@ -71,7 +88,8 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
             alert.informativeText = "任务已经结束，但恢复记录仍留在磁盘。建议返回应用点击“重试清理”；若现在退出，下次启动可能再次显示旧任务，已完成输出不会受影响。"
             alert.addButton(withTitle: "返回并重试清理")
             alert.addButton(withTitle: "仍然退出")
-            return alert.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
+            return alert.runModal() == .alertFirstButtonReturn
+                ? .terminateCancel : finishTermination(sender, model: model, preservingProcessing: false)
         }
         if model.canRetryContinuationSave {
             let alert = NSAlert()
@@ -80,9 +98,34 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
             alert.informativeText = "任务已经停止，但磁盘上的恢复记录尚未包含全部完成结果。建议返回应用点击“重试保存续跑点”；强制退出可能导致下次恢复时重复处理已完成素材。"
             alert.addButton(withTitle: "返回并重试保存")
             alert.addButton(withTitle: "仍然退出")
-            return alert.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
+            return alert.runModal() == .alertFirstButtonReturn
+                ? .terminateCancel : finishTermination(sender, model: model, preservingProcessing: false)
         }
-        guard model.isProcessing else { return .terminateNow }
+        if model.isGeneratingPreview {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "局部对比仍在生成"
+            alert.informativeText = "继续预览可等待对比结果；退出会取消本次预览，等待后台推理停止并清理临时文件。原始素材不会被修改。"
+            alert.addButton(withTitle: "继续预览")
+            alert.addButton(withTitle: "退出并取消预览")
+            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+            return finishTermination(sender, model: model, preservingProcessing: false)
+        }
+        if model.isInstallingGenerativeModels {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = model.isCancellingGenerativeModelInstall ? "模型安装正在安全结束" : "模型安装仍在进行"
+            alert.informativeText = "退出会请求取消尚未提交的安装，并等待解压进程和临时文件清理完成。若已开始替换模型，会先完成校验与安全收尾，再退出应用。"
+            alert.addButton(withTitle: model.isCancellingGenerativeModelInstall ? "返回并等待" : "继续安装")
+            alert.addButton(withTitle: "安全停止并退出")
+            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+            return finishTermination(sender, model: model, preservingProcessing: false)
+        }
+        guard model.isProcessing else {
+            // Completed comparison sheets also own temporary result files.
+            model.closePreview()
+            return .terminateNow
+        }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "任务仍在处理"
@@ -90,19 +133,29 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "继续处理")
         alert.addButton(withTitle: "退出并稍后恢复")
         if alert.runModal() == .alertSecondButtonReturn {
-            terminationIsWaitingForProcessing = true
-            Task { [weak self, weak sender] in
-                guard let self else {
-                    sender?.reply(toApplicationShouldTerminate: false)
-                    return
-                }
-                let canTerminate = await model.prepareForRecoveryTermination()
-                self.terminationIsWaitingForProcessing = false
-                sender?.reply(toApplicationShouldTerminate: canTerminate)
-            }
-            return .terminateLater
+            return finishTermination(sender, model: model, preservingProcessing: true)
         }
         return .terminateCancel
+    }
+
+    private func finishTermination(
+        _ sender: NSApplication,
+        model: AppModel,
+        preservingProcessing: Bool
+    ) -> NSApplication.TerminateReply {
+        terminationIsWaitingForWork = true
+        Task { [weak self, weak sender] in
+            guard let self else {
+                sender?.reply(toApplicationShouldTerminate: false)
+                return
+            }
+            var canTerminate = preservingProcessing ? await model.prepareForRecoveryTermination() : true
+            if canTerminate { canTerminate = await model.prepareForModelInstallTermination() }
+            if canTerminate { await model.prepareForPreviewTermination() }
+            self.terminationIsWaitingForWork = false
+            sender?.reply(toApplicationShouldTerminate: canTerminate)
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -119,10 +172,12 @@ struct JiGuangVisionMacApp: App {
     var body: some Scene {
         Window("JiGuang Vision", id: "main") {
             ContentView(model: model)
-                .frame(minWidth: 940, minHeight: 680)
+                // The unified toolbar adds 52 pt; keep the complete window at 760 × 620.
+                .frame(minWidth: 760, minHeight: 568)
                 .onAppear { appDelegate.connect(to: model) }
         }
-        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1180, height: 820)
+        .windowToolbarStyle(.unified(showsTitle: true))
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("检查更新…") { updateController.checkForUpdates() }
@@ -151,7 +206,14 @@ struct JiGuangVisionMacApp: App {
                     .disabled(model.isProcessing || model.isScanningFiles || model.failedItems.isEmpty)
                 if model.isProcessing {
                     Button("取消任务") { model.cancel() }
-                        .keyboardShortcut(.escape, modifiers: [])
+                        .keyboardShortcut(".", modifiers: .command)
+                } else if model.isGeneratingPreview {
+                    Button("取消预览") { model.cancelPreview() }
+                        .keyboardShortcut(".", modifiers: .command)
+                } else if model.isInstallingGenerativeModels {
+                    Button("取消模型安装") { model.cancelGenerativeModelInstall() }
+                        .keyboardShortcut(".", modifiers: .command)
+                        .disabled(model.isCancellingGenerativeModelInstall)
                 }
                 Divider()
                 Button("打开 Release 下载页") { model.openReleaseDownloads() }

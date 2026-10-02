@@ -20,73 +20,38 @@ private final class DropURLCollector: @unchecked Sendable {
     }
 }
 
-@MainActor
-private enum BrandAssets {
-    static let appIcon: NSImage? = {
-        guard let url = Bundle.main.url(forResource: "AppIcon", withExtension: "png") else {
-            return nil
-        }
-        return NSImage(contentsOf: url)
-    }()
-}
 
 struct ContentView: View {
     @ObservedObject var model: AppModel
+    @VisionAccessibility private var accessibility
+    @Environment(\.dynamicTypeSize) var dynamicTypeSize
     @State private var isDropTarget = false
     @State private var showsLogs = false
     @State var showsAdvancedSettings = false
     @State private var showsCompletedOutputs = true
     @State private var showsFailures = true
+    @State private var showsInspector = true
+    @State private var showsSettingsSheet = false
+    @State private var showsEnvironment = false
+    @State private var showsProcessingDetails = false
+    @State private var workspacePreviewRevision: UInt64 = 0
+    @State private var windowSize = CGSize(width: 1180, height: 820)
+    private var windowWidth: CGFloat { windowSize.width }
 
     var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [
-                    Color(nsColor: .windowBackgroundColor),
-                    Color.indigo.opacity(0.055),
-                    Color.cyan.opacity(0.025)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
-
-            VStack(spacing: 0) {
-                header
-                Divider()
-                ScrollView {
-                    VStack(spacing: 18) {
-                        modePicker
-                        dropZone
-                        if model.interruptedSession != nil { interruptedSessionPanel }
-                        if !model.selectedFiles.isEmpty { fileQueue }
-                        if model.showsModelRecommendation { modelRecommendationPanel }
-                        settings
-                        environment
-                        if model.isProcessing
-                            || model.progress > 0
-                            || !model.completedOutputs.isEmpty
-                            || !model.failedItems.isEmpty
-                            || model.recoveryWarning != nil
-                            || model.interruptedSession != nil
-                            || (model.stage == "处理已暂停" && !model.logLines.isEmpty) {
-                            progressPanel
-                        }
-                        attribution
-                    }
-                    .padding(24)
-                    .frame(maxWidth: 1120)
-                    .frame(maxWidth: .infinity)
-                }
-                Divider()
-                actionBar
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 14)
-                    .frame(maxWidth: 1120)
-                    .frame(maxWidth: .infinity)
-                    .background(.bar)
-            }
+        workspace
+        .modifier(WorkspaceInspectorModifier(
+            wide: windowWidth >= 1000,
+            showsInspector: $showsInspector,
+            showsSheet: $showsSettingsSheet,
+            panel: { inspectorPanel }
+        ))
+        .background {
+            WorkspaceWindowSizeReader { windowSize = $0 }
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
         }
+        .background(Color(nsColor: .windowBackgroundColor))
         .alert("JiGuang Vision", isPresented: Binding(
             get: { model.alertMessage != nil },
             set: { if !$0 { model.alertMessage = nil } }
@@ -102,128 +67,191 @@ struct ContentView: View {
             if let comparison = model.previewComparison {
                 PreviewComparisonSheet(
                     comparison: comparison,
+                    parentWindowSize: windowSize,
                     chooseModel: model.choosePreviewModel,
                     close: model.closePreview
                 )
             } else if let comparison = model.enginePreviewComparison {
                 EnginePreviewComparisonSheet(
                     comparison: comparison,
+                    parentWindowSize: windowSize,
                     chooseEngine: model.choosePreviewEngine,
                     close: model.closePreview
                 )
             }
         }
-        .onAppear { model.refreshTools() }
+        .toolbar {
+            ToolbarItem(placement: .principal) { compactModePicker }
+            ToolbarItemGroup(placement: .automatic) {
+                Button(action: model.chooseFiles) {
+                    Label("添加文件", systemImage: "plus")
+                }
+                .help(model.mode.expectsImages ? "添加图片（⌘O）" : "添加视频（⌘O）")
+                .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen)
+                .accessibilityIdentifier("toolbar.addFiles")
+
+                Button(action: model.chooseFolder) {
+                    Label("添加文件夹", systemImage: "folder.badge.plus")
+                }
+                .help("扫描素材文件夹（⇧⌘O）")
+                .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen)
+                .accessibilityIdentifier("toolbar.addFolder")
+            }
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    if windowWidth >= 1000 { showsInspector.toggle() }
+                    else { showsSettingsSheet.toggle() }
+                } label: {
+                    Label("处理设置", systemImage: "sidebar.right")
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option])
+                .help("显示或隐藏处理设置（⌥⌘I）")
+                .accessibilityValue(windowWidth >= 1000 ? (showsInspector ? "检查器已显示" : "检查器已隐藏") : (showsSettingsSheet ? "设置面板已显示" : "设置面板已隐藏"))
+                .accessibilityIdentifier("toolbar.inspector")
+
+                Menu {
+                    Button("比较忠实超分模型", action: model.generatePreview)
+                        .disabled(!model.canGeneratePreview)
+                    Button("忠实 / 生成式局部对比", action: model.generateEnginePreview)
+                        .disabled(!model.canGenerateEnginePreview)
+                    Divider()
+                    Button("检查环境", action: model.refreshTools)
+                        .accessibilityIdentifier("toolbar.refreshEnvironment")
+                    Button("导出诊断…", action: model.exportDiagnostics)
+                    Button("打开 Release 下载页", action: model.openReleaseDownloads)
+                } label: {
+                    Label("更多", systemImage: "ellipsis.circle")
+                }
+                .help("更多工具")
+                .accessibilityIdentifier("toolbar.more")
+            }
+        }
+        .onAppear {
+            model.refreshTools()
+            accessibility.recordIsolatedTestConfiguration()
+        }
+        .onChange(of: model.isGeneratingPreview) { active in
+            if active { showsSettingsSheet = false }
+        }
+        .onChange(of: model.isInstallingGenerativeModels) { active in
+            if active { showsSettingsSheet = false }
+        }
     }
 
-    private var header: some View {
-        HStack(spacing: 16) {
-            Group {
-                if let appIcon = BrandAssets.appIcon {
-                    Image(nsImage: appIcon)
-                        .resizable()
-                        .interpolation(.high)
-                } else {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [.indigo, .cyan],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                        Image(systemName: "sparkles.rectangle.stack.fill")
-                            .font(.system(size: 24, weight: .semibold))
-                            .foregroundStyle(.white)
+    private var compactModePicker: some View {
+        Picker("任务模式", selection: $model.mode) {
+            ForEach(TaskMode.allCases) { mode in
+                Group {
+                    if windowWidth >= 1000 {
+                        Text(mode.title)
+                    } else {
+                        Label(mode.title, systemImage: icon(for: mode))
+                            .labelStyle(.iconOnly)
                     }
                 }
-            }
-            .frame(width: 66, height: 66)
-            .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("JiGuang Vision")
-                    .font(.system(size: 26, weight: .semibold))
-                Text("本地 AI 影像增强工作室")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .accessibilityElement(children: .combine)
-
-            Spacer()
-
-            HStack(spacing: 8) {
-                brandBadge("完全本地", systemImage: "lock.shield.fill")
-                brandBadge("Apple Silicon", systemImage: "apple.logo")
+                .tag(mode)
+                .help(mode.title)
+                .accessibilityIdentifier("mode.\(mode.rawValue)")
             }
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 12)
-        .background {
-            LinearGradient(
-                colors: [Color.indigo.opacity(0.10), Color.cyan.opacity(0.035), .clear],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        }
+        .pickerStyle(.segmented)
+        .frame(width: windowWidth >= 1000 ? 390 : 190)
+        .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen || model.isGeneratingPreview)
+        .accessibilityLabel("任务模式")
+        .accessibilityValue("已选择 \(model.mode.title)，共 4 项")
+        .accessibilityIdentifier("mode.group")
+        .id(windowWidth >= 1000)
     }
 
-    private func brandBadge(_ title: String, systemImage: String) -> some View {
-        Label(title, systemImage: systemImage)
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 7)
-            .background(.thinMaterial, in: Capsule())
-    }
-
-    private var modePicker: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("选择任务", systemImage: "square.grid.2x2")
-            HStack(spacing: 10) {
-                ForEach(TaskMode.allCases) { mode in
-                    Button {
-                        guard !model.isProcessing else { return }
-                        withAnimation(.easeInOut(duration: 0.18)) { model.mode = mode }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 7) {
-                            HStack {
-                                Image(systemName: icon(for: mode))
-                                    .font(.title3)
-                                Spacer()
-                                if model.mode == mode {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(.green)
-                                }
+    private var workspace: some View {
+        // Bound the workspace to the offered safe-area size. Fixed queue and
+        // detail minima must never push the bottom actions outside the window.
+        GeometryReader { viewport in
+          VStack(spacing: 0) {
+            if model.interruptedSession != nil {
+                ScrollView { interruptedSessionPanel.padding(12) }
+                    .frame(maxHeight: min(140, viewport.size.height * 0.22))
+            }
+            if !model.environmentReady {
+                Label(model.environmentSummary, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if model.selectedFiles.isEmpty {
+                dropZone
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(24)
+            } else {
+                GeometryReader { content in
+                    VStack(spacing: 0) {
+                        if let url = model.browsingURL {
+                            WorkspaceCanvas(url: url, onLoadStarted: { model.workspacePreviewDidStart(url) }) { media in
+                                // Refresh the selected thumbnail after a new
+                                // decode or retry, including missing sources.
+                                guard model.browsingURL == url else { return }
+                                model.workspacePreviewDidFinish(url, media: media)
+                                workspacePreviewRevision &+= 1
                             }
-                            Text(mode.title).font(.headline)
-                            Text(mode.shortDescription)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
+                                .id(url)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
-                        .frame(maxWidth: .infinity, minHeight: 88, alignment: .leading)
-                        .padding(14)
-                        .background(
-                            model.mode == mode ? Color.green.opacity(0.13) : Color(nsColor: .controlBackgroundColor).opacity(0.7),
-                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        )
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(model.mode == mode ? Color.green.opacity(0.8) : Color.secondary.opacity(0.15), lineWidth: model.mode == mode ? 1.5 : 1)
-                        }
+                        WorkspaceQueue(model: model, previewRevision: workspacePreviewRevision,
+                                       maximumHeight: content.size.height - 168)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen)
-                    .accessibilityLabel(mode.title)
-                    .accessibilityValue(model.mode == mode ? "已选择" : "未选择")
-                    .accessibilityHint(mode.shortDescription)
-                    .accessibilityAddTraits(model.mode == mode ? .isSelected : [])
-                    .accessibilityIdentifier("mode.\(mode.rawValue)")
+                    .frame(width: content.size.width, height: content.size.height)
                 }
             }
+            if model.isProcessing || !model.completedOutputs.isEmpty || !model.failedItems.isEmpty || model.recoveryWarning != nil {
+                DisclosureGroup("处理详情", isExpanded: $showsProcessingDetails) {
+                    ScrollView { progressPanel.padding(12) }
+                        .frame(maxHeight: min(180, viewport.size.height * (model.interruptedSession == nil ? 0.34 : 0.20)))
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .accessibilityIdentifier("workspace.processingDetails")
+            }
+          }
+          .frame(width: viewport.size.width, height: viewport.size.height)
         }
+        .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isDropTarget) { providers in
+            guard !model.isProcessing, !model.isScanningFiles, !model.isTaskConfigurationFrozen else { return false }
+            return handleDrop(providers)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            actionBar
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(.bar)
+                .overlay(alignment: .top) { Divider() }
+        }
+        .onChange(of: model.failedItems.count) { count in
+            if count > 0 { showsProcessingDetails = true }
+        }
+        .onChange(of: model.completedOutputs.count) { count in
+            if count > 0 { showsProcessingDetails = true }
+        }
+    }
+
+    private var inspectorPanel: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                settings
+                if model.showsModelRecommendation {
+                    DisclosureGroup("当前素材建议") { modelRecommendationPanel }
+                        .padding(.horizontal, 16)
+                }
+                DisclosureGroup("本机环境", isExpanded: $showsEnvironment) {
+                    environment
+                }
+                .padding(.horizontal, 16)
+                attribution.padding(.horizontal, 16)
+            }
+            .padding(.vertical, 16)
+        }
+        .accessibilityIdentifier("workspace.inspector")
+        .onAppear { if !model.environmentReady { showsEnvironment = true } }
     }
 
     private var dropZone: some View {
@@ -245,7 +273,7 @@ struct ContentView: View {
             } else {
                 Image(systemName: model.mode.expectsImages ? "photo.on.rectangle.angled" : "film.stack")
                     .font(.system(size: 34, weight: .light))
-                    .foregroundStyle(isDropTarget ? .green : .secondary)
+                    .foregroundStyle(isDropTarget ? VisionDesign.accent : .secondary)
                     .accessibilityHidden(true)
                 Text(model.mode.expectsImages ? "拖放图片到这里" : "拖放视频到这里")
                     .font(.headline)
@@ -253,33 +281,34 @@ struct ContentView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
-                HStack {
-                    Button("选择文件", action: model.chooseFiles)
-                        .buttonStyle(.borderedProminent)
-                        .tint(.green)
-                        .accessibilityLabel(model.mode.expectsImages ? "选择图片" : "选择视频")
-                        .accessibilityHint("打开文件选择窗口，可一次选择多个素材")
-                        .accessibilityIdentifier("input.chooseFiles")
-                        .disabled(model.isTaskConfigurationFrozen)
-                    Button("选择文件夹", action: model.chooseFolder)
-                        .buttonStyle(.bordered)
+                VisionGlassEffectGroup(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Button("选择文件", action: model.chooseFiles)
+                            .visionPrimaryButtonStyle()
+                            .accessibilityLabel(model.mode.expectsImages ? "选择图片" : "选择视频")
+                            .accessibilityHint("打开文件选择窗口，可一次选择多个素材")
+                            .accessibilityIdentifier("input.chooseFiles")
+                            .disabled(model.isTaskConfigurationFrozen)
+                        Button(action: model.chooseFolder) {
+                            Text("选择文件夹")
+                                .foregroundStyle(VisionDesign.controlLabel)
+                        }
+                        .visionSecondaryButtonStyle()
                         .accessibilityLabel("选择素材文件夹")
                         .accessibilityHint("递归扫描文件夹中的兼容素材")
                         .accessibilityIdentifier("input.chooseFolder")
                         .disabled(model.isTaskConfigurationFrozen)
+                    }
                 }
+                Label("素材仅在本机处理", systemImage: "lock.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
-        .frame(maxWidth: .infinity, minHeight: 170)
-        .background(
-            isDropTarget ? Color.green.opacity(0.12) : Color(nsColor: .controlBackgroundColor).opacity(0.55),
-            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(style: StrokeStyle(lineWidth: isDropTarget ? 2 : 1, dash: [7, 6]))
-                .foregroundStyle(isDropTarget ? Color.green : Color.secondary.opacity(0.35))
-        }
+        .padding(24)
+        .frame(maxWidth: .infinity, minHeight: 200)
+        .background(isDropTarget ? VisionDesign.accent.opacity(0.08) : .clear,
+                    in: RoundedRectangle(cornerRadius: 20))
         .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isDropTarget) { providers in
             guard !model.isProcessing, !model.isScanningFiles, !model.isTaskConfigurationFrozen else { return false }
             return handleDrop(providers)
@@ -290,63 +319,6 @@ struct ContentView: View {
         .accessibilityIdentifier("input.dropZone")
     }
 
-    private var fileQueue: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                sectionTitle("任务列表", systemImage: "list.bullet.rectangle")
-                Spacer()
-                Text("\(model.selectedFiles.count) 个文件")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Button("清空", action: model.clearFiles)
-                    .font(.caption)
-                    .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen)
-                    .accessibilityLabel("清空任务列表")
-                    .accessibilityIdentifier("queue.clear")
-            }
-            Group {
-                if model.selectedFiles.count > 8 {
-                    ScrollView { fileQueueRows }
-                        .frame(height: 330)
-                } else {
-                    fileQueueRows
-                }
-            }
-            .background(Color(nsColor: .controlBackgroundColor).opacity(0.62), in: RoundedRectangle(cornerRadius: 12))
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("queue.list")
-    }
-
-    private var fileQueueRows: some View {
-        LazyVStack(spacing: 0) {
-            ForEach(model.selectedFiles, id: \.self) { url in
-                HStack(spacing: 10) {
-                    Image(systemName: model.mode.expectsImages ? "photo" : "film")
-                        .frame(width: 24)
-                        .foregroundStyle(.green)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(url.lastPathComponent).lineLimit(1)
-                        Text(url.deletingLastPathComponent().path)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Button { model.remove(url) } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen)
-                    .accessibilityLabel("移除 \(url.lastPathComponent)")
-                    .accessibilityHint("从任务列表中移除，不会删除原文件")
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                if url != model.selectedFiles.last { Divider().padding(.leading, 46) }
-            }
-        }
-    }
 
     private var interruptedSessionPanel: some View {
         Group {
@@ -365,7 +337,7 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                         Text(session.startedAt, style: .relative)
                             .font(.caption2)
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(.secondary)
                     }
                     Spacer()
                     Button(model.isTaskConfigurationLocked ? "放弃剩余任务" : "忽略", action: model.requestDismissInterruptedSession)
@@ -391,14 +363,14 @@ struct ContentView: View {
     }
 
     private var modelRecommendationPanel: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: model.isAnalyzingRecommendation ? "viewfinder" : "sparkles")
+        VStack(alignment: .leading, spacing: 12) {
+            Image(systemName: model.isAnalyzingRecommendation || model.isLoadingWorkspacePreview ? "viewfinder" : "sparkles")
                 .font(.title3)
-                .foregroundStyle(.green)
+                .foregroundStyle(VisionDesign.accent)
                 .frame(width: 28, height: 28)
                 .accessibilityHidden(true)
 
-            if model.isAnalyzingRecommendation {
+            if model.isAnalyzingRecommendation || model.isLoadingWorkspacePreview {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("正在判断素材类型…").font(.subheadline.weight(.semibold))
                     Text("使用 macOS 本地 Vision 抽样分析，不上传文件，也不会自动修改参数。")
@@ -409,14 +381,14 @@ struct ContentView: View {
                 ProgressView().controlSize(.small)
             } else if let recommendation = model.modelRecommendation {
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 7) {
+                    VStack(alignment: .leading, spacing: 7) {
                         Text("素材建议：\(recommendation.family.title)")
                             .font(.subheadline.weight(.semibold))
                         Text(recommendation.confidenceTitle)
                             .font(.caption2.weight(.medium))
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
-                            .background(Color.green.opacity(0.13), in: Capsule())
+                            .background(VisionDesign.accent.opacity(0.13), in: Capsule())
                     }
                     Text(recommendation.reason)
                         .font(.caption)
@@ -440,25 +412,29 @@ struct ContentView: View {
                 } else {
                     Button("采用 \(recommendation.recommendedModel.title)", action: model.applyModelRecommendation)
                         .buttonStyle(.borderedProminent)
-                        .tint(.green)
                         .controlSize(.small)
                         .accessibilityIdentifier("recommendation.apply")
                 }
 
                 Button(action: model.dismissModelRecommendation) {
                     Image(systemName: "xmark").foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .visionIconButtonStyle()
                 .help("关闭本次建议")
                 .accessibilityLabel("关闭素材建议")
                 .accessibilityIdentifier("recommendation.dismiss")
             }
         }
         .padding(14)
-        .background(Color.green.opacity(0.065), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(
+            VisionDesign.accent.opacity(0.065),
+            in: RoundedRectangle(cornerRadius: VisionDesign.compactRadius, style: .continuous)
+        )
         .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.green.opacity(0.22), lineWidth: 1)
+            RoundedRectangle(cornerRadius: VisionDesign.compactRadius, style: .continuous)
+                .stroke(VisionDesign.accent.opacity(0.22), lineWidth: 1)
         }
     }
 
@@ -480,7 +456,7 @@ struct ContentView: View {
                     .font(.title3.monospacedDigit().weight(.semibold))
             }
             ProgressView(value: model.progress)
-                .tint(model.failedItems.isEmpty ? .green : .orange)
+                .tint(model.failedItems.isEmpty ? VisionDesign.accent : .orange)
                 .accessibilityLabel("任务进度")
                 .accessibilityValue(Text(String(format: "%.0f%%", model.progress * 100)))
                 .accessibilityIdentifier("processing.progress")
@@ -645,57 +621,140 @@ struct ContentView: View {
             .font(.caption)
         }
         .padding(16)
-        .background(Color.green.opacity(0.075), in: RoundedRectangle(cornerRadius: 16))
+        .visionSurface()
     }
 
     private var actionBar: some View {
-        HStack {
-            if model.isInstallingGenerativeModels {
-                Label(model.modelInstallStage, systemImage: "externaldrive.badge.timemachine")
-                    .font(.subheadline)
-                    .foregroundStyle(.green)
-            } else if model.isScanningFiles {
-                Label(model.fileScanDetail, systemImage: "folder.badge.gearshape")
-                    .font(.subheadline)
-                    .foregroundStyle(.green)
-            } else if !model.environmentReady {
-                Label(
-                    model.usesGenerativeImageEngine
-                        ? "请从同版本 Release 获取并安装 VOSR Core ML 模型包"
-                        : "应用组件不完整，请重新下载同版本完整应用",
-                    systemImage: "exclamationmark.triangle.fill"
-                )
-                    .font(.subheadline)
-                    .foregroundStyle(.orange)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 14) {
+                actionBarStatus
+                Spacer(minLength: 16)
+                actionBarControls
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                actionBarStatus
+                HStack {
+                    Spacer()
+                    actionBarControls
+                }
+            }
+        }
+    }
+
+    private var actionBarStatus: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            actionBarPrimaryStatus
+            if model.usesGenerativeImageEngine, !model.selectedFiles.isEmpty,
+               !model.isProcessing, !model.isInstallingGenerativeModels,
+               !model.isScanningFiles, !model.isGeneratingPreview {
+                GenerativeOutputNotice(expanded: false)
+                    .accessibilityIdentifier("processing.generativeOutputNotice")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var actionBarPrimaryStatus: some View {
+        if model.isInstallingGenerativeModels {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(model.modelInstallStage)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .accessibilityIdentifier("modelInstall.actionStage")
+                    Text(model.modelInstallProgress, format: .percent.precision(.fractionLength(0)))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                ProgressView(value: model.modelInstallProgress)
+                    .frame(minWidth: 180, maxWidth: 300)
+                    .tint(VisionDesign.accent)
+                    .accessibilityLabel("VOSR 模型安装进度")
+                    .accessibilityValue(Text(String(format: "%.0f%%", model.modelInstallProgress * 100)))
+                    .accessibilityHint(model.modelInstallDetail)
+                    .accessibilityIdentifier("modelInstall.actionProgress")
+            }
+        } else if model.isScanningFiles {
+            Label(model.fileScanDetail, systemImage: "folder.badge.gearshape")
+                .foregroundStyle(VisionDesign.accent)
+        } else if model.isProcessing {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(model.stage)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .accessibilityIdentifier("processing.actionStage")
+                    Text(model.progress, format: .percent.precision(.fractionLength(0)))
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                ProgressView(value: model.progress)
+                    .frame(minWidth: 180, maxWidth: 300)
+                    .tint(model.failedItems.isEmpty ? VisionDesign.accent : .orange)
+                    .accessibilityLabel("\(model.stage)的当前进度")
+                    .accessibilityValue(Text(String(format: "%.0f%%", model.progress * 100)))
+                    .accessibilityHint(model.stageDetail)
+                    .accessibilityIdentifier("processing.actionProgress")
+            }
+        } else if !model.environmentReady {
+            Label(
+                model.usesGenerativeImageEngine
+                    ? "请安装同版本 VOSR Core ML 模型包"
+                    : "应用组件不完整，请重新下载完整应用",
+                systemImage: "exclamationmark.triangle.fill"
+            )
+            .foregroundStyle(.orange)
+        } else if model.isGeneratingPreview {
+            Label(model.previewStage, systemImage: "square.split.2x1")
+                .foregroundStyle(VisionDesign.accent)
+        } else if model.selectedFiles.isEmpty, !model.modelInstallStage.isEmpty {
+            Text(model.modelInstallStage)
+                .foregroundStyle(model.modelInstallRequiresAttention ? Color.orange : Color.secondary)
+                .help(model.modelInstallDetail)
+                .accessibilityHint(model.modelInstallDetail)
+                .accessibilityIdentifier("modelInstall.result")
+        } else {
+            Text(actionBarStatusText)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var actionBarControls: some View {
+        HStack(spacing: 8) {
+            if !model.environmentReady {
                 Button(model.usesGenerativeImageEngine ? "获取模型包" : "重新下载", action: model.openReleaseDownloads)
                     .buttonStyle(.bordered)
                     .accessibilityIdentifier("environment.openRelease")
-            } else if model.isGeneratingPreview {
-                Label(model.previewStage, systemImage: "square.split.2x1")
-                    .font(.subheadline)
-                    .foregroundStyle(.green)
-            } else {
-                Text(actionBarStatusText)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
             }
-            Spacer()
-            if model.isProcessing {
+            if model.isInstallingGenerativeModels {
+                Button(model.isCancellingGenerativeModelInstall ? "正在结束…" : "取消安装", action: model.cancelGenerativeModelInstall)
+                    .visionSecondaryButtonStyle()
+                    .disabled(model.isCancellingGenerativeModelInstall)
+                    .help("取消尚未提交的安装；已开始替换时会先完成安全收尾（⌘.）")
+                    .accessibilityLabel("取消 VOSR 模型安装")
+                    .accessibilityIdentifier("modelInstall.cancelAction")
+            } else if model.isProcessing {
                 Button("取消任务", action: model.cancel)
                     .buttonStyle(.bordered)
                     .tint(.red)
                     .accessibilityIdentifier("processing.cancel")
+            } else if model.isGeneratingPreview {
+                Button("取消预览", action: model.cancelPreview)
+                    .visionSecondaryButtonStyle()
+                    .disabled(model.isCancellingPreview)
+                    .accessibilityIdentifier("preview.cancelAction")
             } else {
                 Button(action: model.start) {
                     Label(model.startActionTitle, systemImage: "play.fill")
                         .frame(minWidth: 150)
                 }
-                .buttonStyle(.borderedProminent)
+                .visionPrimaryButtonStyle()
                 .controlSize(.large)
-                .tint(.green)
                 .disabled(!model.canStart)
                 .accessibilityLabel(model.startActionTitle)
-                .accessibilityHint(model.startActionHint)
+                .accessibilityHint(model.usesGenerativeImageEngine
+                    ? "\(model.startActionHint)。\(GenerativeOutputGuidance.accessibilitySummary)"
+                    : model.startActionHint)
                 .accessibilityIdentifier("processing.start")
             }
         }
@@ -719,7 +778,7 @@ struct ContentView: View {
                 .accessibilityIdentifier("app.version")
         }
         .font(.caption2)
-        .foregroundStyle(.tertiary)
+        .foregroundStyle(.secondary)
         .multilineTextAlignment(.center)
         .padding(.top, 4)
     }
@@ -734,7 +793,7 @@ struct ContentView: View {
         switch mode {
         case .imageUpscale: return "photo.badge.arrow.down"
         case .videoUpscale: return "4k.tv"
-        case .videoInterpolate: return "figure.run.motion"
+        case .videoInterpolate: return "forward.frame.fill"
         case .videoEnhance: return "wand.and.stars"
         }
     }

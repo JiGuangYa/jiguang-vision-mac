@@ -4,24 +4,18 @@ import SwiftUI
 extension ContentView {
     var settings: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                sectionTitle("处理设置", systemImage: "slider.horizontal.3")
-                Spacer()
-                Label("自动保存", systemImage: "checkmark.icloud")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if model.isTaskConfigurationFrozen {
-                    Label("续跑配置已锁定", systemImage: "lock.fill")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.orange)
-                        .accessibilityIdentifier("settings.lockedState")
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    sectionTitle("处理设置", systemImage: "slider.horizontal.3")
+                    Spacer()
+                    settingsHeaderActions
                 }
-                Button("恢复默认", action: model.restoreDefaultSettings)
-                    .font(.caption)
-                    .accessibilityLabel("恢复默认处理设置")
-                    .accessibilityIdentifier("settings.restoreDefaults")
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionTitle("处理设置", systemImage: "slider.horizontal.3")
+                    settingsHeaderActions
+                }
             }
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 16) {
                 if model.mode == .imageUpscale {
                     settingField("处理方式") {
                         VStack(alignment: .leading, spacing: 5) {
@@ -31,12 +25,17 @@ extension ContentView {
                                 }
                             }
                             .labelsHidden()
-                            .pickerStyle(.segmented)
+                            .pickerStyle(.menu)
                             .accessibilityIdentifier("settings.imageEngine")
                             Text(model.options.imageEngine.summary)
                                 .font(.caption2)
-                                .foregroundStyle(model.usesGenerativeImageEngine ? Color.orange : Color.secondary)
+                                .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
+                            if model.usesGenerativeImageEngine {
+                                GenerativeOutputNotice()
+                                    .padding(.vertical, 5)
+                                    .accessibilityIdentifier("settings.generativeOutputNotice")
+                            }
                             if !model.selectedFiles.isEmpty {
                                 if model.isGeneratingPreview {
                                     HStack(spacing: 7) {
@@ -46,8 +45,9 @@ extension ContentView {
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
                                         Button("取消", action: model.cancelPreview)
+                                            .disabled(model.isCancellingPreview)
                                             .font(.caption2)
-                                            .buttonStyle(.plain)
+                                            .visionInlineActionStyle()
                                             .foregroundStyle(.red)
                                             .accessibilityLabel("取消局部对比")
                                             .accessibilityIdentifier("preview.cancel")
@@ -57,8 +57,8 @@ extension ContentView {
                                         Label("忠实 / 生成式局部对比", systemImage: "square.split.2x1.fill")
                                     }
                                     .font(.caption2)
-                                    .buttonStyle(.plain)
-                                    .foregroundStyle(.green)
+                                    .visionInlineActionStyle()
+                                    .foregroundStyle(VisionDesign.accent)
                                     .disabled(!model.canGenerateEnginePreview)
                                     .help(model.toolStatus.generativeImageReady
                                           ? "对同一个 128×128 主体局部同时执行两种 4x 引擎，直接判断哪个结果更合适"
@@ -89,8 +89,8 @@ extension ContentView {
                                     Label("比较忠实超分模型", systemImage: "square.split.2x1")
                                 }
                                 .font(.caption2)
-                                .buttonStyle(.plain)
-                                .foregroundStyle(.green)
+                                .visionInlineActionStyle()
+                                .foregroundStyle(VisionDesign.accent)
                                 .disabled(!model.canGeneratePreview)
                                 .help("自动寻找人脸或主体，只处理一个 320×320 局部来比较忠实模型")
                                 .accessibilityLabel("比较忠实超分模型")
@@ -100,6 +100,7 @@ extension ContentView {
                     }
                 }
                 if model.mode.performsUpscale {
+                    inspectorSection("质量")
                     settingField("放大倍率") {
                         if model.usesGenerativeImageEngine {
                             HStack {
@@ -155,6 +156,7 @@ extension ContentView {
                     }
                 }
                 if model.mode.performsInterpolation {
+                    inspectorSection("帧率")
                     settingField("目标帧率") {
                         Picker("目标帧率", selection: $model.options.interpolationFactor) {
                             Text("2x").tag(2)
@@ -194,6 +196,7 @@ extension ContentView {
                         }
                     }
                 }
+                inspectorSection("输出")
                 settingField("输出目录") {
                     HStack {
                         Text(model.options.outputDirectory?.path ?? "素材旁的 JiGuang Vision Output")
@@ -204,8 +207,10 @@ extension ContentView {
                         if model.options.outputDirectory != nil {
                             Button(action: model.useDefaultOutputDirectory) {
                                 Image(systemName: "arrow.uturn.backward.circle")
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .visionIconButtonStyle()
                             .help("恢复为素材旁的默认输出目录")
                             .accessibilityLabel("恢复默认输出目录")
                             .accessibilityIdentifier("settings.useDefaultOutputDirectory")
@@ -214,23 +219,6 @@ extension ContentView {
                             .accessibilityLabel("选择输出目录")
                             .accessibilityIdentifier("settings.chooseOutputDirectory")
                     }
-                }
-            }
-            if model.usesGenerativeImageEngine {
-                Label {
-                    Text("这是创意重建，不是真实细节恢复。人脸、文字、标志和证件可能被改写；重要素材请保留原图，并与“忠实超分”结果对照。")
-                        .fixedSize(horizontal: false, vertical: true)
-                } icon: {
-                    Image(systemName: "wand.and.stars.inverse")
-                }
-                .font(.caption)
-                .foregroundStyle(.orange)
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(Color.orange.opacity(0.22), lineWidth: 1)
                 }
             }
             DisclosureGroup("高级质量与保真设置", isExpanded: $showsAdvancedSettings) {
@@ -268,44 +256,29 @@ extension ContentView {
         }
         .disabled(model.isProcessing || model.isInstallingGenerativeModels || model.isTaskConfigurationFrozen)
         .padding(16)
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     var environment: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                sectionTitle("本机环境", systemImage: "cpu")
-                Spacer()
-                Button("导出诊断", action: model.exportDiagnostics)
-                    .font(.caption)
-                    .accessibilityLabel("导出环境诊断")
-                    .accessibilityIdentifier("environment.exportDiagnostics")
-                Button("重新检查", action: model.refreshTools)
-                    .font(.caption)
-                    .accessibilityLabel("重新检查本机环境")
-                    .accessibilityIdentifier("environment.refresh")
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    sectionTitle("本机环境", systemImage: "cpu")
+                    Spacer()
+                    environmentHeaderActions
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionTitle("本机环境", systemImage: "cpu")
+                    environmentHeaderActions
+                }
             }
-            HStack(spacing: 16) {
-                statusPill("FFmpeg", identifier: "environment.ffmpeg", ready: model.toolStatus.ffmpeg != nil)
-                statusPill(
-                    "Real-ESRGAN",
-                    identifier: "environment.realESRGAN",
-                    ready: model.toolStatus.realESRGAN != nil && model.toolStatus.realESRGANModels != nil
-                )
-                statusPill(
-                    "RIFE 4.6",
-                    identifier: "environment.rife",
-                    ready: model.toolStatus.rife != nil && model.toolStatus.rifeModel != nil
-                )
-                statusPill("VOSR Core ML", identifier: "environment.vosr", ready: model.toolStatus.generativeImageReady)
-                Spacer()
-                Text(model.environmentSummary)
-                    .font(.caption)
-                    .foregroundStyle(model.environmentReady ? Color.secondary : Color.orange)
-                    .accessibilityLabel("本机环境状态")
-                    .accessibilityValue(model.environmentSummary)
-                    .accessibilityIdentifier("environment.summary")
-            }
+            environmentStatusLayout
+            Text(model.environmentSummary)
+                .font(.caption)
+                .foregroundStyle(model.environmentReady ? Color.secondary : Color.orange)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel("本机环境状态")
+                .accessibilityValue(model.environmentSummary)
+                .accessibilityIdentifier("environment.summary")
             if model.isInstallingGenerativeModels {
                 VStack(alignment: .leading, spacing: 7) {
                     HStack {
@@ -319,37 +292,43 @@ extension ContentView {
                         Spacer()
                         Text(model.modelInstallProgress, format: .percent.precision(.fractionLength(0)))
                             .font(.caption.monospacedDigit())
-                        Button("取消", action: model.cancelGenerativeModelInstall)
+                        Button(model.isCancellingGenerativeModelInstall ? "正在结束…" : "取消", action: model.cancelGenerativeModelInstall)
                             .font(.caption)
                             .foregroundStyle(.red)
+                            .disabled(model.isCancellingGenerativeModelInstall)
                             .accessibilityLabel("取消 VOSR 模型安装")
                             .accessibilityIdentifier("environment.cancelModelInstall")
                     }
-                    ProgressView(value: model.modelInstallProgress).tint(.green)
+                    ProgressView(value: model.modelInstallProgress).tint(VisionDesign.accent)
                 }
             } else {
-                HStack {
+                VStack(alignment: .leading, spacing: 8) {
                     Text("VOSR 模型独立分发；同版本 Release 提供模型包，安装前后会完整校验。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("从 Release 获取模型包…", action: model.openReleaseDownloads)
-                        .font(.caption)
-                        .buttonStyle(.bordered)
-                        .accessibilityLabel("从 GitHub Release 获取 VOSR 模型包")
-                        .accessibilityIdentifier("environment.downloadVOSR")
-                    Button(model.toolStatus.generativeImageReady ? "重新校验或安装 VOSR…" : "安装 VOSR 模型包…") {
-                        model.chooseAndInstallGenerativeModels()
+                        .fixedSize(horizontal: false, vertical: true)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            Spacer()
+                            generativeModelActionButtons
+                        }
+                        VStack(alignment: .trailing, spacing: 8) {
+                            generativeModelActionButtons
+                        }
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    .font(.caption)
-                    .buttonStyle(.bordered)
-                    .tint(.green)
-                    .accessibilityIdentifier("environment.installVOSR")
                 }
             }
         }
-        .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.48), in: RoundedRectangle(cornerRadius: 14))
+        .padding(16)
+    }
+
+    private func inspectorSection(_ title: String) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Divider().padding(.top, 4)
+            Text(title).font(.headline).accessibilityHeading(.h2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     func settingField<Content: View>(
@@ -364,23 +343,120 @@ extension ContentView {
     }
 
     func sectionTitle(_ title: String, systemImage: String) -> some View {
-        Label(title, systemImage: systemImage).font(.headline)
+        Label(title, systemImage: systemImage)
+            .font(.headline)
+            .accessibilityHeading(.h2)
     }
 
     func statusPill(_ title: String, identifier: String, ready: Bool) -> some View {
         HStack(spacing: 6) {
-            Circle().fill(ready ? Color.green : Color.orange).frame(width: 7, height: 7)
+            Image(systemName: ready ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(ready ? Color.green : Color.orange)
+                .imageScale(.small)
             Text(title)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Text(ready ? "就绪" : "缺失")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(ready ? Color.secondary : Color.primary)
         }
         .font(.caption.weight(.medium))
         .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background((ready ? Color.green : Color.orange).opacity(0.1), in: Capsule())
+        .frame(
+            minWidth: 0,
+            maxWidth: .infinity,
+            minHeight: dynamicTypeSize.isAccessibilitySize ? 44 : 30,
+            alignment: .leading
+        )
+        .background((ready ? Color.green : Color.orange).opacity(0.065), in: Capsule())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
         .accessibilityValue(ready ? "已就绪" : "缺失")
         .accessibilityAddTraits(.isStaticText)
         .accessibilityIdentifier(identifier)
+    }
+
+    @ViewBuilder
+    private var environmentStatusLayout: some View {
+        VStack(spacing: 8) {
+            environmentStatusFirstPair
+            environmentStatusSecondPair
+        }
+    }
+
+    private var environmentStatusGrid: some View {
+        Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
+            GridRow { environmentStatusFirstPair }
+            GridRow { environmentStatusSecondPair }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var environmentStatusFirstPair: some View {
+        statusPill("FFmpeg", identifier: "environment.ffmpeg", ready: model.toolStatus.ffmpeg != nil)
+        statusPill(
+            "Real-ESRGAN",
+            identifier: "environment.realESRGAN",
+            ready: model.toolStatus.realESRGAN != nil && model.toolStatus.realESRGANModels != nil
+        )
+    }
+
+    @ViewBuilder
+    private var environmentStatusSecondPair: some View {
+        statusPill(
+            "RIFE 4.6",
+            identifier: "environment.rife",
+            ready: model.toolStatus.rife != nil && model.toolStatus.rifeModel != nil
+        )
+        statusPill("VOSR Core ML", identifier: "environment.vosr", ready: model.toolStatus.generativeImageReady)
+    }
+
+    private var settingsHeaderActions: some View {
+        HStack(spacing: 8) {
+            Label("自动保存", systemImage: "checkmark.icloud")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if model.isTaskConfigurationFrozen {
+                Label("续跑配置已锁定", systemImage: "lock.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.orange)
+                    .accessibilityIdentifier("settings.lockedState")
+            }
+            Button("恢复默认", action: model.restoreDefaultSettings)
+                .font(.caption)
+                .accessibilityLabel("恢复默认处理设置")
+                .accessibilityIdentifier("settings.restoreDefaults")
+        }
+    }
+
+    private var environmentHeaderActions: some View {
+        HStack(spacing: 8) {
+            Button("导出诊断", action: model.exportDiagnostics)
+                .font(.caption)
+                .accessibilityLabel("导出环境诊断")
+                .accessibilityIdentifier("environment.exportDiagnostics")
+            Button("重新检查", action: model.refreshTools)
+                .font(.caption)
+                .accessibilityLabel("重新检查本机环境")
+                .accessibilityIdentifier("environment.refresh")
+        }
+    }
+
+    @ViewBuilder
+    private var generativeModelActionButtons: some View {
+        Button("从 Release 获取模型包…", action: model.openReleaseDownloads)
+            .font(.caption)
+            .buttonStyle(.bordered)
+            .accessibilityLabel("从 GitHub Release 获取 VOSR 模型包")
+            .accessibilityIdentifier("environment.downloadVOSR")
+        Button(model.toolStatus.generativeImageReady ? "重新校验或安装 VOSR…" : "安装 VOSR 模型包…") {
+            model.chooseAndInstallGenerativeModels()
+        }
+        .font(.caption)
+        .buttonStyle(.bordered)
+        .accessibilityIdentifier("environment.installVOSR")
     }
 
 }

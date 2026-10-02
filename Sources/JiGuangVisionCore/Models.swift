@@ -475,6 +475,26 @@ public enum ProcessorError: LocalizedError {
     case invalidOptions(String)
     case outputValidationFailed(String)
     case encoderFallbackDeclined
+    /// A recovery checkpoint is part of the task's commit protocol rather
+    /// than a failure of one media item. When the associated change is a
+    /// completed output, the destination has already been atomically
+    /// published and must be folded into the in-memory snapshot before the
+    /// task can be resumed.
+    case recoveryCheckpointFailed(change: ProcessingSessionChange, detail: String)
+
+    /// Per-file media failures may be isolated so later inputs still run.
+    /// Cancellation, an explicitly declined global encoder fallback, and a
+    /// recovery checkpoint failure instead invalidate the batch-level control
+    /// flow and must escape every per-file catch boundary.
+    public var requiresBatchAbort: Bool {
+        switch self {
+        case .cancelled, .encoderFallbackDeclined, .recoveryCheckpointFailed:
+            return true
+        case .missingTools, .unsupportedInput, .invalidMedia, .processFailed,
+             .insufficientSpace, .noFrames, .invalidOptions, .outputValidationFailed:
+            return false
+        }
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -491,6 +511,8 @@ public enum ProcessorError: LocalizedError {
         case .invalidOptions(let detail): return "处理参数无效：\(detail)"
         case .outputValidationFailed(let detail): return "输出文件校验失败：\(detail)"
         case .encoderFallbackDeclined: return "硬件视频编码未通过预检，已取消本次任务"
+        case .recoveryCheckpointFailed(_, let detail):
+            return "任务恢复记录无法安全更新：\(detail)"
         }
     }
 }

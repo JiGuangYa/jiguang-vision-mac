@@ -146,6 +146,80 @@ extension SelfTest {
             "空分段不会生成无效 RIFE 连续性计划",
             into: &failures
         )
+        check(
+            MediaProcessor.interpolationSceneCutReplacementFrameRange(
+                pairStartPosition: 0,
+                interpolationFactor: 2
+            ) == (2...2),
+            "2x RIFE 切镜仅替换两个源帧之间的一张帧",
+            into: &failures
+        )
+        check(
+            MediaProcessor.interpolationSceneCutReplacementFrameRange(
+                pairStartPosition: 0,
+                interpolationFactor: 4
+            ) == (2...4)
+                && MediaProcessor.interpolationSceneCutReplacementFrameRange(
+                    pairStartPosition: 7,
+                    interpolationFactor: 4
+                ) == (30...32),
+            "4x RIFE 切镜保护不覆盖前后源帧锚点",
+            into: &failures
+        )
+        let finalFirstChunkPairRange = MediaProcessor.interpolationSceneCutReplacementFrameRange(
+            pairStartPosition: 598,
+            interpolationFactor: 4
+        )
+        check(
+            finalFirstChunkPairRange == (2_394...2_396)
+                && finalFirstChunkPairRange?.upperBound
+                    == (fourTimesPlans[0]?.generatedFrameCount ?? 0) - 4,
+            "非末 RIFE 分段的切镜替换区与尾部填充裁剪严格分离",
+            into: &failures
+        )
+        check(
+            MediaProcessor.interpolationSceneCutReplacementFrameRange(
+                pairStartPosition: -1,
+                interpolationFactor: 4
+            ) == nil
+                && MediaProcessor.interpolationSceneCutReplacementFrameRange(
+                    pairStartPosition: 0,
+                    interpolationFactor: 1
+                ) == nil
+                && MediaProcessor.interpolationSceneCutReplacementFrameRange(
+                    pairStartPosition: Int.max,
+                    interpolationFactor: 4
+                ) == nil,
+            "RIFE 切镜保护拒绝无效帧位置与倍率",
+            into: &failures
+        )
+
+        let sceneCutFixtureRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jgv-scene-cut-selftest-\(UUID().uuidString)", isDirectory: true)
+        let redFrame = sceneCutFixtureRoot.appendingPathComponent("red.png")
+        let blueFrame = sceneCutFixtureRoot.appendingPathComponent("blue.png")
+        try? FileManager.default.createDirectory(at: sceneCutFixtureRoot, withIntermediateDirectories: true)
+        let wroteSceneCutFixtures = writeSceneCutFixture(to: redFrame, red: 0.95, green: 0.08, blue: 0.06)
+            && writeSceneCutFixture(to: blueFrame, red: 0.05, green: 0.12, blue: 0.95)
+        let unchangedFrameIsCut = try? MediaProcessor.interpolationSceneCutDetected(
+            between: redFrame,
+            and: redFrame
+        )
+        let abruptColorChangeIsCut = try? MediaProcessor.interpolationSceneCutDetected(
+            between: redFrame,
+            and: blueFrame
+        )
+        check(
+            wroteSceneCutFixtures && unchangedFrameIsCut == false,
+            "RIFE 切镜分析不误判完全相同的相邻帧",
+            into: &failures
+        )
+        check(
+            wroteSceneCutFixtures && abruptColorChangeIsCut == true,
+            "RIFE 切镜分析识别大范围突发颜色变化",
+            into: &failures
+        )
+        try? FileManager.default.removeItem(at: sceneCutFixtureRoot)
 
         let placeholderTool = URL(fileURLWithPath: "/tmp/jgv-tool")
         let placeholderModels = URL(fileURLWithPath: "/tmp/jgv-models", isDirectory: true)
@@ -967,6 +1041,35 @@ extension SelfTest {
             inputHalfPeriodicity: inputHalfPeriodicity ?? base.inputHalfPeriodicity,
             outputHalfPeriodicity: outputHalfPeriodicity ?? base.outputHalfPeriodicity
         )
+    }
+
+    private static func writeSceneCutFixture(
+        to url: URL,
+        red: CGFloat,
+        green: CGFloat,
+        blue: CGFloat
+    ) -> Bool {
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                data: nil,
+                width: 64,
+                height: 64,
+                bitsPerComponent: 8,
+                bytesPerRow: 64 * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return false }
+        context.setFillColor(red: red, green: green, blue: blue, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        guard let image = context.makeImage(),
+              let destination = CGImageDestinationCreateWithURL(
+                url as CFURL,
+                "public.png" as CFString,
+                1,
+                nil
+              ) else { return false }
+        CGImageDestinationAddImage(destination, image, nil)
+        return CGImageDestinationFinalize(destination)
     }
 
     private static func writeOrientationFixture(to url: URL) -> Bool {

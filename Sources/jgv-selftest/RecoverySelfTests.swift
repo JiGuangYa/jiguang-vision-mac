@@ -122,6 +122,98 @@ extension SelfTest {
             "rename 后目录同步失败仍返回已提交结果且无扩展名编号不产生尾点",
             into: &failures
         )
+
+        let boundaryInput = recoveryFixture.appendingPathComponent("commit-boundary-input.png")
+        let boundaryWorkRoot = recoveryOutputDirectory.appendingPathComponent(
+            ".jgv-image-commit-boundary",
+            isDirectory: true
+        )
+        let boundaryStage = boundaryWorkRoot.appendingPathComponent("output.png")
+        let boundaryDestination = recoveryOutputDirectory.appendingPathComponent("commit-boundary.png")
+        let boundaryStore = ProcessingSessionStore(
+            fileURL: recoveryFixture.appendingPathComponent("commit-boundary-session.json")
+        )
+        var boundarySession = PendingProcessingSession(
+            mode: .imageUpscale,
+            options: ProcessingOptions(scale: 2, outputDirectory: recoveryOutputDirectory),
+            remainingInputs: [boundaryInput]
+        )
+        boundarySession.registerWorkDirectory(boundaryWorkRoot)
+        try? FileManager.default.createDirectory(at: boundaryWorkRoot, withIntermediateDirectories: true)
+        try? Data("validated-boundary-output".utf8).write(to: boundaryStage)
+        try? boundaryStore.save(boundarySession)
+        var checkpointObservedPublishedRename = false
+        let boundaryCommit = try? AtomicOutputCommitter.commit(
+            stagedOutput: boundaryStage,
+            preferredDestination: boundaryDestination,
+            afterCommit: { destination in
+                checkpointObservedPublishedRename = FileManager.default.fileExists(atPath: destination.path)
+                    && !FileManager.default.fileExists(atPath: boundaryStage.path)
+                try boundaryStore.append([
+                    .completed(input: boundaryInput, output: destination),
+                ], to: boundarySession.identifier)
+            }
+        )
+        // This models the enclosing processor's defer: the durable completion
+        // must already exist before cleanup can erase every other work artifact.
+        try? FileManager.default.removeItem(at: boundaryWorkRoot)
+        let boundaryRecoveredSession = try? ProcessingSessionStore(
+            fileURL: boundaryStore.fileURL
+        ).load()
+        check(
+            boundaryCommit == boundaryDestination
+                && checkpointObservedPublishedRename
+                && boundaryRecoveredSession?.remainingInputs.isEmpty == true
+                && boundaryRecoveredSession?.completedOutputs == [boundaryDestination.standardizedFileURL],
+            "成品 rename 在返回或清理暂存目录前同步持久化完成检查点",
+            into: &failures
+        )
+
+        let failedCheckpointStage = recoveryOutputDirectory.appendingPathComponent(
+            ".checkpoint-failure-stage.png"
+        )
+        let failedCheckpointDestination = recoveryOutputDirectory.appendingPathComponent(
+            "checkpoint-failure.png"
+        )
+        try? Data("published-before-checkpoint-failure".utf8).write(to: failedCheckpointStage)
+        let failedCheckpointChange = ProcessingSessionChange.completed(
+            input: boundaryInput,
+            output: failedCheckpointDestination
+        )
+        let checkpointFailureEscapedWithPublishedOutput: Bool
+        do {
+            _ = try AtomicOutputCommitter.commit(
+                stagedOutput: failedCheckpointStage,
+                preferredDestination: failedCheckpointDestination,
+                afterCommit: { _ in
+                    throw ProcessorError.recoveryCheckpointFailed(
+                        change: failedCheckpointChange,
+                        detail: "injected journal failure"
+                    )
+                }
+            )
+            checkpointFailureEscapedWithPublishedOutput = false
+        } catch ProcessorError.recoveryCheckpointFailed(let change, _) {
+            checkpointFailureEscapedWithPublishedOutput = change == failedCheckpointChange
+                && FileManager.default.fileExists(atPath: failedCheckpointDestination.path)
+                && !FileManager.default.fileExists(atPath: failedCheckpointStage.path)
+        } catch {
+            checkpointFailureEscapedWithPublishedOutput = false
+        }
+        check(
+            checkpointFailureEscapedWithPublishedOutput,
+            "journal 失败会携带已发布输出逃离 commit 边界而不会静默成功",
+            into: &failures
+        )
+        check(
+            ProcessorError.recoveryCheckpointFailed(
+                change: failedCheckpointChange,
+                detail: "injected journal failure"
+            ).requiresBatchAbort
+                && !ProcessorError.invalidMedia("isolated item failure").requiresBatchAbort,
+            "恢复检查点失败必须全局中止而普通素材失败仍可隔离",
+            into: &failures
+        )
         check(
             concurrentAtomicCommitsPreserveEveryOutput(in: recoveryOutputDirectory, rounds: 256),
             "256 轮并发原子提交均不覆盖同名成品",

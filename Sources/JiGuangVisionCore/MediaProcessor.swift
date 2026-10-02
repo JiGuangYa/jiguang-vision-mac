@@ -1,4 +1,6 @@
+import CoreGraphics
 import Foundation
+import ImageIO
 
 public struct PercentProgressCoalescer: Sendable {
     public let expectedItemCount: Int?
@@ -66,9 +68,15 @@ public struct InterpolationChunkFramePlan: Sendable, Equatable {
     }
 }
 
+private struct InterpolationSceneSignature {
+    let rgb: [Double]
+    let histogram: [Double]
+}
+
 public final class MediaProcessor: @unchecked Sendable {
     public typealias ProgressHandler = @Sendable (ProgressUpdate) -> Void
     public typealias EncoderFallbackHandler = @Sendable (EncoderFallbackRequest) async -> Bool
+    public typealias RecoveryCheckpointHandler = @Sendable (ProcessingSessionChange) throws -> Void
 
     /// Temporary video frames favor fast, lossless PNG encoding. Level 1 keeps
     /// decoded pixels identical while avoiding the much heavier default zlib
@@ -128,6 +136,140 @@ public final class MediaProcessor: @unchecked Sendable {
             discardedTrailingFrameCount: discardedTrailingFrameCount,
             retainedFrameCount: generatedFrameCount - discardedTrailingFrameCount
         )
+    }
+
+    /// RIFE's directory mode places each source-frame anchor at the first
+    /// output of a `factor`-sized block. At a hard cut, only the remaining
+    /// `factor - 1` intermediate frames must be replaced; the next source
+    /// anchor and the global frame count stay unchanged.
+    public static func interpolationSceneCutReplacementFrameRange(
+        pairStartPosition: Int,
+        interpolationFactor: Int
+    ) -> ClosedRange<Int>? {
+        guard pairStartPosition >= 0, interpolationFactor > 1 else { return nil }
+        let (blockOffset, multiplicationOverflow) = pairStartPosition.multipliedReportingOverflow(
+            by: interpolationFactor
+        )
+        guard !multiplicationOverflow else { return nil }
+        let (lowerBound, lowerOverflow) = blockOffset.addingReportingOverflow(2)
+        let (nextPosition, positionOverflow) = pairStartPosition.addingReportingOverflow(1)
+        guard !lowerOverflow, !positionOverflow else { return nil }
+        let (upperBound, upperOverflow) = nextPosition.multipliedReportingOverflow(
+            by: interpolationFactor
+        )
+        guard !upperOverflow, lowerBound <= upperBound else { return nil }
+        return lowerBound...upperBound
+    }
+
+    /// Uses a small sRGB sample so scene-cut analysis remains independent of
+    /// video resolution and adds no external runtime dependency. Thresholds
+    /// intentionally target hard cuts and abrupt flashes; gradual fades keep
+    /// their normal RIFE interpolation.
+    public static func interpolationSceneCutDetected(
+        between previousFrame: URL,
+        and currentFrame: URL
+    ) throws -> Bool {
+        let previous = try interpolationSceneSignature(at: previousFrame)
+        let current = try interpolationSceneSignature(at: currentFrame)
+        return isInterpolationSceneCut(previous, current)
+    }
+
+    private static func interpolationSceneSignature(at frame: URL) throws -> InterpolationSceneSignature {
+        guard let source = CGImageSourceCreateWithURL(frame as CFURL, nil) else {
+            throw ProcessorError.outputValidationFailed(
+                "切镜分析无法读取源帧：\(frame.lastPathComponent)"
+            )
+        }
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 64,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
+            throw ProcessorError.outputValidationFailed(
+                "切镜分析无法解码源帧：\(frame.lastPathComponent)"
+            )
+        }
+
+        let sampleWidth = 32
+        let sampleHeight = 32
+        var pixels = [UInt8](repeating: 0, count: sampleWidth * sampleHeight * 4)
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                data: &pixels,
+                width: sampleWidth,
+                height: sampleHeight,
+                bitsPerComponent: 8,
+                bytesPerRow: sampleWidth * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            throw ProcessorError.outputValidationFailed("无法创建 RIFE 切镜分析样本")
+        }
+        context.setFillColor(gray: 0.5, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: sampleWidth, height: sampleHeight))
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: sampleWidth, height: sampleHeight))
+
+        let histogramBinCount = 8
+        let pixelCount = sampleWidth * sampleHeight
+        var rgb: [Double] = []
+        rgb.reserveCapacity(pixelCount * 3)
+        var histogram = [Double](repeating: 0, count: histogramBinCount * 3)
+        for pixelIndex in 0..<pixelCount {
+            let offset = pixelIndex * 4
+            for channel in 0..<3 {
+                let value = Double(pixels[offset + channel]) / 255
+                rgb.append(value)
+                let bin = min(histogramBinCount - 1, Int(value * Double(histogramBinCount)))
+                histogram[channel * histogramBinCount + bin] += 1
+            }
+        }
+        let normalization = Double(pixelCount)
+        for index in histogram.indices {
+            histogram[index] /= normalization
+        }
+        return InterpolationSceneSignature(rgb: rgb, histogram: histogram)
+    }
+
+    private static func isInterpolationSceneCut(
+        _ previous: InterpolationSceneSignature,
+        _ current: InterpolationSceneSignature
+    ) -> Bool {
+        guard previous.rgb.count == current.rgb.count,
+              previous.histogram.count == current.histogram.count,
+              !previous.rgb.isEmpty else {
+            return true
+        }
+        var absoluteDifference = 0.0
+        var changedPixelCount = 0
+        let pixelCount = previous.rgb.count / 3
+        for pixelIndex in 0..<pixelCount {
+            let offset = pixelIndex * 3
+            let pixelDifference = (
+                abs(previous.rgb[offset] - current.rgb[offset])
+                    + abs(previous.rgb[offset + 1] - current.rgb[offset + 1])
+                    + abs(previous.rgb[offset + 2] - current.rgb[offset + 2])
+            ) / 3
+            absoluteDifference += pixelDifference
+            if pixelDifference >= 0.20 {
+                changedPixelCount += 1
+            }
+        }
+        let meanAbsoluteDifference = absoluteDifference / Double(pixelCount)
+        let changedPixelFraction = Double(changedPixelCount) / Double(pixelCount)
+        let histogramDistance = zip(previous.histogram, current.histogram).reduce(0.0) {
+            $0 + abs($1.0 - $1.1)
+        } / 6
+
+        // Large spatial changes stand on their own; smaller changes require a
+        // matching global-color distribution jump to avoid treating ordinary
+        // camera motion as a hard cut.
+        return (meanAbsoluteDifference >= 0.34 && changedPixelFraction >= 0.70)
+            || (meanAbsoluteDifference >= 0.18
+                && changedPixelFraction >= 0.65
+                && histogramDistance >= 0.20)
     }
 
     let runner: ProcessRunner
@@ -215,6 +357,7 @@ public final class MediaProcessor: @unchecked Sendable {
         mode: TaskMode,
         options: ProcessingOptions,
         encoderFallbackHandler: EncoderFallbackHandler? = nil,
+        recoveryCheckpointHandler: RecoveryCheckpointHandler? = nil,
         progress: @escaping ProgressHandler
     ) async throws -> [URL] {
         resetCancellation()
@@ -238,10 +381,10 @@ public final class MediaProcessor: @unchecked Sendable {
                 tools: tools,
                 encoderSelections: encoderSelections,
                 encoderFallbackHandler: encoderFallbackHandler,
+                recoveryCheckpointHandler: recoveryCheckpointHandler,
                 progress: mappedProgress
             )
             outputs.append(output)
-            mappedProgress(ProgressUpdate(fraction: 1, stage: "已完成", detail: output.path, kind: .completedFile))
         }
         return outputs
     }
@@ -255,6 +398,7 @@ public final class MediaProcessor: @unchecked Sendable {
         mode: TaskMode,
         options: ProcessingOptions,
         encoderFallbackHandler: EncoderFallbackHandler? = nil,
+        recoveryCheckpointHandler: RecoveryCheckpointHandler? = nil,
         progress: @escaping ProgressHandler
     ) async throws -> BatchProcessingReport {
         resetCancellation()
@@ -268,6 +412,7 @@ public final class MediaProcessor: @unchecked Sendable {
                 inputs: inputs,
                 options: options,
                 tools: tools,
+                recoveryCheckpointHandler: recoveryCheckpointHandler,
                 progress: progress
             )
         }
@@ -277,6 +422,7 @@ public final class MediaProcessor: @unchecked Sendable {
             options: options,
             tools: tools,
             encoderFallbackHandler: encoderFallbackHandler,
+            recoveryCheckpointHandler: recoveryCheckpointHandler,
             progress: progress
         )
     }
@@ -287,6 +433,7 @@ public final class MediaProcessor: @unchecked Sendable {
         options: ProcessingOptions,
         tools: ToolchainStatus,
         encoderFallbackHandler: EncoderFallbackHandler?,
+        recoveryCheckpointHandler: RecoveryCheckpointHandler?,
         progress: @escaping ProgressHandler
     ) async throws -> BatchProcessingReport {
         var outputs: [URL] = []
@@ -308,20 +455,14 @@ public final class MediaProcessor: @unchecked Sendable {
                     tools: tools,
                     encoderSelections: encoderSelections,
                     encoderFallbackHandler: encoderFallbackHandler,
+                    recoveryCheckpointHandler: recoveryCheckpointHandler,
                     progress: mappedProgress
                 )
                 outputs.append(output)
-                mappedProgress(ProgressUpdate(
-                    fraction: 1,
-                    stage: "已完成",
-                    detail: output.path,
-                    kind: .completedFile
-                ))
             } catch is CancellationError {
                 throw CancellationError()
             } catch let error as ProcessorError {
-                if case .cancelled = error { throw error }
-                if case .encoderFallbackDeclined = error { throw error }
+                if error.requiresBatchAbort { throw error }
                 failures.append(BatchProcessingFailure(input: input, message: error.localizedDescription))
                 mappedProgress(ProgressUpdate(
                     fraction: 1,
@@ -351,6 +492,7 @@ public final class MediaProcessor: @unchecked Sendable {
         options: ProcessingOptions,
         tools: ToolchainStatus,
         outputDirectory: URL,
+        recoveryCheckpointHandler: RecoveryCheckpointHandler?,
         progress: @escaping ProgressHandler
     ) async throws -> BatchProcessingReport {
         guard let realESRGAN = tools.realESRGAN,
@@ -363,17 +505,16 @@ public final class MediaProcessor: @unchecked Sendable {
         let preparedDirectory = workRoot.appendingPathComponent("prepared", isDirectory: true)
         let inferenceDirectory = workRoot.appendingPathComponent("inference", isDirectory: true)
         let finalDirectory = workRoot.appendingPathComponent("final", isDirectory: true)
+        try checkpointWorkingDirectory(
+            workRoot,
+            input: inputs.first,
+            handler: recoveryCheckpointHandler,
+            progress: progress
+        )
         try FileManager.default.createDirectory(at: preparedDirectory, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: inferenceDirectory, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: finalDirectory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: workRoot) }
-        progress(ProgressUpdate(
-            fraction: 0,
-            stage: "记录暂存目录",
-            detail: workRoot.path,
-            kind: .workingDirectory,
-            input: inputs.first
-        ))
 
         let inferenceScale = options.model.inferenceScale(for: options.scale)
         var items: [FaithfulImageBatchItem] = []
@@ -665,7 +806,9 @@ public final class MediaProcessor: @unchecked Sendable {
                                     ))
                                     let output = try commitValidatedOutput(
                                         stagedOutput: item.stagedOutput,
-                                        preferredDestination: item.preferredOutput
+                                        preferredDestination: item.preferredOutput,
+                                        input: item.input,
+                                        recoveryCheckpointHandler: recoveryCheckpointHandler
                                     )
                                     outputsByIndex[item.index] = output
                                     progress(ProgressUpdate(
@@ -677,6 +820,7 @@ public final class MediaProcessor: @unchecked Sendable {
                                     ))
                                 } catch {
                                     try rethrowIfCancelled(error)
+                                    try rethrowIfRecoveryCheckpointFailed(error)
                                     failuresByIndex[item.index] = error.localizedDescription
                                     progress(ProgressUpdate(
                                         fraction: end,
@@ -754,6 +898,7 @@ public final class MediaProcessor: @unchecked Sendable {
         tools: ToolchainStatus,
         encoderSelections: EncoderSelectionCache,
         encoderFallbackHandler: EncoderFallbackHandler?,
+        recoveryCheckpointHandler: RecoveryCheckpointHandler?,
         progress: @escaping ProgressHandler
     ) async throws -> URL {
         guard SupportedMedia.accepts(input, for: mode) else {
@@ -761,9 +906,21 @@ public final class MediaProcessor: @unchecked Sendable {
         }
         if mode == .imageUpscale {
             if options.usesGenerativeImageEngine(for: mode) {
-                return try await processGenerativeImage(input, options: options, tools: tools, progress: progress)
+                return try await processGenerativeImage(
+                    input,
+                    options: options,
+                    tools: tools,
+                    recoveryCheckpointHandler: recoveryCheckpointHandler,
+                    progress: progress
+                )
             }
-            return try await processImage(input, options: options, tools: tools, progress: progress)
+            return try await processImage(
+                input,
+                options: options,
+                tools: tools,
+                recoveryCheckpointHandler: recoveryCheckpointHandler,
+                progress: progress
+            )
         }
         return try await processVideo(
             input,
@@ -772,6 +929,7 @@ public final class MediaProcessor: @unchecked Sendable {
             tools: tools,
             encoderSelections: encoderSelections,
             encoderFallbackHandler: encoderFallbackHandler,
+            recoveryCheckpointHandler: recoveryCheckpointHandler,
             progress: progress
         )
     }
@@ -780,6 +938,7 @@ public final class MediaProcessor: @unchecked Sendable {
         _ input: URL,
         options: ProcessingOptions,
         tools: ToolchainStatus,
+        recoveryCheckpointHandler: RecoveryCheckpointHandler?,
         progress: @escaping ProgressHandler
     ) async throws -> URL {
         guard let modelDirectory = tools.generativeModels else {
@@ -792,14 +951,14 @@ public final class MediaProcessor: @unchecked Sendable {
             extension: "png"
         )
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-\(UUID().uuidString)", isDirectory: true)
+        try checkpointWorkingDirectory(
+            workRoot,
+            input: input,
+            handler: recoveryCheckpointHandler,
+            progress: progress
+        )
         try FileManager.default.createDirectory(at: workRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: workRoot) }
-        progress(ProgressUpdate(
-            fraction: 0,
-            stage: "记录暂存目录",
-            detail: workRoot.path,
-            kind: .workingDirectory
-        ))
         let stagedOutput = workRoot.appendingPathComponent("generated.png")
         do {
             try await generativeProcessor.process(
@@ -832,7 +991,20 @@ public final class MediaProcessor: @unchecked Sendable {
         } catch {
             throw error
         }
-        return try commitValidatedOutput(stagedOutput: stagedOutput, preferredDestination: output)
+        let committedOutput = try commitValidatedOutput(
+            stagedOutput: stagedOutput,
+            preferredDestination: output,
+            input: input,
+            recoveryCheckpointHandler: recoveryCheckpointHandler
+        )
+        progress(ProgressUpdate(
+            fraction: 1,
+            stage: "已完成",
+            detail: committedOutput.path,
+            kind: .completedFile,
+            input: input
+        ))
+        return committedOutput
     }
 
     public func probe(_ input: URL) async throws -> MediaProbe {
@@ -872,6 +1044,7 @@ public final class MediaProcessor: @unchecked Sendable {
         _ input: URL,
         options: ProcessingOptions,
         tools: ToolchainStatus,
+        recoveryCheckpointHandler: RecoveryCheckpointHandler?,
         progress: @escaping ProgressHandler
     ) async throws -> URL {
         guard let realESRGAN = tools.realESRGAN,
@@ -886,14 +1059,14 @@ public final class MediaProcessor: @unchecked Sendable {
             extension: "png"
         )
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-\(UUID().uuidString)", isDirectory: true)
+        try checkpointWorkingDirectory(
+            workRoot,
+            input: input,
+            handler: recoveryCheckpointHandler,
+            progress: progress
+        )
         try FileManager.default.createDirectory(at: workRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: workRoot) }
-        progress(ProgressUpdate(
-            fraction: 0,
-            stage: "记录暂存目录",
-            detail: workRoot.path,
-            kind: .workingDirectory
-        ))
         let stagedOutput = workRoot.appendingPathComponent("output.png")
 
         let preparedInput: URL
@@ -1003,7 +1176,20 @@ public final class MediaProcessor: @unchecked Sendable {
         } catch {
             throw error
         }
-        return try commitValidatedOutput(stagedOutput: stagedOutput, preferredDestination: output)
+        let committedOutput = try commitValidatedOutput(
+            stagedOutput: stagedOutput,
+            preferredDestination: output,
+            input: input,
+            recoveryCheckpointHandler: recoveryCheckpointHandler
+        )
+        progress(ProgressUpdate(
+            fraction: 1,
+            stage: "已完成",
+            detail: committedOutput.path,
+            kind: .completedFile,
+            input: input
+        ))
+        return committedOutput
     }
 
     private func processVideo(
@@ -1013,6 +1199,7 @@ public final class MediaProcessor: @unchecked Sendable {
         tools: ToolchainStatus,
         encoderSelections: EncoderSelectionCache,
         encoderFallbackHandler: EncoderFallbackHandler?,
+        recoveryCheckpointHandler: RecoveryCheckpointHandler?,
         progress: @escaping ProgressHandler
     ) async throws -> URL {
         guard let ffmpeg = tools.ffmpeg, let ffprobe = tools.ffprobe else {
@@ -1039,14 +1226,14 @@ public final class MediaProcessor: @unchecked Sendable {
         let workRoot = outputDirectory.appendingPathComponent(".jgv-video-\(UUID().uuidString)", isDirectory: true)
         let segmentsDirectory = workRoot.appendingPathComponent("segments", isDirectory: true)
         let chunkDirectory = workRoot.appendingPathComponent("chunk", isDirectory: true)
+        try checkpointWorkingDirectory(
+            workRoot,
+            input: input,
+            handler: recoveryCheckpointHandler,
+            progress: progress
+        )
         try FileManager.default.createDirectory(at: segmentsDirectory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: workRoot) }
-        progress(ProgressUpdate(
-            fraction: 0,
-            stage: "记录暂存目录",
-            detail: workRoot.path,
-            kind: .workingDirectory
-        ))
 
         let plan = try makeChunkPlan(probe: probe, mode: mode, options: options, outputDirectory: outputDirectory)
         progress(ProgressUpdate(
@@ -1077,6 +1264,7 @@ public final class MediaProcessor: @unchecked Sendable {
         var segmentURLs: [URL] = []
         var totalOutputFrames = 0
         let interpolationContext = workRoot.appendingPathComponent("rife-leading-context.png")
+        var precedingInterpolationSceneSignature: InterpolationSceneSignature?
 
         for chunkIndex in 0..<plan.chunkCount {
             try checkCancellation()
@@ -1119,6 +1307,18 @@ public final class MediaProcessor: @unchecked Sendable {
             )
             let sourceCount = countFrames(in: sourceFrames)
             guard sourceCount > 0 else { throw ProcessorError.noFrames }
+
+            var sceneCutPairPositions: [Int] = []
+            let sceneAnalysisHadLeadingContext = precedingInterpolationSceneSignature != nil
+            if mode.performsInterpolation {
+                let analysis = try interpolationSceneCutPairPositions(
+                    in: sourceFrames,
+                    frameCount: sourceCount,
+                    leadingSignature: precedingInterpolationSceneSignature
+                )
+                sceneCutPairPositions = analysis.pairStartPositions
+                precedingInterpolationSceneSignature = analysis.trailingSignature
+            }
 
             var processedFrames = sourceFrames
             var processedFrameCount = sourceCount
@@ -1222,6 +1422,9 @@ public final class MediaProcessor: @unchecked Sendable {
                 if let trailingSourceFrame {
                     try stageBatchInput(from: trailingSourceFrame, to: interpolationContext)
                 }
+                guard sceneAnalysisHadLeadingContext == hasLeadingContext else {
+                    throw ProcessorError.outputValidationFailed("切镜分析与 RIFE 分段上下文不一致")
+                }
                 guard let framePlan = Self.interpolationChunkFramePlan(
                     sourceFrameCount: sourceFrameCount,
                     interpolationFactor: options.interpolationFactor,
@@ -1267,6 +1470,22 @@ public final class MediaProcessor: @unchecked Sendable {
                     throw ProcessorError.outputValidationFailed(
                         "RIFE 补帧数量不完整：应为 \(framePlan.generatedFrameCount)，实际为 \(interpolatedCount)"
                     )
+                }
+                if !sceneCutPairPositions.isEmpty {
+                    let protectedFrameCount = try replaceInterpolationFramesAtSceneCuts(
+                        pairStartPositions: sceneCutPairPositions,
+                        sourceFrames: processedFrames,
+                        outputFrames: interpolatedFrames,
+                        hasLeadingContext: hasLeadingContext,
+                        framePlan: framePlan,
+                        interpolationFactor: options.interpolationFactor
+                    )
+                    progress(ProgressUpdate(
+                        fraction: chunkBase + chunkSpan * 0.8,
+                        stage: "RIFE 切镜保护",
+                        detail: "识别 \(sceneCutPairPositions.count) 处硬切，已替换 \(protectedFrameCount) 张跨镜中间帧",
+                        kind: .log
+                    ))
                 }
                 if framePlan.discardedTrailingFrameCount > 0 {
                     try removeTrailingFrames(
@@ -1439,7 +1658,20 @@ public final class MediaProcessor: @unchecked Sendable {
             ffmpeg: ffmpeg,
             ffprobe: ffprobe
         )
-        return try commitValidatedOutput(stagedOutput: finalTemporary, preferredDestination: output)
+        let committedOutput = try commitValidatedOutput(
+            stagedOutput: finalTemporary,
+            preferredDestination: output,
+            input: input,
+            recoveryCheckpointHandler: recoveryCheckpointHandler
+        )
+        progress(ProgressUpdate(
+            fraction: 1,
+            stage: "已完成",
+            detail: committedOutput.path,
+            kind: .completedFile,
+            input: input
+        ))
+        return committedOutput
     }
 
     private func videoMuxArguments(
@@ -2435,6 +2667,67 @@ public final class MediaProcessor: @unchecked Sendable {
             .appendingPathComponent("JiGuang Vision Output", isDirectory: true)).standardizedFileURL
     }
 
+    private func interpolationSceneCutPairPositions(
+        in directory: URL,
+        frameCount: Int,
+        leadingSignature: InterpolationSceneSignature?
+    ) throws -> (pairStartPositions: [Int], trailingSignature: InterpolationSceneSignature) {
+        guard frameCount > 0 else { throw ProcessorError.noFrames }
+        var pairStartPositions: [Int] = []
+        var previousSignature = leadingSignature
+        var nextPairStartPosition = 0
+        for frameNumber in 1...frameCount {
+            try checkCancellation()
+            let sourceFrame = try frame(numbered: frameNumber, in: directory)
+            let currentSignature = try autoreleasepool {
+                try Self.interpolationSceneSignature(at: sourceFrame)
+            }
+            if let previousSignature {
+                if Self.isInterpolationSceneCut(previousSignature, currentSignature) {
+                    pairStartPositions.append(nextPairStartPosition)
+                }
+                nextPairStartPosition += 1
+            }
+            previousSignature = currentSignature
+        }
+        guard let trailingSignature = previousSignature else { throw ProcessorError.noFrames }
+        return (pairStartPositions, trailingSignature)
+    }
+
+    private func replaceInterpolationFramesAtSceneCuts(
+        pairStartPositions: [Int],
+        sourceFrames: URL,
+        outputFrames: URL,
+        hasLeadingContext: Bool,
+        framePlan: InterpolationChunkFramePlan,
+        interpolationFactor: Int
+    ) throws -> Int {
+        var replacedFrameCount = 0
+        for pairStartPosition in Set(pairStartPositions).sorted() {
+            try checkCancellation()
+            guard pairStartPosition >= 0,
+                  pairStartPosition < framePlan.inputFrameCount - 1,
+                  let replacementRange = Self.interpolationSceneCutReplacementFrameRange(
+                    pairStartPosition: pairStartPosition,
+                    interpolationFactor: interpolationFactor
+                  ),
+                  replacementRange.upperBound <= framePlan.generatedFrameCount - interpolationFactor else {
+                throw ProcessorError.outputValidationFailed(
+                    "RIFE 切镜保护帧位置越界：\(pairStartPosition)"
+                )
+            }
+            let sourceFrameNumber = pairStartPosition + (hasLeadingContext ? 0 : 1)
+            let sourceFrame = try frame(numbered: sourceFrameNumber, in: sourceFrames)
+            for outputFrameNumber in replacementRange {
+                let outputFrame = try frame(numbered: outputFrameNumber, in: outputFrames)
+                try FileManager.default.removeItem(at: outputFrame)
+                try stageBatchInput(from: sourceFrame, to: outputFrame)
+                replacedFrameCount += 1
+            }
+        }
+        return replacedFrameCount
+    }
+
     private func stageBatchInput(from source: URL, to destination: URL) throws {
         do {
             try FileManager.default.linkItem(at: source, to: destination)
@@ -2622,14 +2915,69 @@ public final class MediaProcessor: @unchecked Sendable {
 
     /// The quality audit can be the slowest step after the staged file is
     /// complete. Re-check at the commit boundary so a cancellation observed
-    /// during that audit never publishes the staged result as a success.
-    private func commitValidatedOutput(stagedOutput: URL, preferredDestination: URL) throws -> URL {
+    /// during that audit never publishes the staged result as a success. A
+    /// recovery checkpoint is executed by `AtomicOutputCommitter` after the
+    /// exact collision-resolved rename and before success returns, enclosing
+    /// work-directory cleanup, or a later input can begin.
+    private func commitValidatedOutput(
+        stagedOutput: URL,
+        preferredDestination: URL,
+        input: URL,
+        recoveryCheckpointHandler: RecoveryCheckpointHandler?
+    ) throws -> URL {
         try checkCancellation()
         return try AtomicOutputCommitter.commit(
             stagedOutput: stagedOutput,
             preferredDestination: preferredDestination,
-            beforeCommit: { try self.checkCancellation() }
+            beforeCommit: { try self.checkCancellation() },
+            afterCommit: { output in
+                try self.persistRecoveryCheckpoint(
+                    .completed(input: input, output: output),
+                    handler: recoveryCheckpointHandler
+                )
+            }
         )
+    }
+
+    /// Record cleanup intent before creating the directory. A crash after the
+    /// durable checkpoint but before `mkdir` is harmless because recovery
+    /// treats a confirmed-missing directory as already clean; the opposite
+    /// order could leave a large unowned cache after a crash.
+    private func checkpointWorkingDirectory(
+        _ directory: URL,
+        input: URL?,
+        handler: RecoveryCheckpointHandler?,
+        progress: @escaping ProgressHandler
+    ) throws {
+        try persistRecoveryCheckpoint(.workDirectory(directory), handler: handler)
+        progress(ProgressUpdate(
+            fraction: 0,
+            stage: "记录暂存目录",
+            detail: directory.path,
+            kind: .workingDirectory,
+            input: input
+        ))
+    }
+
+    private func persistRecoveryCheckpoint(
+        _ change: ProcessingSessionChange,
+        handler: RecoveryCheckpointHandler?
+    ) throws {
+        guard let handler else { return }
+        do {
+            try handler(change)
+        } catch let error as ProcessorError {
+            if case .recoveryCheckpointFailed = error { throw error }
+            throw ProcessorError.recoveryCheckpointFailed(
+                change: change,
+                detail: error.localizedDescription
+            )
+        } catch {
+            throw ProcessorError.recoveryCheckpointFailed(
+                change: change,
+                detail: error.localizedDescription
+            )
+        }
     }
 
     func checkCancellation() throws {
@@ -2647,5 +2995,11 @@ public final class MediaProcessor: @unchecked Sendable {
            case .cancelled = processorError {
             throw processorError
         }
+    }
+
+    func rethrowIfRecoveryCheckpointFailed(_ error: Error) throws {
+        guard let processorError = error as? ProcessorError,
+              case .recoveryCheckpointFailed = processorError else { return }
+        throw processorError
     }
 }
