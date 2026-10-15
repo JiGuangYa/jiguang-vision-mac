@@ -8,6 +8,9 @@ struct ImageProtectionEditorRequest: Identifiable {
 }
 
 /// Editing is transactional: Cancel never changes the queue's processing recipe.
+/// Explicitly main-actor isolated: the macOS 14 SDK isolates only `body`, so
+/// the load and save tasks would otherwise capture a non-Sendable view.
+@MainActor
 struct ImageProtectionEditor: View {
     let request: ImageProtectionEditorRequest
     let parentSize: CGSize
