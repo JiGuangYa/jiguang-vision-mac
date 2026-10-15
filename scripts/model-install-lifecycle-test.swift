@@ -133,10 +133,15 @@ func run() throws {
         AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &size)!)
         spin(0.3)
     }
+    func menuItem(_ title: String) -> AXUIElement? {
+        find(ax) { attribute($0, kAXRoleAttribute) as? String == kAXMenuItemRole && attribute($0, kAXTitleAttribute) as? String == title }
+    }
     func beginInstall(_ archive: URL) throws {
-        // Choose the ZIP through the same native open panel as a user.
-        if titled("安装 VOSR 模型包…") == nil { try press(titled("文件") ?? titled("File")); spin(0.2) }
-        try press(titled("安装 VOSR 模型包…"))
+        // Choose the ZIP through the same native open panel as a user, from
+        // the File menu. The wide inspector has a button with the same title,
+        // but its modal panel blocks the Accessibility press until it closes.
+        if menuItem("安装 VOSR 模型包…") == nil { try press(titled("文件") ?? titled("File")); spin(0.2) }
+        try press(menuItem("安装 VOSR 模型包…"))
         try wait("native model chooser") { titled("校验并安装") != nil }
         sendKey(5, flags: [.maskCommand, .maskShift], nativePanel: true); spin(0.4)
         guard let focused = attribute(ax, kAXFocusedUIElementAttribute) else { throw Failure.check("Missing Go to Folder field") }
