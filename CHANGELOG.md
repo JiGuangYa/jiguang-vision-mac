@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+- 随附 FFmpeg 的许可证合规：
+  - 应用内新增 `licenses/BUNDLED-COMPONENTS.tsv`，逐个列出随附的 `ffmpeg`、`ffprobe` 和全部 Homebrew 动态库对应的包、版本、SPDX 许可证与上游源代码地址。
+  - 每个包的许可证全文放在 `licenses/homebrew/<包名>/`；Homebrew 包本身没有附带许可证时，从经 SHA-256 校验的源代码包中提取。
+  - 新增 `scripts/package-third-party-sources.sh`，打包全部 GPL、LGPL 与 MPL 组件的对应源代码，包括上游源代码、构建所用的 Homebrew 配方与补丁。正式 Release 会把它作为 `JiGuang-Vision-third-party-sources.tar.gz` 一并上传并核对摘要；每次 CI 打包都会核对组件覆盖。
+  - 版权声明写明随附的 FFmpeg 按 GPL-3.0-or-later 分发，并给出源代码获取方式。
+- 文档注明：部署目标仍为 macOS 13，但 CI 没有 macOS 13 Runner，macOS 13 未经自动化验证。
+
 - 修复用 FFmpeg 7 构建时硬件视频编码总是失败的问题：`-spatial_aq` 只有 FFmpeg 8 的 VideoToolbox 编码器支持，旧版会拒绝整条命令，使每个视频都回退到 CPU 编码。现在先读取编码器帮助，只在支持时传入。
 - 修复 FFmpeg 7 下视频审计漏检冻结的问题：FFmpeg 7 的冻结检测日志不带实例名，多个检测窗口的事件无法区分而被全部忽略。遇到这种日志时改为逐个窗口分析。
 
