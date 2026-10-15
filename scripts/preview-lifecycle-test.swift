@@ -174,6 +174,13 @@ func run() throws {
         print("Preview lifecycle passed: settings, completed")
         return
     }
+    // The comparison actions live in the inspector, which only the wide
+    // layout shows; the window may reopen at a compact saved size.
+    if let window = (attribute(ax, kAXWindowsAttribute) as? [AXUIElement])?.first {
+        var size = CGSize(width: 1180, height: 780)
+        _ = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &size)!)
+        spin(0.3)
+    }
     NSWorkspace.shared.open([fixture], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
     let action = engines ? "preview.compareEngines" : "preview.compareModels"
     try wait("selected preview action enabled") {
