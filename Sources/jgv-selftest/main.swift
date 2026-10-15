@@ -33,6 +33,13 @@ struct SelfTest {
             }
             return
         }
+        if arguments.count == 5, arguments[1] == "--video-chunk-fixture", let framesPerChunk = Int(arguments[3]), framesPerChunk > 0 {
+            exit(await runVideoChunkFixture(
+                input: URL(fileURLWithPath: arguments[2]),
+                framesPerChunk: framesPerChunk,
+                outputDirectory: URL(fileURLWithPath: arguments[4], isDirectory: true)
+            ))
+        }
         if arguments.count == 5,
            arguments[1] == "--guarded-recovery-child" {
             let lease = ProcessLifetimeLease(
@@ -62,9 +69,12 @@ struct SelfTest {
 
         await runProcessRunnerTests(into: &failures)
         runMediaTests(into: &failures)
+        runVideoChunkTests(into: &failures)
         runPreviewCropTests(into: &failures)
         runPhotoFidelityTests(into: &failures)
         await runGenerativeModelInstallerTests(into: &failures)
+        await runArchiveHardeningTests(into: &failures)
+        runDurabilityTests(into: &failures)
         runSettingsAndMediaTests(into: &failures)
         runRecoveryTests(into: &failures)
         runVideoEstimateTests(into: &failures)

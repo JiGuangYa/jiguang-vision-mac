@@ -3,9 +3,26 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 project_dir="$(cd "$script_dir/.." && pwd)"
+resources_dir="$project_dir/Resources"
 source_root="${1:-${HOME}/Library/Application Support/JiGuang Vision Mac/models/vosr-coreml}"
 output_zip="${2:-$project_dir/dist/JiGuang-VOSR-CoreML.zip}"
-temporary_dir="$(mktemp -d /tmp/jgv-vosr-package.XXXXXX)"
+package_name="JiGuang-VOSR-CoreML"
+temporary_dir=""
+verification_failure=""
+required_notices=(
+  VOSR-COREML-README.md
+  VOSR-COREML-MANIFEST.json
+  VOSR-DINOV2-APACHE-2.0.txt
+  'STABLE-DIFFUSION-2.1-OPENRAIL++-M.txt'
+)
+artifact_paths=()
+artifact_bytes=()
+artifact_sha256=()
+
+fail() {
+  echo "$1" >&2
+  exit 1
+}
 
 cleanup() {
   if [[ "$temporary_dir" == /tmp/jgv-vosr-package.* && -d "$temporary_dir" ]]; then
@@ -14,42 +31,122 @@ cleanup() {
 }
 trap cleanup EXIT
 
-hash_matches() {
-  local root="$1"
-  local relative="$2"
-  local expected="$3"
-  [[ -f "$root/$relative" ]] && [[ "$(shasum -a 256 "$root/$relative" | awk '{print $1}')" == "$expected" ]]
+# The artifact list comes only from the manifest, which validate-project.sh
+# proves identical to the sizes and hashes compiled into the Swift installer.
+load_manifest() {
+  local manifest="$1" count index path bytes sha256
+  local path_pattern='^[A-Za-z0-9_-]+\.mlmodelc(/[A-Za-z0-9_.-]+)+$'
+  local sha256_pattern='^[0-9a-f]{64}$'
+  [[ -f "$manifest" ]] || fail "找不到模型清单：$manifest"
+  count="$(plutil -extract artifacts raw -o - "$manifest" 2>/dev/null)" \
+    || fail "无法读取模型清单：$manifest"
+  [[ "$count" =~ ^[1-9][0-9]*$ ]] || fail "模型清单没有可校验的文件：$manifest"
+  for (( index = 0; index < count; index++ )); do
+    path="$(plutil -extract "artifacts.$index.path" raw -o - "$manifest" 2>/dev/null)" || path=""
+    bytes="$(plutil -extract "artifacts.$index.bytes" raw -o - "$manifest" 2>/dev/null)" || bytes=""
+    sha256="$(plutil -extract "artifacts.$index.sha256" raw -o - "$manifest" 2>/dev/null)" || sha256=""
+    if [[ ! "$path" =~ $path_pattern || "/$path/" == */../* || "/$path/" == */./* ]] \
+      || [[ ! "$bytes" =~ ^[0-9]+$ || ! "$sha256" =~ $sha256_pattern ]]; then
+      fail "模型清单第 $(( index + 1 )) 项无效：$manifest"
+    fi
+    artifact_paths+=("$path")
+    artifact_bytes+=("$bytes")
+    artifact_sha256+=("$sha256")
+  done
+}
+
+list_expected_files() {
+  local index notice
+  for index in "${!artifact_paths[@]}"; do
+    printf '%s\t%s\t%s\n' "${artifact_paths[$index]}" "${artifact_bytes[$index]}" "${artifact_sha256[$index]}"
+  done
+  for notice in "${required_notices[@]}"; do
+    printf '%s\t-\t-\n' "$notice"
+  done
+}
+
+# Prints the first link or special file under the root, hidden names included.
+first_link_or_special_file() {
+  find -H "$1" -mindepth 1 \( -type l -o ! -type f ! -type d \) -print -quit
+}
+
+verify_artifacts() {
+  local root="$1" index file size
+  for index in "${!artifact_paths[@]}"; do
+    file="$root/${artifact_paths[$index]}"
+    if [[ ! -f "$file" ]]; then
+      verification_failure="缺少 ${artifact_paths[$index]}"
+      return 1
+    fi
+    size="$(stat -f %z "$file")" || size=""
+    if [[ "$size" != "${artifact_bytes[$index]}" ]]; then
+      verification_failure="${artifact_paths[$index]} 大小为 ${size:-未知} 字节，应为 ${artifact_bytes[$index]} 字节"
+      return 1
+    fi
+    if [[ "$(shasum -a 256 < "$file" | awk '{print $1}')" != "${artifact_sha256[$index]}" ]]; then
+      verification_failure="${artifact_paths[$index]} 的 SHA-256 不匹配"
+      return 1
+    fi
+  done
+}
+
+verify_models() {
+  local root="$1" offending
+  verification_failure=""
+  if ! offending="$(first_link_or_special_file "$root")"; then
+    verification_failure="无法完整检查 $root"
+    return 1
+  fi
+  if [[ -n "$offending" ]]; then
+    verification_failure="包含符号链接或特殊文件：${offending#"$root"/}"
+    return 1
+  fi
+  verify_artifacts "$root"
 }
 
 verify_bundle() {
-  local root="$1"
-  hash_matches "$root" "VOSRDINOv2BLayer8.mlmodelc/weights/weight.bin" "0648cee5209431fff4db96254b99a32c48e347139c09f11d959c4eb1830fb4b0" &&
-  hash_matches "$root" "VOSRDINOv2BLayer8.mlmodelc/model.mil" "34fe5b3e96c7b2ba2bfbca66b6f9565f39116c8fd604d24f2af0b332d503976b" &&
-  hash_matches "$root" "VOSRDiT05BOneStep.mlmodelc/weights/weight.bin" "85666f9adf9c6873ca82beeb0b09baf6716f969f08d0426c6d9b621074adde0d" &&
-  hash_matches "$root" "VOSRDiT05BOneStep.mlmodelc/model.mil" "9ff2247ec59b86e1b58651fad82b9af415a89e953e6530d2b85b016f9dfe5890" &&
-  hash_matches "$root" "VOSRLightDecoderExport.mlmodelc/weights/weight.bin" "770c826f5033f29680023153920f5c9001dc2d624666c4020106fa6836601970" &&
-  hash_matches "$root" "VOSRLightDecoderExport.mlmodelc/model.mil" "dcd9107c3c84bdc7ff89422cdf1817c400696fe86e6e31107484ba1b5b4f12c0" &&
-  hash_matches "$root" "VOSRSD2Encoder.mlmodelc/weights/weight.bin" "71bf826e5ee1b455462aff0b34e3a469f5f58955ae715708962b1d81db92dc64" &&
-  hash_matches "$root" "VOSRSD2Encoder.mlmodelc/model.mil" "2992e4fc17e1071f1f5be8be969c6d73eac85f5e3d03123814899ddc306f2d95"
+  local root="$1" notice
+  verify_models "$root" || return 1
+  for notice in "${required_notices[@]}"; do
+    if [[ ! -f "$root/$notice" ]]; then
+      verification_failure="缺少版权或清单文件：$notice"
+      return 1
+    fi
+  done
 }
 
-[[ -d "$source_root" ]] || { echo "找不到模型目录：$source_root" >&2; exit 1; }
-verify_bundle "$source_root" || { echo "源模型 SHA-256 校验失败。" >&2; exit 1; }
+stage_file() {
+  mkdir -p "$(dirname "$2")"
+  cp -c "$1" "$2"
+  xattr -c "$2" 2>/dev/null || true
+  chmod 644 "$2"
+}
 
-package_root="$temporary_dir/JiGuang-VOSR-CoreML"
+load_manifest "$resources_dir/VOSR-COREML-MANIFEST.json"
+if [[ "${1:-}" == "--list-expected-files" ]]; then
+  list_expected_files
+  exit 0
+fi
+
+[[ -d "$source_root" ]] || fail "找不到模型目录：$source_root"
+source_root="$(cd -P -- "$source_root" && pwd -P)"
+verify_models "$source_root" || fail "源模型校验失败：$verification_failure"
+
+# Only the expected files are packaged, so hidden files, extra folders, or
+# links next to them in the source folder never reach the ZIP.
+temporary_dir="$(mktemp -d /tmp/jgv-vosr-package.XXXXXX)"
+package_root="$temporary_dir/$package_name"
 model_root="$package_root/models/vosr-coreml"
 mkdir -p "$model_root"
-ditto --noextattr --noqtn "$source_root" "$model_root"
-for notice in \
-  VOSR-COREML-README.md \
-  VOSR-COREML-MANIFEST.json \
-  VOSR-DINOV2-APACHE-2.0.txt \
-  'STABLE-DIFFUSION-2.1-OPENRAIL++-M.txt'; do
-  install -m 644 "$project_dir/Resources/$notice" "$model_root/$notice"
+for relative_path in "${artifact_paths[@]}"; do
+  stage_file "$source_root/$relative_path" "$model_root/$relative_path"
 done
-install -m 755 "$project_dir/scripts/install-generative-models.sh" "$package_root/install-generative-models.sh"
+for notice in "${required_notices[@]}"; do
+  stage_file "$resources_dir/$notice" "$model_root/$notice"
+done
+install -m 755 "$script_dir/install-generative-models.sh" "$package_root/install-generative-models.sh"
 
-verify_bundle "$model_root" || { echo "暂存模型 SHA-256 校验失败。" >&2; exit 1; }
+verify_bundle "$model_root" || fail "暂存模型校验失败：$verification_failure"
 mkdir -p "$(dirname "$output_zip")"
 if [[ -e "$output_zip" ]]; then
   backup_zip="$output_zip.previous.$(date +%Y%m%d-%H%M%S)"
@@ -58,13 +155,21 @@ if [[ -e "$output_zip" ]]; then
 fi
 ditto -c -k --norsrc --keepParent "$package_root" "$output_zip"
 
+expected_entries="$(
+  for relative_path in "${artifact_paths[@]}" "${required_notices[@]}"; do
+    echo "$package_name/models/vosr-coreml/$relative_path"
+  done
+  echo "$package_name/install-generative-models.sh"
+)"
+actual_entries="$(unzip -Z1 "$output_zip" | grep -v '/$')" || fail "无法读取刚生成的模型 ZIP：$output_zip"
+[[ "$(LC_ALL=C sort <<< "$actual_entries")" == "$(LC_ALL=C sort <<< "$expected_entries")" ]] \
+  || fail "模型 ZIP 中的文件与预期列表不一致：$output_zip"
+
 verify_root="$temporary_dir/verify"
 mkdir -p "$verify_root"
 ditto -x -k "$output_zip" "$verify_root"
-verify_bundle "$verify_root/JiGuang-VOSR-CoreML/models/vosr-coreml" || {
-  echo "ZIP 解压后二次校验失败。" >&2
-  exit 1
-}
+verify_bundle "$verify_root/$package_name/models/vosr-coreml" \
+  || fail "ZIP 解压后二次校验失败：$verification_failure"
 
 echo "模型包构建完成：$output_zip"
 du -h "$output_zip"

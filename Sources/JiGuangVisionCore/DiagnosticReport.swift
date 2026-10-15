@@ -462,58 +462,60 @@ public enum DiagnosticReportFileWriter {
     /// Publishes a report through a same-directory rename and leaves the final
     /// file readable only by its owner. A failed write never exposes a partial
     /// report at the selected destination.
+    ///
+    /// The temporary file is created with `O_CREAT | O_EXCL | O_NOFOLLOW` and
+    /// mode 0600, and any ACL inherited from the folder is removed through the
+    /// open descriptor before the first byte is written, so the report is
+    /// never readable by anyone else, even briefly.
     public static func write(_ report: String, to destination: URL) throws {
-        let fileManager = FileManager.default
-        let directory = destination.deletingLastPathComponent()
-        let temporary = directory.appendingPathComponent(
-            ".jgv-diagnostics-\(UUID().uuidString).tmp"
-        )
-        let data = Data(report.utf8)
-        let attributes: [FileAttributeKey: Any] = [.posixPermissions: NSNumber(value: 0o600)]
-        guard fileManager.createFile(atPath: temporary.path, contents: data, attributes: attributes) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        defer { try? fileManager.removeItem(at: temporary) }
+        try write(report, to: destination, beforeWriting: { _ in })
+    }
 
-        try secureTemporaryReport(at: temporary)
-
-        let handle = try FileHandle(forWritingTo: temporary)
-        try handle.synchronize()
-        try handle.close()
-
-        if fileManager.fileExists(atPath: destination.path) {
-            _ = try fileManager.replaceItemAt(
-                destination,
-                withItemAt: temporary,
-                backupItemName: nil,
-                options: [.usingNewMetadataOnly]
-            )
-        } else {
-            try fileManager.moveItem(at: temporary, to: destination)
+    /// `beforeWriting` receives the secured temporary file's path after its
+    /// permissions are final and before any report byte is written.
+    package static func write(
+        _ report: String,
+        to destination: URL,
+        beforeWriting: (URL) throws -> Void
+    ) throws {
+        try DurableFileSystem.writeAtomically(
+            Data(report.utf8),
+            to: destination,
+            permissions: mode_t(S_IRUSR | S_IWUSR),
+            temporaryPrefix: ".jgv-diagnostics-"
+        ) { descriptor in
+            try secureTemporaryReport(descriptor: descriptor)
+            if let path = temporaryPath(of: descriptor) {
+                try beforeWriting(path)
+            }
         }
     }
 
-    private static func secureTemporaryReport(at url: URL) throws {
-        guard chmod(url.path, mode_t(S_IRUSR | S_IWUSR)) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-
+    private static func secureTemporaryReport(descriptor: Int32) throws {
         guard let emptyACL = acl_init(0) else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOMEM)
         }
         defer { acl_free(UnsafeMutableRawPointer(emptyACL)) }
-        if acl_set_file(url.path, ACL_TYPE_EXTENDED, emptyACL) != 0,
+        if acl_set_fd_np(descriptor, emptyACL, ACL_TYPE_EXTENDED) != 0,
            errno != ENOTSUP,
            errno != ENOSYS {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
 
         var metadata = stat()
-        guard lstat(url.path, &metadata) == 0 else {
+        guard fstat(descriptor, &metadata) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        guard metadata.st_mode & mode_t(0o777) == mode_t(0o600) else {
+        guard metadata.st_mode & S_IFMT == S_IFREG,
+              metadata.st_mode & mode_t(0o777) == mode_t(0o600),
+              metadata.st_size == 0 else {
             throw CocoaError(.fileWriteNoPermission)
         }
+    }
+
+    private static func temporaryPath(of descriptor: Int32) -> URL? {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard fcntl(descriptor, F_GETPATH, &buffer) != -1 else { return nil }
+        return URL(fileURLWithPath: String(cString: buffer))
     }
 }

@@ -379,6 +379,9 @@ public struct MediaProbe: Sendable, Equatable {
     public let frameCountIsReported: Bool
     public let audioStreamCount: Int
     public let videoStartTime: Double
+    /// FFmpeg measures input `-ss` from this point; an audio track primed
+    /// before the first video frame moves it below `videoStartTime`.
+    public let containerStartTime: Double
     public let audioStreamDurations: [Double]
     public let audioStreamStartTimes: [Double]
     public let audioStreamCodecs: [String]
@@ -394,6 +397,7 @@ public struct MediaProbe: Sendable, Equatable {
         audioStreamCount: Int,
         frameCountIsReported: Bool = true,
         videoStartTime: Double = 0,
+        containerStartTime: Double = 0,
         audioStreamDurations: [Double] = [],
         audioStreamStartTimes: [Double] = [],
         audioStreamCodecs: [String] = []
@@ -406,6 +410,7 @@ public struct MediaProbe: Sendable, Equatable {
         self.frameCountIsReported = frameCountIsReported
         self.audioStreamCount = audioStreamCount
         self.videoStartTime = videoStartTime
+        self.containerStartTime = containerStartTime
         self.audioStreamDurations = audioStreamDurations
         self.audioStreamStartTimes = audioStreamStartTimes
         self.audioStreamCodecs = audioStreamCodecs
