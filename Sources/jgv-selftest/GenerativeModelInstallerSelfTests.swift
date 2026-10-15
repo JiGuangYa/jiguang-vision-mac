@@ -52,14 +52,6 @@ extension SelfTest {
             "模型 ZIP 拒绝盘符路径",
             into: &failures
         )
-        let symbolicLinkListing = "lrwxr-xr-x  3.0 unx  6 bx  6 stor 26-Jul-28 00:00 models/link"
-        check(
-            GenerativeModelInstaller.firstSymbolicLink(in: symbolicLinkListing) == "models/link",
-            "模型 ZIP 拒绝符号链接",
-            into: &failures
-        )
-        let archiveMetadata = "-rw-r--r--  3.0 unx  123 bx  10 defN 26-Jul-28 00:00 models/file.bin"
-        check(GenerativeModelInstaller.archiveExpandedBytes(in: archiveMetadata) == 123, "模型 ZIP 预检解压体积", into: &failures)
         let installerFixture = FileManager.default.temporaryDirectory
             .appendingPathComponent("jgv-installer-selftest-\(UUID().uuidString)", isDirectory: true)
         let fixtureModelRoot = installerFixture.appendingPathComponent("models/vosr-coreml", isDirectory: true)

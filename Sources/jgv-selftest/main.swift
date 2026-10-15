@@ -73,6 +73,8 @@ struct SelfTest {
         runPreviewCropTests(into: &failures)
         runPhotoFidelityTests(into: &failures)
         await runGenerativeModelInstallerTests(into: &failures)
+        await runArchiveHardeningTests(into: &failures)
+        runDurabilityTests(into: &failures)
         runSettingsAndMediaTests(into: &failures)
         runRecoveryTests(into: &failures)
         runVideoEstimateTests(into: &failures)

@@ -23,6 +23,9 @@ info_plist="$project_dir/packaging/Info.plist"
 changelog="$project_dir/CHANGELOG.md"
 appcast="$project_dir/appcast.xml"
 model_manifest="$project_dir/Resources/VOSR-COREML-MANIFEST.json"
+installer_source="$project_dir/Sources/JiGuangVisionCore/GenerativeModelInstaller.swift"
+install_models_script="$project_dir/scripts/install-generative-models.sh"
+package_models_script="$project_dir/scripts/package-generative-models.sh"
 ui_smoke_script="$project_dir/scripts/ui-smoke-test.sh"
 preview_lifecycle_script="$project_dir/scripts/preview-lifecycle-test.swift"
 model_install_lifecycle_script="$project_dir/scripts/model-install-lifecycle-test.swift"
@@ -40,6 +43,9 @@ app_icon="$project_dir/Resources/Brand/AppIcon.png"
 [[ -f "$changelog" ]] || fail "缺少 CHANGELOG.md"
 [[ -f "$appcast" ]] || fail "缺少 appcast.xml"
 [[ -f "$model_manifest" ]] || fail "缺少 Resources/VOSR-COREML-MANIFEST.json"
+[[ -f "$installer_source" ]] || fail "缺少 Sources/JiGuangVisionCore/GenerativeModelInstaller.swift"
+[[ -f "$install_models_script" ]] || fail "缺少 scripts/install-generative-models.sh"
+[[ -f "$package_models_script" ]] || fail "缺少 scripts/package-generative-models.sh"
 [[ -f "$ui_smoke_script" ]] || fail "缺少 scripts/ui-smoke-test.sh"
 [[ -f "$preview_lifecycle_script" ]] || fail "缺少 scripts/preview-lifecycle-test.swift"
 [[ -f "$model_install_lifecycle_script" ]] || fail "缺少 scripts/model-install-lifecycle-test.swift"
@@ -157,6 +163,84 @@ guard let manifest = try JSONSerialization.jsonObject(with: data) as? [String: A
   fail "VOSR Core ML 模型清单不是有效且完整的 JSON"
 fi
 
+# The installer only trusts the sizes and SHA-256 values compiled into
+# GenerativeModelInstaller.swift; the shipped manifest must list exactly the
+# same 16 artifacts so packaging, documentation, and GUI checks agree with it.
+if ! swift -e '
+import Foundation
+
+struct Artifact: Hashable {
+  let path: String
+  let bytes: Int
+  let sha256: String
+}
+
+let manifestData = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
+let manifest = try JSONSerialization.jsonObject(with: manifestData) as? [String: Any] ?? [:]
+let listed = (manifest["artifacts"] as? [[String: Any]] ?? []).compactMap { item -> Artifact? in
+  guard let path = item["path"] as? String,
+        let bytes = item["bytes"] as? Int,
+        let sha256 = item["sha256"] as? String else { return nil }
+  return Artifact(path: path, bytes: bytes, sha256: sha256)
+}
+
+let source = try String(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]), encoding: .utf8)
+let pattern = try NSRegularExpression(
+  pattern: #"Artifact\(\s*relativePath:\s*"([^"]+)",\s*bytes:\s*([0-9_]+),\s*sha256:\s*"([0-9a-f]{64})"\s*\)"#
+)
+let hardcoded = pattern.matches(in: source, range: NSRange(source.startIndex..., in: source)).map { match in
+  func group(_ index: Int) -> String { String(source[Range(match.range(at: index), in: source)!]) }
+  return Artifact(
+    path: group(1),
+    bytes: Int(group(2).replacingOccurrences(of: "_", with: ""))!,
+    sha256: group(3)
+  )
+}
+
+let missing = Set(hardcoded).subtracting(listed).map(\.path).sorted()
+let unexpected = Set(listed).subtracting(hardcoded).map(\.path).sorted()
+guard hardcoded.count == 16, Set(hardcoded).count == 16,
+      listed.count == hardcoded.count, missing.isEmpty, unexpected.isEmpty else {
+  let detail = "代码 \(hardcoded.count) 项，清单 \(listed.count) 项；清单缺少：\(missing)；清单多出或大小/哈希不同：\(unexpected)\n"
+  FileHandle.standardError.write(Data(detail.utf8))
+  exit(1)
+}
+' "$model_manifest" "$installer_source"; then
+  fail "VOSR Core ML 模型清单与 GenerativeModelInstaller.swift 中硬编码的 16 项大小和 SHA-256 不一致"
+fi
+
+# The shell installer and packager must verify exactly what the Swift installer
+# does: every artifact of the manifest checked above, plus its requiredNotices.
+# Each script lists what it loaded, so a hard-coded copy or a broken manifest
+# reader fails here instead of silently checking fewer files.
+expected_bundle_files="$(
+  artifact_count="$(plutil -extract artifacts raw -o - "$model_manifest")"
+  for (( index = 0; index < artifact_count; index++ )); do
+    printf '%s\t%s\t%s\n' \
+      "$(plutil -extract "artifacts.$index.path" raw -o - "$model_manifest")" \
+      "$(plutil -extract "artifacts.$index.bytes" raw -o - "$model_manifest")" \
+      "$(plutil -extract "artifacts.$index.sha256" raw -o - "$model_manifest")"
+  done
+  awk '
+    /requiredNotices = \[/ { inList = 1; next }
+    inList && /\]/ { exit }
+    inList { gsub(/[[:space:]",]/, ""); if (length($0)) printf "%s\t-\t-\n", $0 }
+  ' "$installer_source"
+)" || fail "无法从模型清单和 GenerativeModelInstaller.swift 整理预期文件列表"
+grep -q $'\t-\t-$' <<< "$expected_bundle_files" \
+  || fail "无法从 GenerativeModelInstaller.swift 读取 requiredNotices"
+expected_bundle_files="$(LC_ALL=C sort <<< "$expected_bundle_files")"
+for model_script in "$install_models_script" "$package_models_script"; do
+  model_script_name="$(basename "$model_script")"
+  if grep -Eq '[0-9a-fA-F]{64}' "$model_script"; then
+    fail "$model_script_name 不得硬编码 SHA-256，必须读取 VOSR-COREML-MANIFEST.json"
+  fi
+  listed_bundle_files="$(bash "$model_script" --list-expected-files)" \
+    || fail "$model_script_name 无法从模型清单列出校验文件"
+  [[ "$(LC_ALL=C sort <<< "$listed_bundle_files")" == "$expected_bundle_files" ]] \
+    || fail "$model_script_name 校验的文件与模型清单或安装器的 requiredNotices 不一致"
+done
+
 find "$project_dir/scripts" -type f -name '*.sh' -exec bash -n {} +
 
 if ! awk '
@@ -219,4 +303,4 @@ fi
   fi
 )
 
-echo "项目验证通过：版本/构建一致、清单有效、Shell 语法正确、GUI 驱动可编译、预览合成、素材缓存与推荐回归通过、Swift 包可解析"
+echo "项目验证通过：版本/构建一致、清单有效且与安装器 16 项哈希一致、模型安装与打包脚本按清单校验、Shell 语法正确、GUI 驱动可编译、预览合成、素材缓存与推荐回归通过、Swift 包可解析"
