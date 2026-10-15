@@ -22,7 +22,6 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
     private let modelLock = NSLock()
     private var cachedModels: LoadedModels?
     private var cachedModelRoot: URL?
-    private let ciContext = CIContext(options: [.cacheIntermediates: false])
 
     public init() {}
 
@@ -81,12 +80,15 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
             throw ProcessorError.invalidMedia(Self.oversizedCanvasMessage)
         }
         let colorSpace = Self.workingColorSpace(for: source)
+        // Core Image renders straight into the working space, so resampled
+        // tiles keep wide-gamut colours.
+        let ciContext = CIContext(options: [.cacheIntermediates: false, .outputColorSpace: colorSpace])
         let targetWidth = source.width * 4
         let targetHeight = source.height * 4
         let workingWidth = canvas.width
         let workingHeight = canvas.height
         let workingPixels = workingWidth * workingHeight
-        guard let upscaled = scaledImage(source, scale: canvas.scale, colorSpace: colorSpace) else {
+        guard let upscaled = Self.scaledImage(source, scale: canvas.scale, context: ciContext) else {
             throw ProcessorError.invalidMedia("无法创建生成式工作画布")
         }
 
@@ -126,6 +128,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
                         originX: x,
                         originY: y,
                         colorSpace: colorSpace,
+                        ciContext: ciContext,
                         colorAlignment: colorAlignment,
                         checkCancellation: checkCancellation
                     )
@@ -157,7 +160,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         accumulatedWeights.removeAll(keepingCapacity: false)
 
         if workingWidth != targetWidth || workingHeight != targetHeight {
-            guard let resized = resizeImage(generatedImage, width: targetWidth, height: targetHeight, colorSpace: colorSpace) else {
+            guard let resized = Self.resizeImage(generatedImage, width: targetWidth, height: targetHeight, context: ciContext) else {
                 throw ProcessorError.invalidMedia("无法生成目标 4x 尺寸")
             }
             generatedImage = resized
@@ -214,6 +217,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         originX: Int,
         originY: Int,
         colorSpace: CGColorSpace,
+        ciContext: CIContext,
         colorAlignment: GenerativeColorAlignment,
         checkCancellation: @escaping CancellationCheck
     ) throws -> [Float] {
@@ -232,7 +236,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         )
         try checkCancellation()
 
-        guard let dinoImage = resizeImage(tile, width: 448, height: 448, colorSpace: colorSpace) else {
+        guard let dinoImage = Self.resizeImage(tile, width: 448, height: 448, context: ciContext) else {
             throw ProcessorError.invalidMedia("无法准备 DINOv2 输入")
         }
         let dinoRGBA = try Self.rgbaBytes(from: dinoImage, width: 448, height: 448, colorSpace: colorSpace)
@@ -622,22 +626,20 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
-    private func scaledImage(_ image: CGImage, scale: Int, colorSpace: CGColorSpace) -> CGImage? {
+    private static func scaledImage(_ image: CGImage, scale: Int, context: CIContext) -> CGImage? {
         let source = CIImage(cgImage: image)
         let transformed = source.transformed(by: CGAffineTransform(scaleX: CGFloat(scale), y: CGFloat(scale)))
-        return ciContext.createCGImage(transformed, from: transformed.extent.integral, format: .RGBA8, colorSpace: colorSpace)
+        return context.createCGImage(transformed, from: transformed.extent.integral)
     }
 
-    private func resizeImage(_ image: CGImage, width: Int, height: Int, colorSpace: CGColorSpace) -> CGImage? {
+    private static func resizeImage(_ image: CGImage, width: Int, height: Int, context: CIContext) -> CGImage? {
         let source = CIImage(cgImage: image)
         let transform = CGAffineTransform(
             scaleX: CGFloat(width) / source.extent.width,
             y: CGFloat(height) / source.extent.height
         )
         let transformed = source.transformed(by: transform)
-        return ciContext.createCGImage(
-            transformed, from: CGRect(x: 0, y: 0, width: width, height: height), format: .RGBA8, colorSpace: colorSpace
-        )
+        return context.createCGImage(transformed, from: CGRect(x: 0, y: 0, width: width, height: height))
     }
 
     private static func writePNG(_ image: CGImage, to output: URL, sourceURL: URL) throws {
