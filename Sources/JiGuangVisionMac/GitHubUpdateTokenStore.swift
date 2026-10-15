@@ -39,9 +39,12 @@ struct GitHubUpdateTokenStore {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
+        // The item lives in the login keychain: Developer ID builds have no
+        // keychain access group, which the data protection keychain needs.
+        // That keychain ignores kSecAttrAccessible, and its items are local
+        // to this Mac and readable without a prompt only by this app.
         let attributes: [String: Any] = [
             kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
             kSecAttrLabel as String: "JiGuang Vision GitHub update token",
             kSecAttrDescription as String: "Read-only token for private update downloads",
         ]

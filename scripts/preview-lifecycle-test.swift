@@ -191,6 +191,10 @@ func run() throws {
         try Data("release".utf8).write(to: previewRelease)
     } else {
         try wait("comparison result displayed", timeout: 180) { identified(resultSheet) != nil }
+        // The interactive canvas exists only once both images have decoded.
+        try wait("decoded comparison images displayed") {
+            identified(engines ? "preview.engineSheet.comparison" : "preview.modelSheet.comparison") != nil
+        }
     }
     func previewDirectories() -> [URL] {
         guard let path = try? String(contentsOf: directoryFile, encoding: .utf8) else { return [] }

@@ -59,6 +59,9 @@ struct ContentView: View {
     @State private var showsInspector = true
     @State private var showsSettingsSheet = false
     @State var imageProtectionRequest: ImageProtectionEditorRequest?
+    /// Waits for the compact settings sheet to close; a window shows one
+    /// sheet at a time.
+    @State private var pendingImageProtectionRequest: ImageProtectionEditorRequest?
     @State private var showsProcessingDetails = false
     @State private var workspacePreviewRevision: UInt64 = 0
     @State private var windowSize = CGSize(width: 1180, height: 820)
@@ -70,6 +73,11 @@ struct ContentView: View {
             wide: windowWidth >= 1000,
             showsInspector: $showsInspector,
             showsSheet: $showsSettingsSheet,
+            onSheetDismiss: {
+                guard let request = pendingImageProtectionRequest else { return }
+                pendingImageProtectionRequest = nil
+                imageProtectionRequest = request
+            },
             panel: { inspectorPanel }
         ))
         .background {
@@ -78,14 +86,7 @@ struct ContentView: View {
                 .accessibilityHidden(true)
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .alert("JiGuang Vision", isPresented: Binding(
-            get: { model.alertMessage != nil },
-            set: { if !$0 { model.alertMessage = nil } }
-        )) {
-            Button("好") { model.alertMessage = nil }
-        } message: {
-            Text(model.alertMessage ?? "")
-        }
+        .background { alertHost }
         .sheet(item: $imageProtectionRequest, onDismiss: { model.isEditingImageProtection = false }) { request in
             ImageProtectionEditor(request: request, parentSize: windowSize,
                 automaticProtection: model.options.protectImageText,
@@ -173,16 +174,33 @@ struct ContentView: View {
         }
     }
 
+    /// Presents queued alerts one at a time. Each message gets a fresh host
+    /// so the next one is presented once the previous alert has closed.
+    private var alertHost: some View {
+        let current = model.pendingAlerts.first
+        return Color.clear
+            .alert("JiGuang Vision", isPresented: Binding(
+                get: { current != nil },
+                set: { if !$0, let current { model.dismissAlert(current.id) } }
+            )) {
+                Button("好") { if let current { model.dismissAlert(current.id) } }
+            } message: {
+                Text(current?.message ?? "")
+            }
+            .id(current?.id)
+    }
+
     func openImageProtectionEditor() {
         guard model.canEditPhotoFidelity, let input = model.browsingURL else { return }
-        let wasCompactSheet = showsSettingsSheet
-        showsSettingsSheet = false
         model.closePreview()
         model.isEditingImageProtection = true
-        Task { @MainActor in
-            // Dismiss the compact settings sheet before presenting this editor.
-            if wasCompactSheet { try? await Task.sleep(nanoseconds: 250_000_000) }
-            imageProtectionRequest = ImageProtectionEditorRequest(input: input)
+        let request = ImageProtectionEditorRequest(input: input)
+        if showsSettingsSheet {
+            // Presented from the settings sheet's dismissal callback.
+            pendingImageProtectionRequest = request
+            showsSettingsSheet = false
+        } else {
+            imageProtectionRequest = request
         }
     }
 

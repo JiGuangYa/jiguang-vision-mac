@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import JiGuangVisionCore
 import SwiftUI
 
@@ -201,8 +202,8 @@ struct EnginePreviewComparisonSheet: View {
         accessibilityLabel: String,
         accessibilityValue: String
     ) -> some View {
-        Group {
-            if let image = NSImage(contentsOf: url) {
+        DecodedPreviewImages(urls: [url], placeholderHeight: 220) { images in
+            if let image = images[0] {
                 PreviewImageSurface(image: image)
                     .accessibilityLabel(Text(accessibilityLabel))
                     .accessibilityValue(Text(accessibilityValue))
@@ -369,8 +370,8 @@ struct PreviewComparisonSheet: View {
         accessibilityLabel: String,
         accessibilityValue: String
     ) -> some View {
-        Group {
-            if let image = NSImage(contentsOf: url) {
+        DecodedPreviewImages(urls: [url], placeholderHeight: 220) { images in
+            if let image = images[0] {
                 PreviewImageSurface(image: image)
                     .accessibilityLabel(Text(accessibilityLabel))
                     .accessibilityValue(Text(accessibilityValue))
@@ -404,8 +405,8 @@ private struct InteractivePreviewComparison: View {
 
     @State private var splitPosition = 0.5
 
-    private let leftImage: NSImage?
-    private let rightImage: NSImage?
+    private let leftURL: URL
+    private let rightURL: URL
 
     init(
         leftTitle: String,
@@ -419,12 +420,13 @@ private struct InteractivePreviewComparison: View {
         self.rightTitle = rightTitle
         self.accessibilityIdentifier = accessibilityIdentifier
         self.maximumImageHeight = maximumImageHeight
-        leftImage = NSImage(contentsOf: leftURL)
-        rightImage = NSImage(contentsOf: rightURL)
+        self.leftURL = leftURL
+        self.rightURL = rightURL
     }
 
-    private var imageAspectRatio: CGFloat {
-        guard let size = leftImage?.size, size.height > 0 else { return 1 }
+    private func aspectRatio(of image: NSImage) -> CGFloat {
+        let size = image.size
+        guard size.height > 0 else { return 1 }
         return max(0.5, min(2, size.width / size.height))
     }
 
@@ -444,39 +446,43 @@ private struct InteractivePreviewComparison: View {
                     .accessibilityHidden(true)
             }
 
-            if let leftImage, let rightImage {
-                comparisonCanvas(leftImage: leftImage, rightImage: rightImage)
-                    .frame(maxWidth: maximumImageHeight * imageAspectRatio)
-                    .frame(maxWidth: .infinity)
+            DecodedPreviewImages(urls: [leftURL, rightURL], placeholderHeight: 180) { images in
+                if let leftImage = images[0], let rightImage = images[1] {
+                    VStack(alignment: .leading, spacing: 12) {
+                        comparisonCanvas(leftImage: leftImage, rightImage: rightImage)
+                            .frame(maxWidth: maximumImageHeight * aspectRatio(of: leftImage))
+                            .frame(maxWidth: .infinity)
 
-                VStack(spacing: 6) {
-                    Slider(value: $splitPosition, in: 0 ... 1)
-                        .focusable()
-                        .onMoveCommand { direction in
-                            if direction == .left { splitPosition = max(0, splitPosition - 0.01) }
-                            if direction == .right { splitPosition = min(1, splitPosition + 0.01) }
+                        VStack(spacing: 6) {
+                            Slider(value: $splitPosition, in: 0 ... 1)
+                                .focusable()
+                                .onMoveCommand { direction in
+                                    if direction == .left { splitPosition = max(0, splitPosition - 0.01) }
+                                    if direction == .right { splitPosition = min(1, splitPosition + 0.01) }
+                                }
+                                .accessibilityLabel("对比分隔位置")
+                                .accessibilityValue("左侧\(leftTitle)\(splitPercentage)%，右侧\(rightTitle)\(100 - splitPercentage)%")
+                                .accessibilityHint("聚焦后，使用左右方向键每次调整百分之一。")
+                                .accessibilityIdentifier("\(accessibilityIdentifier).slider")
+
+                            HStack(alignment: .top, spacing: 12) {
+                                Text(leftTitle)
+                                    .multilineTextAlignment(.leading)
+                                Spacer(minLength: 16)
+                                Text(rightTitle)
+                                    .multilineTextAlignment(.trailing)
+                            }
+                            .lineLimit(2)
                         }
-                        .accessibilityLabel("对比分隔位置")
-                        .accessibilityValue("左侧\(leftTitle)\(splitPercentage)%，右侧\(rightTitle)\(100 - splitPercentage)%")
-                        .accessibilityHint("聚焦后，使用左右方向键每次调整百分之一。")
-                        .accessibilityIdentifier("\(accessibilityIdentifier).slider")
-
-                    HStack(alignment: .top, spacing: 12) {
-                        Text(leftTitle)
-                            .multilineTextAlignment(.leading)
-                        Spacer(minLength: 16)
-                        Text(rightTitle)
-                            .multilineTextAlignment(.trailing)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
-                    .lineLimit(2)
+                } else {
+                    Label("无法载入交互对比预览", systemImage: "photo.badge.exclamationmark")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 180)
+                        .accessibilityValue("请改用下方的独立预览图进行对比。")
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            } else {
-                Label("无法载入交互对比预览", systemImage: "photo.badge.exclamationmark")
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 180)
-                    .accessibilityValue("请改用下方的独立预览图进行对比。")
             }
         }
         .padding(13)
@@ -526,7 +532,7 @@ private struct InteractivePreviewComparison: View {
             .accessibilityHint("可在图像上拖动，也可使用下方的滑块精确调整。")
             .accessibilityIdentifier(accessibilityIdentifier)
         }
-        .aspectRatio(imageAspectRatio, contentMode: .fit)
+        .aspectRatio(aspectRatio(of: leftImage), contentMode: .fit)
         .background(Color(nsColor: .underPageBackgroundColor))
         .clipShape(RoundedRectangle(cornerRadius: PreviewSheetLayout.imageRadius, style: .continuous))
         .overlay {
@@ -592,6 +598,52 @@ private struct InteractivePreviewComparison: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
+    }
+}
+
+/// Decodes comparison images on a background thread, so opening or
+/// redrawing a sheet never reads image files on the main thread.
+@MainActor
+private enum PreviewImageDecoder {
+    private struct Decoded: @unchecked Sendable { let image: CGImage? }
+
+    static func image(at url: URL) async -> NSImage? {
+        let decoded = await Task.detached(priority: .userInitiated) {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+                return Decoded(image: nil)
+            }
+            return Decoded(image: CGImageSourceCreateImageAtIndex(
+                source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+            ))
+        }.value
+        guard let image = decoded.image else { return nil }
+        return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+    }
+}
+
+/// Shows `content` with the images at `urls` (nil for one that cannot be
+/// decoded) once they are loaded, and a spinner until then.
+private struct DecodedPreviewImages<Content: View>: View {
+    let urls: [URL]
+    let placeholderHeight: CGFloat
+    @ViewBuilder let content: ([NSImage?]) -> Content
+    @State private var loaded: (urls: [URL], images: [NSImage?])?
+
+    var body: some View {
+        if let loaded, loaded.urls == urls {
+            content(loaded.images)
+        } else {
+            ProgressView()
+                .controlSize(.small)
+                .frame(maxWidth: .infinity, minHeight: placeholderHeight)
+                .accessibilityLabel("正在载入预览图像")
+                .task(id: urls) {
+                    var images: [NSImage?] = []
+                    for url in urls { images.append(await PreviewImageDecoder.image(at: url)) }
+                    guard !Task.isCancelled else { return }
+                    loaded = (urls, images)
+                }
+        }
     }
 }
 

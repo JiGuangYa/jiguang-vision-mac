@@ -59,6 +59,9 @@ func run() throws {
     let launch = LaunchState(), configuration = NSWorkspace.OpenConfiguration()
     configuration.createsNewApplicationInstance = true
     configuration.environment = ["JGV_UI_SMOKE_TEST_ROOT": root.path, "JGV_UI_TEST_APPEARANCE": args[3]]
+    if args.contains("--queued-alerts") {
+        configuration.environment["JGV_UI_SMOKE_QUEUED_ALERTS"] = "队列提示一|队列提示二|队列提示一"
+    }
     NSWorkspace.shared.openApplication(at: appURL, configuration: configuration) { app, _ in launch.finish(app) }
     try wait("isolated app launch") { launch.snapshot.done }
     guard let app = launch.snapshot.app else { throw Failure.check("Launch failed") }
@@ -124,6 +127,32 @@ func run() throws {
         try wait("queue has \(count) inputs") { value(find("workspace.queue.count")) == "\(count) 个文件" }
     }
     try wait("main window") { find("toolbar.inspector") != nil }
+    if args.contains("--queued-alerts") {
+        // Messages raised together are shown in turn; a waiting duplicate is
+        // not repeated, and dismissing one alert never skips the next.
+        func showsText(_ text: String) -> Bool {
+            descendants(ax).contains { attribute($0, kAXValueAttribute) as? String == text }
+        }
+        func okButton() -> AXUIElement? {
+            descendants(ax).first { element in
+                attribute(element, kAXRoleAttribute) as? String == kAXButtonRole &&
+                    [kAXTitleAttribute, kAXDescriptionAttribute].contains { attribute(element, $0) as? String == "好" }
+            }
+        }
+        try wait("first queued alert") { showsText("队列提示一") && okButton() != nil }
+        guard let first = okButton(), AXUIElementPerformAction(first, kAXPressAction as CFString) == .success else {
+            throw Failure.check("Cannot dismiss first alert")
+        }
+        try wait("second queued alert") { showsText("队列提示二") && !showsText("队列提示一") && okButton() != nil }
+        guard let second = okButton(), AXUIElementPerformAction(second, kAXPressAction as CFString) == .success else {
+            throw Failure.check("Cannot dismiss second alert")
+        }
+        try wait("alert queue drained") { okButton() == nil && !showsText("队列提示二") }
+        spin(1)
+        guard okButton() == nil, !showsText("队列提示一") else { throw Failure.check("Duplicate alert was shown again") }
+        print("Queued alerts passed: two distinct messages shown in turn, duplicate dropped, queue drained")
+        return
+    }
     guard let window = (attribute(ax, kAXWindowsAttribute) as? [AXUIElement])?.first else { throw Failure.check("No main window") }
     var size = CGSize(width: width, height: height)
     guard AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &size)!) == .success else { throw Failure.check("Resize failed") }

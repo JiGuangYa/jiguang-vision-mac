@@ -47,6 +47,7 @@ struct WorkspaceInspectorModifier<Panel: View>: ViewModifier {
     let wide: Bool
     @Binding var showsInspector: Bool
     @Binding var showsSheet: Bool
+    var onSheetDismiss: () -> Void = {}
     @ViewBuilder let panel: () -> Panel
     @State private var nativeInspectorPresented = false
 
@@ -76,7 +77,7 @@ struct WorkspaceInspectorModifier<Panel: View>: ViewModifier {
                 }
             }
         }
-        .sheet(isPresented: $showsSheet) {
+        .sheet(isPresented: $showsSheet, onDismiss: onSheetDismiss) {
             VStack(spacing: 0) {
                 HStack {
                     Text("处理设置").font(.headline)
