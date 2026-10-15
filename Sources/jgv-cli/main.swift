@@ -4,8 +4,17 @@ import JiGuangVisionCore
 @main
 struct JiGuangVisionCLI {
     static func main() async {
+        let work = Task { try await run() }
+        let interruption = CLIInterruption(cancelling: work)
         do {
-            try await run()
+            try await work.value
+        } catch where interruption.wasRequested {
+            // Cancellation stops the external tool; the pipeline's own cleanup
+            // removes its staging directories while the error unwinds. A tool
+            // that received the terminal's SIGINT directly may report a plain
+            // failure, so the interruption decides the outcome.
+            FileHandle.standardError.write(Data("已取消：外部工具已停止，未完成的临时文件已清理。\n".utf8))
+            exit(130)
         } catch let error as CLIError {
             FileHandle.standardError.write(Data(("错误：\(error.localizedDescription)\n").utf8))
             exit(error.exitCode)
@@ -451,4 +460,46 @@ private struct CLIError: LocalizedError {
         self.exitCode = exitCode
     }
     var errorDescription: String? { message }
+}
+
+/// Turns the first SIGINT or SIGTERM into cancellation of the running command
+/// so external tools stop and partial outputs are cleaned up; a second signal
+/// exits immediately.
+private final class CLIInterruption: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requested = false
+    private var sources: [DispatchSourceSignal] = []
+
+    init(cancelling work: Task<Void, Error>) {
+        for signalNumber in [SIGINT, SIGTERM] {
+            signal(signalNumber, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: .global(qos: .userInitiated))
+            source.setEventHandler { [weak self] in
+                guard let self else { return }
+                if self.markRequested() {
+                    FileHandle.standardError.write(Data("\n正在取消并清理临时文件…（再按一次 Ctrl-C 立即退出）\n".utf8))
+                    work.cancel()
+                } else {
+                    exit(130)
+                }
+            }
+            source.resume()
+            sources.append(source)
+        }
+    }
+
+    var wasRequested: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return requested
+    }
+
+    /// Returns true for the first request only.
+    private func markRequested() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !requested else { return false }
+        requested = true
+        return true
+    }
 }

@@ -53,6 +53,54 @@ extension SelfTest {
             "单图按分块显示进度、保存后到 100%，设备日志不计入进度",
             into: &failures
         )
+        // A 514-frame chunk where each frame takes several seconds: tile
+        // percentages stay coalesced, but every saved frame updates the count.
+        var slowChunk = RealESRGANProgressReporter(expectedItemCount: 514)
+        var slowChunkUpdates: [RealESRGANProgressReporter.Update] = []
+        var savedFrameUpdates: [RealESRGANProgressReporter.Update] = []
+        for frame in 1...6 {
+            slowChunkUpdates += tileLines(8).map { slowChunk.consume(line: $0) }
+            let saved = slowChunk.consume(line: savedLine(frame))
+            savedFrameUpdates.append(saved)
+            slowChunkUpdates.append(saved)
+        }
+        let reportedCounts = slowChunkUpdates.compactMap { update -> Int? in
+            if case .progress(_, let completed) = update { return completed }
+            return nil
+        }
+        let reportedPercents = slowChunkUpdates.compactMap { update -> Double? in
+            if case .progress(let percent, _) = update { return percent }
+            return nil
+        }
+        let savedFramesAllReported = savedFrameUpdates.enumerated().allSatisfy { index, update in
+            if case .progress(_, let completed) = update { return completed == index + 1 }
+            return false
+        }
+        check(
+            savedFramesAllReported
+                && reportedCounts.first == 0
+                && zip(reportedCounts, reportedCounts.dropFirst()).allSatisfy { $0.0 <= $0.1 }
+                && zip(reportedPercents, reportedPercents.dropFirst()).allSatisfy { $0.0 <= $0.1 }
+                && reportedCounts.count < slowChunkUpdates.count / 4
+                && slowChunk.consume(line: "[0 Apple M5]  queueC=0[2]") == .other,
+            "慢速 GPU 逐帧刷新已处理帧数，分块百分比仍按 1% 合并",
+            into: &failures
+        )
+        var timedChunk = RealESRGANProgressReporter(expectedItemCount: 574)
+        let launch = Date(timeIntervalSinceReferenceDate: 0)
+        _ = timedChunk.consume(line: "0.00%", now: launch)
+        _ = timedChunk.consume(line: savedLine(1), now: launch.addingTimeInterval(10))
+        let speedAfterOneFrame = timedChunk.secondsPerItem
+        _ = timedChunk.consume(line: savedLine(2), now: launch.addingTimeInterval(18))
+        _ = timedChunk.consume(line: savedLine(3), now: launch.addingTimeInterval(26))
+        check(
+            speedAfterOneFrame == nil
+                && timedChunk.secondsPerItem == 8
+                && MediaProcessor.frameRateDescription(secondsPerItem: 8) == " · 约 8.0 秒/帧"
+                && MediaProcessor.frameRateDescription(secondsPerItem: 0.08) == " · 约 12.5 帧/秒",
+            "AI 超分速度从首帧完成起计时，不计模型加载",
+            into: &failures
+        )
         var reportedProgress = PercentProgressCoalescer()
         let coalescedReportedPercents = [0.0, 0, 25, 25, 50, 100, 100].compactMap {
             reportedProgress.consume(reportedPercent: $0)
