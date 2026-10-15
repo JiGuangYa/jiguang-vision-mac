@@ -137,6 +137,23 @@ private final class LockedRealESRGANProgress: @unchecked Sendable {
     }
 }
 
+/// The source frames one video chunk extracts. Consecutive chunks are
+/// contiguous, so together they cover every frame exactly once.
+public struct VideoChunkFrameRange: Sendable, Equatable {
+    public let index: Int
+    public let firstFrame: Int
+    /// `nil` for the final chunk, which reads to the end of the stream.
+    public let frameCount: Int?
+
+    public var isFinal: Bool { frameCount == nil }
+
+    fileprivate init(index: Int, firstFrame: Int, frameCount: Int?) {
+        self.index = index
+        self.firstFrame = firstFrame
+        self.frameCount = frameCount
+    }
+}
+
 public struct InterpolationChunkFramePlan: Sendable, Equatable {
     public let inputFrameCount: Int
     public let generatedFrameCount: Int
@@ -236,6 +253,117 @@ public final class MediaProcessor: @unchecked Sendable {
     public static func videoChunkCount(sourceFrameEstimate: Double, framesPerChunk: Int) -> Int {
         guard sourceFrameEstimate.isFinite, sourceFrameEstimate > 0, framesPerChunk > 0 else { return 1 }
         return max(1, Int(ceil((sourceFrameEstimate - 0.5) / Double(framesPerChunk))))
+    }
+
+    /// Containers that store a frame count give it exactly; otherwise the
+    /// probed video duration is converted to frames, and the chunk planner
+    /// tolerates that rounding by half a frame.
+    public static func videoSourceFrameEstimate(for probe: MediaProbe) -> Double {
+        probe.frameCountIsReported ? Double(probe.frameCount) : probe.duration * probe.fps
+    }
+
+    /// Chunks are planned in source frames rather than seconds: chunk `index`
+    /// starts at frame `index * framesPerChunk`. Only the final chunk is
+    /// open-ended, so a low frame estimate cannot drop trailing frames.
+    public static func videoChunkFrameRange(
+        index: Int,
+        chunkCount: Int,
+        framesPerChunk: Int
+    ) -> VideoChunkFrameRange? {
+        guard framesPerChunk > 0, index >= 0, index < chunkCount else { return nil }
+        let (firstFrame, firstOverflow) = index.multipliedReportingOverflow(by: framesPerChunk)
+        let (_, endOverflow) = firstFrame.addingReportingOverflow(framesPerChunk)
+        guard !firstOverflow, !endOverflow else { return nil }
+        return VideoChunkFrameRange(
+            index: index,
+            firstFrame: firstFrame,
+            frameCount: index + 1 < chunkCount ? framesPerChunk : nil
+        )
+    }
+
+    /// Chunk windows open half a frame before a frame's nominal presentation
+    /// time. Matroska and WebM store millisecond timestamps that stray up to
+    /// 0.5 ms from the frame grid. Cuts placed exactly on the grid, with a
+    /// `-t` measured from the first decoded frame, let neighbouring chunks
+    /// both keep the boundary frame: 90 frames at 30 fps in chunks of 8
+    /// extracted 94. Half a frame clears any such rounding.
+    public static func videoChunkBoundaryTime(
+        beforeFrame frame: Int,
+        fps: Double,
+        videoStartTime: Double
+    ) -> Double {
+        videoStartTime + (Double(frame) - 0.5) / fps
+    }
+
+    /// Seconds decoded before a chunk's window opens. MPEG-TS has no keyframe
+    /// index, so a seek lands on an arbitrary packet and the decoder drops
+    /// frames until the next keyframe; starting early lets that keyframe
+    /// arrive before the window. Indexed containers already seek to a
+    /// keyframe, so this adds decoding only where keyframes are dense.
+    private static let videoChunkSeekPreroll: Double = 3
+
+    /// Selects one chunk's frames by absolute presentation time. `-copyts`
+    /// keeps source timestamps, so every chunk's `trim` compares against the
+    /// same half-frame boundaries and adjacent windows partition the stream.
+    /// A `-frames:v` cap alone would silently take later frames whenever a
+    /// seek landed past the window. The first chunk has no lower bound and the
+    /// final chunk no upper bound, so frames off the nominal grid at either
+    /// end of the stream are never lost.
+    public static func videoChunkExtractionArguments(
+        input: URL,
+        chunk: VideoChunkFrameRange,
+        probe: MediaProbe,
+        outputDirectory: URL
+    ) -> [String] {
+        func boundary(beforeFrame frame: Int) -> Double {
+            videoChunkBoundaryTime(beforeFrame: frame, fps: probe.fps, videoStartTime: probe.videoStartTime)
+        }
+        var arguments = [
+            "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y", "-copyts",
+        ]
+        var trimBounds: [String] = []
+        if chunk.firstFrame > 0 {
+            let windowStart = boundary(beforeFrame: chunk.firstFrame)
+            // Input -ss counts from the container start, not the video start.
+            let seek = windowStart - videoChunkSeekPreroll - probe.containerStartTime
+            if seek > 0 {
+                arguments += ["-ss", decimalArgument(seek)]
+            }
+            trimBounds.append("start=\(decimalArgument(windowStart))")
+        }
+        arguments += ["-i", input.path, "-map", "0:v:0"]
+        if let frameCount = chunk.frameCount {
+            trimBounds.append("end=\(decimalArgument(boundary(beforeFrame: chunk.firstFrame + frameCount)))")
+        }
+        if !trimBounds.isEmpty {
+            arguments += ["-vf", "trim=" + trimBounds.joined(separator: ":")]
+        }
+        return arguments + [
+            "-fps_mode", "passthrough",
+            "-compression_level", String(intermediatePNGCompressionLevel),
+            frameSequencePattern(in: outputDirectory),
+        ]
+    }
+
+    /// A chunk short of its planned frames means a seek landed past its first
+    /// frame; a surplus means timestamps stray from the nominal frame grid.
+    /// Either would reach the output as a skipped or repeated frame, which
+    /// output validation cannot see because it counts what was extracted.
+    public static func videoChunkExtractionIssue(
+        chunk: VideoChunkFrameRange,
+        extractedFrameCount: Int,
+        previouslyExtractedFrameCount: Int,
+        reportedSourceFrameCount: Int?
+    ) -> String? {
+        let consequence = "源视频无法按帧精确切分，继续处理会在分段边界跳帧或重复画面。可先转换为恒定帧率的 MP4 后重试。"
+        if let expected = chunk.frameCount {
+            guard extractedFrameCount != expected else { return nil }
+            return "画面提取帧数不一致：第 \(chunk.index + 1) 段应为 \(expected) 帧，实际为 \(extractedFrameCount) 帧。\(consequence)"
+        }
+        guard let reportedSourceFrameCount else { return nil }
+        let (total, overflow) = previouslyExtractedFrameCount.addingReportingOverflow(extractedFrameCount)
+        guard overflow || total != reportedSourceFrameCount else { return nil }
+        return "画面提取帧数不一致：源视频共 \(reportedSourceFrameCount) 帧，各分段合计 \(total) 帧。\(consequence)"
     }
 
     /// RIFE pads the final source frame to reach `N * factor` outputs. For a
@@ -1398,6 +1526,7 @@ public final class MediaProcessor: @unchecked Sendable {
         let targetFPS = probe.fps * (mode.performsInterpolation ? Double(options.interpolationFactor) : 1)
         var segmentURLs: [URL] = []
         var totalOutputFrames = 0
+        var extractedSourceFrames = 0
         let interpolationContext = workRoot.appendingPathComponent("rife-leading-context.png")
         var precedingInterpolationSceneSignature: InterpolationSceneSignature?
 
@@ -1412,40 +1541,54 @@ public final class MediaProcessor: @unchecked Sendable {
             let interpolatedFrames = chunkDirectory.appendingPathComponent("interpolated", isDirectory: true)
             try FileManager.default.createDirectory(at: sourceFrames, withIntermediateDirectories: true)
 
-            let startTime = Double(chunkIndex) * plan.chunkDuration
-            let duration = min(plan.chunkDuration, max(0, probe.duration - startTime))
+            guard let chunk = Self.videoChunkFrameRange(
+                index: chunkIndex,
+                chunkCount: plan.chunkCount,
+                framesPerChunk: plan.framesPerChunk
+            ) else {
+                throw ProcessorError.outputValidationFailed("无法建立视频分段计划")
+            }
+            let startTime = Double(chunk.firstFrame) / probe.fps
+            let endTime = chunk.frameCount.map { Double(chunk.firstFrame + $0) / probe.fps }
+                ?? max(startTime, probe.duration)
+            let expectedSourceCount = chunk.frameCount
+                ?? max(1, Int((plan.sourceFrameEstimate - Double(chunk.firstFrame)).rounded()))
             let chunkBase = 0.02 + Double(chunkIndex) / Double(plan.chunkCount) * 0.9
             let chunkSpan = 0.9 / Double(plan.chunkCount)
             progress(ProgressUpdate(
                 fraction: chunkBase,
                 stage: "提取画面 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                detail: String(format: "%.1f–%.1f 秒", startTime, startTime + duration)
+                detail: String(format: "%.1f–%.1f 秒", startTime, endTime)
             ))
 
-            // The final chunk reads to the end of the stream so a duration
-            // rounded below the last frame's timestamp cannot drop it.
-            let isFinalChunk = chunkIndex + 1 == plan.chunkCount
             _ = try await runner.run(
                 executable: ffmpeg,
-                arguments: [
-                    "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
-                    "-ss", formatDecimal(startTime), "-i", input.path,
-                ] + (isFinalChunk ? [] : ["-t", formatDecimal(duration)]) + [
-                    "-map", "0:v:0", "-fps_mode", "passthrough",
-                    "-compression_level", String(Self.intermediatePNGCompressionLevel),
-                    Self.frameSequencePattern(in: sourceFrames),
-                ],
+                arguments: Self.videoChunkExtractionArguments(
+                    input: input,
+                    chunk: chunk,
+                    probe: probe,
+                    outputDirectory: sourceFrames
+                ),
                 maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                 onOutput: ffmpegProgressForwarder(
                     start: chunkBase,
                     end: chunkBase + chunkSpan * 0.15,
                     stage: "提取画面 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                    expectedDuration: duration,
+                    expectedFrameCount: expectedSourceCount,
                     progress: progress
                 )
             )
             let sourceCount = countFrames(in: sourceFrames)
             guard sourceCount > 0 else { throw ProcessorError.noFrames }
+            if let issue = Self.videoChunkExtractionIssue(
+                chunk: chunk,
+                extractedFrameCount: sourceCount,
+                previouslyExtractedFrameCount: extractedSourceFrames,
+                reportedSourceFrameCount: probe.frameCountIsReported ? probe.frameCount : nil
+            ) {
+                throw ProcessorError.outputValidationFailed(issue)
+            }
+            extractedSourceFrames += sourceCount
 
             var sceneCutPairPositions: [Int] = []
             let sceneAnalysisHadLeadingContext = precedingInterpolationSceneSignature != nil
@@ -1845,8 +1988,9 @@ public final class MediaProcessor: @unchecked Sendable {
     }
 
     private struct ChunkPlan {
-        let chunkDuration: Double
+        let framesPerChunk: Int
         let chunkCount: Int
+        let sourceFrameEstimate: Double
         let estimatedChunkGB: Double
     }
 
@@ -1887,15 +2031,20 @@ public final class MediaProcessor: @unchecked Sendable {
             estimatedBytesPerSourceFrame: bytesPerSourceFrame,
             minimumFrames: minimumFrames
         )
-        let chunkDuration = max(0.25, Double(framesPerChunk) / probe.fps)
+        // High frame rates keep chunks at least a quarter second long.
+        let chunkFrames = max(framesPerChunk, Int((0.25 * probe.fps).rounded()))
+        let sourceFrameEstimate = Self.videoSourceFrameEstimate(for: probe)
         let chunkCount = Self.videoChunkCount(
-            sourceFrameEstimate: probe.frameCountIsReported
-                ? Double(probe.frameCount)
-                : probe.duration * probe.fps,
-            framesPerChunk: max(1, Int((chunkDuration * probe.fps).rounded()))
+            sourceFrameEstimate: sourceFrameEstimate,
+            framesPerChunk: chunkFrames
         )
         let estimateGB = bytesPerSourceFrame * Double(framesPerChunk) / 1_000_000_000
-        return ChunkPlan(chunkDuration: chunkDuration, chunkCount: chunkCount, estimatedChunkGB: estimateGB)
+        return ChunkPlan(
+            framesPerChunk: chunkFrames,
+            chunkCount: chunkCount,
+            sourceFrameEstimate: sourceFrameEstimate,
+            estimatedChunkGB: estimateGB
+        )
     }
 
     private struct VideoEncoder {
@@ -2586,6 +2735,7 @@ public final class MediaProcessor: @unchecked Sendable {
         let audioStreamCount = audioStreams.count
         let formatDuration = numberDouble(format?["duration"]) ?? duration
         let videoStartTime = numberDouble(video["start_time"]) ?? 0
+        let containerStartTime = numberDouble(format?["start_time"]) ?? 0
         let audioDurations = audioStreams.map { streamDuration($0) ?? formatDuration }
         let audioStartTimes = audioStreams.map { numberDouble($0["start_time"]) ?? videoStartTime }
         let audioCodecs = audioStreams.map { ($0["codec_name"] as? String) ?? "" }
@@ -2627,6 +2777,7 @@ public final class MediaProcessor: @unchecked Sendable {
             audioStreamCount: audioStreamCount,
             frameCountIsReported: reportedFrames > 0,
             videoStartTime: videoStartTime,
+            containerStartTime: containerStartTime,
             audioStreamDurations: audioDurations,
             audioStreamStartTimes: audioStartTimes,
             audioStreamCodecs: audioCodecs
@@ -2960,6 +3111,10 @@ public final class MediaProcessor: @unchecked Sendable {
     }
 
     private func formatDecimal(_ value: Double) -> String {
+        Self.decimalArgument(value)
+    }
+
+    private static func decimalArgument(_ value: Double) -> String {
         String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), value)
     }
 
