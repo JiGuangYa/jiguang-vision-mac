@@ -182,6 +182,7 @@ private struct VisionFloatingGlassModifier<Fallback: View>: ViewModifier {
     @VisionAccessibility private var accessibility
 
     let shape: VisionFloatingGlassShape
+    let padded: Bool
     let fallback: (AnyView) -> Fallback
 
     @ViewBuilder
@@ -190,14 +191,16 @@ private struct VisionFloatingGlassModifier<Fallback: View>: ViewModifier {
         if #available(macOS 26.0, *), accessibility.floatsControlsOnGlass {
             switch shape {
             case .bar:
+                // With the caller's 8 pt margin this matches the opaque bar's
+                // 24 pt of vertical padding, so compact windows keep their space.
                 content
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                    .padding(.vertical, 8)
                     .glassEffect(.regular, in: .rect(corners: .concentric(minimum: .fixed(14)), isUniform: true))
             case .capsule:
                 content
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, padded ? 14 : 0)
+                    .padding(.vertical, padded ? 6 : 0)
                     .glassEffect(.regular, in: .capsule)
             }
         } else {
@@ -238,9 +241,10 @@ extension View {
     /// Liquid Glass for floating controls when available; otherwise `fallback`.
     func visionFloatingGlass<Fallback: View>(
         _ shape: VisionFloatingGlassShape,
+        padded: Bool = true,
         @ViewBuilder fallback: @escaping (AnyView) -> Fallback
     ) -> some View {
-        modifier(VisionFloatingGlassModifier(shape: shape, fallback: fallback))
+        modifier(VisionFloatingGlassModifier(shape: shape, padded: padded, fallback: fallback))
     }
 
     /// Inset around floating glass so it reads as a layer above the content;
