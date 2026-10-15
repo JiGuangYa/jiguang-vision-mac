@@ -799,6 +799,10 @@ struct ContentView: View {
         if !model.failedItems.isEmpty {
             return "已完成结果会保留，只重试失败项"
         }
+        if let estimate = model.videoUpscaleEstimate {
+            return "预计 AI 超分\(VideoUpscaleEstimate.durationDescription(seconds: estimate.seconds))"
+                + (estimate.isMeasuredOnThisMac ? "（按本机实测速度）" : "（按参考速度粗估）")
+        }
         return model.selectedFiles.isEmpty ? "添加素材后即可开始" : "输出文件名将自动生成"
     }
 
