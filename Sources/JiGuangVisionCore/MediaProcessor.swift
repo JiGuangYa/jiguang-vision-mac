@@ -2069,6 +2069,9 @@ public final class MediaProcessor: @unchecked Sendable {
 
         let backend: Backend
         let quality: VideoQuality
+        /// FFmpeg 8 added VideoToolbox's `spatial_aq`; earlier builds reject
+        /// the whole command, so it is passed only when the encoder lists it.
+        var usesSpatialAQ = false
 
         var usesHardware: Bool {
             switch backend {
@@ -2109,13 +2112,13 @@ public final class MediaProcessor: @unchecked Sendable {
             case .hevcVideoToolbox:
                 return [
                     "-c:v", "hevc_videotoolbox", "-q:v", hardwareQuality,
-                    "-tag:v", "hvc1", "-allow_sw", "0", "-spatial_aq", "1",
-                ]
+                    "-tag:v", "hvc1", "-allow_sw", "0",
+                ] + (usesSpatialAQ ? ["-spatial_aq", "1"] : [])
             case .h264VideoToolbox:
                 return [
                     "-c:v", "h264_videotoolbox", "-q:v", hardwareQuality,
-                    "-profile:v", "high", "-allow_sw", "0", "-spatial_aq", "1",
-                ]
+                    "-profile:v", "high", "-allow_sw", "0",
+                ] + (usesSpatialAQ ? ["-spatial_aq", "1"] : [])
             case .hevcSoftware:
                 return ["-c:v", "libx265", "-preset", "medium", "-crf", hevcCRF, "-tag:v", "hvc1"]
             case .h264Software:
@@ -2137,6 +2140,26 @@ public final class MediaProcessor: @unchecked Sendable {
     /// revalidates current hardware availability.
     private final class EncoderSelectionCache {
         var values: [EncoderSelectionKey: VideoEncoder] = [:]
+        var videoToolboxSpatialAQ: Bool?
+    }
+
+    /// Whether this FFmpeg's VideoToolbox encoders accept `-spatial_aq`,
+    /// read once per operation from the encoder help.
+    private func videoToolboxSupportsSpatialAQ(ffmpeg: URL, selections: EncoderSelectionCache) async -> Bool {
+        if let known = selections.videoToolboxSpatialAQ { return known }
+        let help = (try? await runner.run(
+            executable: ffmpeg,
+            arguments: ["-hide_banner", "-h", "encoder=h264_videotoolbox"],
+            maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+            separatesStandardError: true
+        )) ?? ""
+        let supported = Self.videoToolboxHelpListsSpatialAQ(help)
+        selections.videoToolboxSpatialAQ = supported
+        return supported
+    }
+
+    public static func videoToolboxHelpListsSpatialAQ(_ help: String) -> Bool {
+        help.split(whereSeparator: \.isNewline).contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("-spatial_aq ") }
     }
 
     private func selectEncoder(
@@ -2179,8 +2202,9 @@ public final class MediaProcessor: @unchecked Sendable {
 
         var lastError: Error?
         var failedHardwareChecks: [String] = []
+        let spatialAQ = await videoToolboxSupportsSpatialAQ(ffmpeg: ffmpeg, selections: selections)
         for backend in candidates {
-            let candidate = VideoEncoder(backend: backend, quality: quality)
+            let candidate = VideoEncoder(backend: backend, quality: quality, usesSpatialAQ: spatialAQ)
             if !candidate.usesHardware, !failedHardwareChecks.isEmpty, let fallbackHandler {
                 let request = EncoderFallbackRequest(
                     requestedCodec: requestedCodec,
@@ -2715,13 +2739,29 @@ public final class MediaProcessor: @unchecked Sendable {
             guard line.hasPrefix(lumaPrefix) else { return nil }
             return Double(line.dropFirst(lumaPrefix.count))
         }
-        return TemporalWindowAnalysis(
-            lumaSamples: lumaSamples,
-            freezeDurations: Self.longestFreezeDurations(
-                in: text,
-                analyzedDurations: windows.map(\.duration)
-            )
-        )
+        var freezeDurations = Self.longestFreezeDurations(in: text, analyzedDurations: windows.map(\.duration))
+        if Self.freezeEventsNeedPerWindowAnalysis(in: text, windowCount: windows.count) {
+            // Each window on its own, so every event belongs to that window.
+            freezeDurations = []
+            for window in windows {
+                try checkCancellation()
+                let single = try await analyzeTemporalWindows(
+                    in: video, windows: [window], includesLumaSamples: false, ffmpeg: ffmpeg
+                )
+                freezeDurations.append(single.freezeDurations.first ?? 0)
+            }
+        }
+        return TemporalWindowAnalysis(lumaSamples: lumaSamples, freezeDurations: freezeDurations)
+    }
+
+    /// FFmpeg 8 logs each detector under its instance name
+    /// (`[freezedetect@jgv2 @ …]`); FFmpeg 7 logs `[freezedetect @ …]` only, so
+    /// events from several windows cannot be told apart.
+    public static func freezeEventsNeedPerWindowAnalysis(in detectorOutput: String, windowCount: Int) -> Bool {
+        guard windowCount > 1 else { return false }
+        return detectorOutput.split(whereSeparator: { $0.isNewline }).contains { line in
+            line.contains("lavfi.freezedetect.") && freezeWindowIndex(in: String(line)) == nil
+        }
     }
 
     private func probe(_ input: URL, ffprobe: URL) async throws -> MediaProbe {

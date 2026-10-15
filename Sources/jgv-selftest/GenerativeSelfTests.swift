@@ -48,6 +48,25 @@ extension SelfTest {
                 && MediaProcessor.videoEncodeFilter(resize: nil) == "scale=trunc(iw/2)*2:trunc(ih/2)*2",
               "只超分的视频由编码器缩放到目标倍率，补帧前才单独缩放", into: &failures)
 
+        let ffmpeg7Help = """
+        h264_videotoolbox AVOptions:
+          -allow_sw          <boolean>    E..V....... Allow software encoding (default false)
+          -constant_bit_rate <boolean>    E..V....... Require constant bit rate (macOS 13 or newer) (default false)
+        """
+        let ffmpeg8Help = ffmpeg7Help + "\n  -spatial_aq        <int>        E..V....... Set spatial AQ mode (from -1 to 1) (default -1)"
+        check(!MediaProcessor.videoToolboxHelpListsSpatialAQ(ffmpeg7Help)
+                && MediaProcessor.videoToolboxHelpListsSpatialAQ(ffmpeg8Help)
+                && !MediaProcessor.videoToolboxHelpListsSpatialAQ(""),
+              "仅在 FFmpeg 支持时向 VideoToolbox 传 spatial_aq", into: &failures)
+
+        let labeledFreeze = "[freezedetect@jgv1 @ 0x1] lavfi.freezedetect.freeze_start: 0.5"
+        let unlabeledFreeze = "[freezedetect @ 0x77dd109540] lavfi.freezedetect.freeze_start: 0"
+        check(!MediaProcessor.freezeEventsNeedPerWindowAnalysis(in: labeledFreeze, windowCount: 3)
+                && MediaProcessor.freezeEventsNeedPerWindowAnalysis(in: unlabeledFreeze, windowCount: 3)
+                && !MediaProcessor.freezeEventsNeedPerWindowAnalysis(in: unlabeledFreeze, windowCount: 1)
+                && !MediaProcessor.freezeEventsNeedPerWindowAnalysis(in: "", windowCount: 3),
+              "FFmpeg 7 未标注实例名的冻结事件改为逐窗口分析", into: &failures)
+
         let small = GenerativeImageProcessor.workingCanvas(sourceWidth: 100, sourceHeight: 50)
         check(small.map { $0 == (11, 1_100, 550) } == true
                 && GenerativeImageProcessor.workingCanvas(sourceWidth: 1_500, sourceHeight: 1_500).map { $0 == (4, 6_000, 6_000) } == true
