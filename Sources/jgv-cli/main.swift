@@ -293,9 +293,17 @@ struct JiGuangVisionCLI {
         var explicitScale: Int?
         var usedFaithfulOnlyOption: String?
         var usedGenerativeOnlyOption: String?
+        var usedPhotoFidelityOption: String?
         var index = 0
         while index < arguments.count {
             let flag = arguments[index]
+            if flag == "--protect-text" {
+                usedPhotoFidelityOption = flag
+                options.protectImageText = true
+                usedFaithfulOnlyOption = usedFaithfulOnlyOption ?? flag
+                index += 1
+                continue
+            }
             if flag == "--tta" {
                 options.useTTA = true
                 usedFaithfulOnlyOption = usedFaithfulOnlyOption ?? flag
@@ -310,6 +318,10 @@ struct JiGuangVisionCLI {
             guard index + 1 < arguments.count else { throw CLIError("\(flag) 缺少值") }
             let value = arguments[index + 1]
             switch flag {
+            case "--ai-strength":
+                usedPhotoFidelityOption = flag
+                options.imageAIStrength = Double(value) ?? -1
+                usedFaithfulOnlyOption = usedFaithfulOnlyOption ?? flag
             case "--scale":
                 let scale = Int(value) ?? 0
                 options.scale = scale
@@ -346,6 +358,9 @@ struct JiGuangVisionCLI {
         }
         if mode != .imageUpscale && (options.imageEngine == .generative || usedGenerativeOnlyOption != nil) {
             throw CLIError("生成式引擎和参数仅支持 image 图片任务")
+        }
+        if mode != .imageUpscale && usedPhotoFidelityOption != nil {
+            throw CLIError("AI 强度与文字保护仅支持 image 图片任务")
         }
         if options.imageEngine == .generative {
             if let explicitScale, explicitScale != 4 {
@@ -384,6 +399,8 @@ struct JiGuangVisionCLI {
 
         模型：realesrgan-x4plus | realesrnet-x4plus | realesr-animevideov3 | realesrgan-x4plus-anime
         其他选项：
+          --ai-strength 0...1（忠实图片：原图插值与 AI 输出的融合比例）
+          --protect-text（忠实图片：自动检测文字区域，仅保留原图插值）
           --tile 0|128|256|512
           --seed 0...999999
           --color-alignment adaptive|none

@@ -120,6 +120,27 @@ image_output="$test_dir/output/input-AI-2x.png"
 JGV_RESOURCES_DIR="$fixture_resources" "$cli" audit-image \
   "$test_dir/input.png" "$image_output" --scale 2 --engine faithful >/dev/null
 
+# Fidelity post-processing must also work through the real staging/commit path.
+JGV_RESOURCES_DIR="$fixture_resources" "$cli" image "$test_dir/input.png" \
+  --scale 2 --ai-strength 0.25 --protect-text --output "$test_dir/output" > "$test_dir/fidelity.log"
+rg -q '保真融合完成' "$test_dir/fidelity.log" || fail "保真融合没有执行"
+[[ -f "$test_dir/output/input-Natural-2x.png" ]] || fail "保真输出未安全提交"
+JGV_RESOURCES_DIR="$fixture_resources" "$cli" image "$test_dir/input.png" \
+  --scale 2 --ai-strength 0 --output "$test_dir/output" > "$test_dir/interpolation.log"
+if rg -q 'CI_REAL_FIXTURE' "$test_dir/interpolation.log"; then fail "0% AI 不应执行模型推理"; fi
+[[ -f "$test_dir/output/input-Natural-2x-2.png" ]] || fail "0% 插值输出未安全编号"
+cp "$test_dir/input.png" "$test_dir/input-neighbor.png"
+JGV_RESOURCES_DIR="$fixture_resources" "$cli" batch-image "$test_dir/input.png" "$test_dir/input-neighbor.png" -- \
+  --scale 2 --ai-strength 0.25 --protect-text --output "$test_dir/fidelity-batch" > "$test_dir/fidelity-batch.log"
+[[ -f "$test_dir/fidelity-batch/input-Natural-2x.png" && -f "$test_dir/fidelity-batch/input-neighbor-Natural-2x.png" ]] \
+  || fail "批量保真融合未提交全部素材"
+if JGV_RESOURCES_DIR="$fixture_resources" "$cli" image "$test_dir/input.png" --ai-strength nan > /dev/null 2>&1; then
+  fail "未拒绝 NaN AI 强度"
+fi
+if JGV_RESOURCES_DIR="$fixture_resources" "$cli" interpolate "$test_dir/input.png" --ai-strength 1 > /dev/null 2>&1; then
+  fail "视频不应接受照片融合选项"
+fi
+
 "$ffmpeg" -hide_banner -loglevel error -y \
   -f lavfi -i 'testsrc2=size=64x48:rate=4:duration=2' \
   -f lavfi -i 'sine=frequency=440:duration=2' \

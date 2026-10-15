@@ -101,6 +101,9 @@ extension ContentView {
                 }
                 if model.mode.performsUpscale {
                     inspectorSection("质量")
+                    if model.mode == .imageUpscale && !model.usesGenerativeImageEngine {
+                        photoFidelitySettings
+                    }
                     settingField("放大倍率") {
                         if model.usesGenerativeImageEngine {
                             HStack {
@@ -254,8 +257,50 @@ extension ContentView {
             }
             .font(.subheadline)
         }
-        .disabled(model.isProcessing || model.isInstallingGenerativeModels || model.isTaskConfigurationFrozen)
+        .disabled(model.isProcessing || model.isInstallingGenerativeModels || model.isTaskConfigurationFrozen || model.isEditingImageProtection)
         .padding(16)
+    }
+
+    private var photoFidelitySettings: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button(action: model.applyNaturalPhotoPreset) {
+                Label("低 AI 感预设", systemImage: "leaf")
+            }
+            .disabled(!model.canEditPhotoFidelity)
+            .help("自然照片模型 · AI 强度 25% · 自动保护文字；保留现有手动区域")
+            .accessibilityIdentifier("settings.naturalPhotoPreset")
+            settingField("AI 增强强度") {
+                HStack {
+                    Slider(value: $model.options.imageAIStrength, in: 0...1, step: 0.05)
+                        .accessibilityLabel("AI 增强强度")
+                        .accessibilityValue("\(Int((model.options.imageAIStrength * 100).rounded()))%")
+                        .accessibilityIdentifier("settings.imageAIStrength")
+                    Text("\(Int((model.options.imageAIStrength * 100).rounded()))%")
+                        .monospacedDigit().frame(width: 42, alignment: .trailing)
+                }
+                Text("0% 仅原图插值；100% 保留 AI 细节。降低强度可减少塑料感，细节也会更柔和。")
+                    .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Toggle("自动保护文字", isOn: $model.options.protectImageText)
+                .accessibilityIdentifier("settings.protectImageText")
+                .help("检测文字位置并保留原图插值，不使用识别结果重画文字。模糊小字可能漏检。")
+            Text("保护区保留原本的字形和模糊程度，不补写猜测的文字；漏检时请手动框选。")
+                .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("框选保护区域…", action: openImageProtectionEditor)
+                    .disabled(!model.canEditPhotoFidelity || model.browsingURL == nil)
+                    .accessibilityIdentifier("settings.editImageProtection")
+                if let input = model.browsingURL,
+                   let selection = model.options.imageProtectionSelections.first(where: { $0.input == input.standardizedFileURL }),
+                   !selection.rectangles.isEmpty {
+                    Text("\(selection.rectangles.count) 区").font(.caption).foregroundStyle(.secondary)
+                    Button("清除") { model.clearImageProtection(for: input) }
+                        .accessibilityLabel("清除当前素材的手动保护区域")
+                }
+            }
+            Text("局部模型对比显示原始模型结果，不含此处的融合和文字保护。")
+                .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     var environment: some View {

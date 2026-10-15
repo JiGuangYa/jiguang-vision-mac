@@ -407,6 +407,7 @@ public final class MediaProcessor: @unchecked Sendable {
 
         if mode == .imageUpscale,
            options.imageEngine == .faithful,
+           options.imageAIStrength > 0,
            inputs.count > 1 {
             return try await processFaithfulImageGroups(
                 inputs: inputs,
@@ -528,12 +529,16 @@ public final class MediaProcessor: @unchecked Sendable {
                 guard SupportedMedia.accepts(input, for: .imageUpscale) else {
                     throw ProcessorError.unsupportedInput(input)
                 }
-                let orientedSize = try ImageQualityAuditor.orientedPixelSize(at: input)
+                let sourceInput = try frozenFidelitySource(input, in: workRoot, options: options)
+                let orientedSize = try ImageQualityAuditor.orientedPixelSize(at: sourceInput)
                 guard orientedSize.width > 0, orientedSize.height > 0 else {
                     throw ProcessorError.invalidMedia("无法读取图片尺寸：\(input.lastPathComponent)")
                 }
+                if options.requiresPhotoFidelityProcessing(for: input) {
+                    try PhotoFidelityProcessor.validateScaledSize(width: orientedSize.width, height: orientedSize.height, scale: options.scale)
+                }
                 let identifier = String(format: "%08d", index)
-                let orientation = ImageQualityAuditor.orientation(at: input)
+                let orientation = ImageQualityAuditor.orientation(at: sourceInput)
                 let preparedInput: URL
                 if orientation != 1 {
                     progress(ProgressUpdate(
@@ -544,12 +549,17 @@ public final class MediaProcessor: @unchecked Sendable {
                     ))
                     preparedInput = preparedDirectory.appendingPathComponent(identifier).appendingPathExtension("png")
                     try await Task.detached(priority: .userInitiated) {
-                        try ImageQualityAuditor.writeOrientationNormalizedPNG(from: input, to: preparedInput)
+                        try ImageQualityAuditor.writeOrientationNormalizedPNG(from: sourceInput, to: preparedInput)
                     }.value
                 } else if SupportedMedia.nativeUpscaleExtensions.contains(input.pathExtension.lowercased()) {
                     preparedInput = preparedDirectory.appendingPathComponent(identifier)
                         .appendingPathExtension(input.pathExtension.lowercased())
-                    try stageBatchInput(from: input, to: preparedInput)
+                    if options.requiresPhotoFidelityProcessing(for: input) {
+                        // AI and interpolation must read the same frozen pixels.
+                        try FileManager.default.copyItem(at: sourceInput, to: preparedInput)
+                    } else {
+                        try stageBatchInput(from: input, to: preparedInput)
+                    }
                 } else {
                     progress(ProgressUpdate(
                         fraction: fraction,
@@ -562,7 +572,7 @@ public final class MediaProcessor: @unchecked Sendable {
                         executable: ffmpeg,
                         arguments: [
                             "-hide_banner", "-loglevel", "warning", "-y",
-                            "-i", input.path, "-frames:v", "1", preparedInput.path,
+                            "-i", sourceInput.path, "-frames:v", "1", preparedInput.path,
                         ],
                         maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                         onOutput: logForwarder(stage: "转换图片格式", progress: progress)
@@ -570,7 +580,7 @@ public final class MediaProcessor: @unchecked Sendable {
                 }
                 let preferredOutput = uniqueOutputURL(
                     directory: outputDirectory,
-                    baseName: "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x",
+                    baseName: "\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.scale)x",
                     extension: "png"
                 )
                 let inferenceOutput = inferenceDirectory.appendingPathComponent(identifier).appendingPathExtension("png")
@@ -688,6 +698,8 @@ public final class MediaProcessor: @unchecked Sendable {
         for item in inferenceReadyItems where failuresByIndex[item.index] == nil {
             try checkCancellation()
             do {
+                try await applyPhotoFidelity(input: item.preparedInput, selectionInput: item.input,
+                                             stagedOutput: item.stagedOutput, options: options, fraction: 0.89, progress: progress)
                 try validateImageOutputMetadata(
                     item.stagedOutput,
                     expectedWidth: item.inputWidth * options.scale,
@@ -1055,7 +1067,7 @@ public final class MediaProcessor: @unchecked Sendable {
         let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory)
         let output = uniqueOutputURL(
             directory: outputDirectory,
-            baseName: "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x",
+            baseName: "\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.scale)x",
             extension: "png"
         )
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-\(UUID().uuidString)", isDirectory: true)
@@ -1069,8 +1081,13 @@ public final class MediaProcessor: @unchecked Sendable {
         defer { try? FileManager.default.removeItem(at: workRoot) }
         let stagedOutput = workRoot.appendingPathComponent("output.png")
 
+        let sourceInput = try frozenFidelitySource(input, in: workRoot, options: options)
+        if options.requiresPhotoFidelityProcessing(for: input) {
+            let sourceSize = try ImageQualityAuditor.orientedPixelSize(at: sourceInput)
+            try PhotoFidelityProcessor.validateScaledSize(width: sourceSize.width, height: sourceSize.height, scale: options.scale)
+        }
         let preparedInput: URL
-        let orientation = ImageQualityAuditor.orientation(at: input)
+        let orientation = ImageQualityAuditor.orientation(at: sourceInput)
         if orientation != 1 {
             progress(ProgressUpdate(
                 fraction: 0.04,
@@ -1079,16 +1096,21 @@ public final class MediaProcessor: @unchecked Sendable {
             ))
             preparedInput = workRoot.appendingPathComponent("oriented-input.png")
             try await Task.detached(priority: .userInitiated) {
-                try ImageQualityAuditor.writeOrientationNormalizedPNG(from: input, to: preparedInput)
+                try ImageQualityAuditor.writeOrientationNormalizedPNG(from: sourceInput, to: preparedInput)
             }.value
         } else if SupportedMedia.nativeUpscaleExtensions.contains(input.pathExtension.lowercased()) {
-            preparedInput = input
+            if options.requiresPhotoFidelityProcessing(for: input) {
+                preparedInput = workRoot.appendingPathComponent("frozen-input").appendingPathExtension(input.pathExtension)
+                try FileManager.default.copyItem(at: sourceInput, to: preparedInput)
+            } else {
+                preparedInput = input
+            }
         } else {
             progress(ProgressUpdate(fraction: 0.05, stage: "转换图片格式", detail: input.lastPathComponent))
             preparedInput = workRoot.appendingPathComponent("input.png")
             _ = try await runner.run(
                 executable: ffmpeg,
-                arguments: ["-hide_banner", "-loglevel", "warning", "-y", "-i", input.path, "-frames:v", "1", preparedInput.path],
+                arguments: ["-hide_banner", "-loglevel", "warning", "-y", "-i", sourceInput.path, "-frames:v", "1", preparedInput.path],
                 maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                 onOutput: logForwarder(stage: "转换图片格式", progress: progress)
             )
@@ -1098,12 +1120,18 @@ public final class MediaProcessor: @unchecked Sendable {
             throw ProcessorError.invalidMedia("无法读取图片尺寸：\(input.lastPathComponent)")
         }
 
-        progress(ProgressUpdate(fraction: 0.1, stage: "AI 图片超分", detail: "\(options.model.title) · \(options.scale)x"))
+        progress(ProgressUpdate(fraction: 0.1, stage: options.imageAIStrength == 0 ? "原图插值" : "AI 图片超分", detail: "\(options.model.title) · \(options.scale)x"))
         let inferenceScale = options.model.inferenceScale(for: options.scale)
         let inferenceOutput = inferenceScale == options.scale
             ? stagedOutput
             : workRoot.appendingPathComponent("native-\(inferenceScale)x.png")
-        do {
+        if options.imageAIStrength == 0 {
+            try await Task.detached(priority: .userInitiated) {
+                try PhotoFidelityProcessor.writeInterpolatedPNG(from: preparedInput, to: stagedOutput, scale: options.scale,
+                    checkCancellation: { try self.checkCancellation() })
+            }.value
+        } else {
+          do {
             let engineOutput = try await runner.run(
                 executable: realESRGAN,
                 arguments: realESRGANArguments(
@@ -1116,7 +1144,7 @@ public final class MediaProcessor: @unchecked Sendable {
                 maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                 onOutput: percentForwarder(
                     start: 0.1,
-                    end: inferenceScale == options.scale ? 0.96 : 0.9,
+                    end: inferenceScale == options.scale ? (options.requiresPhotoFidelityProcessing(for: input) ? 0.93 : 0.96) : 0.9,
                     stage: "AI 图片超分",
                     progress: progress
                 )
@@ -1146,13 +1174,16 @@ public final class MediaProcessor: @unchecked Sendable {
                     onOutput: logForwarder(stage: "生成目标倍率", progress: progress)
                 )
             }
-        } catch {
+          } catch {
             throw error
+          }
         }
         try checkCancellation()
         guard FileManager.default.fileExists(atPath: stagedOutput.path) else {
             throw ProcessorError.invalidMedia("超分工具没有生成输出文件")
         }
+        try await applyPhotoFidelity(input: preparedInput, selectionInput: input,
+                                     stagedOutput: stagedOutput, options: options, progress: progress)
         progress(ProgressUpdate(
             fraction: 0.97,
             stage: "质量闸门",
@@ -2742,7 +2773,8 @@ public final class MediaProcessor: @unchecked Sendable {
         switch mode {
         case .imageUpscale where options.usesGenerativeImageEngine(for: mode):
             base = "\(input.deletingPathExtension().lastPathComponent)-GenAI-4x"
-        case .imageUpscale, .videoUpscale: base = "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x"
+        case .imageUpscale: base = "\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.scale)x"
+        case .videoUpscale: base = "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x"
         case .videoInterpolate: base = "\(input.deletingPathExtension().lastPathComponent)-RIFE-\(options.interpolationFactor)xFPS"
         case .videoEnhance: base = "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x-RIFE-\(options.interpolationFactor)xFPS"
         }

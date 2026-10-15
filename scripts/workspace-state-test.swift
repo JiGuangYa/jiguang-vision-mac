@@ -62,6 +62,8 @@ func run() throws {
     NSWorkspace.shared.openApplication(at: appURL, configuration: configuration) { app, _ in launch.finish(app) }
     try wait("isolated app launch") { launch.snapshot.done }
     guard let app = launch.snapshot.app else { throw Failure.check("Launch failed") }
+    app.activate(options: [])
+    try wait("isolated app activation") { app.isActive }
     let ax = AXUIElementCreateApplication(app.processIdentifier)
     func find(_ id: String) -> AXUIElement? { descendants(ax).first { attribute($0, kAXIdentifierAttribute) as? String == id } }
     func press(_ id: String) throws {
@@ -79,6 +81,9 @@ func run() throws {
         }
     }
     defer {
+        if let cancel = find("protection.cancel") {
+            _ = AXUIElementPerformAction(cancel, kAXPressAction as CFString); spin(0.3)
+        }
         if let cancel = find("processing.cancel") { _ = AXUIElementPerformAction(cancel, kAXPressAction as CFString); spin(2) }
         app.terminate()
         let deadline = Date().addingTimeInterval(8)
@@ -145,6 +150,93 @@ func run() throws {
     guard encoder.terminationStatus == 0 else { throw Failure.check("Video fixture failed") }
     try FileManager.default.copyItem(at: videos[0], to: videos[1])
     try open(images, count: 3); try select(images[2]); try capture("02-selected-third-image")
+    if args.contains("--photo-fidelity") {
+        func textContains(_ text: String) -> Bool {
+            descendants(ax).contains { element in
+                [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute].contains { key in
+                    (attribute(element, key) as? String ?? "").contains(text)
+                }
+            }
+        }
+        func settingsVisible() throws {
+            if find("settings.naturalPhotoPreset") == nil { try press("toolbar.inspector") }
+            try wait("fidelity settings") { find("settings.naturalPhotoPreset") != nil }
+        }
+        try settingsVisible()
+        try press("settings.naturalPhotoPreset")
+        guard let strength = find("settings.imageAIStrength"),
+              abs((attribute(strength, kAXValueAttribute) as? Double ?? -1) - 0.25) < 0.001 else {
+            throw Failure.check("Preset does not set AI strength to 25%")
+        }
+        guard let automatic = find("settings.protectImageText"),
+              (attribute(automatic, kAXValueAttribute) as? NSNumber)?.boolValue == true else {
+            throw Failure.check("Preset did not enable text protection")
+        }
+        try capture("03-fidelity-settings")
+        try press("settings.editImageProtection")
+        try wait("fixed editor input", timeout: 45) {
+            value(find("protection.inputName")) == images[2].lastPathComponent &&
+                find("protection.save").map { attribute($0, kAXEnabledAttribute) as? Bool != false } == true
+        }
+        if let start = find("processing.start"), attribute(start, kAXEnabledAttribute) as? Bool != false {
+            throw Failure.check("Processing remains enabled during annotation")
+        }
+        try press("protection.add")
+        try wait("keyboard rectangle") { textContains("1/32 个手动区域") && find("protection.adjust.左") != nil }
+        guard let left = find("protection.adjust.左") else { throw Failure.check("Missing keyboard adjustment") }
+        var actions: CFArray?
+        AXUIElementCopyActionNames(left, &actions)
+        if (actions as? [String] ?? []).contains(kAXIncrementAction) {
+            guard AXUIElementPerformAction(left, kAXIncrementAction as CFString) == .success else { throw Failure.check("Keyboard increment failed") }
+            try wait("increment rectangle position") { textContains("左 26%") }
+        } else {
+            let increment = descendants(left).first { element in
+                (attribute(element, kAXDescriptionAttribute) as? String ?? "").contains("增加") ||
+                (attribute(element, kAXDescriptionAttribute) as? String ?? "").contains("increment")
+            }
+            guard let increment, AXUIElementPerformAction(increment, kAXPressAction as CFString) == .success else {
+                throw Failure.check("Stepper has no accessible increment")
+            }
+            try wait("increment rectangle position") { textContains("左 26%") }
+        }
+        if let canvas = find("protection.canvas"), let bounds = frame(canvas) {
+            app.activate(options: []); spin(0.2)
+            let begin = CGPoint(x: bounds.minX + bounds.width * 0.10, y: bounds.minY + bounds.height * 0.10)
+            let end = CGPoint(x: bounds.minX + bounds.width * 0.40, y: bounds.minY + bounds.height * 0.30)
+            for (type, location) in [(CGEventType.leftMouseDown, begin), (.leftMouseDragged, end), (.leftMouseUp, end)] {
+                CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: location, mouseButton: .left)?.post(tap: .cghidEventTap)
+                spin(0.12)
+            }
+            try wait("drag creates second rectangle") { textContains("2/32 个手动区域") }
+        } else { throw Failure.check("Canvas has no accessible geometry") }
+        try capture("04-protection-editor")
+        guard let saveButton = find("protection.save"), let saveBounds = frame(saveButton),
+              let cancelButton = find("protection.cancel"), let cancelBounds = frame(cancelButton),
+              let owner = windowFrame(), owner.contains(saveBounds), owner.contains(cancelBounds) else {
+            throw Failure.check("Editor actions are clipped")
+        }
+        try press("protection.save")
+        try wait("saved editor dismissal") { find("protection.save") == nil }
+        try settingsVisible()
+        try press("settings.editImageProtection")
+        try wait("saved per-file rectangles reopen", timeout: 45) { textContains("2/32 个手动区域") }
+        try press("protection.add")
+        try wait("unsaved third rectangle") { textContains("3/32 个手动区域") }
+        try press("protection.cancel")
+        try wait("cancel dismissal") { find("protection.save") == nil }
+        try settingsVisible()
+        try press("settings.editImageProtection")
+        try wait("cancel retains saved two regions", timeout: 45) { textContains("2/32 个手动区域") }
+        try press("protection.cancel")
+        try wait("editor dismissed") { find("protection.save") == nil }
+        try select(images[0]); try settingsVisible()
+        try press("settings.editImageProtection")
+        try wait("different file does not inherit boxes", timeout: 45) { textContains("0/32 个手动区域") && find("protection.add") != nil }
+        try press("protection.cancel")
+        try wait("final dismissal") { find("protection.save") == nil }
+        print("Photo fidelity UI passed: preset, automatic toggle, keyboard stepper, drag, file binding, save/cancel, unclipped actions")
+        return
+    }
     if args.contains("--recommendation-refresh") {
         func recommendationSection() -> AXUIElement? {
             descendants(ax).first { element in

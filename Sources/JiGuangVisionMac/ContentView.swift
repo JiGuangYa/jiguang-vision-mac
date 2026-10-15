@@ -32,6 +32,7 @@ struct ContentView: View {
     @State private var showsFailures = true
     @State private var showsInspector = true
     @State private var showsSettingsSheet = false
+    @State var imageProtectionRequest: ImageProtectionEditorRequest?
     @State private var showsEnvironment = false
     @State private var showsProcessingDetails = false
     @State private var workspacePreviewRevision: UInt64 = 0
@@ -59,6 +60,13 @@ struct ContentView: View {
             Button("好") { model.alertMessage = nil }
         } message: {
             Text(model.alertMessage ?? "")
+        }
+        .sheet(item: $imageProtectionRequest, onDismiss: { model.isEditingImageProtection = false }) { request in
+            ImageProtectionEditor(request: request, parentSize: windowSize,
+                automaticProtection: model.options.protectImageText,
+                existing: model.options.imageProtectionSelections.first { $0.input == request.input.standardizedFileURL },
+                save: model.saveImageProtection,
+                close: { imageProtectionRequest = nil; model.isEditingImageProtection = false })
         }
         .sheet(isPresented: Binding(
             get: { model.hasPreviewComparison },
@@ -135,6 +143,19 @@ struct ContentView: View {
         }
         .onChange(of: model.isInstallingGenerativeModels) { active in
             if active { showsSettingsSheet = false }
+        }
+    }
+
+    func openImageProtectionEditor() {
+        guard model.canEditPhotoFidelity, let input = model.browsingURL else { return }
+        let wasCompactSheet = showsSettingsSheet
+        showsSettingsSheet = false
+        model.closePreview()
+        model.isEditingImageProtection = true
+        Task { @MainActor in
+            // Dismiss the compact settings sheet before presenting this editor.
+            if wasCompactSheet { try? await Task.sleep(nanoseconds: 250_000_000) }
+            imageProtectionRequest = ImageProtectionEditorRequest(input: input)
         }
     }
 

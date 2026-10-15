@@ -1,0 +1,38 @@
+import Foundation
+import JiGuangVisionCore
+
+extension AppModel {
+    var canEditPhotoFidelity: Bool {
+        mode == .imageUpscale && options.imageEngine == .faithful && !isProcessing && !isGeneratingPreview &&
+        !isInstallingGenerativeModels && !isScanningFiles && !isTaskConfigurationFrozen && !isEditingImageProtection
+    }
+
+    func applyNaturalPhotoPreset() {
+        guard canEditPhotoFidelity, allowTaskConfigurationEditing() else { return }
+        var updated = options
+        updated.model = .fidelity
+        updated.imageAIStrength = 0.25
+        updated.protectImageText = true
+        updated.useTTA = false
+        options = updated
+    }
+
+    func clearImageProtection(for input: URL) {
+        guard canEditPhotoFidelity, allowTaskConfigurationEditing() else { return }
+        var updated = options
+        updated.imageProtectionSelections.removeAll { $0.input == input.standardizedFileURL }
+        options = updated
+    }
+
+    func saveImageProtection(_ selection: ImageProtectionSelection) -> Bool {
+        guard isEditingImageProtection, !isProcessing, !isGeneratingPreview,
+              mode == .imageUpscale, options.imageEngine == .faithful,
+              allowTaskConfigurationEditing() else { return false }
+        var updated = options
+        updated.imageProtectionSelections.removeAll { $0.input == selection.input }
+        if !selection.rectangles.isEmpty { updated.imageProtectionSelections.append(selection) }
+        if let issue = updated.validationIssue(for: mode) { alertMessage = issue; return false }
+        options = updated
+        return true
+    }
+}

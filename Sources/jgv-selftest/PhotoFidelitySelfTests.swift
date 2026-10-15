@@ -1,0 +1,110 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import JiGuangVisionCore
+import UniformTypeIdentifiers
+
+extension SelfTest {
+    static func runPhotoFidelityTests(into failures: inout [String]) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("jgv-fidelity-tests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        do {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            func fixture(_ alpha: UInt8, blue: Bool = false) throws -> CGImage {
+                var bytes = [UInt8](repeating: 0, count: 24 * 24 * 4)
+                for y in 0..<24 { for x in 0..<24 {
+                    let i = (y * 24 + x) * 4
+                    bytes[i + (blue ? 2 : (y < 12 ? 0 : 1))] = alpha
+                    bytes[i + 3] = alpha
+                } }
+                let provider = CGDataProvider(data: Data(bytes) as CFData)!
+                return CGImage(width: 24, height: 24, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 96,
+                    space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                    bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+                    provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+            }
+            func pixels(_ image: CGImage) -> [UInt8] {
+                let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                    bytesPerRow: image.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                    bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue)!
+                context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+                return Array(UnsafeBufferPointer(start: context.data!.assumingMemoryBound(to: UInt8.self), count: image.width * image.height * 4))
+            }
+            let source = try fixture(255), ai = try fixture(255, blue: true)
+            do {
+                _ = try PhotoFidelityProcessor.detectText(in: source, checkCancellation: { throw CancellationError() })
+                check(false, "取消的文字检测不启动 Vision", into: &failures)
+            } catch is CancellationError { check(true, "取消的文字检测不启动 Vision", into: &failures) }
+            let baseline = try PhotoFidelityProcessor.compose(source: source, ai: ai, strength: 0, rectangles: [])
+            let full = try PhotoFidelityProcessor.compose(source: source, ai: ai, strength: 1, rectangles: [])
+            let mixed = pixels(try PhotoFidelityProcessor.compose(source: source, ai: ai, strength: 0.25, rectangles: []))
+            check(pixels(baseline) == pixels(source), "0% AI 为原图插值，不添加模型细节", into: &failures)
+            check(pixels(full) == pixels(ai), "100% AI 保留不透明模型结果", into: &failures)
+            check(abs(Int(mixed[0]) - 191) <= 1 && abs(Int(mixed[2]) - 64) <= 1,
+                  "25% AI 强度混合正确", into: &failures)
+            let box = ImageProtectionRectangle(x: 0, y: 0, width: 1, height: 0.25)
+            let protected = pixels(try PhotoFidelityProcessor.compose(source: source, ai: ai, strength: 1, rectangles: [box]))
+            let base = pixels(baseline)
+            check(Array(protected[0..<24 * 6 * 4]) == Array(base[0..<24 * 6 * 4]),
+                  "左上坐标保护完整上方区域，内边界不羽化", into: &failures)
+            check(protected[(23 * 24 + 12) * 4 + 2] == 255,
+                  "保护框不错误镜像到底部", into: &failures)
+            let transparent = try fixture(128)
+            let alpha = pixels(try PhotoFidelityProcessor.compose(source: transparent, ai: ai, strength: 1, rectangles: []))
+            check(stride(from: 3, to: alpha.count, by: 4).allSatisfy { alpha[$0] == 128 },
+                  "融合保留来源 alpha，不变成不透明背景", into: &failures)
+            do {
+                _ = try PhotoFidelityProcessor.compose(source: source, ai: ai, strength: .nan, rectangles: [])
+                check(false, "拒绝非有限 AI 强度", into: &failures)
+            } catch { check(true, "拒绝非有限 AI 强度", into: &failures) }
+            do {
+                _ = try PhotoFidelityProcessor.compose(source: source, ai: ai, strength: 0.5, rectangles: [],
+                    checkCancellation: { throw CancellationError() })
+                check(false, "融合响应取消", into: &failures)
+            } catch is CancellationError { check(true, "融合响应取消", into: &failures) }
+            do {
+                try PhotoFidelityProcessor.validateSize(width: Int.max, height: 2)
+                check(false, "拒绝溢出与超预算画布", into: &failures)
+            } catch { check(true, "拒绝溢出与超预算画布", into: &failures) }
+            do {
+                try PhotoFidelityProcessor.validateScaledSize(width: 4000, height: 3000, scale: 4)
+                check(false, "推理前拒绝超预算保真图片", into: &failures)
+            } catch { check(true, "推理前拒绝超预算保真图片", into: &failures) }
+            let input = root.appendingPathComponent("oriented.tiff"), aiURL = root.appendingPathComponent("ai.png")
+            func write(_ image: CGImage, to url: URL, type: UTType, orientation: Int) throws {
+                let dest = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil)!
+                CGImageDestinationAddImage(dest, image, [kCGImagePropertyOrientation: orientation] as CFDictionary)
+                guard CGImageDestinationFinalize(dest) else { throw CocoaError(.fileWriteUnknown) }
+            }
+            try write(source, to: input, type: .tiff, orientation: 6)
+            try write(ai, to: aiURL, type: .png, orientation: 1)
+            let oriented = pixels(try PhotoFidelityProcessor.orientedImage(at: input))
+            check(oriented[0] != oriented[23 * 4], "保护框参照 EXIF 旋转后的图像", into: &failures)
+            var options = ProcessingOptions(imageAIStrength: 0.25, protectImageText: false,
+                imageProtectionSelections: [ImageProtectionSelection(input: input, sourceSHA256: try PhotoFidelityProcessor.sourceSHA256(input), rectangles: [box])])
+            let roundTrip = try JSONDecoder().decode(ProcessingOptions.self, from: JSONEncoder().encode(options))
+            check(roundTrip == options, "强度与按文件绑定的保护框可保存并恢复", into: &failures)
+            let legacy = try JSONDecoder().decode(ProcessingOptions.self, from: Data("{}".utf8))
+            check(legacy.imageAIStrength == 1 && !legacy.protectImageText && legacy.imageProtectionSelections.isEmpty,
+                  "旧设置与续跑记录保留旧行为", into: &failures)
+            check(!legacy.requiresPhotoFidelityProcessing(for: input), "默认旧配置不改变处理路径", into: &failures)
+            let report = try PhotoFidelityProcessor.process(input: input, selectionInput: input, aiOutput: aiURL,
+                output: root.appendingPathComponent("result.png"), options: options)
+            check(report.manualRegionCount == 1, "保真处理完成并报告手动区域", into: &failures)
+            options.imageAIStrength = 1
+            check(!options.requiresPhotoFidelityProcessing(for: aiURL), "另一文件不继承手动保护区域", into: &failures)
+            var duplicated = options
+            duplicated.imageProtectionSelections.append(duplicated.imageProtectionSelections[0])
+            check(duplicated.validationIssue(for: .imageUpscale) != nil, "拒绝重复文件绑定，避免保护框被静默忽略", into: &failures)
+            try write(ai, to: input, type: .tiff, orientation: 1)
+            do {
+                _ = try PhotoFidelityProcessor.process(input: input, selectionInput: input, aiOutput: aiURL,
+                    output: root.appendingPathComponent("stale.png"), options: options)
+                check(false, "源文件变化拒绝旧框且不提交输出", into: &failures)
+            } catch { check(!FileManager.default.fileExists(atPath: root.appendingPathComponent("stale.png").path),
+                            "源文件变化拒绝旧框且不提交输出", into: &failures) }
+            options.imageProtectionSelections = [ImageProtectionSelection(input: input, sourceSHA256: "test", rectangles: [ImageProtectionRectangle(x: -1, y: 0, width: 1, height: 1)])]
+            check(options.validationIssue(for: .imageUpscale) != nil, "拒绝越界保护区域", into: &failures)
+        } catch { check(false, "照片保真自检：\(error.localizedDescription)", into: &failures) }
+    }
+}

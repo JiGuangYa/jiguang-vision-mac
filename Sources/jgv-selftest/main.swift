@@ -8,6 +8,31 @@ struct SelfTest {
 
     static func main() async {
         let arguments = ProcessInfo.processInfo.arguments
+        if arguments.count == 5, arguments[1] == "--process-fidelity-fixture" {
+            do {
+                var options = try JSONDecoder().decode(ProcessingOptions.self, from: Data(contentsOf: URL(fileURLWithPath: arguments[3])))
+                options.outputDirectory = URL(fileURLWithPath: arguments[4], isDirectory: true)
+                let outputs = try await MediaProcessor().process(inputs: [URL(fileURLWithPath: arguments[2])], mode: .imageUpscale, options: options) {
+                    print("[\(Int(($0.fraction * 100).rounded()))%] \($0.stage) \($0.detail)")
+                }
+                outputs.forEach { print("输出：\($0.path)") }
+            } catch {
+                FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8)); exit(1)
+            }
+            return
+        }
+        if arguments.count == 6, arguments[1] == "--photo-fidelity-fixture" {
+            do {
+                let input = URL(fileURLWithPath: arguments[2])
+                let options = try JSONDecoder().decode(ProcessingOptions.self, from: Data(contentsOf: URL(fileURLWithPath: arguments[5])))
+                let report = try PhotoFidelityProcessor.process(input: input, selectionInput: input,
+                    aiOutput: URL(fileURLWithPath: arguments[3]), output: URL(fileURLWithPath: arguments[4]), options: options)
+                print(report.summary)
+            } catch {
+                FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8)); exit(1)
+            }
+            return
+        }
         if arguments.count == 5,
            arguments[1] == "--guarded-recovery-child" {
             let lease = ProcessLifetimeLease(
@@ -38,6 +63,7 @@ struct SelfTest {
         await runProcessRunnerTests(into: &failures)
         runMediaTests(into: &failures)
         runPreviewCropTests(into: &failures)
+        runPhotoFidelityTests(into: &failures)
         await runGenerativeModelInstallerTests(into: &failures)
         runSettingsAndMediaTests(into: &failures)
         runRecoveryTests(into: &failures)

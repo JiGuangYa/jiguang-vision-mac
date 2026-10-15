@@ -79,6 +79,7 @@ final class AppModel: ObservableObject {
     @Published var previewComparison: PreviewComparison?
     @Published var enginePreviewComparison: EnginePreviewComparison?
     @Published var isGeneratingPreview = false
+    @Published var isEditingImageProtection = false
     @Published var previewStage = ""
     @Published var isCancellingPreview = false
     var previewGeneration = 0
@@ -213,7 +214,7 @@ final class AppModel: ObservableObject {
     var canStart: Bool {
         let interruptedSessionIsPrepared = interruptedSession == nil || isTaskConfigurationLocked
         return processInstanceLease.isHeld &&
-            !isProcessing && !isGeneratingPreview && !isInstallingGenerativeModels && !isScanningFiles &&
+            !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isInstallingGenerativeModels && !isScanningFiles &&
             interruptedSessionIsPrepared && !recoveryCleanupPending && !continuationSavePending &&
             !selectedFiles.isEmpty && toolStatus.isReady(for: mode, options: options) &&
             options.validationIssue(for: mode) == nil
@@ -287,12 +288,12 @@ final class AppModel: ObservableObject {
     }
 
     var canGeneratePreview: Bool {
-        mode == .imageUpscale && options.imageEngine == .faithful && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview && !isInstallingGenerativeModels &&
+        mode == .imageUpscale && options.imageEngine == .faithful && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isInstallingGenerativeModels &&
             !isScanningFiles && !isAnalyzingRecommendation && !isLoadingWorkspacePreview && environmentReady
     }
 
     var canGenerateEnginePreview: Bool {
-        mode == .imageUpscale && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview && !isInstallingGenerativeModels &&
+        mode == .imageUpscale && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isInstallingGenerativeModels &&
             !isScanningFiles && !isLoadingWorkspacePreview && toolStatus.imageReady && toolStatus.generativeImageReady
     }
 

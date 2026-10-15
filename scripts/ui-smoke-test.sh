@@ -1261,6 +1261,10 @@ func runSmokeTest() -> Int32 {
         try require("toolbar.addFiles", enabled: false)
         try require("settings.lockedState", label: "续跑配置已锁定")
         try require("settings.restoreDefaults", enabled: false)
+        try require("settings.naturalPhotoPreset", enabled: false)
+        try require("settings.imageAIStrength", enabled: false)
+        try require("settings.protectImageText", enabled: false)
+        try require("settings.editImageProtection", enabled: false)
         try require("queue.clear", enabled: false)
         try requireRemoval("slow.png", enabled: false)
         try require(

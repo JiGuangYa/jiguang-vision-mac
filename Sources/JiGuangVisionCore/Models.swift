@@ -176,6 +176,10 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     public var preserveMetadata: Bool
     public var generativeSeed: Int
     public var generativeColorAlignment: GenerativeColorAlignment
+    /// 1 keeps the existing AI output; 0 uses only interpolation of the source.
+    public var imageAIStrength: Double
+    public var protectImageText: Bool
+    public var imageProtectionSelections: [ImageProtectionSelection]
 
     public init(
         imageEngine: ImageProcessingEngine = .faithful,
@@ -190,7 +194,10 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         videoQuality: VideoQuality = .balanced,
         preserveMetadata: Bool = true,
         generativeSeed: Int = 42,
-        generativeColorAlignment: GenerativeColorAlignment = .adaptive
+        generativeColorAlignment: GenerativeColorAlignment = .adaptive,
+        imageAIStrength: Double = 1,
+        protectImageText: Bool = false,
+        imageProtectionSelections: [ImageProtectionSelection] = []
     ) {
         self.imageEngine = imageEngine
         self.scale = scale
@@ -205,9 +212,26 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.preserveMetadata = preserveMetadata
         self.generativeSeed = generativeSeed
         self.generativeColorAlignment = generativeColorAlignment
+        self.imageAIStrength = imageAIStrength
+        self.protectImageText = protectImageText
+        self.imageProtectionSelections = imageProtectionSelections
     }
 
     public func validationIssue(for mode: TaskMode) -> String? {
+        if mode == .imageUpscale && imageEngine == .faithful {
+            guard imageAIStrength.isFinite, (0...1).contains(imageAIStrength) else {
+                return "AI 增强强度必须在 0%–100% 之间"
+            }
+            guard imageProtectionSelections.count <= 128,
+                  Set(imageProtectionSelections.map { $0.input.standardizedFileURL }).count == imageProtectionSelections.count,
+                  imageProtectionSelections.allSatisfy({
+                      $0.input.isFileURL && $0.rectangles.count <= 32 && $0.rectangles.allSatisfy(\.isValid) &&
+                      Set($0.rectangles.map(\.id)).count == $0.rectangles.count &&
+                      ($0.rectangles.isEmpty || ($0.sourceSHA256.count == 64 && $0.sourceSHA256.allSatisfy { $0.isHexDigit }))
+                  }) else {
+                return "文字保护框无效或过多，请重新框选"
+            }
+        }
         if usesGenerativeImageEngine(for: mode) {
             if !(0...999_999).contains(generativeSeed) { return "生成式随机种子必须在 0–999999 之间" }
             // The generative pipeline is intrinsically 4x. `scale`, `tileSize`,
@@ -238,6 +262,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         case imageEngine, scale, interpolationFactor, model, tileSize, outputDirectory
         case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata
         case generativeSeed, generativeColorAlignment
+        case imageAIStrength, protectImageText, imageProtectionSelections
     }
 
     public init(from decoder: Decoder) throws {
@@ -255,6 +280,15 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         preserveMetadata = try values.decodeIfPresent(Bool.self, forKey: .preserveMetadata) ?? true
         generativeSeed = try values.decodeIfPresent(Int.self, forKey: .generativeSeed) ?? 42
         generativeColorAlignment = try values.decodeIfPresent(GenerativeColorAlignment.self, forKey: .generativeColorAlignment) ?? .adaptive
+        // Old settings and recovery recipes must retain their original output.
+        imageAIStrength = try values.decodeIfPresent(Double.self, forKey: .imageAIStrength) ?? 1
+        protectImageText = try values.decodeIfPresent(Bool.self, forKey: .protectImageText) ?? false
+        imageProtectionSelections = try values.decodeIfPresent([ImageProtectionSelection].self, forKey: .imageProtectionSelections) ?? []
+    }
+
+    public func requiresPhotoFidelityProcessing(for input: URL) -> Bool {
+        imageEngine == .faithful && (imageAIStrength < 1 || protectImageText ||
+            imageProtectionSelections.contains { $0.input.standardizedFileURL == input.standardizedFileURL && !$0.rectangles.isEmpty })
     }
 }
 
