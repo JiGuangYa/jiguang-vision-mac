@@ -431,19 +431,24 @@ public struct ProgressUpdate: Sendable {
     public let detail: String
     public let kind: Kind
     public let input: URL?
+    /// AI upscaling speed measured so far in a video chunk, for calibrating
+    /// time estimates on this Mac.
+    public let aiCostSample: AIUpscaleCostSample?
 
     public init(
         fraction: Double,
         stage: String,
         detail: String = "",
         kind: Kind = .stage,
-        input: URL? = nil
+        input: URL? = nil,
+        aiCostSample: AIUpscaleCostSample? = nil
     ) {
         self.fraction = min(1, max(0, fraction))
         self.stage = stage
         self.detail = detail
         self.kind = kind
         self.input = input
+        self.aiCostSample = aiCostSample
     }
 }
 

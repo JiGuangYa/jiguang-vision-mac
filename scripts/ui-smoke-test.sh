@@ -649,14 +649,17 @@ func runSmokeTest() -> Int32 {
     }
 
     func pressAdvancedDisclosure() throws {
-        guard let disclosure = find(
+        // Earlier builds kept these options in a disclosure group. The native
+        // grouped inspector shows them as a permanent section near its end.
+        if let disclosure = find(
             root,
             role: kAXDisclosureTriangleRole as String,
             name: "高级质量与保真设置"
-        ) else {
-            throw SmokeFailure.message("找不到高级质量与保真设置折叠按钮")
+        ) {
+            try press(disclosure, description: "高级质量与保真设置")
+        } else {
+            try scrollMainContent(to: 1)
         }
-        try press(disclosure, description: "高级质量与保真设置")
     }
 
     func scrollMainContent(to value: Double) throws {
@@ -917,6 +920,9 @@ func runSmokeTest() -> Int32 {
         try require("settings.restoreDefaults", label: "恢复默认处理设置")
         if let environmentDisclosure = find(root, role: kAXDisclosureTriangleRole as String, name: "本机环境") {
             try press(environmentDisclosure, description: "展开环境详情")
+        } else {
+            // The native grouped inspector keeps the environment as its last section.
+            try scrollMainContent(to: 1)
         }
         try require("environment.refresh", label: "重新检查本机环境")
         try require("environment.ffmpeg", label: "FFmpeg", role: kAXStaticTextRole as String)

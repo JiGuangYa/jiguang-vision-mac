@@ -238,9 +238,12 @@ func run() throws {
         return
     }
     if args.contains("--recommendation-refresh") {
+        // Earlier builds used a disclosure group; the native grouped inspector
+        // shows the recommendation as a permanent section with this header.
         func recommendationSection() -> AXUIElement? {
             descendants(ax).first { element in
-                attribute(element, kAXRoleAttribute) as? String == kAXDisclosureTriangleRole &&
+                [kAXDisclosureTriangleRole, kAXStaticTextRole, kAXHeadingRole]
+                    .contains(attribute(element, kAXRoleAttribute) as? String ?? "") &&
                     [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute].contains { key in
                         (attribute(element, key) as? String ?? "").contains("当前素材建议")
                     }
@@ -265,7 +268,9 @@ func run() throws {
         }
         func expandRecommendation() throws {
             if find("recommendation.dismiss") == nil {
-                guard let section = recommendationSection(), AXUIElementPerformAction(section, kAXPressAction as CFString) == .success else {
+                guard let section = recommendationSection(),
+                      attribute(section, kAXRoleAttribute) as? String != kAXDisclosureTriangleRole
+                        || AXUIElementPerformAction(section, kAXPressAction as CFString) == .success else {
                     throw Failure.check("Cannot expand recommendation")
                 }
             }

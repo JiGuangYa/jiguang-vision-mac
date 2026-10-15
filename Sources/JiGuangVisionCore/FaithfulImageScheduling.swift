@@ -91,7 +91,8 @@ final class OrderedFaithfulProgressSink: @unchecked Sendable {
             stage: update.stage,
             detail: update.detail,
             kind: update.kind,
-            input: update.input
+            input: update.input,
+            aiCostSample: update.aiCostSample
         ))
     }
 }
@@ -182,7 +183,8 @@ extension MediaProcessor {
                                 stage: update.stage,
                                 detail: update.detail,
                                 kind: update.kind,
-                                input: update.input ?? firstInput
+                                input: update.input ?? firstInput,
+                                aiCostSample: update.aiCostSample
                             ))
                         }
                         groupedProgress(ProgressUpdate(

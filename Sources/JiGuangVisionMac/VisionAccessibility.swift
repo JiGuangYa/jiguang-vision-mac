@@ -25,6 +25,12 @@ struct VisionAccessibility: DynamicProperty {
 
         var emphasizesBoundaries: Bool { increasedContrast || showBorders }
 
+        /// Floating controls render as Liquid Glass on macOS 26 and later
+        /// unless the person asked for opaque or high-contrast surfaces.
+        var floatsControlsOnGlass: Bool {
+            VisionDesign.supportsLiquidGlass && !reduceTransparency && !increasedContrast
+        }
+
         func recordIsolatedTestConfiguration() {
             guard let root = testConfiguration.root else { return }
             let report: [String: Any] = [

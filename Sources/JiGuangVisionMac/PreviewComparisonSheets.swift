@@ -21,12 +21,16 @@ private struct PreviewSheetFrame<Header: View, Content: View, Actions: View>: Vi
     @ViewBuilder let header: () -> Header
     @ViewBuilder let content: (CGSize) -> Content
     @ViewBuilder let actions: () -> Actions
+    @VisionAccessibility private var accessibility
 
     var body: some View {
         let size = PreviewSheetLayout.size(for: windowSize)
+        // On Liquid Glass systems the sheet keeps its native material: no
+        // opaque fill, bar background or hard separators of its own.
+        let glass = accessibility.floatsControlsOnGlass
         VStack(spacing: 0) {
             header().padding(20)
-            Divider()
+            if !glass { Divider() }
             GeometryReader { geometry in
                 ScrollView {
                     content(geometry.size)
@@ -34,14 +38,14 @@ private struct PreviewSheetFrame<Header: View, Content: View, Actions: View>: Vi
                         .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
             }
-            Divider()
+            if !glass { Divider() }
             actions()
                 .padding(.horizontal, 20).padding(.vertical, 14)
                 .frame(maxWidth: .infinity)
-                .background(.bar)
+                .background(glass ? AnyShapeStyle(.clear) : AnyShapeStyle(.bar))
         }
         .frame(width: size.width, height: size.height)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(glass ? Color.clear : Color(nsColor: .windowBackgroundColor))
         // Results contain no unsaved edits. Allow standard Quit to reach the
         // app delegate so it can release this comparison's temporary files.
         .visionAllowsAppTermination()
@@ -576,11 +580,14 @@ private struct InteractivePreviewComparison: View {
     private func comparisonLabel(_ title: String, alignment: Alignment) -> some View {
         Text(title)
             .font(.caption.weight(.medium))
-            .foregroundStyle(.white)
             .lineLimit(1)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(.black.opacity(accessibility.reduceTransparency || accessibility.increasedContrast ? 1 : 0.64), in: Capsule())
+            .visionFloatingGlass(.capsule) { label in
+                label
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(.black.opacity(accessibility.reduceTransparency || accessibility.increasedContrast ? 1 : 0.64), in: Capsule())
+            }
             .padding(10)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
             .allowsHitTesting(false)
@@ -588,12 +595,26 @@ private struct InteractivePreviewComparison: View {
     }
 }
 
+private struct PreviewCardSurface: ViewModifier {
+    @VisionAccessibility private var accessibility
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: PreviewSheetLayout.cardRadius, style: .continuous)
+        if accessibility.floatsControlsOnGlass, #available(macOS 14.0, *) {
+            // Content groups on a glass sheet use the flat grouped fill.
+            content.background(Color(nsColor: .quaternarySystemFill), in: shape)
+        } else {
+            content.background(Color(nsColor: .controlBackgroundColor), in: shape)
+                .overlay {
+                    shape.stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                }
+        }
+    }
+}
+
 private extension View {
     func previewCardSurface() -> some View {
-        let shape = RoundedRectangle(cornerRadius: PreviewSheetLayout.cardRadius, style: .continuous)
-        return background(Color(nsColor: .controlBackgroundColor), in: shape)
-            .overlay {
-                shape.stroke(Color(nsColor: .separatorColor), lineWidth: 1)
-            }
+        modifier(PreviewCardSurface())
     }
 }
