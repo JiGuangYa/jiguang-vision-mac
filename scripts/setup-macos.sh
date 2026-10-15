@@ -35,6 +35,16 @@ done
 
 mkdir -p "$tools_dir" "$real_models_dir" "$rife_models_dir" "$licenses_dir"
 
+# Downloads and the native build are staged in /tmp; verified results are
+# installed under vendor/, so the staging directories never need to survive.
+temp_dirs=()
+cleanup_temp_dirs() {
+  for temp_dir in ${temp_dirs[@]+"${temp_dirs[@]}"}; do
+    rm -rf -- "$temp_dir"
+  done
+}
+trap cleanup_temp_dirs EXIT
+
 hash_matches() {
   local file="$1"
   local expected="$2"
@@ -58,6 +68,7 @@ if real_models_ready; then
   echo "Real-ESRGAN 模型已准备。"
 else
   temp_models="$(mktemp -d /tmp/jgv-real-models.XXXXXX)"
+  temp_dirs+=("$temp_models")
   model_zip="$temp_models/realesrgan-ncnn-vulkan-20220424-macos.zip"
   package_url="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-macos.zip"
   echo "正在从 Real-ESRGAN 官方发行包下载模型（约 52 MB）…"
@@ -94,6 +105,7 @@ if fidelity_model_ready; then
   echo "Real-ESRNet 照片保真模型已准备。"
 else
   temp_fidelity="$(mktemp -d /tmp/jgv-fidelity-model.XXXXXX)"
+  temp_dirs+=("$temp_fidelity")
   fidelity_zip="$temp_fidelity/realesrgan-20211212-macos.zip"
   fidelity_url="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.3.0/realesrgan-ncnn-vulkan-20211212-macos.zip"
   echo "正在从 Real-ESRGAN 官方发行包下载照片保真模型（约 81 MB）…"
@@ -123,6 +135,7 @@ if real_binary_is_modern; then
   echo "Real-ESRGAN M5 兼容后端已准备。"
 else
   temp_real="$(mktemp -d /tmp/jgv-real-build.XXXXXX)"
+  temp_dirs+=("$temp_real")
   source_zip="$temp_real/realesrgan-source.zip"
   echo "正在针对当前 macOS 和 ncnn 构建 Real-ESRGAN 原生后端…"
   curl -L --fail --retry 3 --silent --show-error \
@@ -165,6 +178,7 @@ if hash_matches "$tools_dir/rife-ncnn-vulkan" "$rife_sha" && \
   echo "RIFE 4.6 已准备。"
 else
   temp_rife="$(mktemp -d /tmp/jgv-rife-setup.XXXXXX)"
+  temp_dirs+=("$temp_rife")
   partial_zip="$temp_rife/rife-partial.zip"
   rife_asset="https://api.github.com/repos/nihui/rife-ncnn-vulkan/releases/assets/82696419"
   rife_browser_asset="https://github.com/nihui/rife-ncnn-vulkan/releases/download/20221029/rife-ncnn-vulkan-20221029-macos.zip"
@@ -184,7 +198,7 @@ else
       curl_headers=(-H "Accept: application/octet-stream" -H "Authorization: Bearer $GH_TOKEN")
     fi
     curl --http1.1 -L --fail --retry 5 --retry-all-errors --retry-delay 2 \
-      --silent --show-error "${curl_headers[@]}" \
+      --silent --show-error ${curl_headers[@]+"${curl_headers[@]}"} \
       --range "$start-$end" "$download_url" --output "$part_file"
     local actual_size
     actual_size="$(wc -c < "$part_file" | tr -d '[:space:]')"
@@ -257,7 +271,7 @@ if [[ "${1:-}" == "--install" ]]; then
   xattr -d com.apple.FinderInfo "$target_app" 2>/dev/null || true
   codesign --force --deep --sign - "$target_app"
   codesign --verify --deep --strict "$target_app"
-  for backup in "${install_backups[@]}"; do
+  for backup in ${install_backups[@]+"${install_backups[@]}"}; do
     if [[ -d "$backup" ]]; then
       find "$backup" -depth -delete
       echo "新版本验证通过；已删除安装备份：$backup"

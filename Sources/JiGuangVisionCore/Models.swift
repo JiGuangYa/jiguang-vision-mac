@@ -450,6 +450,15 @@ public struct BatchProcessingFailure: Sendable, Equatable {
         self.input = input
         self.message = message
     }
+
+    /// Failures can be resubmitted only while the current mode accepts every
+    /// failed input. After a switch between image and video tasks, retrying
+    /// would replace that family's queue with files its pipeline rejects.
+    public static func retryableInputs(_ failures: [BatchProcessingFailure], for mode: TaskMode) -> [URL]? {
+        guard !failures.isEmpty,
+              failures.allSatisfy({ SupportedMedia.accepts($0.input, for: mode) }) else { return nil }
+        return failures.map(\.input)
+    }
 }
 
 public struct BatchProcessingReport: Sendable, Equatable {

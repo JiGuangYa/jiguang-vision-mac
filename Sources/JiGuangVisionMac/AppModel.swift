@@ -686,9 +686,16 @@ final class AppModel: ObservableObject {
         }
     }
 
+    var canRetryFailed: Bool {
+        !isProcessing && !isScanningFiles && BatchProcessingFailure.retryableInputs(failedItems, for: mode) != nil
+    }
+
     func retryFailed() {
         guard !isProcessing, !isScanningFiles, !failedItems.isEmpty else { return }
-        let retryInputs = failedItems.map(\.input)
+        guard let retryInputs = BatchProcessingFailure.retryableInputs(failedItems, for: mode) else {
+            alertMessage = "失败项与当前任务类型不符。请切换回原来的\(mode.expectsImages ? "视频" : "图片")任务后再重试。"
+            return
+        }
         selectedFiles = retryInputs
         retainFolderDiscoveryMarkersForCurrentQueue()
         closePreview()

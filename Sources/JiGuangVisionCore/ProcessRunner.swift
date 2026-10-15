@@ -57,6 +57,33 @@ final class LockedOutput: @unchecked Sendable {
     }
 }
 
+/// Streaming callbacks receive whole lines. Pipe reads return whatever the
+/// child has written so far, which can end inside a progress line or a
+/// multi-byte UTF-8 character; the incomplete tail waits for the next read.
+final class StreamingLineBuffer: @unchecked Sendable {
+    static let maximumPendingBytes = 65_536
+
+    private var pending = Data()
+
+    /// Returns the text through the last line terminator. A terminator-free
+    /// run longer than the bound is released as-is so memory stays bounded.
+    func append(_ data: Data) -> String? {
+        pending.append(data)
+        if let lastTerminator = pending.lastIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+            let complete = Data(pending[...lastTerminator])
+            pending = Data(pending[pending.index(after: lastTerminator)...])
+            return String(decoding: complete, as: UTF8.self)
+        }
+        return pending.count > Self.maximumPendingBytes ? flush() : nil
+    }
+
+    func flush() -> String? {
+        guard !pending.isEmpty else { return nil }
+        defer { pending = Data() }
+        return String(decoding: pending, as: UTF8.self)
+    }
+}
+
 final class CompletionGate: @unchecked Sendable {
     private let lock = NSLock()
     private var completed = false
@@ -169,10 +196,11 @@ public final class ProcessRunner: @unchecked Sendable {
                 let gate = CompletionGate()
                 let readLock = NSLock()
                 let runToken = ProcessRunToken()
+                let lineBuffer = StreamingLineBuffer()
                 let consume: @Sendable (Data) -> Void = { data in
                     output.append(data)
-                    if let onOutput {
-                        onOutput(String(decoding: data, as: UTF8.self))
+                    if let onOutput, let text = lineBuffer.append(data) {
+                        onOutput(text)
                     }
                 }
 
@@ -191,8 +219,13 @@ public final class ProcessRunner: @unchecked Sendable {
                     readLock.lock()
                     defer { readLock.unlock() }
                     autoreleasepool {
-                        guard let data = try? handle.read(upToCount: 65_536),
-                              !data.isEmpty else { return }
+                        // FileHandle.read(upToCount:) on a pipe waits until the
+                        // whole count arrives or the child exits, which held
+                        // progress lines back for entire stages.
+                        guard let data = Self.readAvailableBytes(from: handle) else {
+                            handle.readabilityHandler = nil
+                            return
+                        }
                         consume(data)
                     }
                 }
@@ -208,6 +241,9 @@ public final class ProcessRunner: @unchecked Sendable {
                             return true
                         }
                         if !consumed { break }
+                    }
+                    if let onOutput, let tail = lineBuffer.flush() {
+                        onOutput(tail)
                     }
                     readLock.unlock()
                     self?.stateLock.lock()
@@ -326,6 +362,22 @@ public final class ProcessRunner: @unchecked Sendable {
               process.isRunning,
               process.processIdentifier == processIdentifier else { return }
         _ = Darwin.kill(processIdentifier, SIGKILL)
+    }
+
+    /// Returns the bytes already buffered in the pipe without waiting for more,
+    /// or nil at end of file (or on an unrecoverable read error).
+    private static func readAvailableBytes(from handle: FileHandle) -> Data? {
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            let count = Darwin.read(handle.fileDescriptor, &buffer, buffer.count)
+            if count > 0 { return Data(buffer[..<count]) }
+            if count == 0 { return nil }
+            switch errno {
+            case EINTR: continue
+            case EAGAIN: return Data()
+            default: return nil
+            }
+        }
     }
 
     private func processEnvironment() -> [String: String] {

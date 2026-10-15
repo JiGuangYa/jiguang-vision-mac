@@ -203,7 +203,7 @@ struct JiGuangVisionMacApp: App {
                     .disabled(!model.canStart)
                 Button("仅重试失败项") { model.retryFailed() }
                     .keyboardShortcut(.return, modifiers: [.command, .shift])
-                    .disabled(model.isProcessing || model.isScanningFiles || model.failedItems.isEmpty)
+                    .disabled(!model.canRetryFailed)
                 if model.isProcessing {
                     Button("取消任务") { model.cancel() }
                         .keyboardShortcut(".", modifiers: .command)
