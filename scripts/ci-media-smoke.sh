@@ -104,9 +104,11 @@ sources=("$input"/*.png)
 [[ -f "${sources[0]}" ]]
 mkdir -p "$output"
 source_count="${#sources[@]}"
+# Upstream numbers outputs from 00000001.png; the chunk boundary trimming
+# and scene-cut replacement address frames by that numbering.
 for ((index=0; index<count; index++)); do
   source_index=$((index * source_count / count))
-  printf -v output_name '%08d.png' "$index"
+  printf -v output_name '%08d.png' "$((index + 1))"
   cp "${sources[$source_index]}" "$output/$output_name"
 done
 echo 'CI_RIFE_FIXTURE 100.00%'
@@ -185,6 +187,50 @@ JGV_RESOURCES_DIR="$fixture_resources" "$cli" interpolate "$test_dir/input.mp4" 
   > "$test_dir/percent-output.log" || fail "输出目录含 % 时视频补帧失败"
 [[ -f "$percent_output/input-RIFE-2xFPS.mp4" ]] || fail "输出目录含 % 时没有交付视频"
 
+# At 1080p a 1 GB chunk budget holds 74 source frames, so 300 frames run as
+# 5 chunks: a first chunk, interior chunks bounded on both sides, and a final
+# chunk. Audio primed before the first video frame moves the container start
+# below zero (AAC in Matroska: -21 ms, Opus in WebM: -7 ms). With these chunk
+# sizes the former -ss/-t extraction dropped 4 frames of the 29.97 FPS MKV and
+# duplicated 1 frame of the 30 FPS WebM (30 FPS MKV and 23.976 FPS WebM
+# happen to come out exact), so every source frame must become exactly two.
+multi_chunk_source_frames=300
+check_multi_chunk_video() {
+  local name="$1" rate="$2" expected_fps="$3"
+  shift 3
+  local input="$test_dir/$name"
+  local stem="${name%.*}"
+  "$ffmpeg" -hide_banner -loglevel error -y \
+    -f lavfi -i "testsrc2=size=1920x1080:rate=$rate" \
+    -f lavfi -i 'sine=frequency=440:sample_rate=48000' \
+    -frames:v "$multi_chunk_source_frames" "$@" -shortest "$input"
+  [[ "$("$ffprobe" -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "$input")" \
+    == "$multi_chunk_source_frames" ]] || fail "$name 夹具帧数不正确"
+  JGV_RESOURCES_DIR="$fixture_resources" "$cli" interpolate "$input" \
+    --fps-factor 2 --codec h264 --video-quality compact --chunk-gb 1 --output "$test_dir/multi-chunk" \
+    > "$test_dir/$stem.log" || fail "$name 多分段补帧失败"
+  local chunk_count
+  chunk_count="$(grep -o '[0-9]* 个分段' "$test_dir/$stem.log" | head -n 1 | grep -o '^[0-9]*' || true)"
+  [[ "$chunk_count" =~ ^[0-9]+$ && "$chunk_count" -ge 3 ]] || fail "$name 应拆成至少 3 个分段，实际为：${chunk_count:-未知}"
+  local output="$test_dir/multi-chunk/$stem-RIFE-2xFPS.mp4"
+  [[ -f "$output" ]] || fail "$name 多分段补帧没有交付输出"
+  local output_frames
+  output_frames="$("$ffprobe" -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "$output")"
+  [[ "$output_frames" == "$((multi_chunk_source_frames * 2))" ]] \
+    || fail "$name 分 $chunk_count 段补帧后应为 $((multi_chunk_source_frames * 2)) 帧，实际为 $output_frames 帧"
+  [[ "$("$ffprobe" -v error -select_streams a -show_entries stream=index -of csv=p=0 "$output" | wc -l | tr -d ' ')" == "1" ]] \
+    || fail "$name 多分段输出没有保留音轨"
+  JGV_RESOURCES_DIR="$fixture_resources" "$cli" audit-video "$input" "$output" \
+    --scale 1 --expected-fps "$expected_fps" --expected-frames "$((multi_chunk_source_frames * 2))" >/dev/null \
+    || fail "$name 多分段输出未通过视频审计"
+  rm -f -- "$input" "$output"
+  echo "多分段补帧通过：$name · $chunk_count 段 · $multi_chunk_source_frames → $output_frames 帧"
+}
+check_multi_chunk_video multi-chunk-29.97fps.mkv 30000/1001 59.94006 \
+  -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac
+check_multi_chunk_video multi-chunk-30fps.webm 30 60 \
+  -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -row-mt 1 -pix_fmt yuv420p -c:a libopus
+
 # A low-frame-rate CFR source must remain valid, while duplicate presentation
 # timestamps must be rejected even when stream-level rates both claim 30 FPS.
 "$ffmpeg" -hide_banner -loglevel error -y \
@@ -207,5 +253,5 @@ grep -Eiq '可变帧率|VFR|恒定帧率|CFR' \
   "$test_dir/duplicate-pts.stdout.log" "$test_dir/duplicate-pts.stderr.log" \
   || fail "重复 PTS 的拒绝信息不明确"
 
-echo "CI 媒体冒烟通过：真实 FFmpeg 解码/编码、图片/RIFE 管线、尺寸/帧率/音轨/质量闸门，以及低帧率 CFR 与重复 PTS VFR 边界均已执行"
+echo "CI 媒体冒烟通过：真实 FFmpeg 解码/编码、图片/RIFE 管线、尺寸/帧率/音轨/质量闸门、多分段补帧逐帧计数，以及低帧率 CFR 与重复 PTS VFR 边界均已执行"
 echo "说明：推理后端由确定性夹具替代；真实 GPU 推理由 hardware-media-regression 门禁负责。"
