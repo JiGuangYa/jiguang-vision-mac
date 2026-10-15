@@ -77,8 +77,10 @@ struct SelfTest {
         runDurabilityTests(into: &failures)
         runSettingsAndMediaTests(into: &failures)
         runRecoveryTests(into: &failures)
+        runRecoveryBaselineCacheTests(into: &failures)
         runVideoEstimateTests(into: &failures)
         runUpdateTokenScopeTests(into: &failures)
+        await runGenerativeTests(into: &failures)
 
         let batchReport = BatchProcessingReport(
             outputs: [URL(fileURLWithPath: "/tmp/a-output.png"), URL(fileURLWithPath: "/tmp/c-output.png")],

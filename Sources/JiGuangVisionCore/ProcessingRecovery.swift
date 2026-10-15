@@ -248,6 +248,10 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     public let journalFileURL: URL
     public let lockFileURL: URL
     private let lock = NSLock()
+    /// The baseline's identifier and the file it was read from. Ownership
+    /// checks before each journal append then cost one fstat instead of
+    /// decoding the whole baseline again. Guarded by `lock`.
+    private var cachedBaseline: (file: BaselineFileIdentity, identifier: UUID)?
     private static let clearTransactionPrefix = ".jgv-recovery-clear-"
     private static let clearPreparingPrefix = ".jgv-recovery-clear-preparing-"
     private static let clearCommittedPrefix = ".jgv-recovery-clear-committed-"
@@ -743,11 +747,31 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     }
 
     private func baselineIdentifierUnlocked() throws -> UUID? {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
-        return try JSONDecoder().decode(
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: fileURL)
+        } catch {
+            if Self.isConfirmedMissingFileError(error) {
+                cachedBaseline = nil
+                return nil
+            }
+            throw error
+        }
+        defer { try? handle.close() }
+        var status = stat()
+        guard fstat(handle.fileDescriptor, &status) == 0 else {
+            throw POSIXError(POSIXError.Code(rawValue: errno) ?? .EIO)
+        }
+        let file = BaselineFileIdentity(status)
+        if let cachedBaseline, cachedBaseline.file == file { return cachedBaseline.identifier }
+        // A new or replaced baseline is decoded in full, so a corrupt record
+        // is still refused before anything is appended to it.
+        let identifier = try JSONDecoder().decode(
             PendingProcessingSession.self,
-            from: Data(contentsOf: fileURL)
+            from: handle.readToEnd() ?? Data()
         ).identifier
+        cachedBaseline = (file, identifier)
+        return identifier
     }
 
     private func withExclusiveAccess<T>(_ operation: () throws -> T) throws -> T {
@@ -992,5 +1016,27 @@ public enum AtomicOutputCommitter {
         } catch let error as POSIXError where error.code == .EEXIST {
             return false
         }
+    }
+}
+
+/// Identifies one version of the baseline file: an atomic save replaces the
+/// inode, and an in-place edit changes the size or change time.
+private struct BaselineFileIdentity: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let size: off_t
+    let modificationSeconds: Int
+    let modificationNanoseconds: Int
+    let changeSeconds: Int
+    let changeNanoseconds: Int
+
+    init(_ status: stat) {
+        device = status.st_dev
+        inode = status.st_ino
+        size = status.st_size
+        modificationSeconds = status.st_mtimespec.tv_sec
+        modificationNanoseconds = status.st_mtimespec.tv_nsec
+        changeSeconds = status.st_ctimespec.tv_sec
+        changeNanoseconds = status.st_ctimespec.tv_nsec
     }
 }

@@ -58,6 +58,14 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         checkCancellation: @escaping CancellationCheck
     ) throws {
         try checkCancellation()
+        // Reject an oversized input from its header, before decoding it or
+        // loading the models.
+        guard let pixelSize = Self.pixelSize(at: input) else {
+            throw ProcessorError.invalidMedia("无法解码图片：\(input.lastPathComponent)")
+        }
+        guard Self.workingCanvas(sourceWidth: pixelSize.width, sourceHeight: pixelSize.height) != nil else {
+            throw ProcessorError.invalidMedia(Self.oversizedCanvasMessage)
+        }
         progress(ProgressUpdate(
             fraction: 0.01,
             stage: "加载生成式模型",
@@ -69,16 +77,16 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         guard let source = Self.loadOrientedImage(at: input) else {
             throw ProcessorError.invalidMedia("无法解码图片：\(input.lastPathComponent)")
         }
+        guard let canvas = Self.workingCanvas(sourceWidth: source.width, sourceHeight: source.height) else {
+            throw ProcessorError.invalidMedia(Self.oversizedCanvasMessage)
+        }
+        let colorSpace = Self.workingColorSpace(for: source)
         let targetWidth = source.width * 4
         let targetHeight = source.height * 4
-        let workingScale = max(4, Int(ceil(512.0 / Double(min(source.width, source.height)))))
-        let workingWidth = source.width * workingScale
-        let workingHeight = source.height * workingScale
+        let workingWidth = canvas.width
+        let workingHeight = canvas.height
         let workingPixels = workingWidth * workingHeight
-        guard workingPixels > 0, workingPixels <= Self.maximumWorkingPixels else {
-            throw ProcessorError.invalidMedia("生成式工作画布过大（最多约 4000 万像素）；请先裁切图片")
-        }
-        guard let upscaled = scaledImage(source, scale: workingScale) else {
+        guard let upscaled = scaledImage(source, scale: canvas.scale, colorSpace: colorSpace) else {
             throw ProcessorError.invalidMedia("无法创建生成式工作画布")
         }
 
@@ -108,7 +116,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
                 guard let tile = upscaled.cropping(to: CGRect(x: x, y: y, width: 512, height: 512)) else {
                     throw ProcessorError.invalidMedia("无法读取生成式分块 \(tileIndex)")
                 }
-                let inputRGBA = try Self.rgbaBytes(from: tile, width: 512, height: 512)
+                let inputRGBA = try Self.rgbaBytes(from: tile, width: 512, height: 512, colorSpace: colorSpace)
                 let generated = try autoreleasepool {
                     try inferTile(
                         tile: tile,
@@ -117,6 +125,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
                         seed: seed,
                         originX: x,
                         originY: y,
+                        colorSpace: colorSpace,
                         colorAlignment: colorAlignment,
                         checkCancellation: checkCancellation
                     )
@@ -139,7 +148,8 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
             accumulated: accumulated,
             weights: accumulatedWeights,
             width: workingWidth,
-            height: workingHeight
+            height: workingHeight,
+            colorSpace: colorSpace
         ) else {
             throw ProcessorError.invalidMedia("无法合成生成式输出")
         }
@@ -147,7 +157,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         accumulatedWeights.removeAll(keepingCapacity: false)
 
         if workingWidth != targetWidth || workingHeight != targetHeight {
-            guard let resized = resizeImage(generatedImage, width: targetWidth, height: targetHeight) else {
+            guard let resized = resizeImage(generatedImage, width: targetWidth, height: targetHeight, colorSpace: colorSpace) else {
                 throw ProcessorError.invalidMedia("无法生成目标 4x 尺寸")
             }
             generatedImage = resized
@@ -203,6 +213,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         seed: Int,
         originX: Int,
         originY: Int,
+        colorSpace: CGColorSpace,
         colorAlignment: GenerativeColorAlignment,
         checkCancellation: @escaping CancellationCheck
     ) throws -> [Float] {
@@ -221,10 +232,10 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         )
         try checkCancellation()
 
-        guard let dinoImage = resizeImage(tile, width: 448, height: 448) else {
+        guard let dinoImage = resizeImage(tile, width: 448, height: 448, colorSpace: colorSpace) else {
             throw ProcessorError.invalidMedia("无法准备 DINOv2 输入")
         }
-        let dinoRGBA = try Self.rgbaBytes(from: dinoImage, width: 448, height: 448)
+        let dinoRGBA = try Self.rgbaBytes(from: dinoImage, width: 448, height: 448, colorSpace: colorSpace)
         let dinoInput = try Self.imageArray(rgba: dinoRGBA, size: 448, normalization: .dino)
         let features = try Self.predict(model: models.vision, inputs: ["x": dinoInput], output: "slice_2")
         try checkCancellation()
@@ -251,7 +262,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
 
         let decoderInput = try Self.convert(generatedLatent, to: .float32, scale: 1 / Self.scalingFactor)
         let decoded = try Self.predict(model: models.decoder, inputs: ["z": decoderInput], output: "conv2d_33")
-        var rgb = Self.normalizedRGBValues(from: decoded)
+        var rgb = try Self.normalizedRGBValues(from: decoded)
         if colorAlignment == .adaptive {
             Self.applyAdaptiveColorAlignment(target: &rgb, sourceRGBA: inputRGBA)
         }
@@ -361,76 +372,39 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         to dataType: MLMultiArrayDataType,
         scale: Float = 1
     ) throws -> MLMultiArray {
+        let values = try CoreMLTensor.floatValues(of: source)
         let output = try MLMultiArray(shape: source.shape, dataType: dataType)
         switch dataType {
         case .float16:
-            let destination = output.dataPointer.bindMemory(to: Float16.self, capacity: output.count)
-            switch source.dataType {
-            case .float16:
-                let input = source.dataPointer.bindMemory(to: Float16.self, capacity: source.count)
-                for index in 0..<output.count { destination[index] = Float16(Float(input[index]) * scale) }
-            case .float32:
-                let input = source.dataPointer.bindMemory(to: Float.self, capacity: source.count)
-                for index in 0..<output.count { destination[index] = Float16(input[index] * scale) }
-            case .double:
-                let input = source.dataPointer.bindMemory(to: Double.self, capacity: source.count)
-                for index in 0..<output.count { destination[index] = Float16(Float(input[index]) * scale) }
-            default:
-                for index in 0..<output.count { destination[index] = Float16(source[index].floatValue * scale) }
-            }
+            let destination = output.dataPointer.bindMemory(to: Float16.self, capacity: values.count)
+            for index in values.indices { destination[index] = Float16(values[index] * scale) }
         case .float32:
-            let destination = output.dataPointer.bindMemory(to: Float.self, capacity: output.count)
-            switch source.dataType {
-            case .float16:
-                let input = source.dataPointer.bindMemory(to: Float16.self, capacity: source.count)
-                for index in 0..<output.count { destination[index] = Float(input[index]) * scale }
-            case .float32:
-                let input = source.dataPointer.bindMemory(to: Float.self, capacity: source.count)
-                for index in 0..<output.count { destination[index] = input[index] * scale }
-            case .double:
-                let input = source.dataPointer.bindMemory(to: Double.self, capacity: source.count)
-                for index in 0..<output.count { destination[index] = Float(input[index]) * scale }
-            default:
-                for index in 0..<output.count { destination[index] = source[index].floatValue * scale }
-            }
+            let destination = output.dataPointer.bindMemory(to: Float.self, capacity: values.count)
+            for index in values.indices { destination[index] = values[index] * scale }
         default:
             throw ProcessorError.invalidMedia("Core ML 张量转换类型不受支持")
         }
         return output
     }
 
-    private static func normalizedRGBValues(from array: MLMultiArray) -> [Float] {
+    /// The decoder's 3×512×512 output as interleaved RGB in 0...1. A tile
+    /// of another size or with non-finite values fails the image instead of
+    /// being blended in as a flat or black patch.
+    private static func normalizedRGBValues(from array: MLMultiArray) throws -> [Float] {
         let plane = 512 * 512
-        guard array.count >= plane * 3 else { return [Float](repeating: 0.5, count: plane * 3) }
+        let shape = array.shape.map(\.intValue)
+        guard shape.count >= 3, Array(shape.suffix(3)) == [3, 512, 512], shape.dropLast(3).allSatisfy({ $0 == 1 }) else {
+            throw ProcessorError.invalidMedia("生成式解码器输出尺寸不是 3×512×512：\(shape)")
+        }
+        let values = try CoreMLTensor.floatValues(of: array)
+        guard values.allSatisfy(\.isFinite) else {
+            throw ProcessorError.invalidMedia("生成式解码器输出包含无效数值")
+        }
         var interleaved = [Float](repeating: 0, count: plane * 3)
-        switch array.dataType {
-        case .float16:
-            let input = array.dataPointer.bindMemory(to: Float16.self, capacity: array.count)
-            for pixel in 0..<plane {
-                interleaved[pixel * 3] = normalizedDecodedValue(Float(input[pixel]))
-                interleaved[pixel * 3 + 1] = normalizedDecodedValue(Float(input[plane + pixel]))
-                interleaved[pixel * 3 + 2] = normalizedDecodedValue(Float(input[plane * 2 + pixel]))
-            }
-        case .float32:
-            let input = array.dataPointer.bindMemory(to: Float.self, capacity: array.count)
-            for pixel in 0..<plane {
-                interleaved[pixel * 3] = normalizedDecodedValue(input[pixel])
-                interleaved[pixel * 3 + 1] = normalizedDecodedValue(input[plane + pixel])
-                interleaved[pixel * 3 + 2] = normalizedDecodedValue(input[plane * 2 + pixel])
-            }
-        case .double:
-            let input = array.dataPointer.bindMemory(to: Double.self, capacity: array.count)
-            for pixel in 0..<plane {
-                interleaved[pixel * 3] = normalizedDecodedValue(Float(input[pixel]))
-                interleaved[pixel * 3 + 1] = normalizedDecodedValue(Float(input[plane + pixel]))
-                interleaved[pixel * 3 + 2] = normalizedDecodedValue(Float(input[plane * 2 + pixel]))
-            }
-        default:
-            for pixel in 0..<plane {
-                interleaved[pixel * 3] = normalizedDecodedValue(array[pixel].floatValue)
-                interleaved[pixel * 3 + 1] = normalizedDecodedValue(array[plane + pixel].floatValue)
-                interleaved[pixel * 3 + 2] = normalizedDecodedValue(array[plane * 2 + pixel].floatValue)
-            }
+        for pixel in 0..<plane {
+            interleaved[pixel * 3] = normalizedDecodedValue(values[pixel])
+            interleaved[pixel * 3 + 1] = normalizedDecodedValue(values[plane + pixel])
+            interleaved[pixel * 3 + 2] = normalizedDecodedValue(values[plane * 2 + pixel])
         }
         return interleaved
     }
@@ -529,7 +503,8 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         accumulated: [Float],
         weights: [Float],
         width: Int,
-        height: Int
+        height: Int,
+        colorSpace: CGColorSpace
     ) -> CGImage? {
         guard width > 0,
               height > 0,
@@ -567,7 +542,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
             bitsPerComponent: 8,
             bitsPerPixel: 32,
             bytesPerRow: width * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: colorSpace,
             bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
             provider: provider,
             decode: nil,
@@ -576,7 +551,21 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         )
     }
 
-    private static func rgbaBytes(from image: CGImage, width: Int, height: Int) throws -> [UInt8] {
+    /// The RGB space tiles are generated in: the source's own, so Display P3
+    /// and other wide-gamut colours are not clipped to sRGB. Grayscale, CMYK,
+    /// indexed and HDR (extended-range or PQ/HLG) sources use sRGB or
+    /// Display P3, which 8-bit tiles can represent.
+    public static func workingColorSpace(for image: CGImage) -> CGColorSpace {
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let space = image.colorSpace, space.model == .rgb else { return srgb }
+        if CGColorSpaceUsesITUR_2100TF(space) || CGColorSpaceUsesExtendedRange(space) {
+            return CGColorSpace(name: CGColorSpace.displayP3) ?? srgb
+        }
+        return space.supportsOutput ? space : srgb
+    }
+
+    /// Premultiplied 8-bit RGBA of `image` drawn at the given size in `colorSpace`.
+    public static func rgbaBytes(from image: CGImage, width: Int, height: Int, colorSpace: CGColorSpace) throws -> [UInt8] {
         var bytes = [UInt8](repeating: 0, count: width * height * 4)
         guard let context = CGContext(
             data: &bytes,
@@ -584,7 +573,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
             height: height,
             bitsPerComponent: 8,
             bytesPerRow: width * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
             throw ProcessorError.invalidMedia("无法创建图片像素缓冲区")
@@ -592,6 +581,31 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         context.interpolationQuality = .high
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         return bytes
+    }
+
+    private static let oversizedCanvasMessage = "生成式工作画布过大（最多约 4000 万像素）；请先裁切图片"
+
+    /// The canvas tiles are generated on: at least 4x, and at least 512
+    /// pixels on the short side. Nil when it would exceed the working limit.
+    public static func workingCanvas(sourceWidth: Int, sourceHeight: Int) -> (scale: Int, width: Int, height: Int)? {
+        guard sourceWidth > 0, sourceHeight > 0 else { return nil }
+        let scale = max(4, Int(ceil(512.0 / Double(min(sourceWidth, sourceHeight)))))
+        let (width, widthOverflow) = sourceWidth.multipliedReportingOverflow(by: scale)
+        let (height, heightOverflow) = sourceHeight.multipliedReportingOverflow(by: scale)
+        guard !widthOverflow, !heightOverflow else { return nil }
+        let (pixels, pixelOverflow) = width.multipliedReportingOverflow(by: height)
+        guard !pixelOverflow, pixels <= maximumWorkingPixels else { return nil }
+        return (scale, width, height)
+    }
+
+    /// Stored pixel size from the image header, without decoding pixels.
+    private static func pixelSize(at url: URL) -> (width: Int, height: Int)? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0 else { return nil }
+        return (width, height)
     }
 
     private static func loadOrientedImage(at url: URL) -> CGImage? {
@@ -608,20 +622,22 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
-    private func scaledImage(_ image: CGImage, scale: Int) -> CGImage? {
+    private func scaledImage(_ image: CGImage, scale: Int, colorSpace: CGColorSpace) -> CGImage? {
         let source = CIImage(cgImage: image)
         let transformed = source.transformed(by: CGAffineTransform(scaleX: CGFloat(scale), y: CGFloat(scale)))
-        return ciContext.createCGImage(transformed, from: transformed.extent.integral)
+        return ciContext.createCGImage(transformed, from: transformed.extent.integral, format: .RGBA8, colorSpace: colorSpace)
     }
 
-    private func resizeImage(_ image: CGImage, width: Int, height: Int) -> CGImage? {
+    private func resizeImage(_ image: CGImage, width: Int, height: Int, colorSpace: CGColorSpace) -> CGImage? {
         let source = CIImage(cgImage: image)
         let transform = CGAffineTransform(
             scaleX: CGFloat(width) / source.extent.width,
             y: CGFloat(height) / source.extent.height
         )
         let transformed = source.transformed(by: transform)
-        return ciContext.createCGImage(transformed, from: CGRect(x: 0, y: 0, width: width, height: height))
+        return ciContext.createCGImage(
+            transformed, from: CGRect(x: 0, y: 0, width: width, height: height), format: .RGBA8, colorSpace: colorSpace
+        )
     }
 
     private static func writePNG(_ image: CGImage, to output: URL, sourceURL: URL) throws {

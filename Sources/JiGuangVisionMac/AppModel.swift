@@ -145,6 +145,9 @@ final class AppModel: ObservableObject {
     private var softwareEncoderFallbackDecision: Bool?
     private var recoverySnapshotNeedsRewrite = false
     private var recoveryCleanupPending = false
+    /// True while recovery files are cleaned or prepared off the main thread;
+    /// Start and the recovery actions wait for it.
+    @Published private(set) var isCleaningRecoveryArtifacts = false
     private var activeProgressMailbox: ProgressUpdateMailbox?
     private var isRevertingFrozenConfiguration = false
     private var folderDiscoveredInputPaths = Set<String>()
@@ -239,7 +242,7 @@ final class AppModel: ObservableObject {
         let interruptedSessionIsPrepared = interruptedSession == nil || isTaskConfigurationLocked
         return processInstanceLease.isHeld &&
             !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isInstallingGenerativeModels && !isScanningFiles &&
-            interruptedSessionIsPrepared && !recoveryCleanupPending && !continuationSavePending &&
+            interruptedSessionIsPrepared && !recoveryCleanupPending && !continuationSavePending && !isCleaningRecoveryArtifacts &&
             !selectedFiles.isEmpty && toolStatus.isReady(for: mode, options: options) &&
             options.validationIssue(for: mode) == nil
     }
@@ -263,7 +266,7 @@ final class AppModel: ObservableObject {
     }
 
     var canRetryContinuationSave: Bool {
-        !isProcessing && continuationSavePending && activeProcessingSession != nil
+        !isProcessing && !isCleaningRecoveryArtifacts && continuationSavePending && activeProcessingSession != nil
     }
 
     var startActionTitle: String {
@@ -299,7 +302,7 @@ final class AppModel: ObservableObject {
             .joined(separator: "\n\n")
         return warning.isEmpty ? nil : warning
     }
-    var canRetryRecoveryCleanup: Bool { !isProcessing && recoveryCleanupPending }
+    var canRetryRecoveryCleanup: Bool { !isProcessing && !isCleaningRecoveryArtifacts && recoveryCleanupPending }
 
     private var isRetryingFailedQueue: Bool {
         guard !failedItems.isEmpty else { return false }
@@ -500,7 +503,7 @@ final class AppModel: ObservableObject {
     }
 
     func restoreInterruptedSession() {
-        guard !isProcessing, let session = interruptedSession else { return }
+        guard !isProcessing, !isCleaningRecoveryArtifacts, let session = interruptedSession else { return }
         restoredSessionPendingTakeover = nil
         preservesRecoveredOutputsOnNextStart = false
         continuationSavePending = false
@@ -609,7 +612,7 @@ final class AppModel: ObservableObject {
     }
 
     func requestDismissInterruptedSession() {
-        guard let session = interruptedSession else { return }
+        guard !isCleaningRecoveryArtifacts, let session = interruptedSession else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
         if hasPreparedSessionIdentity {
@@ -624,16 +627,37 @@ final class AppModel: ObservableObject {
             alert.addButton(withTitle: "忽略恢复记录")
         }
         guard alert.runModal() == .alertSecondButtonReturn else { return }
-        dismissInterruptedSession()
+        performRecoveryAction { await self.dismissInterruptedSession() }
     }
 
-    private func dismissInterruptedSession() {
+    /// Runs a user-initiated recovery action whose file work happens off the
+    /// main thread. Start and the other recovery actions wait until it ends.
+    private func performRecoveryAction(_ action: @escaping @MainActor () async -> Void) {
+        guard !isCleaningRecoveryArtifacts else { return }
+        isCleaningRecoveryArtifacts = true
+        Task { @MainActor in
+            await action()
+            self.isCleaningRecoveryArtifacts = false
+        }
+    }
+
+    /// Recovery-store work that may delete large work directories (video
+    /// frames can take seconds) runs off the main thread. The store
+    /// serializes its own file access.
+    private func recoveryStoreWork<T: Sendable>(
+        _ work: @escaping @Sendable (ProcessingSessionStore) throws -> T
+    ) async throws -> T {
+        let store = processingSessionStore
+        return try await Task.detached(priority: .userInitiated) { try work(store) }.value
+    }
+
+    private func dismissInterruptedSession() async {
         guard let session = interruptedSession else { return }
         let discardingPreparedContinuation = hasPreparedSessionIdentity
         let retainedOutputCount = completedOutputs.count
         let cleanupFailures: [URL]
         do {
-            cleanupFailures = try processingSessionStore.clearSessionArtifacts(for: session)
+            cleanupFailures = try await recoveryStoreWork { try $0.clearSessionArtifacts(for: session) }
         } catch {
             reportRecoveryCleanupFailure(
                 "无法清除旧恢复记录，因此尚未忽略该任务。记录与恢复卡片均保持不变，可稍后重试",
@@ -706,8 +730,11 @@ final class AppModel: ObservableObject {
             return
         }
         let preserveRecoveredOutputs = preservesRecoveredOutputsOnNextStart
-        if beginProcessing(inputs: selectedFiles, preservingCompletedOutputs: preserveRecoveredOutputs) {
-            preservesRecoveredOutputsOnNextStart = false
+        let inputs = selectedFiles
+        Task { @MainActor in
+            if await self.beginProcessing(inputs: inputs, preservingCompletedOutputs: preserveRecoveredOutputs) {
+                self.preservesRecoveredOutputsOnNextStart = false
+            }
         }
     }
 
@@ -725,11 +752,11 @@ final class AppModel: ObservableObject {
         retainFolderDiscoveryMarkersForCurrentQueue()
         closePreview()
         refreshModelRecommendation()
-        beginProcessing(inputs: retryInputs, preservingCompletedOutputs: true)
+        Task { @MainActor in await self.beginProcessing(inputs: retryInputs, preservingCompletedOutputs: true) }
     }
 
     @discardableResult
-    private func beginProcessing(inputs: [URL], preservingCompletedOutputs: Bool) -> Bool {
+    private func beginProcessing(inputs: [URL], preservingCompletedOutputs: Bool) async -> Bool {
         if let issue = options.validationIssue(for: mode) {
             alertMessage = "处理参数无效：\(issue)"
             return false
@@ -762,7 +789,9 @@ final class AppModel: ObservableObject {
                 }
             }
             do {
-                let cleanupFailures = try processingSessionStore.prepareSessionForResume(resumedSession)
+                isCleaningRecoveryArtifacts = true
+                defer { isCleaningRecoveryArtifacts = false }
+                let cleanupFailures = try await recoveryStoreWork { try $0.prepareSessionForResume(resumedSession) }
                 guard cleanupFailures.isEmpty else {
                     reportRecoveryWorkDirectoryCleanupFailure(
                         cleanupFailures,
@@ -893,17 +922,17 @@ final class AppModel: ObservableObject {
                 }
                 self.appendLog("[批量汇总] 尝试 \(report.attemptedCount) 个，成功 \(report.succeededCount) 个，失败 \(report.failedCount) 个")
                 if !self.preservesSessionForTermination { self.announceTerminalState() }
-                self.finishActiveProcessingSession()
+                await self.finishActiveProcessingSession()
             } catch is CancellationError {
                 self.drainProgressUpdates(from: progressMailbox)
-                self.applyInterruptedSessionState(terminalStage: "任务已取消")
+                await self.applyInterruptedSessionState(terminalStage: "任务已取消")
             } catch ProcessorError.cancelled {
                 self.drainProgressUpdates(from: progressMailbox)
-                self.applyInterruptedSessionState(terminalStage: "任务已取消")
+                await self.applyInterruptedSessionState(terminalStage: "任务已取消")
             } catch ProcessorError.encoderFallbackDeclined {
                 self.drainProgressUpdates(from: progressMailbox)
                 self.appendLog("硬件视频编码不可用，用户取消了本次 CPU 编码回退")
-                self.applyInterruptedSessionState(terminalStage: "任务已取消")
+                await self.applyInterruptedSessionState(terminalStage: "任务已取消")
             } catch ProcessorError.recoveryCheckpointFailed(let change, let detail) {
                 self.drainProgressUpdates(from: progressMailbox)
                 // A completed change means the output rename has already
@@ -925,7 +954,7 @@ final class AppModel: ObservableObject {
                 if self.persistActiveProcessingSession(
                     failureContext: "恢复检查点写入失败，且无法改写包含已发布输出的完整续跑点"
                 ) {
-                    self.applyInterruptedSessionState(
+                    await self.applyInterruptedSessionState(
                         terminalStage: "处理已暂停",
                         failureDetail: safeSummary
                     )
@@ -950,7 +979,7 @@ final class AppModel: ObservableObject {
                 self.terminalDiagnosticFailure = technicalDetail
                 self.alertMessage = "\(safeSummary)\n\n完整技术信息已保留在折叠的处理日志中。"
                 self.appendLog(technicalDetail)
-                self.applyInterruptedSessionState(
+                await self.applyInterruptedSessionState(
                     terminalStage: "处理已暂停",
                     failureDetail: safeSummary
                 )
@@ -969,7 +998,7 @@ final class AppModel: ObservableObject {
     private func applyInterruptedSessionState(
         terminalStage: String,
         failureDetail: String? = nil
-    ) {
+    ) async {
         guard let session = activeProcessingSession else {
             selectedFiles.removeAll()
             folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
@@ -1006,7 +1035,7 @@ final class AppModel: ObservableObject {
             appendLog("[任务续跑] 取消边界前所有输出均已提交，无剩余队列")
             if !preservesSessionForTermination { announceTerminalState() }
             preservesSessionForTermination = false
-            finishActiveProcessingSession()
+            await finishActiveProcessingSession()
             return
         }
 
@@ -1044,7 +1073,7 @@ final class AppModel: ObservableObject {
 
     func retryContinuationSave() {
         guard canRetryContinuationSave else { return }
-        applyInterruptedSessionState(terminalStage: "任务已暂停")
+        performRecoveryAction { await self.applyInterruptedSessionState(terminalStage: "任务已暂停") }
     }
 
     /// Every configuration mutator passes through here, so controls outside
@@ -1125,9 +1154,9 @@ final class AppModel: ObservableObject {
         if let remainingInputs = activeProcessingSession?.remainingInputs {
             if remainingInputs.isEmpty {
                 preservesSessionForTermination = false
-                finishActiveProcessingSession()
+                await finishActiveProcessingSession()
             } else {
-                applyInterruptedSessionState(terminalStage: "任务已暂停")
+                await applyInterruptedSessionState(terminalStage: "任务已暂停")
             }
         }
         guard !continuationSavePending, !recoveryCleanupPending else {
@@ -1139,6 +1168,10 @@ final class AppModel: ObservableObject {
 
     func retryRecoveryCleanup() {
         guard canRetryRecoveryCleanup else { return }
+        performRecoveryAction { await self.retryRecoveryCleanupNow() }
+    }
+
+    private func retryRecoveryCleanupNow() async {
         guard let activeProcessingSession else {
             let message = "无法确认残留恢复记录的任务所有者，未执行无主清理；请重启应用重新读取记录。"
             recoveryRecordCleanupWarning = message
@@ -1147,9 +1180,7 @@ final class AppModel: ObservableObject {
             return
         }
         do {
-            let cleanupFailures = try processingSessionStore.clearSessionArtifacts(
-                for: activeProcessingSession
-            )
+            let cleanupFailures = try await recoveryStoreWork { try $0.clearSessionArtifacts(for: activeProcessingSession) }
             guard cleanupFailures.isEmpty else {
                 reportRecoveryWorkDirectoryCleanupFailure(
                     cleanupFailures,
@@ -1251,13 +1282,11 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func finishActiveProcessingSession() {
+    private func finishActiveProcessingSession() async {
         guard !preservesSessionForTermination else { return }
         guard let activeProcessingSession else { return }
         do {
-            let cleanupFailures = try processingSessionStore.clearSessionArtifacts(
-                for: activeProcessingSession
-            )
+            let cleanupFailures = try await recoveryStoreWork { try $0.clearSessionArtifacts(for: activeProcessingSession) }
             guard cleanupFailures.isEmpty else {
                 recoveryCleanupPending = true
                 if stageDetail.contains("临时文件已清理") {

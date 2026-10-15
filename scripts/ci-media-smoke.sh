@@ -179,6 +179,19 @@ video_output="$test_dir/output/input-RIFE-2xFPS.mp4"
 JGV_RESOURCES_DIR="$fixture_resources" "$cli" audit-video \
   "$test_dir/input.mp4" "$video_output" --scale 1 --expected-fps 8 --expected-frames 16 >/dev/null
 
+# A 2x upscale with a model that always infers at 4x is resized by the
+# encoder; no separate pass writes another set of PNG frames.
+JGV_RESOURCES_DIR="$fixture_resources" "$cli" video-upscale "$test_dir/input.mp4" \
+  --scale 2 --model realesrgan-x4plus --codec h264 --video-quality compact --output "$test_dir/upscaled" \
+  > "$test_dir/video-upscale.log" || fail "2x 视频超分失败"
+upscaled_output="$test_dir/upscaled/input-AI-2x.mp4"
+[[ -f "$upscaled_output" ]] || fail "2x 视频超分没有交付输出"
+[[ "$("$ffprobe" -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$upscaled_output")" == "128x96" ]] \
+  || fail "2x 视频超分输出尺寸不正确"
+if grep -q '生成目标倍率' "$test_dir/video-upscale.log"; then fail "2x 视频超分不应再单独写一套缩放帧"; fi
+JGV_RESOURCES_DIR="$fixture_resources" "$cli" audit-video \
+  "$test_dir/input.mp4" "$upscaled_output" --scale 2 --expected-fps 4 --expected-frames 8 >/dev/null
+
 # FFmpeg reads `%` in frame-sequence paths as a pattern; the staging folders
 # live inside the output directory, so its name must be escaped.
 percent_output="$test_dir/50%off"

@@ -1604,10 +1604,18 @@ public final class MediaProcessor: @unchecked Sendable {
 
             var processedFrames = sourceFrames
             var processedFrameCount = sourceCount
+            var encodeResizeFilter: String?
             if mode.performsUpscale {
                 guard let realESRGAN = tools.realESRGAN, let realESRGANModels = tools.realESRGANModels else { throw ProcessorError.missingTools("缺少 Real-ESRGAN") }
                 let inferenceScale = options.model.inferenceScale(for: options.scale)
-                let requiresResize = inferenceScale != options.scale
+                // RIFE needs frames at the target size; otherwise the encoder
+                // resizes while reading, without another set of PNG frames.
+                let requiresResize = Self.resizesVideoFramesBeforeEncoding(
+                    mode: mode, inferenceScale: inferenceScale, requestedScale: options.scale
+                )
+                if inferenceScale != options.scale && !requiresResize {
+                    encodeResizeFilter = resizeFilter(from: inferenceScale, to: options.scale)
+                }
                 try FileManager.default.createDirectory(at: upscaledFrames, withIntermediateDirectories: true)
                 progress(ProgressUpdate(
                     fraction: chunkBase + chunkSpan * 0.16,
@@ -1626,7 +1634,7 @@ public final class MediaProcessor: @unchecked Sendable {
                     maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                     onOutput: realESRGANProgressForwarder(
                         start: chunkBase + chunkSpan * 0.16,
-                        end: chunkBase + chunkSpan * (requiresResize ? (mode.performsInterpolation ? 0.52 : 0.70) : (mode.performsInterpolation ? 0.58 : 0.78)),
+                        end: chunkBase + chunkSpan * (requiresResize ? 0.52 : (mode.performsInterpolation ? 0.58 : 0.78)),
                         stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
                         expectedItemCount: sourceCount,
                         costKey: AIUpscaleCostKey(model: options.model, requestedScale: options.scale, usesTTA: options.useTTA),
@@ -1651,7 +1659,7 @@ public final class MediaProcessor: @unchecked Sendable {
                     try checkCancellation()
                     try FileManager.default.createDirectory(at: resizedFrames, withIntermediateDirectories: true)
                     progress(ProgressUpdate(
-                        fraction: chunkBase + chunkSpan * (mode.performsInterpolation ? 0.53 : 0.71),
+                        fraction: chunkBase + chunkSpan * 0.53,
                         stage: "生成目标倍率 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
                         detail: "原生 \(inferenceScale)x 推理 → 高质量 \(options.scale)x"
                     ))
@@ -1666,8 +1674,8 @@ public final class MediaProcessor: @unchecked Sendable {
                         ],
                         maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                         onOutput: ffmpegProgressForwarder(
-                            start: chunkBase + chunkSpan * (mode.performsInterpolation ? 0.53 : 0.71),
-                            end: chunkBase + chunkSpan * (mode.performsInterpolation ? 0.59 : 0.80),
+                            start: chunkBase + chunkSpan * 0.53,
+                            end: chunkBase + chunkSpan * 0.59,
                             stage: "生成目标倍率 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
                             expectedFrameCount: sourceCount,
                             progress: progress
@@ -1800,7 +1808,9 @@ public final class MediaProcessor: @unchecked Sendable {
             ))
             _ = try await runner.run(
                 executable: ffmpeg,
-                arguments: encodeArguments(frames: processedFrames, fps: targetFPS, encoder: encoder, output: segmentURL),
+                arguments: encodeArguments(
+                    frames: processedFrames, fps: targetFPS, encoder: encoder, resizeFilter: encodeResizeFilter, output: segmentURL
+                ),
                 maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                 onOutput: ffmpegProgressForwarder(
                     start: chunkBase + chunkSpan * 0.82,
@@ -2011,7 +2021,9 @@ public final class MediaProcessor: @unchecked Sendable {
         var bytesPerSourceFrame = sourceBytes
         if mode.performsUpscale {
             bytesPerSourceFrame += inferenceBytes
-            if inferenceScale != options.scale { bytesPerSourceFrame += enhancedBytes }
+            if Self.resizesVideoFramesBeforeEncoding(mode: mode, inferenceScale: inferenceScale, requestedScale: options.scale) {
+                bytesPerSourceFrame += enhancedBytes
+            }
         }
         if mode.performsInterpolation { bytesPerSourceFrame += enhancedBytes * interpolationMultiplier }
 
@@ -2300,13 +2312,27 @@ public final class MediaProcessor: @unchecked Sendable {
         )
     }
 
-    private func encodeArguments(frames: URL, fps: Double, encoder: VideoEncoder, output: URL) -> [String] {
+    private func encodeArguments(
+        frames: URL, fps: Double, encoder: VideoEncoder, resizeFilter: String? = nil, output: URL
+    ) -> [String] {
         [
             "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
             "-framerate", Self.frameRateArgument(fps),
             "-i", Self.frameSequencePattern(in: frames),
-            "-an", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-an", "-vf", Self.videoEncodeFilter(resize: resizeFilter),
         ] + encoder.arguments + ["-pix_fmt", "yuv420p", "-movflags", "+faststart", output.path]
+    }
+
+    /// Frames are resized to the requested scale as a separate PNG pass only
+    /// when RIFE interpolates them afterwards; otherwise the encoder does it.
+    public static func resizesVideoFramesBeforeEncoding(mode: TaskMode, inferenceScale: Int, requestedScale: Int) -> Bool {
+        mode.performsUpscale && inferenceScale != requestedScale && mode.performsInterpolation
+    }
+
+    /// The encoder's filter: an optional resize, then even dimensions for 4:2:0.
+    public static func videoEncodeFilter(resize: String?) -> String {
+        let evenDimensions = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+        return resize.map { "\($0),\(evenDimensions)" } ?? evenDimensions
     }
 
     private func realESRGANArguments(

@@ -411,12 +411,14 @@ struct ContentView: View {
                         .buttonStyle(.bordered)
                         .accessibilityLabel(model.isTaskConfigurationLocked ? "放弃剩余任务并保留已完成输出" : "忽略上次任务")
                         .accessibilityIdentifier("recovery.dismiss")
+                        .disabled(model.isCleaningRecoveryArtifacts)
                     if !model.isTaskConfigurationLocked {
                         Button("恢复任务", action: model.restoreInterruptedSession)
                             .buttonStyle(.borderedProminent)
                             .tint(.orange)
                             .accessibilityLabel("恢复上次未完成任务")
                             .accessibilityIdentifier("recovery.restore")
+                            .disabled(model.isCleaningRecoveryArtifacts)
                     }
                 }
                 .padding(15)

@@ -251,22 +251,53 @@ public enum PhotoFidelityProcessor {
             }
         }
         let globalWeight = Int((strength * 4096).rounded())
-        for y in 0..<height {
-            if y % 32 == 0 { try checkCancellation() }
-            for x in 0..<width {
-                let pixel = y * width + x, offset = pixel * 4
-                let weight = globalWeight * (255 - Int(mask[pixel])) / 255
-                if weight == 0 { continue }
-                let sourceAlpha = Int(baseBytes[offset + 3]), detailAlpha = Int(aiBytes[offset + 3])
-                // Keep original transparency, including when the model altered alpha.
-                for channel in 0..<3 {
-                    let adjusted = detailAlpha == 0 ? Int(baseBytes[offset + channel]) :
-                        min(sourceAlpha, (Int(aiBytes[offset + channel]) * sourceAlpha + detailAlpha / 2) / detailAlpha)
-                    baseBytes[offset + channel] = UInt8((Int(baseBytes[offset + channel]) * (4096 - weight) + adjusted * weight + 2048) / 4096)
+        if globalWeight > 0 {
+            // Rows are blended in parallel bands. Cancellation is checked on
+            // the calling thread between batches, where its closure is valid.
+            let batchRows = 256
+            let bandCount = max(1, ProcessInfo.processInfo.activeProcessorCount)
+            try mask.withUnsafeBufferPointer { maskBytes in
+                let buffers = BlendBuffers(mask: maskBytes, base: baseBytes, detail: aiBytes)
+                var batchStart = 0
+                while batchStart < height {
+                    try checkCancellation()
+                    let batchEnd = min(height, batchStart + batchRows)
+                    let bandRows = (batchEnd - batchStart + bandCount - 1) / bandCount
+                    let firstRow = batchStart
+                    DispatchQueue.concurrentPerform(iterations: (batchEnd - batchStart + bandRows - 1) / bandRows) { band in
+                        let start = firstRow + band * bandRows
+                        blendRows(start..<min(batchEnd, start + bandRows), width: width, globalWeight: globalWeight, buffers: buffers)
+                    }
+                    batchStart = batchEnd
                 }
             }
         }
         guard let result = baseline.makeImage() else { throw ProcessorError.invalidMedia("无法生成保真结果") }
         return result
+    }
+
+    /// The canvases shared by the parallel blend; each band writes its own rows.
+    private struct BlendBuffers: @unchecked Sendable {
+        let mask: UnsafeBufferPointer<UInt8>
+        let base: UnsafeMutablePointer<UInt8>
+        let detail: UnsafeMutablePointer<UInt8>
+    }
+
+    private static func blendRows(_ rows: Range<Int>, width: Int, globalWeight: Int, buffers: BlendBuffers) {
+        let mask = buffers.mask, base = buffers.base, detail = buffers.detail
+        for y in rows {
+            for x in 0..<width {
+                let pixel = y * width + x, offset = pixel * 4
+                let weight = globalWeight * (255 - Int(mask[pixel])) / 255
+                if weight == 0 { continue }
+                let sourceAlpha = Int(base[offset + 3]), detailAlpha = Int(detail[offset + 3])
+                // Keep original transparency, including when the model altered alpha.
+                for channel in 0..<3 {
+                    let adjusted = detailAlpha == 0 ? Int(base[offset + channel]) :
+                        min(sourceAlpha, (Int(detail[offset + channel]) * sourceAlpha + detailAlpha / 2) / detailAlpha)
+                    base[offset + channel] = UInt8((Int(base[offset + channel]) * (4096 - weight) + adjusted * weight + 2048) / 4096)
+                }
+            }
+        }
     }
 }
