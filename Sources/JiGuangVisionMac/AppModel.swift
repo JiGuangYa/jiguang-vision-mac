@@ -116,6 +116,7 @@ final class AppModel: ObservableObject {
     let previewProcessor = MediaProcessor()
     let generativeModelInstaller = GenerativeModelInstaller()
     let generativeModelDestinationURL: URL
+    let dialogs: AppDialogPresenting
     private var processingTask: Task<Void, Never>?
     private var recommendationTask: Task<Void, Never>?
     private var fileScanTask: Task<Void, Never>?
@@ -158,8 +159,10 @@ final class AppModel: ObservableObject {
 
     init(
         defaults: UserDefaults = .standard,
+        dialogs: AppDialogPresenting = AppKitDialogs(),
         processingSessionStore: @autoclosure () -> ProcessingSessionStore = ProcessingSessionStore()
     ) {
+        self.dialogs = dialogs
         let processInstanceLease = JiGuangInstanceLease.shared
         let uiSmokeTestRoot = ProcessInfo.processInfo.environment["JGV_UI_SMOKE_TEST_ROOT"]
             .map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL }
@@ -338,14 +341,13 @@ final class AppModel: ObservableObject {
 
     func chooseFiles() {
         guard !isProcessing, !isScanningFiles, allowTaskConfigurationEditing() else { return }
-        let panel = NSOpenPanel()
-        panel.title = mode.expectsImages ? "选择要超分的图片" : "选择要处理的视频"
-        panel.prompt = "添加"
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.allowedContentTypes = mode.expectsImages ? [.image] : [.movie, .video]
-        if panel.runModal() == .OK { addURLs(panel.urls) }
+        let urls = dialogs.chooseItems(AppOpenPanel(
+            title: mode.expectsImages ? "选择要超分的图片" : "选择要处理的视频",
+            prompt: "添加",
+            allowsMultipleSelection: true,
+            allowedContentTypes: mode.expectsImages ? [.image] : [.movie, .video]
+        ))
+        if !urls.isEmpty { addURLs(urls) }
     }
 
     func openExternalURLs(_ urls: [URL]) {
@@ -396,25 +398,18 @@ final class AppModel: ObservableObject {
 
     func chooseFolder() {
         guard !isProcessing, !isScanningFiles, allowTaskConfigurationEditing() else { return }
-        let panel = NSOpenPanel()
-        panel.title = "选择素材文件夹"
-        panel.prompt = "扫描文件夹"
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        if panel.runModal() == .OK, let directory = panel.url { addDirectory(directory) }
+        let directory = dialogs.chooseItems(AppOpenPanel(
+            title: "选择素材文件夹", prompt: "扫描文件夹", canChooseFiles: false, canChooseDirectories: true
+        )).first
+        if let directory { addDirectory(directory) }
     }
 
     func chooseOutputDirectory() {
         guard allowTaskConfigurationEditing() else { return }
-        let panel = NSOpenPanel()
-        panel.title = "选择输出目录"
-        panel.prompt = "选择"
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        if panel.runModal() == .OK { options.outputDirectory = panel.url }
+        let directory = dialogs.chooseItems(AppOpenPanel(
+            title: "选择输出目录", prompt: "选择", canChooseFiles: false, canChooseDirectories: true, canCreateDirectories: true
+        )).first
+        if let directory { options.outputDirectory = directory }
     }
 
     func useDefaultOutputDirectory() {
@@ -613,20 +608,20 @@ final class AppModel: ObservableObject {
 
     func requestDismissInterruptedSession() {
         guard !isCleaningRecoveryArtifacts, let session = interruptedSession else { return }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        if hasPreparedSessionIdentity {
-            alert.messageText = "放弃剩余 \(session.remainingInputs.count) 个任务？"
-            alert.informativeText = "已完成的 \(session.completedOutputs.count) 个输出不会被删除，但安全续跑点和剩余队列会被清除。此操作无法撤销。"
-            alert.addButton(withTitle: "继续保留")
-            alert.addButton(withTitle: "放弃剩余任务")
-        } else {
-            alert.messageText = "忽略这份任务恢复记录？"
-            alert.informativeText = "已完成输出不会被删除，但剩余队列和恢复点会被清除。此操作无法撤销。"
-            alert.addButton(withTitle: "继续保留")
-            alert.addButton(withTitle: "忽略恢复记录")
-        }
-        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        let dialog = hasPreparedSessionIdentity
+            ? AppDialog(
+                style: .warning,
+                message: "放弃剩余 \(session.remainingInputs.count) 个任务？",
+                detail: "已完成的 \(session.completedOutputs.count) 个输出不会被删除，但安全续跑点和剩余队列会被清除。此操作无法撤销。",
+                buttons: ["继续保留", "放弃剩余任务"]
+            )
+            : AppDialog(
+                style: .warning,
+                message: "忽略这份任务恢复记录？",
+                detail: "已完成输出不会被删除，但剩余队列和恢复点会被清除。此操作无法撤销。",
+                buttons: ["继续保留", "忽略恢复记录"]
+            )
+        guard dialogs.choose(dialog) == 1 else { return }
         performRecoveryAction { await self.dismissInterruptedSession() }
     }
 
@@ -1111,20 +1106,19 @@ final class AppModel: ObservableObject {
         let failedChecks = request.failedHardwareChecks
             .map { "• \($0)" }
             .joined(separator: "\n")
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "Apple 硬件编码未通过预检"
-        alert.informativeText = """
-        目标视频：\(request.targetSize.description)（\(request.requestedCodec.title)）
+        let decision = dialogs.choose(AppDialog(
+            style: .warning,
+            message: "Apple 硬件编码未通过预检",
+            detail: """
+            目标视频：\(request.targetSize.description)（\(request.requestedCodec.title)）
 
-        未通过的硬件预检：
-        \(failedChecks)
+            未通过的硬件预检：
+            \(failedChecks)
 
-        可以仅为本次任务改用 \(request.softwareEncoderTitle)。处理会更慢、耗电可能增加，但不会修改已保存的编码设置。
-        """
-        alert.addButton(withTitle: "仅本次改用 CPU")
-        alert.addButton(withTitle: "取消任务")
-        let decision = alert.runModal() == .alertFirstButtonReturn
+            可以仅为本次任务改用 \(request.softwareEncoderTitle)。处理会更慢、耗电可能增加，但不会修改已保存的编码设置。
+            """,
+            buttons: ["仅本次改用 CPU", "取消任务"]
+        )) == 0
         softwareEncoderFallbackDecision = decision
         return decision
     }
