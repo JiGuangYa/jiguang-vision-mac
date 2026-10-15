@@ -102,7 +102,10 @@ struct WorkspaceCanvas: View {
     let url: URL
     let onLoadStarted: () -> Void
     let onLoadCompleted: (WorkspaceMedia?) -> Void
+    @VisionAccessibility private var accessibility
     @State private var media: WorkspaceMedia?
+
+    private var floatsHeader: Bool { accessibility.floatsControlsOnGlass }
     @State private var failure: String?
     @State private var revision = 0
     var body: some View {
@@ -135,7 +138,10 @@ struct WorkspaceCanvas: View {
                     .help("重新加载当前素材预览")
                     .accessibilityIdentifier("workspace.preview.reload")
             }
-            .padding(.horizontal, 20).padding(.vertical, 12)
+            .padding(.horizontal, floatsHeader ? 14 : 20)
+            .padding(.vertical, floatsHeader ? 6 : 12)
+            .anchorPreference(key: PreviewHeaderBoundsKey.self, value: .bounds) { floatsHeader ? $0 : nil }
+            .padding([.horizontal, .top], floatsHeader ? 12 : 0)
             GeometryReader { geometry in
                 ZStack {
                     Color(nsColor: .underPageBackgroundColor)
@@ -173,8 +179,30 @@ struct WorkspaceCanvas: View {
                 .clipped()
             }
         }
+        // The floating glass header sits over the canvas colour rather than
+        // on a separate opaque row. A view background stays within the
+        // canvas; the ShapeStyle overload would extend into the safe area and
+        // widen the preview's frame past compact windows.
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("workspace.preview")
+        // The glass header and the canvas colour behind it are drawn outside
+        // the preview's accessibility group: a glass layer inside the group
+        // widened its reported frame past the window after a resize.
+        .backgroundPreferenceValue(PreviewHeaderBoundsKey.self) { anchor in
+            if floatsHeader {
+                GeometryReader { proxy in
+                    Color(nsColor: .underPageBackgroundColor)
+                    if let anchor {
+                        let bounds = proxy[anchor]
+                        Color.clear
+                            .visionFloatingGlass(.capsule, padded: false) { $0 }
+                            .frame(width: bounds.width, height: bounds.height)
+                            .offset(x: bounds.minX, y: bounds.minY)
+                    }
+                }
+                .accessibilityHidden(true)
+            }
+        }
         .task(id: revision) {
             onLoadStarted()
             media = nil; failure = nil
@@ -242,7 +270,11 @@ struct WorkspaceQueue: View {
     var body: some View {
         VStack(spacing: 0) {
             if expanded {
-                Rectangle().fill(Color(nsColor: .separatorColor).opacity(accessibility.emphasizesBoundaries ? 1 : 0.5))
+                // On glass systems the canvas colour already marks the edge;
+                // only the grabber remains, as with native split views.
+                Rectangle().fill(accessibility.floatsControlsOnGlass
+                        ? Color.clear
+                        : Color(nsColor: .separatorColor).opacity(accessibility.emphasizesBoundaries ? 1 : 0.5))
                     .frame(height: 8)
                     .overlay {
                         Capsule().fill(accessibility.emphasizesBoundaries ? Color.primary : Color.secondary)
@@ -303,6 +335,8 @@ struct WorkspaceQueue: View {
                     }
                 }
                 .listStyle(.inset)
+                // One content background under the floating glass controls.
+                .scrollContentBackground(accessibility.floatsControlsOnGlass ? .hidden : .automatic)
                 .frame(height: max(60, height - 42))
                 .accessibilityIdentifier("queue.list")
             }
@@ -344,5 +378,13 @@ private struct WorkspaceQueueRow: View, Equatable {
         .padding(.vertical, 2)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("workspace.queue.item.\(url.lastPathComponent)")
+    }
+}
+
+private struct PreviewHeaderBoundsKey: PreferenceKey {
+    static let defaultValue: Anchor<CGRect>? = nil
+
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = value ?? nextValue()
     }
 }
