@@ -1,9 +1,6 @@
 import Darwin
 import Foundation
 
-@_silgen_name("flock")
-private func jgvSystemFlock(_ descriptor: Int32, _ operation: Int32) -> Int32
-
 /// A durable description of work that had started but did not reach a normal
 /// terminal state. The app updates it after every committed output so a crash
 /// never turns already-finished files back into unknown work.
@@ -200,13 +197,12 @@ public enum ProcessingSessionStoreError: LocalizedError, Equatable {
 public final class ProcessLifetimeLease: @unchecked Sendable {
     public let fileURL: URL
     public let acquisitionError: String?
-    private let stateLock = NSLock()
-    private var descriptor: Int32
+    private let fileLock: AdvisoryFileLock?
 
     public init(fileURL: URL) {
         self.fileURL = fileURL
         let result = Self.acquire(fileURL: fileURL)
-        descriptor = result.descriptor
+        fileLock = result.lock
         acquisitionError = result.error
     }
 
@@ -215,46 +211,35 @@ public final class ProcessLifetimeLease: @unchecked Sendable {
     }
 
     public var isHeld: Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return descriptor >= 0
+        fileLock?.isHeld ?? false
     }
 
     public func release() {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        guard descriptor >= 0 else { return }
-        _ = jgvSystemFlock(descriptor, LOCK_UN)
-        _ = Darwin.close(descriptor)
-        descriptor = -1
+        fileLock?.release()
     }
 
-    private static func acquire(fileURL: URL) -> (descriptor: Int32, error: String?) {
+    private static func acquire(fileURL: URL) -> (lock: AdvisoryFileLock?, error: String?) {
         do {
             try FileManager.default.createDirectory(
                 at: fileURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
         } catch {
-            return (-1, "无法创建单实例锁目录：\(error.localizedDescription)")
+            return (nil, "无法创建单实例锁目录：\(error.localizedDescription)")
         }
 
-        let descriptor = fileURL.path.withCString { path in
-            Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
-        }
-        guard descriptor >= 0 else {
-            return (-1, "无法打开单实例锁：\(String(cString: strerror(errno)))")
-        }
-        while jgvSystemFlock(descriptor, LOCK_EX | LOCK_NB) != 0 {
-            let code = errno
-            if code == EINTR { continue }
-            _ = Darwin.close(descriptor)
-            if code == EWOULDBLOCK {
-                return (-1, "另一个实例正在使用任务恢复记录。为避免两个实例互相覆盖或清除任务，此实例将退出。")
+        do {
+            return (try AdvisoryFileLock.acquire(at: fileURL, blocking: false), nil)
+        } catch AdvisoryFileLock.AcquisitionError.contended {
+            return (nil, "另一个实例正在使用任务恢复记录。为避免两个实例互相覆盖或清除任务，此实例将退出。")
+        } catch let error as AdvisoryFileLock.AcquisitionError {
+            if case .cannotOpen = error {
+                return (nil, "无法打开单实例锁：\(error.systemMessage)")
             }
-            return (-1, "无法获取单实例锁：\(String(cString: strerror(code)))")
+            return (nil, "无法获取单实例锁：\(error.systemMessage)")
+        } catch {
+            return (nil, "无法获取单实例锁：\(error.localizedDescription)")
         }
-        return (descriptor, nil)
     }
 }
 
@@ -405,9 +390,15 @@ public final class ProcessingSessionStore: @unchecked Sendable {
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        try encoder.encode(session).write(to: fileURL, options: [.atomic])
-        try synchronizeFile(at: fileURL)
-        try synchronizeDirectory(at: parent)
+        // `Data.write(options: .atomic)` renames before anything is synced, so
+        // a power loss could leave the new name pointing at unwritten blocks.
+        // The shared writer syncs the temporary file before the rename and
+        // fully syncs the parent after it.
+        try DurableFileSystem.writeAtomically(
+            encoder.encode(session),
+            to: fileURL,
+            temporaryPrefix: ".jgv-recovery-baseline-"
+        )
         if FileManager.default.fileExists(atPath: journalFileURL.path) {
             try FileManager.default.removeItem(at: journalFileURL)
             try synchronizeDirectory(at: parent)
@@ -453,7 +444,8 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             data.append(0x0A)
         }
 
-        if !FileManager.default.fileExists(atPath: journalFileURL.path) {
+        let createdJournal = !FileManager.default.fileExists(atPath: journalFileURL.path)
+        if createdJournal {
             guard FileManager.default.createFile(atPath: journalFileURL.path, contents: nil) else {
                 throw CocoaError(.fileWriteUnknown)
             }
@@ -483,8 +475,16 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             }
         }
         try handle.write(contentsOf: data)
-        try handle.synchronize()
-        try synchronizeDirectory(at: parent)
+        try DurableFileSystem.synchronize(
+            descriptor: handle.fileDescriptor,
+            path: journalFileURL.path,
+            level: .full
+        )
+        // Appending never changes the parent's entries; only a journal created
+        // by this call needs its directory entry made durable.
+        if createdJournal {
+            try synchronizeDirectory(at: parent)
+        }
     }
 
     private static func isSyntacticallyCompleteJSON(_ data: Data) -> Bool {
@@ -756,19 +756,13 @@ public final class ProcessingSessionStore: @unchecked Sendable {
 
         let parent = lockFileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        let descriptor = lockFileURL.path.withCString { path in
-            Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        let fileLock: AdvisoryFileLock
+        do {
+            fileLock = try AdvisoryFileLock.acquire(at: lockFileURL, blocking: true)
+        } catch let error as AdvisoryFileLock.AcquisitionError {
+            throw ProcessingSessionStoreError.advisoryLockFailed(error.systemMessage)
         }
-        guard descriptor >= 0 else {
-            throw ProcessingSessionStoreError.advisoryLockFailed(Self.posixMessage(errno))
-        }
-        defer { _ = Darwin.close(descriptor) }
-
-        while jgvSystemFlock(descriptor, LOCK_EX) != 0 {
-            if errno == EINTR { continue }
-            throw ProcessingSessionStoreError.advisoryLockFailed(Self.posixMessage(errno))
-        }
-        defer { _ = jgvSystemFlock(descriptor, LOCK_UN) }
+        defer { fileLock.release() }
 
         try recoverClearTransactionsUnlocked()
         return try operation()
@@ -894,32 +888,8 @@ public final class ProcessingSessionStore: @unchecked Sendable {
         return UUID(uuidString: String(name.dropFirst(clearTransactionPrefix.count)))
     }
 
-    private func synchronizeFile(at url: URL) throws {
-        let handle = try FileHandle(forUpdating: url)
-        defer { try? handle.close() }
-        try handle.synchronize()
-    }
-
     private func synchronizeDirectory(at url: URL) throws {
-        try Self.synchronizeDirectory(at: url)
-    }
-
-    private static func synchronizeDirectory(at url: URL) throws {
-        let descriptor = url.path.withCString { path in
-            Darwin.open(path, O_RDONLY | O_CLOEXEC)
-        }
-        guard descriptor >= 0 else {
-            throw POSIXError(POSIXError.Code(rawValue: errno) ?? .EIO)
-        }
-        defer { _ = Darwin.close(descriptor) }
-        while Darwin.fsync(descriptor) != 0 {
-            if errno == EINTR { continue }
-            throw POSIXError(POSIXError.Code(rawValue: errno) ?? .EIO)
-        }
-    }
-
-    private static func posixMessage(_ code: Int32) -> String {
-        String(cString: strerror(code))
+        try DurableFileSystem.synchronizeDirectory(url)
     }
 
     public static func defaultFileURL() -> URL {
@@ -957,8 +927,20 @@ public enum AtomicOutputCommitter {
             throw ProcessorError.invalidMedia("暂存输出不存在，无法提交")
         }
 
+        // Only ordering is needed here: the staged bytes must not become
+        // durable after the rename that publishes them. The directory sync
+        // below and the caller's recovery checkpoint are full syncs.
         let handle = try FileHandle(forUpdating: stagedOutput)
-        try handle.synchronize()
+        do {
+            try DurableFileSystem.synchronize(
+                descriptor: handle.fileDescriptor,
+                path: stagedOutput.path,
+                level: .barrier
+            )
+        } catch {
+            try? handle.close()
+            throw error
+        }
         try handle.close()
 
         let directory = preferredDestination.deletingLastPathComponent()
@@ -982,7 +964,7 @@ public enum AtomicOutputCommitter {
                 // directory entry without invoking cancellation again, so a
                 // late cancellation can never relabel a published output.
                 do {
-                    try (directorySynchronizer ?? synchronizeDirectory)(directory)
+                    try (directorySynchronizer ?? DurableFileSystem.synchronizeDirectory)(directory)
                 } catch {
                     // The rename is the irreversible linearization point. A
                     // durability-sync error must not turn an already published
@@ -1004,38 +986,11 @@ public enum AtomicOutputCommitter {
     /// replace a destination created between its existence check and the move.
     /// `RENAME_EXCL` makes the no-overwrite guarantee a single kernel operation.
     private static func renameExclusively(_ source: URL, to destination: URL) throws -> Bool {
-        while true {
-            let result = source.path.withCString { sourcePath in
-                destination.path.withCString { destinationPath in
-                    renameatx_np(
-                        AT_FDCWD,
-                        sourcePath,
-                        AT_FDCWD,
-                        destinationPath,
-                        UInt32(RENAME_EXCL)
-                    )
-                }
-            }
-            if result == 0 { return true }
-
-            let errorCode = errno
-            if errorCode == EEXIST { return false }
-            if errorCode == EINTR { continue }
-            throw POSIXError(POSIXError.Code(rawValue: errorCode) ?? .EIO)
-        }
-    }
-
-    private static func synchronizeDirectory(at directory: URL) throws {
-        let descriptor = directory.path.withCString { path in
-            Darwin.open(path, O_RDONLY | O_CLOEXEC)
-        }
-        guard descriptor >= 0 else {
-            throw POSIXError(POSIXError.Code(rawValue: errno) ?? .EIO)
-        }
-        defer { _ = Darwin.close(descriptor) }
-        while Darwin.fsync(descriptor) != 0 {
-            if errno == EINTR { continue }
-            throw POSIXError(POSIXError.Code(rawValue: errno) ?? .EIO)
+        do {
+            try DurableFileSystem.renameExclusively(source, to: destination)
+            return true
+        } catch let error as POSIXError where error.code == .EEXIST {
+            return false
         }
     }
 }

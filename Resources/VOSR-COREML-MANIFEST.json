@@ -65,6 +65,16 @@
       "sha256": "34fe5b3e96c7b2ba2bfbca66b6f9565f39116c8fd604d24f2af0b332d503976b"
     },
     {
+      "path": "VOSRDINOv2BLayer8.mlmodelc/coremldata.bin",
+      "bytes": 458,
+      "sha256": "ddbf03219a443a964af5f58a6c1f93edfd24b616f0f0b80062cdce9be14aa035"
+    },
+    {
+      "path": "VOSRDINOv2BLayer8.mlmodelc/analytics/coremldata.bin",
+      "bytes": 243,
+      "sha256": "7821042a6863b9aef41c7f099f6cfe499a8131a83ade167684572d0064771496"
+    },
+    {
       "path": "VOSRDiT05BOneStep.mlmodelc/weights/weight.bin",
       "bytes": 487970624,
       "sha256": "85666f9adf9c6873ca82beeb0b09baf6716f969f08d0426c6d9b621074adde0d"
@@ -73,6 +83,16 @@
       "path": "VOSRDiT05BOneStep.mlmodelc/model.mil",
       "bytes": 1142534,
       "sha256": "9ff2247ec59b86e1b58651fad82b9af415a89e953e6530d2b85b016f9dfe5890"
+    },
+    {
+      "path": "VOSRDiT05BOneStep.mlmodelc/coremldata.bin",
+      "bytes": 512,
+      "sha256": "d067dfd1fd9d8b7c3a74d755c5dd02adb925212392c5cf803de6a06c36ee7f11"
+    },
+    {
+      "path": "VOSRDiT05BOneStep.mlmodelc/analytics/coremldata.bin",
+      "bytes": 243,
+      "sha256": "2cf0aaa67644573b57411bfbe389477927dc11c9e27a130e2183d7d5c63ec01a"
     },
     {
       "path": "VOSRLightDecoderExport.mlmodelc/weights/weight.bin",
@@ -85,6 +105,16 @@
       "sha256": "dcd9107c3c84bdc7ff89422cdf1817c400696fe86e6e31107484ba1b5b4f12c0"
     },
     {
+      "path": "VOSRLightDecoderExport.mlmodelc/coremldata.bin",
+      "bytes": 379,
+      "sha256": "3d998f39efcee9a50be06d1df835dd52614575c412e6bfc9d849b0fcbfb0c746"
+    },
+    {
+      "path": "VOSRLightDecoderExport.mlmodelc/analytics/coremldata.bin",
+      "bytes": 243,
+      "sha256": "fcf653834ef04457bad45fd8867643ff9c177872f7cf7f95f7c9ee0af4784634"
+    },
+    {
       "path": "VOSRSD2Encoder.mlmodelc/weights/weight.bin",
       "bytes": 68338112,
       "sha256": "71bf826e5ee1b455462aff0b34e3a469f5f58955ae715708962b1d81db92dc64"
@@ -93,6 +123,16 @@
       "path": "VOSRSD2Encoder.mlmodelc/model.mil",
       "bytes": 150482,
       "sha256": "2992e4fc17e1071f1f5be8be969c6d73eac85f5e3d03123814899ddc306f2d95"
+    },
+    {
+      "path": "VOSRSD2Encoder.mlmodelc/coremldata.bin",
+      "bytes": 485,
+      "sha256": "0e1793dac5945da26033022cd1c427e9051008c39240db8ee01c1563d6cd3d94"
+    },
+    {
+      "path": "VOSRSD2Encoder.mlmodelc/analytics/coremldata.bin",
+      "bytes": 243,
+      "sha256": "81edc544b2765edab81240e2a2785e2d9cf6e94913d1b9497f673359cea268a9"
     }
   ]
 }

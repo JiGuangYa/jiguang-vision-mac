@@ -2,9 +2,6 @@ import CryptoKit
 import Darwin
 import Foundation
 
-@_silgen_name("flock")
-private func jgvInstallerSystemFlock(_ descriptor: Int32, _ operation: Int32) -> Int32
-
 public struct GenerativeModelInstallProgress: Sendable, Equatable {
     public let fraction: Double
     public let stage: String
@@ -44,6 +41,8 @@ public enum GenerativeModelInstallError: LocalizedError, Equatable {
     case incompleteBundle(String)
     case checksumMismatch(String)
     case symbolicLink(String)
+    case unsupportedFileType(String)
+    case malformedArchive(String)
     case archiveListingTooLarge
     case oversizedArchive(Int64)
     case insufficientDiskSpace(required: Int64, available: Int64)
@@ -65,6 +64,10 @@ public enum GenerativeModelInstallError: LocalizedError, Equatable {
             return "模型校验失败：\(path) 的 SHA-256 不匹配"
         case .symbolicLink(let path):
             return "模型包包含不允许的符号链接：\(path)"
+        case .unsupportedFileType(let path):
+            return "模型包包含不允许的特殊文件：\(path)"
+        case .malformedArchive(let detail):
+            return "模型 ZIP 结构异常或不受支持（\(detail)），已拒绝安装。请重新下载完整模型包"
         case .archiveListingTooLarge:
             return "模型 ZIP 文件条目异常多，已拒绝安装"
         case .oversizedArchive(let bytes):
@@ -83,71 +86,30 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
     public typealias ProgressHandler = @Sendable (GenerativeModelInstallProgress) -> Void
 
     private static let maximumArchiveListingBytes = 8 * 1_024 * 1_024
+    private static let maximumArchiveEntries = 4_096
+    private static let maximumDeclaredArchiveBytes: Int64 = 1_000_000_000
+    private static let installationSafetyMarginBytes: Int64 = 256_000_000
     private static let stagingPrefix = ".vosr-coreml-stage-"
     private static let exchangeMarkerPrefix = ".jgv-vosr-swap-"
     private static let destinationLockName = ".jgv-vosr-install.lock"
+    private static let backupPrefix = "vosr-coreml.previous."
 
-    private static func zeroReturningSystemCallRetryingEINTR(
-        operation: () -> Int32,
-        errorCode: () -> Int32 = { errno }
-    ) -> (status: Int32, errorCode: Int32) {
-        while true {
-            let status = operation()
-            if status == 0 { return (status, 0) }
-            let code = errorCode()
-            if code == EINTR { continue }
-            return (status, code)
-        }
-    }
-
-    private final class DestinationInstallationLock: @unchecked Sendable {
-        private let releaseLock = NSLock()
-        private var descriptor: Int32
-
-        private init(descriptor: Int32) {
-            self.descriptor = descriptor
-        }
-
-        static func acquire(for destination: URL) throws -> DestinationInstallationLock {
-            let parent = destination.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-            let lockURL = parent.appendingPathComponent(GenerativeModelInstaller.destinationLockName)
-            let descriptor = lockURL.path.withCString { path in
-                Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
+    /// Takes the destination-scoped, cross-process advisory lock without
+    /// blocking. Recovery, backup pruning, and the commit all run under it.
+    private static func acquireDestinationLock(for destination: URL) throws -> AdvisoryFileLock {
+        let parent = destination.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let lockURL = parent.appendingPathComponent(destinationLockName)
+        do {
+            return try AdvisoryFileLock.acquire(at: lockURL, blocking: false)
+        } catch AdvisoryFileLock.AcquisitionError.contended {
+            throw GenerativeModelInstallError.installationInProgress
+        } catch let error as AdvisoryFileLock.AcquisitionError {
+            if case .cannotOpen = error {
+                throw GenerativeModelInstallError.installationFailed("无法打开模型安装锁：\(error.systemMessage)")
             }
-            guard descriptor >= 0 else {
-                let code = errno
-                throw GenerativeModelInstallError.installationFailed(
-                    "无法打开模型安装锁：\(String(cString: strerror(code)))"
-                )
-            }
-            let lockResult = GenerativeModelInstaller.zeroReturningSystemCallRetryingEINTR {
-                jgvInstallerSystemFlock(descriptor, LOCK_EX | LOCK_NB)
-            }
-            guard lockResult.status == 0 else {
-                let code = lockResult.errorCode
-                _ = Darwin.close(descriptor)
-                if code == EWOULDBLOCK || code == EAGAIN {
-                    throw GenerativeModelInstallError.installationInProgress
-                }
-                throw GenerativeModelInstallError.installationFailed(
-                    "无法锁定模型安装目录：\(String(cString: strerror(code)))"
-                )
-            }
-            return DestinationInstallationLock(descriptor: descriptor)
+            throw GenerativeModelInstallError.installationFailed("无法锁定模型安装目录：\(error.systemMessage)")
         }
-
-        func release() {
-            releaseLock.lock()
-            let descriptorToClose = descriptor
-            descriptor = -1
-            releaseLock.unlock()
-            guard descriptorToClose >= 0 else { return }
-            _ = jgvInstallerSystemFlock(descriptorToClose, LOCK_UN)
-            _ = Darwin.close(descriptorToClose)
-        }
-
-        deinit { release() }
     }
 
     /// Cancellation is linearized against the atomic destination exchange.
@@ -236,6 +198,76 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         )
     }
 
+    /// Where and how a ZIP is expanded. Production uses `.standard`;
+    /// `jgv-selftest` points extraction at a fixture folder and can inject the
+    /// reported free space so crafted archives are exercised safely.
+    private struct ArchiveExtractionPolicy: Sendable {
+        let extractionParent: URL
+        let quotaPollNanoseconds: UInt64
+        let availableCapacity: @Sendable (URL) throws -> Int64
+
+        static var standard: ArchiveExtractionPolicy {
+            ArchiveExtractionPolicy(
+                extractionParent: FileManager.default.temporaryDirectory,
+                quotaPollNanoseconds: 20_000_000,
+                availableCapacity: { try GenerativeModelInstaller.availableCapacity(at: $0) }
+            )
+        }
+    }
+
+    /// The most an extraction may actually write. Declared sizes are only
+    /// claims; a well-formed archive writes exactly them, so the slack is a
+    /// small fixed allowance rather than a proportion.
+    private struct ExtractionBudget: Sendable {
+        let bytes: Int64
+        let entries: Int
+
+        init(_ summary: ModelArchiveInspector.Summary) {
+            bytes = summary.declaredBytes + Int64(summary.entryCount) * 4_096 + 1_048_576
+            // `ditto` also creates parent directories that have no entry.
+            entries = 2 * GenerativeModelInstaller.maximumArchiveEntries
+        }
+    }
+
+    private final class ExtractionQuotaViolation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: GenerativeModelInstallError?
+
+        var error: GenerativeModelInstallError? {
+            lock.lock()
+            defer { lock.unlock() }
+            return storage
+        }
+
+        func record(_ error: GenerativeModelInstallError) {
+            lock.lock()
+            if storage == nil { storage = error }
+            lock.unlock()
+        }
+    }
+
+    /// The exact regular files that make up an installed bundle. Installation
+    /// copies only these paths, so hidden files, extra folders, or links next
+    /// to them in a source folder or ZIP never reach Application Support.
+    private struct BundleLayout: Sendable {
+        let relativePaths: [String]
+
+        static let production = BundleLayout(
+            relativePaths: GenerativeModelInstaller.artifacts.map(\.relativePath)
+                + GenerativeModelInstaller.requiredNotices
+        )
+
+        /// For package test seams, whose tiny fixtures stand in for the model:
+        /// every regular file in the fixture.
+        static func regularFiles(in root: URL) throws -> BundleLayout {
+            var paths: [String] = []
+            try DurableFileSystem.walkTree(at: root) { entry in
+                if entry.kind == .regularFile { paths.append(entry.relativePath) }
+            }
+            return BundleLayout(relativePaths: paths.sorted())
+        }
+    }
+
     private final class DirectorySyncFailureInjector: @unchecked Sendable {
         private let lock = NSLock()
         private let parent: URL
@@ -305,8 +337,8 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
     ) -> Int {
         guard interruptionCount >= 0 else { return -1 }
         var attempts = 0
-        let result = zeroReturningSystemCallRetryingEINTR(
-            operation: {
+        let result = DurableFileSystem.retryingEINTR(
+            {
                 attempts += 1
                 return attempts <= interruptionCount ? -1 : 0
             },
@@ -444,7 +476,7 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         progress: @escaping ProgressHandler
     ) async throws -> GenerativeModelInstallResult {
         try await withExclusiveInstallation { [self] cancellation in
-            let destinationLock = try DestinationInstallationLock.acquire(for: destination)
+            let destinationLock = try Self.acquireDestinationLock(for: destination)
             defer { destinationLock.release() }
             return try await performInstall(
                 from: source,
@@ -476,7 +508,8 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         destination: URL,
         cancellation: InstallationCancellationState,
         progress: @escaping ProgressHandler,
-        operations: InstallationFileOperations = .system
+        operations: InstallationFileOperations = .system,
+        archivePolicy: ArchiveExtractionPolicy = .standard
     ) async throws -> GenerativeModelInstallResult {
         try Self.checkCancellation(cancellation)
         let destinationParent = destination.deletingLastPathComponent()
@@ -495,6 +528,9 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
             at: destination,
             operations: operations
         )
+        // Still under the destination lock and after recovery has archived
+        // any interrupted exchange, so the newest backup is the one kept.
+        Self.pruneSupersededBackups(in: destinationParent, keeping: nil)
         try Self.checkCancellation(cancellation)
         let fileValues = try source.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
         var temporaryRoot: URL?
@@ -508,43 +544,14 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
             searchRoot = source
         } else if fileValues.isRegularFile == true, source.pathExtension.lowercased() == "zip" {
             progress(.init(fraction: 0.02, stage: "检查模型 ZIP", detail: "验证压缩包路径安全性"))
-            let listing = try await runner.run(
-                executable: URL(fileURLWithPath: "/usr/bin/unzip"),
-                arguments: ["-Z1", source.path],
-                maximumCapturedOutputBytes: Self.maximumArchiveListingBytes
+            let expanded = try await extractArchive(
+                source,
+                destinationParent: destinationParent,
+                policy: archivePolicy,
+                cancellation: cancellation,
+                progress: progress
             )
-            guard !ProcessRunner.capturedOutputWasTruncated(listing) else {
-                throw GenerativeModelInstallError.archiveListingTooLarge
-            }
-            if let unsafe = Self.firstUnsafeArchivePath(in: listing) {
-                throw GenerativeModelInstallError.unsafeArchivePath(unsafe)
-            }
-            let metadata = try await runner.run(
-                executable: URL(fileURLWithPath: "/usr/bin/unzip"),
-                arguments: ["-Zl", source.path],
-                maximumCapturedOutputBytes: Self.maximumArchiveListingBytes
-            )
-            guard !ProcessRunner.capturedOutputWasTruncated(metadata) else {
-                throw GenerativeModelInstallError.archiveListingTooLarge
-            }
-            if let link = Self.firstSymbolicLink(in: metadata) {
-                throw GenerativeModelInstallError.symbolicLink(link)
-            }
-            let expandedBytes = Self.archiveExpandedBytes(in: metadata)
-            guard expandedBytes > 0, expandedBytes <= 1_000_000_000 else {
-                throw GenerativeModelInstallError.oversizedArchive(expandedBytes)
-            }
-            try Self.checkCancellation(cancellation)
-            let expanded = FileManager.default.temporaryDirectory
-                .appendingPathComponent("jgv-vosr-install-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: expanded, withIntermediateDirectories: true)
             temporaryRoot = expanded
-            progress(.init(fraction: 0.08, stage: "解压模型包", detail: "约 624 MB，请稍候"))
-            _ = try await runner.run(
-                executable: URL(fileURLWithPath: "/usr/bin/ditto"),
-                arguments: ["-x", "-k", source.path, expanded.path],
-                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
-            )
             searchRoot = expanded
         } else {
             throw GenerativeModelInstallError.unsupportedSource
@@ -593,10 +600,9 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         }
 
         progress(.init(fraction: 0.55, stage: "检查安装空间", detail: "为原子替换保留安全余量"))
-        let requiredBytes = Self.artifacts.reduce(Int64(256_000_000)) { $0 + $1.bytes }
+        let requiredBytes = Self.requiredInstallationBytes
         try FileManager.default.createDirectory(at: destinationParent, withIntermediateDirectories: true)
-        let available = try destinationParent.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-            .volumeAvailableCapacityForImportantUsage ?? 0
+        let available = try archivePolicy.availableCapacity(destinationParent)
         guard available >= requiredBytes else {
             throw GenerativeModelInstallError.insufficientDiskSpace(required: requiredBytes, available: available)
         }
@@ -607,6 +613,7 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
             try Self.installValidatedBundle(
                 from: bundleRoot,
                 to: destination,
+                layout: .production,
                 cancellation: cancellation,
                 validator: { root, cancellationCheck in
                     try Self.validateBundle(at: root, cancellationCheck: cancellationCheck)
@@ -624,12 +631,232 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
                 try Self.validateBundle(at: installedURL, cancellationCheck: {})
             }
         }.value
+        if let backup = result.backupURL {
+            Self.pruneSupersededBackups(in: destinationParent, keeping: backup)
+        }
         if let warning = result.warning {
             progress(.init(fraction: 1, stage: "模型安装完成（有警告）", detail: warning))
         } else {
             progress(.init(fraction: 1, stage: "模型安装完成", detail: destination.path))
         }
         return result
+    }
+
+    /// Expands a model ZIP into a new temporary directory and returns it.
+    ///
+    /// The archive's own claims are checked first (Info-ZIP listing for path
+    /// safety, then the raw records), free space is checked before anything
+    /// is written, and `ditto` runs under a watchdog that measures what it
+    /// actually writes. The directory is removed on any failure.
+    private func extractArchive(
+        _ source: URL,
+        destinationParent: URL,
+        policy: ArchiveExtractionPolicy,
+        cancellation: InstallationCancellationState,
+        progress: ProgressHandler
+    ) async throws -> URL {
+        let listing = try await runner.run(
+            executable: URL(fileURLWithPath: "/usr/bin/unzip"),
+            arguments: ["-Z1", source.path],
+            maximumCapturedOutputBytes: Self.maximumArchiveListingBytes
+        )
+        guard !ProcessRunner.capturedOutputWasTruncated(listing) else {
+            throw GenerativeModelInstallError.archiveListingTooLarge
+        }
+        if let unsafe = Self.firstUnsafeArchivePath(in: listing) {
+            throw GenerativeModelInstallError.unsafeArchivePath(unsafe)
+        }
+        let summary = try Self.inspectArchive(at: source)
+        let budget = ExtractionBudget(summary)
+        try Self.checkCancellation(cancellation)
+
+        try Self.ensureSpaceForExtraction(
+            budgetBytes: budget.bytes,
+            extractionParent: policy.extractionParent,
+            destinationParent: destinationParent,
+            availableCapacity: policy.availableCapacity
+        )
+        try Self.checkCancellation(cancellation)
+
+        let expanded = policy.extractionParent
+            .appendingPathComponent("jgv-vosr-install-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: expanded, withIntermediateDirectories: true)
+        do {
+            progress(.init(fraction: 0.08, stage: "解压模型包", detail: "约 624 MB，请稍候"))
+            try await runQuotaEnforcedExtraction(
+                of: source,
+                into: expanded,
+                budget: budget,
+                pollNanoseconds: policy.quotaPollNanoseconds
+            )
+            return expanded
+        } catch {
+            try? FileManager.default.removeItem(at: expanded)
+            throw error
+        }
+    }
+
+    private static func inspectArchive(at source: URL) throws -> ModelArchiveInspector.Summary {
+        do {
+            return try ModelArchiveInspector.inspect(
+                archiveAt: source,
+                limits: .init(
+                    maximumEntries: maximumArchiveEntries,
+                    maximumDeclaredBytes: maximumDeclaredArchiveBytes,
+                    maximumCentralDirectoryBytes: maximumArchiveListingBytes
+                )
+            )
+        } catch let error as GenerativeModelInstallError {
+            throw error
+        } catch {
+            throw GenerativeModelInstallError.malformedArchive(DurableFileSystem.describe(error))
+        }
+    }
+
+    /// `ditto` writes whatever its own reading of the archive produces; a
+    /// deflate stream that inflates past its declared size is extracted in
+    /// full. A watchdog therefore walks the output while `ditto` runs and
+    /// terminates it as soon as the real bytes, entry count, or entry types
+    /// break the budget. The overrun is bounded by one poll interval of
+    /// write throughput, which the pre-extraction space margin absorbs.
+    private func runQuotaEnforcedExtraction(
+        of source: URL,
+        into expanded: URL,
+        budget: ExtractionBudget,
+        pollNanoseconds: UInt64
+    ) async throws {
+        let violation = ExtractionQuotaViolation()
+        let processRunner = runner
+        let watchdog = Task.detached(priority: .userInitiated) {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: pollNanoseconds)
+                guard !Task.isCancelled else { return }
+                do {
+                    try Self.inspectExtractedTree(at: expanded, budget: budget)
+                } catch let error as GenerativeModelInstallError {
+                    violation.record(error)
+                    processRunner.cancel()
+                    return
+                } catch {
+                    // Entries appear and vanish while ditto writes. The walk
+                    // after it exits is the authoritative one.
+                }
+            }
+        }
+
+        let extractionError: Error?
+        do {
+            _ = try await processRunner.run(
+                executable: URL(fileURLWithPath: "/usr/bin/ditto"),
+                arguments: ["-x", "-k", source.path, expanded.path],
+                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
+            )
+            extractionError = nil
+        } catch {
+            extractionError = error
+        }
+        watchdog.cancel()
+        await watchdog.value
+
+        if let quotaError = violation.error { throw quotaError }
+        if let extractionError { throw extractionError }
+        do {
+            try Self.inspectExtractedTree(at: expanded, budget: budget)
+        } catch let error as GenerativeModelInstallError {
+            throw error
+        } catch {
+            throw GenerativeModelInstallError.installationFailed(
+                "无法检查解压后的模型目录：\(DurableFileSystem.describe(error))"
+            )
+        }
+    }
+
+    /// Walks every extracted entry, hidden ones included, without following
+    /// links. Links and special files are rejected outright. Regular files
+    /// are charged their logical size, which is what `ditto` wrote and is not
+    /// understated by sparse files. Allocation can run a few percent higher
+    /// because APFS preallocates large sequential writes (about 16 MB on the
+    /// 488 MB DiT weights); the pre-extraction safety margin covers that.
+    private static func inspectExtractedTree(at root: URL, budget: ExtractionBudget) throws {
+        var chargedBytes: Int64 = 0
+        var entryCount = 0
+        try DurableFileSystem.walkTree(at: root) { entry in
+            entryCount += 1
+            guard entryCount <= budget.entries else {
+                throw GenerativeModelInstallError.archiveListingTooLarge
+            }
+            switch entry.kind {
+            case .symbolicLink:
+                throw GenerativeModelInstallError.symbolicLink(entry.relativePath)
+            case .special:
+                throw GenerativeModelInstallError.unsupportedFileType(entry.relativePath)
+            case .directory:
+                break
+            case .regularFile:
+                let (sum, overflow) = chargedBytes.addingReportingOverflow(entry.logicalBytes)
+                chargedBytes = overflow ? .max : sum
+                guard chargedBytes <= budget.bytes else {
+                    throw GenerativeModelInstallError.oversizedArchive(chargedBytes)
+                }
+            }
+        }
+    }
+
+    private static var requiredInstallationBytes: Int64 {
+        artifacts.reduce(installationSafetyMarginBytes) { $0 + $1.bytes }
+    }
+
+    /// Checked before extraction starts. When the temporary directory and the
+    /// model store share a volume, both the extraction budget and the later
+    /// installation copy must fit at the same time.
+    private static func ensureSpaceForExtraction(
+        budgetBytes: Int64,
+        extractionParent: URL,
+        destinationParent: URL,
+        availableCapacity: (URL) throws -> Int64
+    ) throws {
+        try FileManager.default.createDirectory(at: extractionParent, withIntermediateDirectories: true)
+        let installationBytes = requiredInstallationBytes
+        if try volumeIdentifier(of: extractionParent) == volumeIdentifier(of: destinationParent) {
+            let required = budgetBytes + installationBytes
+            let available = try availableCapacity(destinationParent)
+            guard available >= required else {
+                throw GenerativeModelInstallError.insufficientDiskSpace(required: required, available: available)
+            }
+            return
+        }
+        let extractionRequired = budgetBytes + installationSafetyMarginBytes
+        let extractionAvailable = try availableCapacity(extractionParent)
+        guard extractionAvailable >= extractionRequired else {
+            throw GenerativeModelInstallError.insufficientDiskSpace(
+                required: extractionRequired,
+                available: extractionAvailable
+            )
+        }
+        let destinationAvailable = try availableCapacity(destinationParent)
+        guard destinationAvailable >= installationBytes else {
+            throw GenerativeModelInstallError.insufficientDiskSpace(
+                required: installationBytes,
+                available: destinationAvailable
+            )
+        }
+    }
+
+    private static func volumeIdentifier(of url: URL) throws -> Int {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard let device = attributes[.systemNumber] as? NSNumber else {
+            throw GenerativeModelInstallError.installationFailed("无法读取 \(url.path) 所在卷")
+        }
+        return device.intValue
+    }
+
+    private static func availableCapacity(at url: URL) throws -> Int64 {
+        let values = try url.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey,
+        ])
+        if let important = values.volumeAvailableCapacityForImportantUsage { return important }
+        return Int64(values.volumeAvailableCapacity ?? 0)
     }
 
     private static func checkCancellation(_ cancellation: InstallationCancellationState) throws {
@@ -714,27 +941,6 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         return nil
     }
 
-    public static func firstSymbolicLink(in metadataListing: String) -> String? {
-        for line in metadataListing.split(whereSeparator: \.isNewline).map(String.init) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.first == "l" {
-                return trimmed.split(whereSeparator: \.isWhitespace).last.map(String.init) ?? "ZIP 中的符号链接"
-            }
-        }
-        return nil
-    }
-
-    public static func archiveExpandedBytes(in metadataListing: String) -> Int64 {
-        metadataListing.split(whereSeparator: \.isNewline).reduce(into: Int64(0)) { total, rawLine in
-            let fields = rawLine.split(whereSeparator: \.isWhitespace)
-            guard fields.count >= 4,
-                  let permissions = fields.first,
-                  ["-", "d", "l"].contains(permissions.first),
-                  let bytes = Int64(fields[3]) else { return }
-            total += bytes
-        }
-    }
-
     public static func validateBundle(at root: URL) throws {
         try validateBundle(at: root, cancellationCheck: { try Task.checkCancellation() })
     }
@@ -748,18 +954,29 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw GenerativeModelInstallError.bundleNotFound
         }
-        guard let enumerator = FileManager.default.enumerator(
-            at: root,
-            includingPropertiesForKeys: [.isSymbolicLinkKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            throw GenerativeModelInstallError.bundleNotFound
-        }
-        for case let url as URL in enumerator {
-            try cancellationCheck()
-            if try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true {
-                throw GenerativeModelInstallError.symbolicLink(url.path.replacingOccurrences(of: root.path + "/", with: ""))
+        // Every entry is checked with lstat, hidden names included. Only the
+        // layout's files are ever copied, but a link or special file anywhere
+        // in the tree means it is not a bundle this installer produced.
+        do {
+            try DurableFileSystem.walkTree(at: root) { entry in
+                try cancellationCheck()
+                switch entry.kind {
+                case .symbolicLink:
+                    throw GenerativeModelInstallError.symbolicLink(entry.relativePath)
+                case .special:
+                    throw GenerativeModelInstallError.unsupportedFileType(entry.relativePath)
+                case .regularFile, .directory:
+                    break
+                }
             }
+        } catch let error as GenerativeModelInstallError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw GenerativeModelInstallError.installationFailed(
+                "无法检查模型目录：\(DurableFileSystem.describe(error))"
+            )
         }
         for notice in requiredNotices {
             try cancellationCheck()
@@ -921,75 +1138,161 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         flags: UInt32,
         action: String
     ) throws {
-        let renameResult = zeroReturningSystemCallRetryingEINTR {
-            let status = source.path.withCString { sourcePath in
-                destination.path.withCString { destinationPath in
-                    renameatx_np(AT_FDCWD, sourcePath, AT_FDCWD, destinationPath, flags)
-                }
-            }
-            return status
-        }
-        guard renameResult.status == 0 else {
-            let message = String(cString: strerror(renameResult.errorCode))
+        do {
+            try DurableFileSystem.rename(source, to: destination, flags: flags)
+        } catch let error as POSIXError {
             throw NSError(
                 domain: NSPOSIXErrorDomain,
-                code: Int(renameResult.errorCode),
-                userInfo: [NSLocalizedDescriptionKey: "\(action)失败：\(message)"]
+                code: Int(error.code.rawValue),
+                userInfo: [NSLocalizedDescriptionKey: "\(action)失败：\(DurableFileSystem.describe(error))"]
             )
         }
     }
 
+    /// Orders every staged file and folder before the exchange. Barriers are
+    /// enough here: the full syncs of the staging folder and its parent that
+    /// precede the swap flush them to stable storage.
     private static func synchronizeTree(
         at root: URL,
         cancellationCheck: CancellationCheck
     ) throws {
-        guard let enumerator = FileManager.default.enumerator(
-            at: root,
-            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
-            options: []
-        ) else {
-            throw GenerativeModelInstallError.installationFailed("无法遍历模型暂存目录以持久化写入")
-        }
+        var files: [URL] = []
         var directories: [URL] = []
-        for case let url as URL in enumerator {
-            try cancellationCheck()
-            let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
-            if values.isDirectory == true {
-                directories.append(url)
-            } else if values.isRegularFile == true {
-                try synchronizePath(at: url)
+        do {
+            try DurableFileSystem.walkTree(at: root) { entry in
+                try cancellationCheck()
+                let url = root.appendingPathComponent(entry.relativePath)
+                switch entry.kind {
+                case .regularFile: files.append(url)
+                case .directory: directories.append(url)
+                case .symbolicLink, .special: break
+                }
             }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw GenerativeModelInstallError.installationFailed(
+                "无法遍历模型暂存目录以持久化写入：\(DurableFileSystem.describe(error))"
+            )
+        }
+        for file in files {
+            try cancellationCheck()
+            try synchronizePath(at: file, level: .barrier)
         }
         for directory in directories.sorted(by: { $0.pathComponents.count > $1.pathComponents.count }) {
             try cancellationCheck()
-            try synchronizePath(at: directory)
+            try synchronizePath(at: directory, level: .barrier)
         }
-        try synchronizePath(at: root)
+        try synchronizePath(at: root, level: .barrier)
     }
 
     private static func synchronizeDirectory(at directory: URL) throws {
-        try synchronizePath(at: directory)
+        try synchronizePath(at: directory, level: .full)
     }
 
-    private static func synchronizePath(at url: URL) throws {
-        let descriptor = url.path.withCString { path in
-            Darwin.open(path, O_RDONLY | O_CLOEXEC)
-        }
-        guard descriptor >= 0 else {
-            let code = errno
+    private static func synchronizePath(at url: URL, level: DurableFileSystem.SyncLevel) throws {
+        do {
+            try DurableFileSystem.synchronize(url, level: level)
+        } catch {
             throw GenerativeModelInstallError.installationFailed(
-                "无法打开待持久化的路径 \(url.path)：\(String(cString: strerror(code)))"
+                "无法持久化路径 \(url.path)：\(DurableFileSystem.describe(error))"
             )
         }
-        defer { _ = Darwin.close(descriptor) }
-        let syncResult = zeroReturningSystemCallRetryingEINTR {
-            Darwin.fsync(descriptor)
-        }
-        guard syncResult.status == 0 else {
-            throw GenerativeModelInstallError.installationFailed(
-                "无法持久化路径 \(url.path)：\(String(cString: strerror(syncResult.errorCode)))"
+    }
+
+    /// Copies exactly the layout's files into a new staging folder, cloning on
+    /// APFS. Each path component is opened without following links, so the
+    /// copy can never pick up a link swapped in after validation.
+    private static func copyBundle(
+        _ layout: BundleLayout,
+        from source: URL,
+        to staging: URL,
+        cancellationCheck: CancellationCheck
+    ) throws {
+        do {
+            try DurableFileSystem.copyRegularFiles(
+                layout.relativePaths,
+                from: source,
+                into: staging,
+                cancellationCheck: cancellationCheck
             )
+        } catch let failure as DurableFileSystem.CopyFailure {
+            switch failure.code {
+            case ELOOP:
+                throw GenerativeModelInstallError.symbolicLink(failure.relativePath)
+            case EFTYPE:
+                throw GenerativeModelInstallError.unsupportedFileType(failure.relativePath)
+            case ENOENT, ENOTDIR:
+                throw GenerativeModelInstallError.incompleteBundle(failure.relativePath)
+            default:
+                throw GenerativeModelInstallError.installationFailed(
+                    "无法复制 \(failure.relativePath)：\(String(cString: strerror(failure.code)))"
+                )
+            }
         }
+    }
+
+    /// Keeps only the newest `vosr-coreml.previous.*` backup next to the
+    /// destination; each one is a full ~713 MB model. Callers hold the
+    /// destination lock. `keeping` names a backup that must survive (the one
+    /// this install just made); otherwise the newest by its name's timestamp
+    /// is kept. Names neither this installer nor
+    /// `install-generative-models.sh` produce are never touched. Removal
+    /// failures are ignored: an extra backup only costs space, and the next
+    /// locked pass retries.
+    @discardableResult
+    private static func pruneSupersededBackups(in parent: URL, keeping preserved: URL?) -> [URL] {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: parent.path) else { return [] }
+        let backups: [(url: URL, timestamp: TimeInterval)] = names.compactMap { name in
+            guard let timestamp = backupTimestamp(fromName: name) else { return nil }
+            let url = parent.appendingPathComponent(name, isDirectory: true)
+            var status = stat()
+            guard Darwin.lstat(url.path, &status) == 0, status.st_mode & S_IFMT == S_IFDIR else { return nil }
+            return (url, timestamp)
+        }
+        let preservedPath = preserved?.standardizedFileURL.path
+        let kept: String?
+        if let preservedPath, backups.contains(where: { $0.url.standardizedFileURL.path == preservedPath }) {
+            kept = preservedPath
+        } else {
+            kept = backups.max {
+                ($0.timestamp, $0.url.lastPathComponent) < ($1.timestamp, $1.url.lastPathComponent)
+            }?.url.standardizedFileURL.path
+        }
+        var removed: [URL] = []
+        for backup in backups where backup.url.standardizedFileURL.path != kept {
+            do {
+                try FileManager.default.removeItem(at: backup.url)
+                removed.append(backup.url)
+            } catch {
+                continue
+            }
+        }
+        if !removed.isEmpty {
+            try? synchronizeDirectory(at: parent)
+        }
+        return removed
+    }
+
+    /// `<epoch seconds>-<UUID>` from this installer, or `YYYYMMDD-HHMMSS` in
+    /// local time from `install-generative-models.sh`.
+    private static func backupTimestamp(fromName name: String) -> TimeInterval? {
+        guard name.hasPrefix(backupPrefix) else { return nil }
+        let suffix = name.dropFirst(backupPrefix.count)
+        guard let dash = suffix.firstIndex(of: "-") else { return nil }
+        let head = suffix[..<dash]
+        let tail = suffix[suffix.index(after: dash)...]
+        let isDigits: (Substring) -> Bool = { !$0.isEmpty && $0.allSatisfy { ("0"..."9").contains($0) } }
+        guard isDigits(head) else { return nil }
+        if UUID(uuidString: String(tail)) != nil {
+            return TimeInterval(String(head))
+        }
+        guard head.count == 8, tail.count == 6, isDigits(tail) else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyyMMddHHmmss"
+        return formatter.date(from: String(head + tail))?.timeIntervalSince1970
     }
 
     private static func uniqueBackupURL(in parent: URL) -> URL {
@@ -1017,16 +1320,13 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
     ) throws -> URL {
         let marker = staging.appendingPathComponent(markerName(for: transactionID))
         let contents = Data("JiGuang Vision atomic model exchange \(transactionID)\n".utf8)
-        guard FileManager.default.createFile(atPath: marker.path, contents: contents) else {
-            throw GenerativeModelInstallError.installationFailed("无法创建模型交换恢复标记")
-        }
         do {
-            let handle = try FileHandle(forWritingTo: marker)
-            defer { try? handle.close() }
-            try handle.synchronize()
+            try DurableFileSystem.writeAtomically(contents, to: marker, temporaryPrefix: ".jgv-vosr-marker-")
         } catch {
             try? FileManager.default.removeItem(at: marker)
-            throw error
+            throw GenerativeModelInstallError.installationFailed(
+                "无法创建模型交换恢复标记：\(DurableFileSystem.describe(error))"
+            )
         }
         return marker
     }
@@ -1117,6 +1417,7 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
     private static func installValidatedBundle(
         from source: URL,
         to destination: URL,
+        layout: BundleLayout,
         cancellation: InstallationCancellationState,
         validator: BundleValidator,
         hooks: InstallationTestHooks,
@@ -1139,7 +1440,12 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         }
         do {
             try cancellation.checkCancellation()
-            try manager.copyItem(at: source, to: staging)
+            try copyBundle(
+                layout,
+                from: source,
+                to: staging,
+                cancellationCheck: { try cancellation.checkCancellation() }
+            )
             try cancellation.checkCancellation()
             try validator(staging, { try cancellation.checkCancellation() })
             try cancellation.checkCancellation()
@@ -1317,7 +1623,7 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         onStarted: @escaping @Sendable () -> Void
     ) async throws {
         try await withExclusiveInstallation { cancellation in
-            let destinationLock = try DestinationInstallationLock.acquire(for: destination)
+            let destinationLock = try Self.acquireDestinationLock(for: destination)
             defer { destinationLock.release() }
             onStarted()
             let deadline = Date().addingTimeInterval(2)
@@ -1346,7 +1652,7 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
             synchronizeDirectory: { try injector.synchronize($0) }
         )
         return try await withExclusiveInstallation { [self] cancellation in
-            let destinationLock = try DestinationInstallationLock.acquire(for: destination)
+            let destinationLock = try Self.acquireDestinationLock(for: destination)
             defer { destinationLock.release() }
             return try await performInstall(
                 from: source,
@@ -1379,6 +1685,7 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         return try installValidatedBundle(
             from: source,
             to: destination,
+            layout: try .regularFiles(in: source),
             cancellation: cancellation,
             validator: { _, cancellationCheck in try cancellationCheck() },
             hooks: .none,
@@ -1405,6 +1712,7 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         return try installValidatedBundle(
             from: source,
             to: destination,
+            layout: try .regularFiles(in: source),
             cancellation: InstallationCancellationState(),
             validator: { _, cancellationCheck in try cancellationCheck() },
             hooks: .none,
@@ -1432,6 +1740,7 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         return try installValidatedBundle(
             from: source,
             to: destination,
+            layout: try .regularFiles(in: source),
             cancellation: InstallationCancellationState(),
             validator: { _, cancellationCheck in try cancellationCheck() },
             hooks: .none,
@@ -1455,6 +1764,7 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         _ = try installValidatedBundle(
             from: source,
             to: destination,
+            layout: try .regularFiles(in: source),
             cancellation: InstallationCancellationState(),
             validator: { _, cancellationCheck in try cancellationCheck() },
             hooks: hooks
@@ -1482,6 +1792,7 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         _ = try installValidatedBundle(
             from: source,
             to: destination,
+            layout: try .regularFiles(in: source),
             cancellation: InstallationCancellationState(),
             validator: { _, cancellationCheck in try cancellationCheck() },
             hooks: .none,
@@ -1544,6 +1855,7 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
             return try Self.installValidatedBundle(
                 from: source,
                 to: destination,
+                layout: try .regularFiles(in: source),
                 cancellation: cancellation,
                 validator: { _, cancellationCheck in try cancellationCheck() },
                 hooks: hooks
@@ -1620,6 +1932,7 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         let result = try installValidatedBundle(
             from: source,
             to: destination,
+            layout: try .regularFiles(in: source),
             cancellation: cancellation,
             validator: { _, cancellationCheck in try cancellationCheck() },
             hooks: hooks
@@ -1628,6 +1941,65 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
             result: result,
             cancellationWasAccepted: observation.value
         )
+    }
+
+    /// Runs the complete production `install` path, including the destination
+    /// lock, ZIP inspection, quota-enforced extraction, validation, and
+    /// pruning, but expands archives under `extractionParent` and optionally
+    /// reports injected free space so crafted ZIPs can be tested safely.
+    package func installForTest(
+        from source: URL,
+        destination: URL,
+        extractionParent: URL,
+        availableCapacity: (@Sendable (URL) throws -> Int64)? = nil
+    ) async throws -> GenerativeModelInstallResult {
+        let policy = ArchiveExtractionPolicy(
+            extractionParent: extractionParent,
+            quotaPollNanoseconds: 10_000_000,
+            availableCapacity: availableCapacity ?? { try GenerativeModelInstaller.availableCapacity(at: $0) }
+        )
+        return try await withExclusiveInstallation { [self] cancellation in
+            let destinationLock = try Self.acquireDestinationLock(for: destination)
+            defer { destinationLock.release() }
+            return try await performInstall(
+                from: source,
+                destination: destination,
+                cancellation: cancellation,
+                progress: { _ in },
+                archivePolicy: policy
+            )
+        }
+    }
+
+    package static func inspectArchiveForTest(at source: URL) throws -> (entryCount: Int, declaredBytes: Int64) {
+        let summary = try inspectArchive(at: source)
+        return (summary.entryCount, summary.declaredBytes)
+    }
+
+    package static var productionBundleRelativePathsForTest: [String] {
+        BundleLayout.production.relativePaths
+    }
+
+    /// Stages with the production layout (only the 20 expected files) while
+    /// replacing the expensive SHA-256 validator, so fixtures with extra
+    /// hidden files, folders, or links can prove what is actually copied.
+    package static func installPreparedBundleWithProductionLayoutForTest(
+        from source: URL,
+        to destination: URL
+    ) throws -> GenerativeModelInstallResult {
+        try installValidatedBundle(
+            from: source,
+            to: destination,
+            layout: .production,
+            cancellation: InstallationCancellationState(),
+            validator: { _, cancellationCheck in try cancellationCheck() },
+            hooks: .none
+        )
+    }
+
+    @discardableResult
+    package static func pruneSupersededBackupsForTest(in parent: URL, keeping preserved: URL?) -> [URL] {
+        pruneSupersededBackups(in: parent, keeping: preserved)
     }
 
     private final class CancellationTestObservation: @unchecked Sendable {
