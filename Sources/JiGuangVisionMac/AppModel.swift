@@ -21,10 +21,14 @@ final class AppModel: ObservableObject {
             closePreview()
             saveSettings()
             refreshModelRecommendation()
+            refreshVideoUpscaleEstimate()
         }
     }
     @Published private(set) var selectedFiles: [URL] = [] {
-        didSet { reconcileBrowsingSelection(previousFiles: oldValue) }
+        didSet {
+            reconcileBrowsingSelection(previousFiles: oldValue)
+            if selectedFiles != oldValue { refreshVideoUpscaleEstimate() }
+        }
     }
     @Published private(set) var browsingURL: URL? {
         didSet {
@@ -59,11 +63,23 @@ final class AppModel: ObservableObject {
                oldValue.outputDirectory?.standardizedFileURL != options.outputDirectory?.standardizedFileURL {
                 applyChangedOutputDirectoryBoundary()
             }
+            if oldValue.model != options.model || oldValue.scale != options.scale || oldValue.useTTA != options.useTTA {
+                refreshVideoUpscaleEstimate()
+            }
             saveSettings()
         }
     }
     @Published var toolStatus = ToolLocator.discover()
-    @Published var isProcessing = false
+    @Published var isProcessing = false {
+        didSet {
+            // A finished run may have recorded this Mac's speed.
+            if oldValue && !isProcessing { refreshVideoUpscaleEstimate() }
+        }
+    }
+    @Published var videoUpscaleEstimate: VideoUpscaleEstimateSummary?
+    var videoWorkloadTask: Task<Void, Never>?
+    var videoWorkloads: [URL: VideoWorkload] = [:]
+    let aiCalibration: AIUpscaleCalibrationStore
     @Published var progress = 0.0
     @Published var stage = "等待开始"
     @Published var stageDetail = ""
@@ -165,6 +181,8 @@ final class AppModel: ObservableObject {
             activeProcessingSessionStore = processingSessionStore()
         }
         self.settingsStore = settingsStore
+        // Isolated UI tests keep measured speeds in memory only.
+        self.aiCalibration = AIUpscaleCalibrationStore(defaults: uiSmokeTestRoot == nil ? defaults : nil)
         self.processingSessionStore = activeProcessingSessionStore
         self.processInstanceLease = processInstanceLease
         if let saved = settingsStore?.load() {
@@ -301,6 +319,7 @@ final class AppModel: ObservableObject {
 
     func refreshTools() {
         toolStatus = ToolLocator.discover()
+        refreshVideoUpscaleEstimate()
     }
 
     func openReleaseDownloads() {
@@ -1157,6 +1176,7 @@ final class AppModel: ObservableObject {
         for update in updates {
             switch update.kind {
             case .stage:
+                if let sample = update.aiCostSample { aiCalibration.record(sample) }
                 if update.fraction > 0 { progress = max(progress, update.fraction) }
                 stage = update.stage
                 if !update.detail.isEmpty { stageDetail = update.detail }

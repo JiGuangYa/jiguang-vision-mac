@@ -108,9 +108,44 @@ extension ContentView {
                     .help("真实照片选照片模型；漫画、AI 插画选“动漫插画（细节）”；动画视频选“动漫视频（快速）”")
                     .accessibilityLabel("超分模型")
                     .accessibilityIdentifier("settings.upscaleModel")
+                    if !model.mode.expectsImages { videoEstimateRows }
                 }
                 if showsEngine && !model.selectedFiles.isEmpty {
                     previewComparisonActions
+                }
+            }
+        }
+    }
+
+    /// Expected AI upscaling time for the queued videos, with a one-click
+    /// switch when the fast animation model would be much quicker.
+    @ViewBuilder
+    private var videoEstimateRows: some View {
+        if let estimate = model.videoUpscaleEstimate {
+            LabeledContent {
+                Text(VideoUpscaleEstimate.durationDescription(seconds: estimate.seconds))
+            } label: {
+                Text("预计 AI 超分耗时")
+                Text("\(estimate.videoCount) 个视频 · \(estimate.frameCount) 帧 · "
+                    + (estimate.isMeasuredOnThisMac ? "按本机实测速度" : "按参考速度粗估，处理后改用本机实测"))
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("预计 AI 超分耗时")
+            .accessibilityValue(
+                "\(VideoUpscaleEstimate.durationDescription(seconds: estimate.seconds))，"
+                    + "\(estimate.videoCount) 个视频，\(estimate.frameCount) 帧，"
+                    + (estimate.isMeasuredOnThisMac ? "按本机实测速度" : "按参考速度粗估")
+            )
+            .accessibilityAddTraits(.isStaticText)
+            .accessibilityIdentifier("settings.videoUpscaleEstimate")
+            if model.suggestsFastVideoModel, let fast = estimate.fastModelSeconds {
+                LabeledContent {
+                    Button("改用", action: model.useFastVideoModel)
+                        .accessibilityLabel("改用动漫视频（快速）模型")
+                        .accessibilityIdentifier("settings.useFastVideoModel")
+                } label: {
+                    Text("改用“动漫视频（快速）”预计\(VideoUpscaleEstimate.durationDescription(seconds: fast))")
+                    Text("适合动画素材和快速预览；照片模型细节更好，但逐帧处理视频非常耗时。")
                 }
             }
         }

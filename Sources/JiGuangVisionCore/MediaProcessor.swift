@@ -1014,7 +1014,8 @@ public final class MediaProcessor: @unchecked Sendable {
                 stage: update.stage,
                 detail: update.detail,
                 kind: update.kind,
-                input: update.input ?? input
+                input: update.input ?? input,
+                aiCostSample: update.aiCostSample
             ))
         }
     }
@@ -1485,6 +1486,8 @@ public final class MediaProcessor: @unchecked Sendable {
                         end: chunkBase + chunkSpan * (requiresResize ? (mode.performsInterpolation ? 0.52 : 0.70) : (mode.performsInterpolation ? 0.58 : 0.78)),
                         stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
                         expectedItemCount: sourceCount,
+                        costKey: AIUpscaleCostKey(model: options.model, requestedScale: options.scale, usesTTA: options.useTTA),
+                        inputMegapixels: Double(probe.width) * Double(probe.height) / 1_000_000,
                         progress: progress
                     )
                 )
@@ -2987,12 +2990,15 @@ public final class MediaProcessor: @unchecked Sendable {
     }
 
     /// Directory runs pass the number of images so the detail can show
-    /// finished frames; single-image runs report that image's tile progress.
+    /// finished frames. Video chunks also pass the cost key and frame size so
+    /// the measured speed can calibrate time estimates.
     private func realESRGANProgressForwarder(
         start: Double,
         end: Double,
         stage: String,
         expectedItemCount: Int? = nil,
+        costKey: AIUpscaleCostKey? = nil,
+        inputMegapixels: Double? = nil,
         progress: @escaping ProgressHandler
     ) -> @Sendable (String) -> Void {
         let tracker = LockedRealESRGANProgress(expectedItemCount: expectedItemCount ?? 1)
@@ -3007,7 +3013,16 @@ public final class MediaProcessor: @unchecked Sendable {
                         String(format: "%.1f%% · 已处理 %d/%d 帧", percent, completed, $0)
                             + (outcome.secondsPerItem.map(Self.frameRateDescription) ?? "")
                     } ?? String(format: "%.1f%%", percent)
-                    progress(ProgressUpdate(fraction: start + (end - start) * percent / 100, stage: stage, detail: detail))
+                    var sample: AIUpscaleCostSample?
+                    if let costKey, let inputMegapixels, inputMegapixels > 0, let seconds = outcome.secondsPerItem {
+                        sample = AIUpscaleCostSample(key: costKey, secondsPerInputMegapixel: seconds / inputMegapixels)
+                    }
+                    progress(ProgressUpdate(
+                        fraction: start + (end - start) * percent / 100,
+                        stage: stage,
+                        detail: detail,
+                        aiCostSample: sample
+                    ))
                 case .unchanged:
                     continue
                 case .other:

@@ -1,0 +1,208 @@
+import Foundation
+
+/// One AI upscaling configuration whose speed is measured and estimated.
+/// Models that always infer at 4x share a key whatever the requested scale.
+public struct AIUpscaleCostKey: Hashable, Sendable {
+    public let model: UpscaleModel
+    public let inferenceScale: Int
+    public let usesTTA: Bool
+
+    public init(model: UpscaleModel, requestedScale: Int, usesTTA: Bool) {
+        self.model = model
+        self.inferenceScale = model.inferenceScale(for: requestedScale)
+        self.usesTTA = usesTTA
+    }
+
+    public var storageKey: String {
+        "\(model.rawValue)-x\(inferenceScale)\(usesTTA ? "-tta" : "")"
+    }
+}
+
+/// Real-ESRGAN time per input megapixel of each frame, measured during a run.
+public struct AIUpscaleCostSample: Sendable, Equatable {
+    public let key: AIUpscaleCostKey
+    public let secondsPerInputMegapixel: Double
+
+    public init(key: AIUpscaleCostKey, secondsPerInputMegapixel: Double) {
+        self.key = key
+        self.secondsPerInputMegapixel = secondsPerInputMegapixel
+    }
+}
+
+/// Frame count and size of one queued video, read from its metadata.
+public struct VideoWorkload: Sendable, Equatable {
+    public let frameCount: Int
+    public let width: Int
+    public let height: Int
+
+    public init(frameCount: Int, width: Int, height: Int) {
+        self.frameCount = frameCount
+        self.width = width
+        self.height = height
+    }
+
+    var frameMegapixels: Double {
+        Double(max(0, frameCount)) * Double(max(0, width)) * Double(max(0, height)) / 1_000_000
+    }
+}
+
+/// The AI upscaling time a queue of videos is expected to take, shown before
+/// a run so a slow model choice is visible up front.
+public struct VideoUpscaleEstimateSummary: Sendable, Equatable {
+    public let seconds: Double
+    /// False while this Mac has no measurement for the configuration and the
+    /// estimate falls back to the reference speed.
+    public let isMeasuredOnThisMac: Bool
+    /// The same queue with “动漫视频（快速）”, when another model is selected.
+    public let fastModelSeconds: Double?
+    public let videoCount: Int
+    public let frameCount: Int
+}
+
+public enum VideoUpscaleEstimate {
+    /// Seconds per input megapixel measured on an Apple M4 (10-core GPU) with
+    /// the bundled backend on 640×360 frames, excluding model loading. Used
+    /// until this Mac records its own speed; other Macs can differ several-fold.
+    public static func referenceSecondsPerInputMegapixel(for key: AIUpscaleCostKey) -> Double {
+        let base: Double
+        switch key.model {
+        case .general, .fidelity:
+            base = ReferenceSpeed.photo
+        case .animeDetailed:
+            base = ReferenceSpeed.illustration
+        case .anime:
+            base = key.inferenceScale >= 4 ? ReferenceSpeed.animeVideoX4 : ReferenceSpeed.animeVideoX2
+        }
+        // TTA runs eight transformed passes per tile.
+        return key.usesTTA ? base * 8 : base
+    }
+
+    public static func seconds(for workloads: [VideoWorkload], secondsPerInputMegapixel: Double) -> Double {
+        workloads.reduce(0) { $0 + $1.frameMegapixels } * max(0, secondsPerInputMegapixel)
+    }
+
+    /// Estimates the selected configuration and, unless it already is the
+    /// fast animation model, the same queue with that model. `measured`
+    /// returns this Mac's recorded speed for a configuration, if any.
+    public static func summary(
+        for workloads: [VideoWorkload],
+        options: ProcessingOptions,
+        measured: (AIUpscaleCostKey) -> Double?
+    ) -> VideoUpscaleEstimateSummary? {
+        let usable = workloads.filter { $0.frameMegapixels > 0 }
+        guard !usable.isEmpty else { return nil }
+        let key = AIUpscaleCostKey(model: options.model, requestedScale: options.scale, usesTTA: options.useTTA)
+        let measuredCost = measured(key)
+        let cost = measuredCost ?? referenceSecondsPerInputMegapixel(for: key)
+        var fastSeconds: Double?
+        if options.model != .anime {
+            let fastKey = AIUpscaleCostKey(model: .anime, requestedScale: options.scale, usesTTA: options.useTTA)
+            let fastCost = measured(fastKey) ?? referenceSecondsPerInputMegapixel(for: fastKey)
+            fastSeconds = seconds(for: usable, secondsPerInputMegapixel: fastCost)
+        }
+        return VideoUpscaleEstimateSummary(
+            seconds: seconds(for: usable, secondsPerInputMegapixel: cost),
+            isMeasuredOnThisMac: measuredCost != nil,
+            fastModelSeconds: fastSeconds,
+            videoCount: usable.count,
+            frameCount: usable.reduce(0) { $0 + $1.frameCount }
+        )
+    }
+
+    /// Frame count and size from container metadata, without decoding any
+    /// frames. Uses the frame count the container reports, otherwise the
+    /// duration times the average frame rate.
+    public static func workload(
+        for url: URL,
+        ffprobe: URL,
+        runner: ProcessRunner = ProcessRunner()
+    ) async -> VideoWorkload? {
+        guard let output = try? await runner.run(
+            executable: ffprobe,
+            arguments: [
+                "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height,nb_frames,avg_frame_rate,r_frame_rate,duration:format=duration",
+                "-of", "json", url.path,
+            ],
+            separatesStandardError: true
+        ),
+            let data = output.data(using: .utf8),
+            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+            let stream = (json["streams"] as? [[String: Any]])?.first else { return nil }
+        func number(_ value: Any?) -> Double? {
+            if let value = value as? NSNumber { return value.doubleValue }
+            if let value = value as? String { return Double(value) }
+            return nil
+        }
+        let width = Int(number(stream["width"]) ?? 0), height = Int(number(stream["height"]) ?? 0)
+        let reportedFrames = Int(number(stream["nb_frames"]) ?? 0)
+        let averageRate = MediaProcessor.parseRate(stream["avg_frame_rate"] as? String ?? "")
+        let fps = averageRate > 0 ? averageRate : MediaProcessor.parseRate(stream["r_frame_rate"] as? String ?? "")
+        let duration = number(stream["duration"]) ?? number((json["format"] as? [String: Any])?["duration"]) ?? 0
+        let frames = reportedFrames > 0 ? reportedFrames : Int((duration * fps).rounded())
+        guard width > 0, height > 0, frames > 0 else { return nil }
+        return VideoWorkload(frameCount: frames, width: width, height: height)
+    }
+
+    /// "不到 1 分钟", "约 12 分钟", "约 4 小时 30 分", "约 2 天 3 小时".
+    public static func durationDescription(seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 60 else { return "不到 1 分钟" }
+        let minutes = Int((seconds / 60).rounded())
+        if minutes < 60 { return "约 \(minutes) 分钟" }
+        let hours = minutes / 60, remainingMinutes = minutes % 60
+        if hours < 24 {
+            return remainingMinutes == 0 ? "约 \(hours) 小时" : "约 \(hours) 小时 \(remainingMinutes) 分"
+        }
+        let days = hours / 24, remainingHours = hours % 24
+        return remainingHours == 0 ? "约 \(days) 天" : "约 \(days) 天 \(remainingHours) 小时"
+    }
+
+    /// Per-frame times on 640×360 frames: x4plus 6.48 s, x4plus-anime
+    /// 2.03 s, animevideov3 0.21 s at both scales.
+    private enum ReferenceSpeed {
+        static let photo = 28.0
+        static let illustration = 8.8
+        static let animeVideoX2 = 0.9
+        static let animeVideoX4 = 0.91
+    }
+}
+
+/// This Mac's measured AI upscaling speeds, keyed by configuration. Isolated
+/// UI tests pass nil defaults and keep measurements in memory only.
+public final class AIUpscaleCalibrationStore: @unchecked Sendable {
+    private static let defaultsKey = "JiGuangVisionMac.aiUpscaleSecondsPerMegapixel.v1"
+
+    private let defaults: UserDefaults?
+    private let lock = NSLock()
+    private var values: [String: Double]
+
+    public init(defaults: UserDefaults?) {
+        self.defaults = defaults
+        values = (defaults?.dictionary(forKey: Self.defaultsKey) as? [String: Double]) ?? [:]
+    }
+
+    public func secondsPerInputMegapixel(for key: AIUpscaleCostKey) -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        return values[key.storageKey]
+    }
+
+    /// Keeps the latest measurement. Returns true when the stored value
+    /// changed by more than 1 %, so callers refresh estimates only then.
+    @discardableResult
+    public func record(_ sample: AIUpscaleCostSample) -> Bool {
+        let value = sample.secondsPerInputMegapixel
+        guard value.isFinite, value > 0 else { return false }
+        lock.lock()
+        let previous = values[sample.key.storageKey]
+        guard previous.map({ abs($0 - value) / $0 > 0.01 }) ?? true else {
+            lock.unlock()
+            return false
+        }
+        values[sample.key.storageKey] = value
+        let snapshot = values
+        lock.unlock()
+        defaults?.set(snapshot, forKey: Self.defaultsKey)
+        return true
+    }
+}
