@@ -177,6 +177,14 @@ video_output="$test_dir/output/input-RIFE-2xFPS.mp4"
 JGV_RESOURCES_DIR="$fixture_resources" "$cli" audit-video \
   "$test_dir/input.mp4" "$video_output" --scale 1 --expected-fps 8 --expected-frames 16 >/dev/null
 
+# FFmpeg reads `%` in frame-sequence paths as a pattern; the staging folders
+# live inside the output directory, so its name must be escaped.
+percent_output="$test_dir/50%off"
+JGV_RESOURCES_DIR="$fixture_resources" "$cli" interpolate "$test_dir/input.mp4" \
+  --fps-factor 2 --codec h264 --video-quality compact --output "$percent_output" \
+  > "$test_dir/percent-output.log" || fail "输出目录含 % 时视频补帧失败"
+[[ -f "$percent_output/input-RIFE-2xFPS.mp4" ]] || fail "输出目录含 % 时没有交付视频"
+
 # A low-frame-rate CFR source must remain valid, while duplicate presentation
 # timestamps must be rejected even when stream-level rates both claim 30 FPS.
 "$ffmpeg" -hide_banner -loglevel error -y \

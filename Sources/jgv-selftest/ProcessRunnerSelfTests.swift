@@ -200,6 +200,31 @@ extension SelfTest {
             "分次写出的进度行与 UTF-8 字符按完整行送达，末尾无换行文本也会送达",
             into: &failures
         )
+
+        // ffprobe prints decoder warnings for lightly damaged media that it
+        // still decodes; they must not land inside the JSON it returns.
+        let separatedOutput = try? await ProcessRunner().run(
+            executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "printf '{\"streams\":['; printf 'error while decoding MB\\n' >&2; printf ']}\\n'"],
+            separatesStandardError: true
+        )
+        var separatedFailureOutput: String?
+        do {
+            _ = try await ProcessRunner().run(
+                executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", "printf 'partial'; printf 'Invalid data found\\n' >&2; exit 3"],
+                separatesStandardError: true
+            )
+        } catch ProcessorError.processFailed(_, _, let output) {
+            separatedFailureOutput = output
+        } catch {}
+        check(
+            separatedOutput == "{\"streams\":[]}\n"
+                && separatedFailureOutput?.contains("partial") == true
+                && separatedFailureOutput?.contains("Invalid data found") == true,
+            "结构化输出与 stderr 分离，失败诊断仍保留 stderr",
+            into: &failures
+        )
     }
 
     private static func waitForFile(at url: URL, timeout: TimeInterval) async -> Bool {

@@ -1022,7 +1022,14 @@ final class AppModel: ObservableObject {
         applyInterruptedSessionState(terminalStage: "任务已暂停")
     }
 
+    /// Every configuration mutator passes through here, so controls outside
+    /// the disabled settings form (such as the recommendation panel) cannot
+    /// change the saved options while a run uses an earlier snapshot.
     func allowTaskConfigurationEditing() -> Bool {
+        guard !isProcessing else {
+            alertMessage = "任务正在处理，处理设置已锁定。请等待完成或先取消任务。"
+            return false
+        }
         guard !isTaskConfigurationFrozen else {
             alertMessage = continuationSavePending
                 ? "最新续跑点尚未保存。请先点击“重试保存续跑点”，避免已完成素材被重复处理。"

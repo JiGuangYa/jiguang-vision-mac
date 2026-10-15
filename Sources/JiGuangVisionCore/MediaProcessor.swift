@@ -135,6 +135,31 @@ public final class MediaProcessor: @unchecked Sendable {
         orientation != 1 || !SupportedMedia.nativeUpscaleExtensions.contains(input.pathExtension.lowercased())
     }
 
+    /// FFmpeg's image2 muxer and demuxer read every `%` in a sequence path as
+    /// a pattern directive, so an output folder such as "50%off" broke frame
+    /// extraction and encoding; `%%` is its literal percent sign.
+    public static func frameSequencePattern(in directory: URL) -> String {
+        directory.path.replacingOccurrences(of: "%", with: "%%") + "/%08d.png"
+    }
+
+    /// Frame rates reach FFmpeg as fractions. A decimal such as "29.970030"
+    /// produced the non-standard rate and time base 979001/32666 instead of
+    /// 30000/1001. Probed rates are exact fractions, so the smallest
+    /// denominator up to 1001 that reproduces the value restores them;
+    /// anything else keeps the decimal form.
+    public static func frameRateArgument(_ fps: Double) -> String {
+        if fps.isFinite, fps > 0 {
+            for denominator in 1...1_001 {
+                let numerator = (fps * Double(denominator)).rounded()
+                guard numerator >= 1, numerator <= Double(Int32.max) else { continue }
+                if abs(numerator / Double(denominator) - fps) <= fps * 1e-9 {
+                    return denominator == 1 ? String(Int(numerator)) : "\(Int(numerator))/\(denominator)"
+                }
+            }
+        }
+        return String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), fps)
+    }
+
     /// The storage budget remains the primary chunk limit. This ceiling keeps
     /// directory sizes bounded while avoiding needless model/process restarts
     /// for low-resolution and interpolation-only videos.
@@ -1363,7 +1388,7 @@ public final class MediaProcessor: @unchecked Sendable {
                 ] + (isFinalChunk ? [] : ["-t", formatDecimal(duration)]) + [
                     "-map", "0:v:0", "-fps_mode", "passthrough",
                     "-compression_level", String(Self.intermediatePNGCompressionLevel),
-                    sourceFrames.appendingPathComponent("%08d.png").path,
+                    Self.frameSequencePattern(in: sourceFrames),
                 ],
                 maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                 onOutput: ffmpegProgressForwarder(
@@ -1444,10 +1469,10 @@ public final class MediaProcessor: @unchecked Sendable {
                         executable: ffmpeg,
                         arguments: [
                             "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
-                            "-i", upscaledFrames.appendingPathComponent("%08d.png").path,
+                            "-i", Self.frameSequencePattern(in: upscaledFrames),
                             "-vf", resizeFilter(from: inferenceScale, to: options.scale),
                             "-compression_level", String(Self.intermediatePNGCompressionLevel),
-                            resizedFrames.appendingPathComponent("%08d.png").path,
+                            Self.frameSequencePattern(in: resizedFrames),
                         ],
                         maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                         onOutput: ffmpegProgressForwarder(
@@ -2082,8 +2107,8 @@ public final class MediaProcessor: @unchecked Sendable {
     private func encodeArguments(frames: URL, fps: Double, encoder: VideoEncoder, output: URL) -> [String] {
         [
             "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
-            "-framerate", formatDecimal(fps),
-            "-i", frames.appendingPathComponent("%08d.png").path,
+            "-framerate", Self.frameRateArgument(fps),
+            "-i", Self.frameSequencePattern(in: frames),
             "-an", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
         ] + encoder.arguments + ["-pix_fmt", "yuv420p", "-movflags", "+faststart", output.path]
     }
@@ -2480,10 +2505,11 @@ public final class MediaProcessor: @unchecked Sendable {
     private func probe(_ input: URL, ffprobe: URL) async throws -> MediaProbe {
         let output = try await runner.run(
             executable: ffprobe,
-            arguments: ["-v", "error", "-show_streams", "-show_format", "-of", "json", input.path]
+            arguments: ["-v", "error", "-show_streams", "-show_format", "-of", "json", input.path],
+            separatesStandardError: true
         )
         guard let data = output.data(using: .utf8),
-              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let streams = json["streams"] as? [[String: Any]],
               let video = streams.first(where: { ($0["codec_type"] as? String) == "video" }) else {
             throw ProcessorError.invalidMedia(input.lastPathComponent)
@@ -2678,10 +2704,11 @@ public final class MediaProcessor: @unchecked Sendable {
                     "-of", "json",
                     input.path,
                 ],
-                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
+                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                separatesStandardError: true
             )
             guard let data = output.data(using: .utf8),
-                  let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   let frames = object["frames"] as? [[String: Any]] else {
                 throw ProcessorError.invalidMedia("无法验证视频是否为恒定帧率；请先导出 CFR 副本后再处理。")
             }
