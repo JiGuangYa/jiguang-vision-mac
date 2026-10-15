@@ -516,6 +516,7 @@ public enum DiagnosticReportFileWriter {
     private static func temporaryPath(of descriptor: Int32) -> URL? {
         var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         guard fcntl(descriptor, F_GETPATH, &buffer) != -1 else { return nil }
-        return URL(fileURLWithPath: String(cString: buffer))
+        let path = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        return URL(fileURLWithPath: String(decoding: path, as: UTF8.self))
     }
 }

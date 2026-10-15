@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+- 项目切换到 Swift 6 语言模式（swift-tools-version 6.0），由编译器强制数据竞争安全；构建需要 Xcode 16 或更高版本。CI 的 macOS 14 Runner 改用 Xcode 16，不再用 Swift 5.10 构建。
+
 - 随附 FFmpeg 的许可证合规：
   - 应用内新增 `licenses/BUNDLED-COMPONENTS.tsv`，逐个列出随附的 `ffmpeg`、`ffprobe` 和全部 Homebrew 动态库对应的包、版本、SPDX 许可证与上游源代码地址。
   - 每个包的许可证全文放在 `licenses/homebrew/<包名>/`；Homebrew 包本身没有附带许可证时，从经 SHA-256 校验的源代码包中提取。
