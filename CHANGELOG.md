@@ -15,6 +15,9 @@
 - 持有安装锁时只保留最新一份旧模型备份（`vosr-coreml.previous.*`，每份约 713 MB），安装成功后保留本次新建的备份；无法识别的名称和链接不会被删除。
 - 模型清单 `VOSR-COREML-MANIFEST.json` 补全为 16 项，`validate-project.sh` 会校验其大小与 SHA-256 和安装器内置值完全一致。
 - 自检新增构造 ZIP 夹具（FAT 符号链接、VMS 条目、大小不一致、夹带条目、解压炸弹）以及原子写顺序、同步失败回滚、锁、诊断报告权限与备份清理的回归检查。
+- `scripts/install-generative-models.sh` 与 `scripts/package-generative-models.sh` 改为从 `VOSR-COREML-MANIFEST.json` 读取全部 16 个模型文件的大小与 SHA-256。此前两者只校验 8 个文件，跳过了全部 `coremldata.bin` 与 `analytics/coremldata.bin`。打包脚本只打包预期的 20 个文件，并核对生成的 ZIP 不含其他文件。
+- Shell 安装脚本补齐与应用安装器相同的检查：路径与条目数预检、解压前空间检查，以及按实际写入量限制 `ditto`（声明 1000 字节的 2 GiB 解压炸弹在约 1 GB 处被终止）。随后用 lstat 遍历（包括隐藏文件）拒绝符号链接与特殊文件，只复制预期的 20 个文件。系统提供 `lockf` 时与应用共用安装锁，模型已完整时不再重复替换并备份，且只保留最新一份旧模型备份。
+- 脚本不会自动转交给磁盘上已有的 `jgv-cli`：已安装的应用或过期的构建可能早于上述加固，而无法从版本号判断。Shell 无法使用 `RENAME_SWAP` 与 `F_FULLFSYNC`，只能以 `sync` 尽力落盘；需要断电安全的原子替换时请使用 `jgv-cli install-generative-models`。`validate-project.sh` 会让两个脚本列出实际校验的文件，与模型清单及安装器的 `requiredNotices` 逐项比对，并拒绝脚本中出现硬编码哈希。
 
 ## [1.3.0] - 2026-10-04
 
