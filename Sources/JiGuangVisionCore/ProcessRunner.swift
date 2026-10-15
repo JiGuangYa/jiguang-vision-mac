@@ -57,6 +57,33 @@ final class LockedOutput: @unchecked Sendable {
     }
 }
 
+/// Streaming callbacks receive whole lines. Pipe reads return whatever the
+/// child has written so far, which can end inside a progress line or a
+/// multi-byte UTF-8 character; the incomplete tail waits for the next read.
+final class StreamingLineBuffer: @unchecked Sendable {
+    static let maximumPendingBytes = 65_536
+
+    private var pending = Data()
+
+    /// Returns the text through the last line terminator. A terminator-free
+    /// run longer than the bound is released as-is so memory stays bounded.
+    func append(_ data: Data) -> String? {
+        pending.append(data)
+        if let lastTerminator = pending.lastIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+            let complete = Data(pending[...lastTerminator])
+            pending = Data(pending[pending.index(after: lastTerminator)...])
+            return String(decoding: complete, as: UTF8.self)
+        }
+        return pending.count > Self.maximumPendingBytes ? flush() : nil
+    }
+
+    func flush() -> String? {
+        guard !pending.isEmpty else { return nil }
+        defer { pending = Data() }
+        return String(decoding: pending, as: UTF8.self)
+    }
+}
+
 final class CompletionGate: @unchecked Sendable {
     private let lock = NSLock()
     private var completed = false
@@ -151,13 +178,17 @@ public final class ProcessRunner: @unchecked Sendable {
 
     /// Runs one child process. A nil limit preserves complete output for small
     /// structured responses; long-running media jobs pass the diagnostic limit
-    /// so only the most relevant tail remains resident.
+    /// so only the most relevant tail remains resident. With
+    /// `separatesStandardError`, the returned text and `onOutput` carry stdout
+    /// alone and stderr is kept only for failure diagnostics, so structured
+    /// output such as ffprobe JSON is never interleaved with decoder warnings.
     @discardableResult
     public func run(
         executable: URL,
         arguments: [String],
         currentDirectory: URL? = nil,
         maximumCapturedOutputBytes: Int? = nil,
+        separatesStandardError: Bool = false,
         onOutput: (@Sendable (String) -> Void)? = nil
     ) async throws -> String {
         try await withTaskCancellationHandler(operation: {
@@ -166,48 +197,71 @@ public final class ProcessRunner: @unchecked Sendable {
                 let process = Process()
                 let pipe = Pipe()
                 let output = LockedOutput(maximumBytes: maximumCapturedOutputBytes)
+                let errorPipe = separatesStandardError ? Pipe() : nil
+                let errorOutput = LockedOutput(maximumBytes: Self.maximumDiagnosticOutputBytes)
                 let gate = CompletionGate()
                 let readLock = NSLock()
                 let runToken = ProcessRunToken()
+                let lineBuffer = StreamingLineBuffer()
                 let consume: @Sendable (Data) -> Void = { data in
                     output.append(data)
-                    if let onOutput {
-                        onOutput(String(decoding: data, as: UTF8.self))
+                    if let onOutput, let text = lineBuffer.append(data) {
+                        onOutput(text)
                     }
                 }
+                var streams: [(handle: FileHandle, consume: @Sendable (Data) -> Void)] = [
+                    (handle: pipe.fileHandleForReading, consume: consume),
+                ]
+                if let errorPipe {
+                    streams.append((handle: errorPipe.fileHandleForReading, consume: { data in errorOutput.append(data) }))
+                }
+                let pipeStreams = streams
 
                 process.executableURL = executable
                 process.arguments = arguments
                 process.currentDirectoryURL = currentDirectory
                 process.standardOutput = pipe
-                process.standardError = pipe
+                process.standardError = errorPipe ?? pipe
                 // Media tools are never interactive. Inheriting a controlling
                 // terminal can stop a background child with SIGTTIN when it
                 // probes stdin, leaving the GUI apparently frozen until kill.
                 process.standardInput = FileHandle.nullDevice
                 process.environment = processEnvironment()
 
-                pipe.fileHandleForReading.readabilityHandler = { handle in
-                    readLock.lock()
-                    defer { readLock.unlock() }
-                    autoreleasepool {
-                        guard let data = try? handle.read(upToCount: 65_536),
-                              !data.isEmpty else { return }
-                        consume(data)
+                for stream in pipeStreams {
+                    let consume = stream.consume
+                    stream.handle.readabilityHandler = { handle in
+                        readLock.lock()
+                        defer { readLock.unlock() }
+                        autoreleasepool {
+                            // FileHandle.read(upToCount:) on a pipe waits until the
+                            // whole count arrives or the child exits, which held
+                            // progress lines back for entire stages.
+                            guard let data = Self.readAvailableBytes(from: handle) else {
+                                handle.readabilityHandler = nil
+                                return
+                            }
+                            consume(data)
+                        }
                     }
                 }
 
                 process.terminationHandler = { [weak self] finished in
-                    pipe.fileHandleForReading.readabilityHandler = nil
+                    pipeStreams.forEach { $0.handle.readabilityHandler = nil }
                     readLock.lock()
-                    while true {
-                        let consumed = autoreleasepool { () -> Bool in
-                            guard let data = try? pipe.fileHandleForReading.read(upToCount: 65_536),
-                                  !data.isEmpty else { return false }
-                            consume(data)
-                            return true
+                    for stream in pipeStreams {
+                        while true {
+                            let consumed = autoreleasepool { () -> Bool in
+                                guard let data = try? stream.handle.read(upToCount: 65_536),
+                                      !data.isEmpty else { return false }
+                                stream.consume(data)
+                                return true
+                            }
+                            if !consumed { break }
                         }
-                        if !consumed { break }
+                    }
+                    if let onOutput, let tail = lineBuffer.flush() {
+                        onOutput(tail)
                     }
                     readLock.unlock()
                     self?.stateLock.lock()
@@ -233,7 +287,9 @@ public final class ProcessRunner: @unchecked Sendable {
                         continuation.resume(throwing: ProcessorError.processFailed(
                             command: command,
                             code: finished.terminationStatus,
-                            output: output.value
+                            output: [output.value, errorOutput.value]
+                                .filter { !$0.isEmpty }
+                                .joined(separator: "\n")
                         ))
                     }
                 }
@@ -266,7 +322,7 @@ public final class ProcessRunner: @unchecked Sendable {
                         activeProcessHasScheduledEscalation = false
                     }
                     stateLock.unlock()
-                    pipe.fileHandleForReading.readabilityHandler = nil
+                    pipeStreams.forEach { $0.handle.readabilityHandler = nil }
                     runToken.signalExit()
                     if gate.claim() { continuation.resume(throwing: error) }
                 }
@@ -326,6 +382,22 @@ public final class ProcessRunner: @unchecked Sendable {
               process.isRunning,
               process.processIdentifier == processIdentifier else { return }
         _ = Darwin.kill(processIdentifier, SIGKILL)
+    }
+
+    /// Returns the bytes already buffered in the pipe without waiting for more,
+    /// or nil at end of file (or on an unrecoverable read error).
+    private static func readAvailableBytes(from handle: FileHandle) -> Data? {
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            let count = Darwin.read(handle.fileDescriptor, &buffer, buffer.count)
+            if count > 0 { return Data(buffer[..<count]) }
+            if count == 0 { return nil }
+            switch errno {
+            case EINTR: continue
+            case EAGAIN: return Data()
+            default: return nil
+            }
+        }
     }
 
     private func processEnvironment() -> [String: String] {

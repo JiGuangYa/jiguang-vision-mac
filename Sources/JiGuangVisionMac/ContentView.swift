@@ -20,6 +20,33 @@ private final class DropURLCollector: @unchecked Sendable {
     }
 }
 
+/// Re-renders only when log lines change, not on every progress tick, and
+/// keeps the newest line in view as tool output arrives.
+private struct ProcessingLogView: View, Equatable {
+    private static let bottomAnchor = "processing.log.bottom"
+
+    let lines: [String]
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 0) {
+                    Text(lines.joined(separator: "\n"))
+                        .font(.system(.caption2, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                    Color.clear
+                        .frame(height: 1)
+                        .id(Self.bottomAnchor)
+                }
+            }
+            .onAppear { proxy.scrollTo(Self.bottomAnchor, anchor: .bottom) }
+            .onChange(of: lines) { _ in proxy.scrollTo(Self.bottomAnchor, anchor: .bottom) }
+        }
+    }
+}
+
 
 struct ContentView: View {
     @ObservedObject var model: AppModel
@@ -27,13 +54,11 @@ struct ContentView: View {
     @Environment(\.dynamicTypeSize) var dynamicTypeSize
     @State private var isDropTarget = false
     @State private var showsLogs = false
-    @State var showsAdvancedSettings = false
     @State private var showsCompletedOutputs = true
     @State private var showsFailures = true
     @State private var showsInspector = true
     @State private var showsSettingsSheet = false
     @State var imageProtectionRequest: ImageProtectionEditorRequest?
-    @State private var showsEnvironment = false
     @State private var showsProcessingDetails = false
     @State private var workspacePreviewRevision: UInt64 = 0
     @State private var windowSize = CGSize(width: 1180, height: 820)
@@ -106,17 +131,6 @@ struct ContentView: View {
                 .accessibilityIdentifier("toolbar.addFolder")
             }
             ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    if windowWidth >= 1000 { showsInspector.toggle() }
-                    else { showsSettingsSheet.toggle() }
-                } label: {
-                    Label("处理设置", systemImage: "sidebar.right")
-                }
-                .keyboardShortcut("i", modifiers: [.command, .option])
-                .help("显示或隐藏处理设置（⌥⌘I）")
-                .accessibilityValue(windowWidth >= 1000 ? (showsInspector ? "检查器已显示" : "检查器已隐藏") : (showsSettingsSheet ? "设置面板已显示" : "设置面板已隐藏"))
-                .accessibilityIdentifier("toolbar.inspector")
-
                 Menu {
                     Button("比较忠实超分模型", action: model.generatePreview)
                         .disabled(!model.canGeneratePreview)
@@ -128,10 +142,23 @@ struct ContentView: View {
                     Button("导出诊断…", action: model.exportDiagnostics)
                     Button("打开 Release 下载页", action: model.openReleaseDownloads)
                 } label: {
-                    Label("更多", systemImage: "ellipsis.circle")
+                    // The glass toolbar already draws the circle around the symbol.
+                    Label("更多", systemImage: VisionDesign.supportsLiquidGlass ? "ellipsis" : "ellipsis.circle")
                 }
                 .help("更多工具")
                 .accessibilityIdentifier("toolbar.more")
+
+                // Trailing view control, kept out of the add-media glass group.
+                Button {
+                    if windowWidth >= 1000 { showsInspector.toggle() }
+                    else { showsSettingsSheet.toggle() }
+                } label: {
+                    Label("处理设置", systemImage: "sidebar.right")
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option])
+                .help("显示或隐藏处理设置（⌥⌘I）")
+                .accessibilityValue(windowWidth >= 1000 ? (showsInspector ? "检查器已显示" : "检查器已隐藏") : (showsSettingsSheet ? "设置面板已显示" : "设置面板已隐藏"))
+                .accessibilityIdentifier("toolbar.inspector")
             }
         }
         .onAppear {
@@ -242,10 +269,14 @@ struct ContentView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             actionBar
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(.bar)
-                .overlay(alignment: .top) { Divider() }
+                .visionFloatingGlass(.bar) { bar in
+                    bar
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .background(.bar)
+                        .overlay(alignment: .top) { Divider() }
+                }
+                .visionFloatingGlassMargin([.horizontal, .bottom], 8)
         }
         .onChange(of: model.failedItems.count) { count in
             if count > 0 { showsProcessingDetails = true }
@@ -255,24 +286,21 @@ struct ContentView: View {
         }
     }
 
+    /// Native grouped form, so the inspector follows the system's settings
+    /// layout and materials on every supported macOS version.
     private var inspectorPanel: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                settings
-                if model.showsModelRecommendation {
-                    DisclosureGroup("当前素材建议") { modelRecommendationPanel }
-                        .padding(.horizontal, 16)
-                }
-                DisclosureGroup("本机环境", isExpanded: $showsEnvironment) {
-                    environment
-                }
-                .padding(.horizontal, 16)
-                attribution.padding(.horizontal, 16)
+        Form {
+            settingsSections
+            Section {
+                environmentRows
+            } header: {
+                Text("本机环境")
+            } footer: {
+                attribution.frame(maxWidth: .infinity)
             }
-            .padding(.vertical, 16)
         }
+        .formStyle(.grouped)
         .accessibilityIdentifier("workspace.inspector")
-        .onAppear { if !model.environmentReady { showsEnvironment = true } }
     }
 
     private var dropZone: some View {
@@ -383,60 +411,57 @@ struct ContentView: View {
         }
     }
 
-    private var modelRecommendationPanel: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Image(systemName: model.isAnalyzingRecommendation || model.isLoadingWorkspacePreview ? "viewfinder" : "sparkles")
-                .font(.title3)
-                .foregroundStyle(VisionDesign.accent)
-                .frame(width: 28, height: 28)
-                .accessibilityHidden(true)
-
-            if model.isAnalyzingRecommendation || model.isLoadingWorkspacePreview {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("正在判断素材类型…").font(.subheadline.weight(.semibold))
-                    Text("使用 macOS 本地 Vision 抽样分析，不上传文件，也不会自动修改参数。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
+    /// Rows for the recommendation section of the inspector form: the advice
+    /// with its confidence, then the available action and dismissal.
+    @ViewBuilder
+    var modelRecommendationPanel: some View {
+        if model.isAnalyzingRecommendation || model.isLoadingWorkspacePreview {
+            HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
-            } else if let recommendation = model.modelRecommendation {
-                VStack(alignment: .leading, spacing: 5) {
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text("素材建议：\(recommendation.family.title)")
-                            .font(.subheadline.weight(.semibold))
-                        Text(recommendation.confidenceTitle)
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(VisionDesign.accent.opacity(0.13), in: Capsule())
-                    }
-                    Text(recommendation.reason)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("正在判断素材类型…")
+                    Text("使用 macOS 本地 Vision 抽样分析，不上传文件，也不会自动修改参数。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 12)
-
+            }
+        } else if let recommendation = model.modelRecommendation {
+            LabeledContent {
+                Text(recommendation.confidenceTitle)
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(VisionDesign.accent.opacity(0.13), in: Capsule())
+            } label: {
+                Label {
+                    Text("素材建议：\(recommendation.family.title)")
+                } icon: {
+                    Image(systemName: "sparkles").foregroundStyle(VisionDesign.accent)
+                }
+                Text(recommendation.reason)
+            }
+            HStack(spacing: 8) {
                 if model.recommendationWasApplied {
                     Label("已采用 \(recommendation.recommendedModel.title)", systemImage: "checkmark.circle.fill")
-                        .font(.caption.weight(.medium))
                         .foregroundStyle(.green)
+                    Spacer(minLength: 4)
                     Button("撤销", action: model.undoModelRecommendation)
-                        .font(.caption)
+                        .disabled(model.isProcessing)
                         .accessibilityLabel("撤销模型建议")
                         .accessibilityIdentifier("recommendation.undo")
                 } else if recommendation.isCompatible(with: model.options.model) {
                     Label("当前模型类别合适", systemImage: "checkmark.circle.fill")
-                        .font(.caption.weight(.medium))
                         .foregroundStyle(.green)
+                    Spacer(minLength: 4)
                 } else {
                     Button("采用 \(recommendation.recommendedModel.title)", action: model.applyModelRecommendation)
-                        .buttonStyle(.borderedProminent)
+                        .visionPrimaryButtonStyle()
                         .controlSize(.small)
+                        .disabled(model.isProcessing)
                         .accessibilityIdentifier("recommendation.apply")
+                    Spacer(minLength: 4)
                 }
-
                 Button(action: model.dismissModelRecommendation) {
                     Image(systemName: "xmark").foregroundStyle(.secondary)
                         .frame(width: 28, height: 28)
@@ -447,15 +472,6 @@ struct ContentView: View {
                 .accessibilityLabel("关闭素材建议")
                 .accessibilityIdentifier("recommendation.dismiss")
             }
-        }
-        .padding(14)
-        .background(
-            VisionDesign.accent.opacity(0.065),
-            in: RoundedRectangle(cornerRadius: VisionDesign.compactRadius, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: VisionDesign.compactRadius, style: .continuous)
-                .stroke(VisionDesign.accent.opacity(0.22), lineWidth: 1)
         }
     }
 
@@ -524,7 +540,7 @@ struct ContentView: View {
                             .accessibilityIdentifier("processing.failureCount")
                     }
                     Spacer()
-                    if !model.failedItems.isEmpty && !model.isProcessing {
+                    if model.canRetryFailed {
                         Button("仅重试失败项", action: model.retryFailed)
                             .buttonStyle(.borderedProminent)
                             .tint(.orange)
@@ -613,16 +629,11 @@ struct ContentView: View {
             }
 
             DisclosureGroup("处理日志", isExpanded: $showsLogs) {
-                ScrollView {
-                    Text(model.logLines.joined(separator: "\n"))
-                        .font(.system(.caption2, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                }
-                .frame(height: 150)
-                .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 8))
-                .foregroundStyle(.white.opacity(0.88))
+                ProcessingLogView(lines: model.logLines)
+                    .equatable()
+                    .frame(height: 150)
+                    .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 8))
+                    .foregroundStyle(.white.opacity(0.88))
                 HStack {
                     Spacer()
                     Button("导出诊断", action: model.exportDiagnostics)
@@ -788,6 +799,10 @@ struct ContentView: View {
         if !model.failedItems.isEmpty {
             return "已完成结果会保留，只重试失败项"
         }
+        if let estimate = model.videoUpscaleEstimate {
+            return "预计 AI 超分\(VideoUpscaleEstimate.durationDescription(seconds: estimate.seconds))"
+                + (estimate.isMeasuredOnThisMac ? "（按本机实测速度）" : "（按参考速度粗估）")
+        }
         return model.selectedFiles.isEmpty ? "添加素材后即可开始" : "输出文件名将自动生成"
     }
 
@@ -839,7 +854,9 @@ struct ContentView: View {
         group.notify(queue: .main) {
             let urls = collector.orderedURLs()
             guard !urls.isEmpty else { return }
-            Task { @MainActor in model.addURLs(urls) }
+            // Same intake as Finder “Open With”: switch to the dropped media
+            // family and report skipped files instead of dropping them silently.
+            Task { @MainActor in model.openExternalURLs(urls) }
         }
         return true
     }

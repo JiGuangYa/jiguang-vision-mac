@@ -2,25 +2,19 @@ import CoreGraphics
 import Foundation
 import ImageIO
 
+/// Turns tool percentages into a monotonic stream with a minimum step, so
+/// repeated or regressing values do not refresh the interface.
 public struct PercentProgressCoalescer: Sendable {
-    public let expectedItemCount: Int?
     public let minimumStep: Double
-    public private(set) var observedItemCount = 0
     public private(set) var lastEmittedPercent: Double?
 
-    public init(expectedItemCount: Int? = nil, minimumStep: Double = 1) {
-        self.expectedItemCount = expectedItemCount.flatMap { $0 > 0 ? $0 : nil }
+    public init(minimumStep: Double = 1) {
         self.minimumStep = max(0.01, minimumStep)
     }
 
     public mutating func consume(reportedPercent: Double) -> Double? {
         guard reportedPercent.isFinite else { return nil }
-        if expectedItemCount != nil { observedItemCount += 1 }
-
-        let inferredPercent = expectedItemCount.map {
-            min(100, Double(observedItemCount) / Double($0) * 100)
-        } ?? 0
-        var effectivePercent = min(100, max(0, max(reportedPercent, inferredPercent)))
+        var effectivePercent = min(100, max(0, reportedPercent))
         if let lastEmittedPercent {
             effectivePercent = max(lastEmittedPercent, effectivePercent)
             guard lastEmittedPercent < 100 else { return nil }
@@ -33,19 +27,113 @@ public struct PercentProgressCoalescer: Sendable {
     }
 }
 
-private final class LockedPercentProgressCoalescer: @unchecked Sendable {
-    private let lock = NSLock()
-    private var coalescer: PercentProgressCoalescer
+/// Real-ESRGAN prints one percentage line per tile, restarting near 0% for
+/// every image and never reaching 100%, and with `-v` one
+/// "<input> -> <output> done" line after saving each image. Its GPU workers
+/// interleave tile lines from different images, so finished images are
+/// counted only from save lines; the latest percentage refines progress
+/// within the image in flight.
+public struct RealESRGANProgressTracker: Sendable {
+    public let expectedItemCount: Int
+    public private(set) var completedItemCount = 0
+    private var inFlightPercent = 0.0
 
-    init(expectedItemCount: Int?) {
-        coalescer = PercentProgressCoalescer(expectedItemCount: expectedItemCount)
+    public init(expectedItemCount: Int) {
+        self.expectedItemCount = max(1, expectedItemCount)
     }
 
-    func consume(reportedPercent: Double) -> (percent: Double, completed: Int, expected: Int?)? {
+    /// Returns overall progress (0–100) after a save or percentage line, and
+    /// nil for any other output.
+    public mutating func consume(line: String) -> Double? {
+        if line.hasSuffix(" done"), line.contains(" -> ") {
+            completedItemCount = min(expectedItemCount, completedItemCount + 1)
+            inFlightPercent = 0
+        } else if let percent = MediaProcessor.lastPercent(in: line) {
+            inFlightPercent = min(100, max(0, percent))
+        } else {
+            return nil
+        }
+        let inFlightItems = completedItemCount < expectedItemCount ? inFlightPercent / 100 : 0
+        return (Double(completedItemCount) + inFlightItems) / Double(expectedItemCount) * 100
+    }
+}
+
+private final class LockedPercentProgressCoalescer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var coalescer = PercentProgressCoalescer()
+
+    func consume(reportedPercent: Double) -> Double? {
         lock.lock()
         defer { lock.unlock() }
-        guard let percent = coalescer.consume(reportedPercent: reportedPercent) else { return nil }
-        return (percent, coalescer.observedItemCount, coalescer.expectedItemCount)
+        return coalescer.consume(reportedPercent: reportedPercent)
+    }
+}
+
+/// Turns Real-ESRGAN output into interface updates. Percentages are merged
+/// in 1 % steps, but every finished image is reported as well, so the frame
+/// count keeps moving when one image takes several seconds on the GPU.
+public struct RealESRGANProgressReporter: Sendable {
+    public enum Update: Sendable, Equatable {
+        case progress(percent: Double, completed: Int)
+        case unchanged
+        case other
+    }
+
+    private var tracker: RealESRGANProgressTracker
+    private var coalescer = PercentProgressCoalescer()
+    private var reportedCompletedCount = 0
+    private var firstCompletionAt: Date?
+    private var latestCompletionAt: Date?
+
+    public init(expectedItemCount: Int) {
+        tracker = RealESRGANProgressTracker(expectedItemCount: expectedItemCount)
+    }
+
+    /// Average time per image measured from the first finished image, so the
+    /// model load before it does not count; nil until two images are done.
+    public var secondsPerItem: Double? {
+        let completed = tracker.completedItemCount
+        guard completed >= 2, let first = firstCompletionAt, let latest = latestCompletionAt else { return nil }
+        let seconds = latest.timeIntervalSince(first) / Double(completed - 1)
+        return seconds.isFinite && seconds > 0 ? seconds : nil
+    }
+
+    public mutating func consume(line: String, now: Date = Date()) -> Update {
+        let completedBefore = tracker.completedItemCount
+        guard let overall = tracker.consume(line: line) else { return .other }
+        let completed = tracker.completedItemCount
+        if completed > completedBefore {
+            if firstCompletionAt == nil { firstCompletionAt = now }
+            latestCompletionAt = now
+        }
+        if let percent = coalescer.consume(reportedPercent: overall) {
+            reportedCompletedCount = completed
+            return .progress(percent: percent, completed: completed)
+        }
+        if completed > reportedCompletedCount, let lastPercent = coalescer.lastEmittedPercent {
+            // At a save line the overall value is completed / expected, which
+            // is never below anything reported earlier, so the bar still only
+            // moves forward.
+            reportedCompletedCount = completed
+            return .progress(percent: max(lastPercent, overall), completed: completed)
+        }
+        return .unchanged
+    }
+}
+
+private final class LockedRealESRGANProgress: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reporter: RealESRGANProgressReporter
+
+    init(expectedItemCount: Int) {
+        reporter = RealESRGANProgressReporter(expectedItemCount: expectedItemCount)
+    }
+
+    func consume(line: String) -> (update: RealESRGANProgressReporter.Update, secondsPerItem: Double?) {
+        lock.lock()
+        defer { lock.unlock() }
+        let update = reporter.consume(line: line)
+        return (update, reporter.secondsPerItem)
     }
 }
 
@@ -83,6 +171,39 @@ public final class MediaProcessor: @unchecked Sendable {
     /// work; final user-facing PNGs retain their existing compression policy.
     public static let intermediatePNGCompressionLevel = 1
 
+    /// Real-ESRGAN decodes upright JPEG, PNG and WebP directly. Rotated images
+    /// and every other format are rewritten by ImageIO as an upright PNG.
+    /// FFmpeg must not do this conversion: it demuxes only the first 512×512
+    /// tile of a grid HEIC, which silently replaced the whole photo.
+    public static func requiresNormalizedImageInput(_ input: URL, orientation: Int) -> Bool {
+        orientation != 1 || !SupportedMedia.nativeUpscaleExtensions.contains(input.pathExtension.lowercased())
+    }
+
+    /// FFmpeg's image2 muxer and demuxer read every `%` in a sequence path as
+    /// a pattern directive, so an output folder such as "50%off" broke frame
+    /// extraction and encoding; `%%` is its literal percent sign.
+    public static func frameSequencePattern(in directory: URL) -> String {
+        directory.path.replacingOccurrences(of: "%", with: "%%") + "/%08d.png"
+    }
+
+    /// Frame rates reach FFmpeg as fractions. A decimal such as "29.970030"
+    /// produced the non-standard rate and time base 979001/32666 instead of
+    /// 30000/1001. Probed rates are exact fractions, so the smallest
+    /// denominator up to 1001 that reproduces the value restores them;
+    /// anything else keeps the decimal form.
+    public static func frameRateArgument(_ fps: Double) -> String {
+        if fps.isFinite, fps > 0 {
+            for denominator in 1...1_001 {
+                let numerator = (fps * Double(denominator)).rounded()
+                guard numerator >= 1, numerator <= Double(Int32.max) else { continue }
+                if abs(numerator / Double(denominator) - fps) <= fps * 1e-9 {
+                    return denominator == 1 ? String(Int(numerator)) : "\(Int(numerator))/\(denominator)"
+                }
+            }
+        }
+        return String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), fps)
+    }
+
     /// The storage budget remains the primary chunk limit. This ceiling keeps
     /// directory sizes bounded while avoiding needless model/process restarts
     /// for low-resolution and interpolation-only videos.
@@ -105,6 +226,16 @@ public final class MediaProcessor: @unchecked Sendable {
         }
         let budgetFrames = storageBudgetBytes / max(1, estimatedBytesPerSourceFrame)
         return max(minimum, Int(min(Double(Self.maximumVideoChunkFrames), budgetFrames)))
+    }
+
+    /// Plans a chunk only when at least half a frame remains after the
+    /// previous boundary. Probed durations are rounded up to the microsecond
+    /// (32 frames at 23.976 fps report 32.00001 frames), so a plain ceiling
+    /// planned a trailing chunk that extracted zero frames and failed the job
+    /// after every earlier chunk had already been processed.
+    public static func videoChunkCount(sourceFrameEstimate: Double, framesPerChunk: Int) -> Int {
+        guard sourceFrameEstimate.isFinite, sourceFrameEstimate > 0, framesPerChunk > 0 else { return 1 }
+        return max(1, Int(ceil((sourceFrameEstimate - 0.5) / Double(framesPerChunk))))
     }
 
     /// RIFE pads the final source frame to reach `N * factor` outputs. For a
@@ -540,18 +671,20 @@ public final class MediaProcessor: @unchecked Sendable {
                 let identifier = String(format: "%08d", index)
                 let orientation = ImageQualityAuditor.orientation(at: sourceInput)
                 let preparedInput: URL
-                if orientation != 1 {
+                if Self.requiresNormalizedImageInput(input, orientation: orientation) {
                     progress(ProgressUpdate(
                         fraction: fraction,
                         stage: "准备批量图片 · \(index + 1)/\(inputs.count)",
-                        detail: "应用 EXIF 方向 \(orientation)：\(input.lastPathComponent)",
+                        detail: orientation != 1
+                            ? "应用 EXIF 方向 \(orientation)：\(input.lastPathComponent)"
+                            : "转换图片格式：\(input.lastPathComponent)",
                         input: input
                     ))
                     preparedInput = preparedDirectory.appendingPathComponent(identifier).appendingPathExtension("png")
                     try await Task.detached(priority: .userInitiated) {
                         try ImageQualityAuditor.writeOrientationNormalizedPNG(from: sourceInput, to: preparedInput)
                     }.value
-                } else if SupportedMedia.nativeUpscaleExtensions.contains(input.pathExtension.lowercased()) {
+                } else {
                     preparedInput = preparedDirectory.appendingPathComponent(identifier)
                         .appendingPathExtension(input.pathExtension.lowercased())
                     if options.requiresPhotoFidelityProcessing(for: input) {
@@ -560,23 +693,6 @@ public final class MediaProcessor: @unchecked Sendable {
                     } else {
                         try stageBatchInput(from: input, to: preparedInput)
                     }
-                } else {
-                    progress(ProgressUpdate(
-                        fraction: fraction,
-                        stage: "准备批量图片 · \(index + 1)/\(inputs.count)",
-                        detail: "转换图片格式：\(input.lastPathComponent)",
-                        input: input
-                    ))
-                    preparedInput = preparedDirectory.appendingPathComponent(identifier).appendingPathExtension("png")
-                    _ = try await runner.run(
-                        executable: ffmpeg,
-                        arguments: [
-                            "-hide_banner", "-loglevel", "warning", "-y",
-                            "-i", sourceInput.path, "-frames:v", "1", preparedInput.path,
-                        ],
-                        maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                        onOutput: logForwarder(stage: "转换图片格式", progress: progress)
-                    )
                 }
                 let preferredOutput = uniqueOutputURL(
                     directory: outputDirectory,
@@ -628,7 +744,7 @@ public final class MediaProcessor: @unchecked Sendable {
                         inferenceScale: inferenceScale
                     ),
                     maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                    onOutput: percentForwarder(
+                    onOutput: realESRGANProgressForwarder(
                         start: 0.1,
                         end: 0.78,
                         stage: "AI 批量图片超分",
@@ -898,7 +1014,8 @@ public final class MediaProcessor: @unchecked Sendable {
                 stage: update.stage,
                 detail: update.detail,
                 kind: update.kind,
-                input: update.input ?? input
+                input: update.input ?? input,
+                aiCostSample: update.aiCostSample
             ))
         }
     }
@@ -1088,32 +1205,19 @@ public final class MediaProcessor: @unchecked Sendable {
         }
         let preparedInput: URL
         let orientation = ImageQualityAuditor.orientation(at: sourceInput)
-        if orientation != 1 {
-            progress(ProgressUpdate(
-                fraction: 0.04,
-                stage: "规范图片方向",
-                detail: "应用 EXIF 方向 \(orientation)，避免竖拍图片旋转"
-            ))
+        if Self.requiresNormalizedImageInput(input, orientation: orientation) {
+            progress(orientation != 1
+                ? ProgressUpdate(fraction: 0.04, stage: "规范图片方向", detail: "应用 EXIF 方向 \(orientation)，避免竖拍图片旋转")
+                : ProgressUpdate(fraction: 0.05, stage: "转换图片格式", detail: input.lastPathComponent))
             preparedInput = workRoot.appendingPathComponent("oriented-input.png")
             try await Task.detached(priority: .userInitiated) {
                 try ImageQualityAuditor.writeOrientationNormalizedPNG(from: sourceInput, to: preparedInput)
             }.value
-        } else if SupportedMedia.nativeUpscaleExtensions.contains(input.pathExtension.lowercased()) {
-            if options.requiresPhotoFidelityProcessing(for: input) {
-                preparedInput = workRoot.appendingPathComponent("frozen-input").appendingPathExtension(input.pathExtension)
-                try FileManager.default.copyItem(at: sourceInput, to: preparedInput)
-            } else {
-                preparedInput = input
-            }
+        } else if options.requiresPhotoFidelityProcessing(for: input) {
+            preparedInput = workRoot.appendingPathComponent("frozen-input").appendingPathExtension(input.pathExtension)
+            try FileManager.default.copyItem(at: sourceInput, to: preparedInput)
         } else {
-            progress(ProgressUpdate(fraction: 0.05, stage: "转换图片格式", detail: input.lastPathComponent))
-            preparedInput = workRoot.appendingPathComponent("input.png")
-            _ = try await runner.run(
-                executable: ffmpeg,
-                arguments: ["-hide_banner", "-loglevel", "warning", "-y", "-i", sourceInput.path, "-frames:v", "1", preparedInput.path],
-                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                onOutput: logForwarder(stage: "转换图片格式", progress: progress)
-            )
+            preparedInput = input
         }
         let inputSize = try ImageQualityAuditor.orientedPixelSize(at: preparedInput)
         guard inputSize.width > 0, inputSize.height > 0 else {
@@ -1142,7 +1246,7 @@ public final class MediaProcessor: @unchecked Sendable {
                     inferenceScale: inferenceScale
                 ),
                 maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                onOutput: percentForwarder(
+                onOutput: realESRGANProgressForwarder(
                     start: 0.1,
                     end: inferenceScale == options.scale ? (options.requiresPhotoFidelityProcessing(for: input) ? 0.93 : 0.96) : 0.9,
                     stage: "AI 图片超分",
@@ -1318,14 +1422,18 @@ public final class MediaProcessor: @unchecked Sendable {
                 detail: String(format: "%.1f–%.1f 秒", startTime, startTime + duration)
             ))
 
+            // The final chunk reads to the end of the stream so a duration
+            // rounded below the last frame's timestamp cannot drop it.
+            let isFinalChunk = chunkIndex + 1 == plan.chunkCount
             _ = try await runner.run(
                 executable: ffmpeg,
                 arguments: [
                     "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
                     "-ss", formatDecimal(startTime), "-i", input.path,
-                    "-t", formatDecimal(duration), "-map", "0:v:0", "-fps_mode", "passthrough",
+                ] + (isFinalChunk ? [] : ["-t", formatDecimal(duration)]) + [
+                    "-map", "0:v:0", "-fps_mode", "passthrough",
                     "-compression_level", String(Self.intermediatePNGCompressionLevel),
-                    sourceFrames.appendingPathComponent("%08d.png").path,
+                    Self.frameSequencePattern(in: sourceFrames),
                 ],
                 maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                 onOutput: ffmpegProgressForwarder(
@@ -1373,11 +1481,13 @@ public final class MediaProcessor: @unchecked Sendable {
                         inferenceScale: inferenceScale
                     ),
                     maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                    onOutput: percentForwarder(
+                    onOutput: realESRGANProgressForwarder(
                         start: chunkBase + chunkSpan * 0.16,
                         end: chunkBase + chunkSpan * (requiresResize ? (mode.performsInterpolation ? 0.52 : 0.70) : (mode.performsInterpolation ? 0.58 : 0.78)),
                         stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
                         expectedItemCount: sourceCount,
+                        costKey: AIUpscaleCostKey(model: options.model, requestedScale: options.scale, usesTTA: options.useTTA),
+                        inputMegapixels: Double(probe.width) * Double(probe.height) / 1_000_000,
                         progress: progress
                     )
                 )
@@ -1406,10 +1516,10 @@ public final class MediaProcessor: @unchecked Sendable {
                         executable: ffmpeg,
                         arguments: [
                             "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
-                            "-i", upscaledFrames.appendingPathComponent("%08d.png").path,
+                            "-i", Self.frameSequencePattern(in: upscaledFrames),
                             "-vf", resizeFilter(from: inferenceScale, to: options.scale),
                             "-compression_level", String(Self.intermediatePNGCompressionLevel),
-                            resizedFrames.appendingPathComponent("%08d.png").path,
+                            Self.frameSequencePattern(in: resizedFrames),
                         ],
                         maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                         onOutput: ffmpegProgressForwarder(
@@ -1778,7 +1888,12 @@ public final class MediaProcessor: @unchecked Sendable {
             minimumFrames: minimumFrames
         )
         let chunkDuration = max(0.25, Double(framesPerChunk) / probe.fps)
-        let chunkCount = max(1, Int(ceil(probe.duration / chunkDuration)))
+        let chunkCount = Self.videoChunkCount(
+            sourceFrameEstimate: probe.frameCountIsReported
+                ? Double(probe.frameCount)
+                : probe.duration * probe.fps,
+            framesPerChunk: max(1, Int((chunkDuration * probe.fps).rounded()))
+        )
         let estimateGB = bytesPerSourceFrame * Double(framesPerChunk) / 1_000_000_000
         return ChunkPlan(chunkDuration: chunkDuration, chunkCount: chunkCount, estimatedChunkGB: estimateGB)
     }
@@ -2039,8 +2154,8 @@ public final class MediaProcessor: @unchecked Sendable {
     private func encodeArguments(frames: URL, fps: Double, encoder: VideoEncoder, output: URL) -> [String] {
         [
             "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
-            "-framerate", formatDecimal(fps),
-            "-i", frames.appendingPathComponent("%08d.png").path,
+            "-framerate", Self.frameRateArgument(fps),
+            "-i", Self.frameSequencePattern(in: frames),
             "-an", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
         ] + encoder.arguments + ["-pix_fmt", "yuv420p", "-movflags", "+faststart", output.path]
     }
@@ -2061,6 +2176,9 @@ public final class MediaProcessor: @unchecked Sendable {
             "-t", String(options.tileSize),
             "-g", "0",
             "-f", "png",
+            // One "<input> -> <output> done" line per saved image is the only
+            // reliable per-frame signal; percentages are per tile.
+            "-v",
         ]
         if options.useTTA { arguments.append("-x") }
         return arguments
@@ -2434,10 +2552,11 @@ public final class MediaProcessor: @unchecked Sendable {
     private func probe(_ input: URL, ffprobe: URL) async throws -> MediaProbe {
         let output = try await runner.run(
             executable: ffprobe,
-            arguments: ["-v", "error", "-show_streams", "-show_format", "-of", "json", input.path]
+            arguments: ["-v", "error", "-show_streams", "-show_format", "-of", "json", input.path],
+            separatesStandardError: true
         )
         guard let data = output.data(using: .utf8),
-              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let streams = json["streams"] as? [[String: Any]],
               let video = streams.first(where: { ($0["codec_type"] as? String) == "video" }) else {
             throw ProcessorError.invalidMedia(input.lastPathComponent)
@@ -2450,7 +2569,16 @@ public final class MediaProcessor: @unchecked Sendable {
         let fps = Self.parseRate(averageFrameRate) > 0
             ? Self.parseRate(averageFrameRate)
             : Self.parseRate(realFrameRate)
-        let duration = numberDouble(video["duration"]) ?? numberDouble(format?["duration"]) ?? 0
+        // Matroska/WebM keep per-stream durations only in tags. The container
+        // duration also covers a longer audio track, which overstated the
+        // frame estimate and planned video chunks past the last frame.
+        let streamDuration: ([String: Any]) -> Double? = { stream in
+            if let duration = self.numberDouble(stream["duration"]) { return duration }
+            guard let tags = stream["tags"] as? [String: Any],
+                  let taggedDuration = tags["DURATION"] as? String else { return nil }
+            return Self.parseClockDuration(taggedDuration)
+        }
+        let duration = streamDuration(video) ?? numberDouble(format?["duration"]) ?? 0
         let reportedFrames = numberInt(video["nb_frames"])
         let estimatedFrames = max(1, Int((duration * fps).rounded()))
         let frameCount = reportedFrames > 0 ? reportedFrames : estimatedFrames
@@ -2458,15 +2586,7 @@ public final class MediaProcessor: @unchecked Sendable {
         let audioStreamCount = audioStreams.count
         let formatDuration = numberDouble(format?["duration"]) ?? duration
         let videoStartTime = numberDouble(video["start_time"]) ?? 0
-        let audioDurations = audioStreams.map { stream in
-            if let duration = numberDouble(stream["duration"]) { return duration }
-            if let tags = stream["tags"] as? [String: Any],
-               let taggedDuration = tags["DURATION"] as? String,
-               let duration = Self.parseClockDuration(taggedDuration) {
-                return duration
-            }
-            return formatDuration
-        }
+        let audioDurations = audioStreams.map { streamDuration($0) ?? formatDuration }
         let audioStartTimes = audioStreams.map { numberDouble($0["start_time"]) ?? videoStartTime }
         let audioCodecs = audioStreams.map { ($0["codec_name"] as? String) ?? "" }
         let subtitleStreamCount = streams.filter { ($0["codec_type"] as? String) == "subtitle" }.count
@@ -2631,10 +2751,11 @@ public final class MediaProcessor: @unchecked Sendable {
                     "-of", "json",
                     input.path,
                 ],
-                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
+                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                separatesStandardError: true
             )
             guard let data = output.data(using: .utf8),
-                  let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   let frames = object["frames"] as? [[String: Any]] else {
                 throw ProcessorError.invalidMedia("无法验证视频是否为恒定帧率；请先导出 CFR 副本后再处理。")
             }
@@ -2846,38 +2967,69 @@ public final class MediaProcessor: @unchecked Sendable {
         start: Double,
         end: Double,
         stage: String,
-        expectedItemCount: Int? = nil,
         progress: @escaping ProgressHandler
     ) -> @Sendable (String) -> Void {
-        let coalescer = LockedPercentProgressCoalescer(expectedItemCount: expectedItemCount)
+        let coalescer = LockedPercentProgressCoalescer()
         return { text in
             let lines = text.split(whereSeparator: { $0.isNewline })
-            var foundPercent = false
             for lineSlice in lines {
                 let line = String(lineSlice)
                 if line.contains("dlopen failed dlopen(libvulkan.1.dylib") { continue }
                 if let reportedPercent = Self.lastPercent(in: line) {
-                    foundPercent = true
-                    guard let update = coalescer.consume(reportedPercent: reportedPercent) else { continue }
-                    let fraction = start + (end - start) * update.percent / 100
-                    let detail: String
-                    if let expected = update.expected {
-                        detail = String(
-                            format: "%.1f%% · 已处理 %d/%d 帧",
-                            update.percent,
-                            min(update.completed, expected),
-                            expected
-                        )
-                    } else {
-                        detail = line
-                    }
-                    progress(ProgressUpdate(fraction: fraction, stage: stage, detail: detail))
+                    guard let percent = coalescer.consume(reportedPercent: reportedPercent) else { continue }
+                    let fraction = start + (end - start) * percent / 100
+                    progress(ProgressUpdate(fraction: fraction, stage: stage, detail: line))
                 } else if !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     progress(ProgressUpdate(fraction: start, stage: stage, detail: line, kind: .log))
                 }
             }
-            if !foundPercent && lines.isEmpty && !text.isEmpty {
+            if lines.isEmpty && !text.isEmpty {
                 progress(ProgressUpdate(fraction: start, stage: stage, detail: text, kind: .log))
+            }
+        }
+    }
+
+    /// Directory runs pass the number of images so the detail can show
+    /// finished frames. Video chunks also pass the cost key and frame size so
+    /// the measured speed can calibrate time estimates.
+    private func realESRGANProgressForwarder(
+        start: Double,
+        end: Double,
+        stage: String,
+        expectedItemCount: Int? = nil,
+        costKey: AIUpscaleCostKey? = nil,
+        inputMegapixels: Double? = nil,
+        progress: @escaping ProgressHandler
+    ) -> @Sendable (String) -> Void {
+        let tracker = LockedRealESRGANProgress(expectedItemCount: expectedItemCount ?? 1)
+        return { text in
+            for lineSlice in text.split(whereSeparator: { $0.isNewline }) {
+                let line = String(lineSlice)
+                if line.contains("dlopen failed dlopen(libvulkan.1.dylib") { continue }
+                let outcome = tracker.consume(line: line)
+                switch outcome.update {
+                case .progress(let percent, let completed):
+                    let detail = expectedItemCount.map {
+                        String(format: "%.1f%% · 已处理 %d/%d 帧", percent, completed, $0)
+                            + (outcome.secondsPerItem.map(Self.frameRateDescription) ?? "")
+                    } ?? String(format: "%.1f%%", percent)
+                    var sample: AIUpscaleCostSample?
+                    if let costKey, let inputMegapixels, inputMegapixels > 0, let seconds = outcome.secondsPerItem {
+                        sample = AIUpscaleCostSample(key: costKey, secondsPerInputMegapixel: seconds / inputMegapixels)
+                    }
+                    progress(ProgressUpdate(
+                        fraction: start + (end - start) * percent / 100,
+                        stage: stage,
+                        detail: detail,
+                        aiCostSample: sample
+                    ))
+                case .unchanged:
+                    continue
+                case .other:
+                    if !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        progress(ProgressUpdate(fraction: start, stage: stage, detail: line, kind: .log))
+                    }
+                }
             }
         }
     }
@@ -2934,7 +3086,14 @@ public final class MediaProcessor: @unchecked Sendable {
         }
     }
 
-    private static func lastPercent(in text: String) -> Double? {
+    /// " · 约 8.1 秒/帧" for slow models, " · 约 12.5 帧/秒" for fast ones.
+    public static func frameRateDescription(secondsPerItem seconds: Double) -> String {
+        seconds >= 1
+            ? String(format: " · 约 %.1f 秒/帧", seconds)
+            : String(format: " · 约 %.1f 帧/秒", 1 / seconds)
+    }
+
+    static func lastPercent(in text: String) -> Double? {
         guard let range = text.range(of: #"([0-9]+(?:\.[0-9]+)?)%"#, options: .regularExpression) else { return nil }
         return Double(text[range].dropLast())
     }

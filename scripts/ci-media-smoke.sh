@@ -48,19 +48,29 @@ set -euo pipefail
 input=""
 output=""
 scale="4"
+verbose=0
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
     -i) input="$2"; shift 2 ;;
     -o) output="$2"; shift 2 ;;
     -s) scale="$2"; shift 2 ;;
+    -v) verbose=1; shift ;;
     *) shift ;;
   esac
 done
 [[ -n "$input" && -n "$output" ]]
 ffmpeg="$(cd "$(dirname "$0")" && pwd)/ffmpeg"
+echo 'CI_REAL_FIXTURE deterministic backend' >&2
+# Mirror upstream stderr: one percentage per tile, restarting for every image
+# and never reaching 100%, then one save line per image when -v is given.
 render() {
+  echo '0.00%' >&2
+  echo '50.00%' >&2
   "$ffmpeg" -hide_banner -loglevel error -y -i "$1" \
     -vf "scale=iw*${scale}:ih*${scale}:flags=lanczos" -frames:v 1 "$2"
+  if [[ "$verbose" == "1" ]]; then
+    echo "$1 -> $2 done" >&2
+  fi
 }
 if [[ -d "$input" ]]; then
   mkdir -p "$output"
@@ -72,7 +82,6 @@ else
   mkdir -p "$(dirname "$output")"
   render "$input" "$output"
 fi
-echo 'CI_REAL_FIXTURE 100.00%'
 REAL
 chmod +x "$fixture_resources/tools/realesrgan-ncnn-vulkan"
 
@@ -113,6 +122,7 @@ JGV_RESOURCES_DIR="$fixture_resources" "$cli" image "$test_dir/input.png" \
   --scale 2 --model realesrgan-x4plus --output "$test_dir/output" \
   | tee "$test_dir/image.log"
 grep -q 'CI_REAL_FIXTURE' "$test_dir/image.log" || fail "图片管线未使用确定性 CI 后端"
+grep -q 'AI 图片超分 100.0%' "$test_dir/image.log" || fail "单图保存完成后 AI 进度没有到达 100%"
 image_output="$test_dir/output/input-AI-2x.png"
 [[ -f "$image_output" ]] || fail "图片处理没有交付输出"
 [[ "$("$ffprobe" -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$image_output")" == "64x48" ]] \
@@ -134,6 +144,12 @@ JGV_RESOURCES_DIR="$fixture_resources" "$cli" batch-image "$test_dir/input.png" 
   --scale 2 --ai-strength 0.25 --protect-text --output "$test_dir/fidelity-batch" > "$test_dir/fidelity-batch.log"
 [[ -f "$test_dir/fidelity-batch/input-Natural-2x.png" && -f "$test_dir/fidelity-batch/input-neighbor-Natural-2x.png" ]] \
   || fail "批量保真融合未提交全部素材"
+# One directory run over two images with two tiles each: tile percentages
+# refine the frame in flight, and only save lines advance the frame count.
+batch_frame_progress="$(grep -o '[0-9.]*% · 已处理 [0-9]*/2 帧' "$test_dir/fidelity-batch.log" | tr '\n' '|')"
+[[ "$batch_frame_progress" == "0.0% · 已处理 0/2 帧|25.0% · 已处理 0/2 帧|50.0% · 已处理 1/2 帧|75.0% · 已处理 1/2 帧|100.0% · 已处理 2/2 帧|" ]] \
+  || fail "批量 AI 进度没有按保存完成行逐帧计数：$batch_frame_progress"
+if grep -q ' done$' "$test_dir/fidelity-batch.log"; then fail "Real-ESRGAN 保存完成行不应写入处理日志"; fi
 if JGV_RESOURCES_DIR="$fixture_resources" "$cli" image "$test_dir/input.png" --ai-strength nan > /dev/null 2>&1; then
   fail "未拒绝 NaN AI 强度"
 fi
@@ -160,6 +176,14 @@ video_output="$test_dir/output/input-RIFE-2xFPS.mp4"
   || fail "视频输出没有保留音轨"
 JGV_RESOURCES_DIR="$fixture_resources" "$cli" audit-video \
   "$test_dir/input.mp4" "$video_output" --scale 1 --expected-fps 8 --expected-frames 16 >/dev/null
+
+# FFmpeg reads `%` in frame-sequence paths as a pattern; the staging folders
+# live inside the output directory, so its name must be escaped.
+percent_output="$test_dir/50%off"
+JGV_RESOURCES_DIR="$fixture_resources" "$cli" interpolate "$test_dir/input.mp4" \
+  --fps-factor 2 --codec h264 --video-quality compact --output "$percent_output" \
+  > "$test_dir/percent-output.log" || fail "输出目录含 % 时视频补帧失败"
+[[ -f "$percent_output/input-RIFE-2xFPS.mp4" ]] || fail "输出目录含 % 时没有交付视频"
 
 # A low-frame-rate CFR source must remain valid, while duplicate presentation
 # timestamps must be rejected even when stream-level rates both claim 30 FPS.

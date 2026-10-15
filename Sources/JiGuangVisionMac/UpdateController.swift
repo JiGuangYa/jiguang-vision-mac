@@ -8,6 +8,9 @@ final class UpdateController: ObservableObject {
     private let standardController: SPUStandardUpdaterController
 
     @Published private(set) var hasGitHubToken = false
+    /// Mirrors Sparkle's KVO-observable flag so the menu item and settings
+    /// button re-enable when a check finishes, not on an unrelated refresh.
+    @Published private(set) var canCheckForUpdates = false
     @Published private(set) var tokenStatusMessage: String?
     @Published private var settingsRevision = 0
 
@@ -19,11 +22,10 @@ final class UpdateController: ObservableObject {
             userDriverDelegate: nil
         )
         reloadAuthorizationHeader()
+        standardController.updater.publisher(for: \.canCheckForUpdates)
+            .receive(on: DispatchQueue.main)
+            .assign(to: &$canCheckForUpdates)
         standardController.startUpdater()
-    }
-
-    var canCheckForUpdates: Bool {
-        standardController.updater.canCheckForUpdates
     }
 
     var automaticallyChecksForUpdates: Bool {

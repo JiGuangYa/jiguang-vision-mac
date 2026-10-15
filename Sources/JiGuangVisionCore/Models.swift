@@ -426,19 +426,24 @@ public struct ProgressUpdate: Sendable {
     public let detail: String
     public let kind: Kind
     public let input: URL?
+    /// AI upscaling speed measured so far in a video chunk, for calibrating
+    /// time estimates on this Mac.
+    public let aiCostSample: AIUpscaleCostSample?
 
     public init(
         fraction: Double,
         stage: String,
         detail: String = "",
         kind: Kind = .stage,
-        input: URL? = nil
+        input: URL? = nil,
+        aiCostSample: AIUpscaleCostSample? = nil
     ) {
         self.fraction = min(1, max(0, fraction))
         self.stage = stage
         self.detail = detail
         self.kind = kind
         self.input = input
+        self.aiCostSample = aiCostSample
     }
 }
 
@@ -449,6 +454,15 @@ public struct BatchProcessingFailure: Sendable, Equatable {
     public init(input: URL, message: String) {
         self.input = input
         self.message = message
+    }
+
+    /// Failures can be resubmitted only while the current mode accepts every
+    /// failed input. After a switch between image and video tasks, retrying
+    /// would replace that family's queue with files its pipeline rejects.
+    public static func retryableInputs(_ failures: [BatchProcessingFailure], for mode: TaskMode) -> [URL]? {
+        guard !failures.isEmpty,
+              failures.allSatisfy({ SupportedMedia.accepts($0.input, for: mode) }) else { return nil }
+        return failures.map(\.input)
     }
 }
 

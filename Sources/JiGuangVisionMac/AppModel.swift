@@ -21,10 +21,14 @@ final class AppModel: ObservableObject {
             closePreview()
             saveSettings()
             refreshModelRecommendation()
+            refreshVideoUpscaleEstimate()
         }
     }
     @Published private(set) var selectedFiles: [URL] = [] {
-        didSet { reconcileBrowsingSelection(previousFiles: oldValue) }
+        didSet {
+            reconcileBrowsingSelection(previousFiles: oldValue)
+            if selectedFiles != oldValue { refreshVideoUpscaleEstimate() }
+        }
     }
     @Published private(set) var browsingURL: URL? {
         didSet {
@@ -59,11 +63,23 @@ final class AppModel: ObservableObject {
                oldValue.outputDirectory?.standardizedFileURL != options.outputDirectory?.standardizedFileURL {
                 applyChangedOutputDirectoryBoundary()
             }
+            if oldValue.model != options.model || oldValue.scale != options.scale || oldValue.useTTA != options.useTTA {
+                refreshVideoUpscaleEstimate()
+            }
             saveSettings()
         }
     }
     @Published var toolStatus = ToolLocator.discover()
-    @Published var isProcessing = false
+    @Published var isProcessing = false {
+        didSet {
+            // A finished run may have recorded this Mac's speed.
+            if oldValue && !isProcessing { refreshVideoUpscaleEstimate() }
+        }
+    }
+    @Published var videoUpscaleEstimate: VideoUpscaleEstimateSummary?
+    var videoWorkloadTask: Task<Void, Never>?
+    var videoWorkloads: [URL: VideoWorkload] = [:]
+    let aiCalibration: AIUpscaleCalibrationStore
     @Published var progress = 0.0
     @Published var stage = "等待开始"
     @Published var stageDetail = ""
@@ -165,6 +181,8 @@ final class AppModel: ObservableObject {
             activeProcessingSessionStore = processingSessionStore()
         }
         self.settingsStore = settingsStore
+        // Isolated UI tests keep measured speeds in memory only.
+        self.aiCalibration = AIUpscaleCalibrationStore(defaults: uiSmokeTestRoot == nil ? defaults : nil)
         self.processingSessionStore = activeProcessingSessionStore
         self.processInstanceLease = processInstanceLease
         if let saved = settingsStore?.load() {
@@ -301,6 +319,7 @@ final class AppModel: ObservableObject {
 
     func refreshTools() {
         toolStatus = ToolLocator.discover()
+        refreshVideoUpscaleEstimate()
     }
 
     func openReleaseDownloads() {
@@ -686,9 +705,16 @@ final class AppModel: ObservableObject {
         }
     }
 
+    var canRetryFailed: Bool {
+        !isProcessing && !isScanningFiles && BatchProcessingFailure.retryableInputs(failedItems, for: mode) != nil
+    }
+
     func retryFailed() {
         guard !isProcessing, !isScanningFiles, !failedItems.isEmpty else { return }
-        let retryInputs = failedItems.map(\.input)
+        guard let retryInputs = BatchProcessingFailure.retryableInputs(failedItems, for: mode) else {
+            alertMessage = "失败项与当前任务类型不符。请切换回原来的\(mode.expectsImages ? "视频" : "图片")任务后再重试。"
+            return
+        }
         selectedFiles = retryInputs
         retainFolderDiscoveryMarkersForCurrentQueue()
         closePreview()
@@ -1015,7 +1041,14 @@ final class AppModel: ObservableObject {
         applyInterruptedSessionState(terminalStage: "任务已暂停")
     }
 
+    /// Every configuration mutator passes through here, so controls outside
+    /// the disabled settings form (such as the recommendation panel) cannot
+    /// change the saved options while a run uses an earlier snapshot.
     func allowTaskConfigurationEditing() -> Bool {
+        guard !isProcessing else {
+            alertMessage = "任务正在处理，处理设置已锁定。请等待完成或先取消任务。"
+            return false
+        }
         guard !isTaskConfigurationFrozen else {
             alertMessage = continuationSavePending
                 ? "最新续跑点尚未保存。请先点击“重试保存续跑点”，避免已完成素材被重复处理。"
@@ -1143,6 +1176,7 @@ final class AppModel: ObservableObject {
         for update in updates {
             switch update.kind {
             case .stage:
+                if let sample = update.aiCostSample { aiCalibration.record(sample) }
                 if update.fraction > 0 { progress = max(progress, update.fraction) }
                 stage = update.stage
                 if !update.detail.isEmpty { stageDetail = update.detail }

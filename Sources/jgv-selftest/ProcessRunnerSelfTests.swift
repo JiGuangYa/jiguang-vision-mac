@@ -155,6 +155,76 @@ extension SelfTest {
             into: &failures
         )
         try? FileManager.default.removeItem(at: firstProcessReady)
+
+        // The child waits for the parent to react to its first line. If output
+        // were held until a 64 KiB read completed, the reply could never come.
+        let liveOutputRelease = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jgv-live-output-\(UUID().uuidString)")
+        let liveOutput = try? await ProcessRunner().run(
+            executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: [
+                "-c",
+                "printf 'first\\n'; i=0; while [ ! -e \"$1\" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done; "
+                    + "if [ -e \"$1\" ]; then printf 'released\\n'; else printf 'timeout\\n'; fi",
+                "jgv-selftest",
+                liveOutputRelease.path,
+            ],
+            onOutput: { text in
+                if text.contains("first") {
+                    FileManager.default.createFile(atPath: liveOutputRelease.path, contents: Data())
+                }
+            }
+        )
+        check(
+            liveOutput?.contains("released") == true,
+            "外部进程输出逐行实时送达，不会等满 64 KiB 或进程退出",
+            into: &failures
+        )
+        try? FileManager.default.removeItem(at: liveOutputRelease)
+
+        let splitOutput = OutputChunkRecorder()
+        _ = try? await ProcessRunner().run(
+            executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: [
+                "-c",
+                "printf '50.0'; sleep 0.2; printf '0%%\\n\\344\\270'; sleep 0.2; printf '\\255\\ntail'",
+            ],
+            onOutput: { splitOutput.append($0) }
+        )
+        let splitChunks = splitOutput.chunks
+        check(
+            splitChunks.joined() == "50.00%\n中\ntail"
+                && splitChunks.dropLast().allSatisfy { $0.hasSuffix("\n") }
+                && splitChunks.last == "tail"
+                && !splitChunks.joined().contains("\u{FFFD}"),
+            "分次写出的进度行与 UTF-8 字符按完整行送达，末尾无换行文本也会送达",
+            into: &failures
+        )
+
+        // ffprobe prints decoder warnings for lightly damaged media that it
+        // still decodes; they must not land inside the JSON it returns.
+        let separatedOutput = try? await ProcessRunner().run(
+            executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "printf '{\"streams\":['; printf 'error while decoding MB\\n' >&2; printf ']}\\n'"],
+            separatesStandardError: true
+        )
+        var separatedFailureOutput: String?
+        do {
+            _ = try await ProcessRunner().run(
+                executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", "printf 'partial'; printf 'Invalid data found\\n' >&2; exit 3"],
+                separatesStandardError: true
+            )
+        } catch ProcessorError.processFailed(_, _, let output) {
+            separatedFailureOutput = output
+        } catch {}
+        check(
+            separatedOutput == "{\"streams\":[]}\n"
+                && separatedFailureOutput?.contains("partial") == true
+                && separatedFailureOutput?.contains("Invalid data found") == true,
+            "结构化输出与 stderr 分离，失败诊断仍保留 stderr",
+            into: &failures
+        )
     }
 
     private static func waitForFile(at url: URL, timeout: TimeInterval) async -> Bool {
@@ -164,5 +234,22 @@ extension SelfTest {
             try? await Task.sleep(for: .milliseconds(10))
         }
         return FileManager.default.fileExists(atPath: url.path)
+    }
+}
+
+private final class OutputChunkRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String] = []
+
+    func append(_ chunk: String) {
+        lock.lock()
+        storage.append(chunk)
+        lock.unlock()
+    }
+
+    var chunks: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
     }
 }
