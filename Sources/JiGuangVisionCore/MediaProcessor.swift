@@ -69,27 +69,71 @@ private final class LockedPercentProgressCoalescer: @unchecked Sendable {
     }
 }
 
-private final class LockedRealESRGANProgress: @unchecked Sendable {
-    enum Outcome {
+/// Turns Real-ESRGAN output into interface updates. Percentages are merged
+/// in 1 % steps, but every finished image is reported as well, so the frame
+/// count keeps moving when one image takes several seconds on the GPU.
+public struct RealESRGANProgressReporter: Sendable {
+    public enum Update: Sendable, Equatable {
         case progress(percent: Double, completed: Int)
         case unchanged
         case other
     }
 
-    private let lock = NSLock()
     private var tracker: RealESRGANProgressTracker
     private var coalescer = PercentProgressCoalescer()
+    private var reportedCompletedCount = 0
+    private var firstCompletionAt: Date?
+    private var latestCompletionAt: Date?
 
-    init(expectedItemCount: Int) {
+    public init(expectedItemCount: Int) {
         tracker = RealESRGANProgressTracker(expectedItemCount: expectedItemCount)
     }
 
-    func consume(line: String) -> Outcome {
+    /// Average time per image measured from the first finished image, so the
+    /// model load before it does not count; nil until two images are done.
+    public var secondsPerItem: Double? {
+        let completed = tracker.completedItemCount
+        guard completed >= 2, let first = firstCompletionAt, let latest = latestCompletionAt else { return nil }
+        let seconds = latest.timeIntervalSince(first) / Double(completed - 1)
+        return seconds.isFinite && seconds > 0 ? seconds : nil
+    }
+
+    public mutating func consume(line: String, now: Date = Date()) -> Update {
+        let completedBefore = tracker.completedItemCount
+        guard let overall = tracker.consume(line: line) else { return .other }
+        let completed = tracker.completedItemCount
+        if completed > completedBefore {
+            if firstCompletionAt == nil { firstCompletionAt = now }
+            latestCompletionAt = now
+        }
+        if let percent = coalescer.consume(reportedPercent: overall) {
+            reportedCompletedCount = completed
+            return .progress(percent: percent, completed: completed)
+        }
+        if completed > reportedCompletedCount, let lastPercent = coalescer.lastEmittedPercent {
+            // At a save line the overall value is completed / expected, which
+            // is never below anything reported earlier, so the bar still only
+            // moves forward.
+            reportedCompletedCount = completed
+            return .progress(percent: max(lastPercent, overall), completed: completed)
+        }
+        return .unchanged
+    }
+}
+
+private final class LockedRealESRGANProgress: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reporter: RealESRGANProgressReporter
+
+    init(expectedItemCount: Int) {
+        reporter = RealESRGANProgressReporter(expectedItemCount: expectedItemCount)
+    }
+
+    func consume(line: String) -> (update: RealESRGANProgressReporter.Update, secondsPerItem: Double?) {
         lock.lock()
         defer { lock.unlock() }
-        guard let overall = tracker.consume(line: line) else { return .other }
-        guard let percent = coalescer.consume(reportedPercent: overall) else { return .unchanged }
-        return .progress(percent: percent, completed: tracker.completedItemCount)
+        let update = reporter.consume(line: line)
+        return (update, reporter.secondsPerItem)
     }
 }
 
@@ -2956,10 +3000,12 @@ public final class MediaProcessor: @unchecked Sendable {
             for lineSlice in text.split(whereSeparator: { $0.isNewline }) {
                 let line = String(lineSlice)
                 if line.contains("dlopen failed dlopen(libvulkan.1.dylib") { continue }
-                switch tracker.consume(line: line) {
+                let outcome = tracker.consume(line: line)
+                switch outcome.update {
                 case .progress(let percent, let completed):
                     let detail = expectedItemCount.map {
                         String(format: "%.1f%% · 已处理 %d/%d 帧", percent, completed, $0)
+                            + (outcome.secondsPerItem.map(Self.frameRateDescription) ?? "")
                     } ?? String(format: "%.1f%%", percent)
                     progress(ProgressUpdate(fraction: start + (end - start) * percent / 100, stage: stage, detail: detail))
                 case .unchanged:
@@ -3023,6 +3069,13 @@ public final class MediaProcessor: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// " · 约 8.1 秒/帧" for slow models, " · 约 12.5 帧/秒" for fast ones.
+    public static func frameRateDescription(secondsPerItem seconds: Double) -> String {
+        seconds >= 1
+            ? String(format: " · 约 %.1f 秒/帧", seconds)
+            : String(format: " · 约 %.1f 帧/秒", 1 / seconds)
     }
 
     static func lastPercent(in text: String) -> Double? {
