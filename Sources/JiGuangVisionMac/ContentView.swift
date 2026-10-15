@@ -133,17 +133,6 @@ struct ContentView: View {
                 .accessibilityIdentifier("toolbar.addFolder")
             }
             ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    if windowWidth >= 1000 { showsInspector.toggle() }
-                    else { showsSettingsSheet.toggle() }
-                } label: {
-                    Label("处理设置", systemImage: "sidebar.right")
-                }
-                .keyboardShortcut("i", modifiers: [.command, .option])
-                .help("显示或隐藏处理设置（⌥⌘I）")
-                .accessibilityValue(windowWidth >= 1000 ? (showsInspector ? "检查器已显示" : "检查器已隐藏") : (showsSettingsSheet ? "设置面板已显示" : "设置面板已隐藏"))
-                .accessibilityIdentifier("toolbar.inspector")
-
                 Menu {
                     Button("比较忠实超分模型", action: model.generatePreview)
                         .disabled(!model.canGeneratePreview)
@@ -155,10 +144,23 @@ struct ContentView: View {
                     Button("导出诊断…", action: model.exportDiagnostics)
                     Button("打开 Release 下载页", action: model.openReleaseDownloads)
                 } label: {
-                    Label("更多", systemImage: "ellipsis.circle")
+                    // The glass toolbar already draws the circle around the symbol.
+                    Label("更多", systemImage: VisionDesign.supportsLiquidGlass ? "ellipsis" : "ellipsis.circle")
                 }
                 .help("更多工具")
                 .accessibilityIdentifier("toolbar.more")
+
+                // Trailing view control, kept out of the add-media glass group.
+                Button {
+                    if windowWidth >= 1000 { showsInspector.toggle() }
+                    else { showsSettingsSheet.toggle() }
+                } label: {
+                    Label("处理设置", systemImage: "sidebar.right")
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option])
+                .help("显示或隐藏处理设置（⌥⌘I）")
+                .accessibilityValue(windowWidth >= 1000 ? (showsInspector ? "检查器已显示" : "检查器已隐藏") : (showsSettingsSheet ? "设置面板已显示" : "设置面板已隐藏"))
+                .accessibilityIdentifier("toolbar.inspector")
             }
         }
         .onAppear {
@@ -269,10 +271,14 @@ struct ContentView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             actionBar
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(.bar)
-                .overlay(alignment: .top) { Divider() }
+                .visionFloatingGlass(.bar) { bar in
+                    bar
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .background(.bar)
+                        .overlay(alignment: .top) { Divider() }
+                }
+                .visionFloatingGlassMargin([.horizontal, .bottom], 12)
         }
         .onChange(of: model.failedItems.count) { count in
             if count > 0 { showsProcessingDetails = true }

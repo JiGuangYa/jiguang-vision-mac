@@ -102,6 +102,7 @@ struct WorkspaceCanvas: View {
     let url: URL
     let onLoadStarted: () -> Void
     let onLoadCompleted: (WorkspaceMedia?) -> Void
+    @VisionAccessibility private var accessibility
     @State private var media: WorkspaceMedia?
     @State private var failure: String?
     @State private var revision = 0
@@ -135,7 +136,10 @@ struct WorkspaceCanvas: View {
                     .help("重新加载当前素材预览")
                     .accessibilityIdentifier("workspace.preview.reload")
             }
-            .padding(.horizontal, 20).padding(.vertical, 12)
+            .visionFloatingGlass(.capsule) { header in
+                header.padding(.horizontal, 20).padding(.vertical, 12)
+            }
+            .visionFloatingGlassMargin([.horizontal, .top], 12)
             GeometryReader { geometry in
                 ZStack {
                     Color(nsColor: .underPageBackgroundColor)
@@ -173,6 +177,9 @@ struct WorkspaceCanvas: View {
                 .clipped()
             }
         }
+        // The floating glass header sits over the canvas colour rather than
+        // on a separate opaque row.
+        .background(accessibility.floatsControlsOnGlass ? Color(nsColor: .underPageBackgroundColor) : .clear)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("workspace.preview")
         .task(id: revision) {
@@ -242,7 +249,11 @@ struct WorkspaceQueue: View {
     var body: some View {
         VStack(spacing: 0) {
             if expanded {
-                Rectangle().fill(Color(nsColor: .separatorColor).opacity(accessibility.emphasizesBoundaries ? 1 : 0.5))
+                // On glass systems the canvas colour already marks the edge;
+                // only the grabber remains, as with native split views.
+                Rectangle().fill(accessibility.floatsControlsOnGlass
+                        ? Color.clear
+                        : Color(nsColor: .separatorColor).opacity(accessibility.emphasizesBoundaries ? 1 : 0.5))
                     .frame(height: 8)
                     .overlay {
                         Capsule().fill(accessibility.emphasizesBoundaries ? Color.primary : Color.secondary)
@@ -303,6 +314,8 @@ struct WorkspaceQueue: View {
                     }
                 }
                 .listStyle(.inset)
+                // One content background under the floating glass controls.
+                .scrollContentBackground(accessibility.floatsControlsOnGlass ? .hidden : .automatic)
                 .frame(height: max(60, height - 42))
                 .accessibilityIdentifier("queue.list")
             }

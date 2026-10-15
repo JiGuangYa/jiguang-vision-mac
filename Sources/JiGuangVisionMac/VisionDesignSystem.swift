@@ -11,6 +11,13 @@ enum VisionDesign {
     static let insetSurface = Color(nsColor: .textBackgroundColor)
     static let separator = Color(nsColor: .separatorColor)
     static let controlLabel = Color(nsColor: .labelColor)
+
+    static var supportsLiquidGlass: Bool {
+#if compiler(>=6.2)
+        if #available(macOS 26.0, *) { return true }
+#endif
+        return false
+    }
 }
 
 enum VisionSurfaceLevel {
@@ -43,6 +50,7 @@ private struct VisionSurfaceModifier: ViewModifier {
         if accessibility.emphasizesBoundaries || accessibility.reduceTransparency {
             return 1
         }
+        if accessibility.floatsControlsOnGlass { return 0 }
         guard windowAppearsActive else {
             return colorScheme == .dark ? 0.28 : 0.18
         }
@@ -55,6 +63,7 @@ private struct VisionSurfaceModifier: ViewModifier {
 
     private var shadowOpacity: Double {
         guard level == .primary,
+              !accessibility.floatsControlsOnGlass,
               windowAppearsActive,
               !accessibility.increasedContrast,
               !accessibility.reduceTransparency else {
@@ -77,6 +86,10 @@ private struct VisionSurfaceModifier: ViewModifier {
             .background {
                 if accessibility.increasedContrast || accessibility.reduceTransparency {
                     shape.fill(fill)
+                } else if accessibility.floatsControlsOnGlass, #available(macOS 14.0, *) {
+                    // Liquid Glass belongs to the control layer; content
+                    // groups use the flat grouped fill of native forms.
+                    shape.fill(Color(nsColor: .quaternarySystemFill))
                 } else {
                     switch level {
                     case .primary:
@@ -161,7 +174,81 @@ struct VisionGlassEffectGroup<Content: View>: View {
     }
 }
 
+/// Controls that float above the workspace content (the action bar and the
+/// preview header) use Liquid Glass on macOS 26 and later, shaped concentric
+/// with the window corners. Earlier systems and Reduce Transparency keep the
+/// established opaque bar treatment supplied by the caller.
+private struct VisionFloatingGlassModifier<Fallback: View>: ViewModifier {
+    @VisionAccessibility private var accessibility
+
+    let shape: VisionFloatingGlassShape
+    let fallback: (AnyView) -> Fallback
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+#if compiler(>=6.2)
+        if #available(macOS 26.0, *), accessibility.floatsControlsOnGlass {
+            switch shape {
+            case .bar:
+                content
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .glassEffect(.regular, in: .rect(corners: .concentric(minimum: .fixed(14)), isUniform: true))
+            case .capsule:
+                content
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .glassEffect(.regular, in: .capsule)
+            }
+        } else {
+            fallback(AnyView(content))
+        }
+#else
+        fallback(AnyView(content))
+#endif
+    }
+}
+
+enum VisionFloatingGlassShape {
+    case bar
+    case capsule
+}
+
+private struct VisionFloatingGlassMarginModifier: ViewModifier {
+    @VisionAccessibility private var accessibility
+
+    let edges: Edge.Set
+    let length: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+#if compiler(>=6.2)
+        if #available(macOS 26.0, *), accessibility.floatsControlsOnGlass {
+            content.padding(edges, length)
+        } else {
+            content
+        }
+#else
+        content
+#endif
+    }
+}
+
 extension View {
+    /// Liquid Glass for floating controls when available; otherwise `fallback`.
+    func visionFloatingGlass<Fallback: View>(
+        _ shape: VisionFloatingGlassShape,
+        @ViewBuilder fallback: @escaping (AnyView) -> Fallback
+    ) -> some View {
+        modifier(VisionFloatingGlassModifier(shape: shape, fallback: fallback))
+    }
+
+    /// Inset around floating glass so it reads as a layer above the content;
+    /// the opaque fallback bars stay edge to edge.
+    func visionFloatingGlassMargin(_ edges: Edge.Set, _ length: CGFloat) -> some View {
+        modifier(VisionFloatingGlassMarginModifier(edges: edges, length: length))
+    }
+
     @ViewBuilder
     func visionAllowsAppTermination() -> some View {
 #if compiler(>=6.1)
