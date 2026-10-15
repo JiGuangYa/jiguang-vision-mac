@@ -20,6 +20,33 @@ private final class DropURLCollector: @unchecked Sendable {
     }
 }
 
+/// Re-renders only when log lines change, not on every progress tick, and
+/// keeps the newest line in view as tool output arrives.
+private struct ProcessingLogView: View, Equatable {
+    private static let bottomAnchor = "processing.log.bottom"
+
+    let lines: [String]
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 0) {
+                    Text(lines.joined(separator: "\n"))
+                        .font(.system(.caption2, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                    Color.clear
+                        .frame(height: 1)
+                        .id(Self.bottomAnchor)
+                }
+            }
+            .onAppear { proxy.scrollTo(Self.bottomAnchor, anchor: .bottom) }
+            .onChange(of: lines) { _ in proxy.scrollTo(Self.bottomAnchor, anchor: .bottom) }
+        }
+    }
+}
+
 
 struct ContentView: View {
     @ObservedObject var model: AppModel
@@ -424,6 +451,7 @@ struct ContentView: View {
                         .foregroundStyle(.green)
                     Button("撤销", action: model.undoModelRecommendation)
                         .font(.caption)
+                        .disabled(model.isProcessing)
                         .accessibilityLabel("撤销模型建议")
                         .accessibilityIdentifier("recommendation.undo")
                 } else if recommendation.isCompatible(with: model.options.model) {
@@ -434,6 +462,7 @@ struct ContentView: View {
                     Button("采用 \(recommendation.recommendedModel.title)", action: model.applyModelRecommendation)
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+                        .disabled(model.isProcessing)
                         .accessibilityIdentifier("recommendation.apply")
                 }
 
@@ -613,16 +642,11 @@ struct ContentView: View {
             }
 
             DisclosureGroup("处理日志", isExpanded: $showsLogs) {
-                ScrollView {
-                    Text(model.logLines.joined(separator: "\n"))
-                        .font(.system(.caption2, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                }
-                .frame(height: 150)
-                .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 8))
-                .foregroundStyle(.white.opacity(0.88))
+                ProcessingLogView(lines: model.logLines)
+                    .equatable()
+                    .frame(height: 150)
+                    .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 8))
+                    .foregroundStyle(.white.opacity(0.88))
                 HStack {
                     Spacer()
                     Button("导出诊断", action: model.exportDiagnostics)
@@ -839,7 +863,9 @@ struct ContentView: View {
         group.notify(queue: .main) {
             let urls = collector.orderedURLs()
             guard !urls.isEmpty else { return }
-            Task { @MainActor in model.addURLs(urls) }
+            // Same intake as Finder “Open With”: switch to the dropped media
+            // family and report skipped files instead of dropping them silently.
+            Task { @MainActor in model.openExternalURLs(urls) }
         }
         return true
     }
