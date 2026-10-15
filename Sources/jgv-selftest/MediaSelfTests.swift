@@ -5,15 +5,52 @@ import JiGuangVisionCore
 
 extension SelfTest {
     static func runMediaTests(into failures: inout [String]) {
-        var frameProgress = PercentProgressCoalescer(expectedItemCount: 240)
-        let coalescedFramePercents = (0..<240).compactMap { _ in
-            frameProgress.consume(reportedPercent: 0)
+        // Upstream prints "(yi * xtiles + xi) / (ytiles * xtiles) * 100" per
+        // tile and, with -v, "<in> -> <out> done" after saving each image.
+        func tileLines(_ tileCount: Int) -> [String] {
+            (0..<tileCount).map { String(format: "%.2f%%", Double($0) / Double(tileCount) * 100) }
         }
+        func savedLine(_ index: Int) -> String {
+            String(format: "/w/src/%08d.png -> /w/out/%08d.png done", index, index)
+        }
+        var tiledBatch = RealESRGANProgressTracker(expectedItemCount: 3)
+        let firstImagePercents = tileLines(28).compactMap { tiledBatch.consume(line: $0) }
         check(
-            coalescedFramePercents.count < 100
-                && coalescedFramePercents.last == 100
-                && zip(coalescedFramePercents, coalescedFramePercents.dropFirst()).allSatisfy { $0.0 < $0.1 },
-            "逐帧零百分比合并为单调有界进度",
+            firstImagePercents.count == 28
+                && (firstImagePercents.max() ?? 100) < 100.0 / 3
+                && tiledBatch.completedItemCount == 0,
+            "Real-ESRGAN 每个分块的百分比不再被当成一帧完成",
+            into: &failures
+        )
+        let afterFirstSave = tiledBatch.consume(line: savedLine(1))
+        // Two GPU workers interleave the tile lines of images 2 and 3.
+        let interleavedLines = zip(tileLines(28), tileLines(28)).flatMap { [$0.0, $0.1] }
+        var interleavedStayedWithinOneImage = true
+        for line in interleavedLines {
+            let overall = tiledBatch.consume(line: line) ?? 100
+            interleavedStayedWithinOneImage = interleavedStayedWithinOneImage
+                && overall < Double(tiledBatch.completedItemCount + 1) / 3 * 100
+        }
+        let afterSecondSave = tiledBatch.consume(line: savedLine(2))
+        let afterThirdSave = tiledBatch.consume(line: savedLine(3))
+        check(
+            afterFirstSave.map { abs($0 - 100.0 / 3) < 0.001 } == true
+                && interleavedStayedWithinOneImage
+                && afterSecondSave.map { abs($0 - 200.0 / 3) < 0.001 } == true
+                && afterThirdSave == 100
+                && tiledBatch.completedItemCount == 3
+                && tiledBatch.consume(line: savedLine(4)) == 100
+                && tiledBatch.completedItemCount == 3,
+            "Real-ESRGAN 只按保存完成行计帧，双路交错的分块进度不会多计",
+            into: &failures
+        )
+        var singleImage = RealESRGANProgressTracker(expectedItemCount: 1)
+        let singleImagePercents = tileLines(4).compactMap { singleImage.consume(line: $0) }
+        check(
+            singleImagePercents == [0, 25, 50, 75]
+                && singleImage.consume(line: savedLine(0)) == 100
+                && singleImage.consume(line: "[0 Apple M5]  queueC=0[2]  buglssc=0") == nil,
+            "单图按分块显示进度、保存后到 100%，设备日志不计入进度",
             into: &failures
         )
         var reportedProgress = PercentProgressCoalescer()
@@ -67,6 +104,23 @@ extension SelfTest {
                 estimatedBytesPerSourceFrame: 1_000
             ) == 8,
             "极低视频分段预算仍保持最小前进量",
+            into: &failures
+        )
+        // ffprobe reports 32 frames at 24000/1001 fps as 1.334667 s.
+        let roundedUpFrameEstimate = 1.334667 * 24_000 / 1_001
+        check(
+            MediaProcessor.videoChunkCount(sourceFrameEstimate: roundedUpFrameEstimate, framesPerChunk: 16) == 2
+                && MediaProcessor.videoChunkCount(sourceFrameEstimate: 600, framesPerChunk: 600) == 1
+                && MediaProcessor.videoChunkCount(sourceFrameEstimate: 600.4, framesPerChunk: 600) == 1,
+            "帧数恰为分段整数倍且时长向上取整时不会规划空的末尾分段",
+            into: &failures
+        )
+        check(
+            MediaProcessor.videoChunkCount(sourceFrameEstimate: 601, framesPerChunk: 600) == 2
+                && MediaProcessor.videoChunkCount(sourceFrameEstimate: 1_201, framesPerChunk: 600) == 3
+                && MediaProcessor.videoChunkCount(sourceFrameEstimate: 0.2, framesPerChunk: 600) == 1
+                && MediaProcessor.videoChunkCount(sourceFrameEstimate: .nan, framesPerChunk: 600) == 1,
+            "超出分段的真实帧仍获得独立分段，异常时长至少保留一个分段",
             into: &failures
         )
         let uninterruptedInterpolation = MediaProcessor.interpolationChunkFramePlan(
@@ -619,6 +673,25 @@ extension SelfTest {
         check(abs((MediaProcessor.parseClockDuration("00:01:02.125000000") ?? 0) - 62.125) < 0.000001, "解析 Matroska 音轨时长", into: &failures)
         check(SupportedMedia.accepts(URL(fileURLWithPath: "/tmp/a.HEIC"), for: .imageUpscale), "识别 HEIC 图片", into: &failures)
         check(!SupportedMedia.accepts(URL(fileURLWithPath: "/tmp/a.HEIC"), for: .videoUpscale), "拒绝把图片作为视频", into: &failures)
+        let imageFailures = [
+            BatchProcessingFailure(input: URL(fileURLWithPath: "/tmp/a.png"), message: "失败"),
+            BatchProcessingFailure(input: URL(fileURLWithPath: "/tmp/b.HEIC"), message: "失败"),
+        ]
+        let videoFailures = [BatchProcessingFailure(input: URL(fileURLWithPath: "/tmp/c.mov"), message: "失败")]
+        check(
+            BatchProcessingFailure.retryableInputs(imageFailures, for: .imageUpscale) == imageFailures.map(\.input)
+                && BatchProcessingFailure.retryableInputs(videoFailures, for: .videoInterpolate) == videoFailures.map(\.input),
+            "当前任务类型可处理的失败项可以原序重试",
+            into: &failures
+        )
+        check(
+            BatchProcessingFailure.retryableInputs(imageFailures, for: .videoUpscale) == nil
+                && BatchProcessingFailure.retryableInputs(videoFailures, for: .imageUpscale) == nil
+                && BatchProcessingFailure.retryableInputs(imageFailures + videoFailures, for: .imageUpscale) == nil
+                && BatchProcessingFailure.retryableInputs([], for: .imageUpscale) == nil,
+            "切换图片/视频任务后不会把失败项交给不兼容的流水线",
+            into: &failures
+        )
         check(SupportedMedia.accepts(URL(fileURLWithPath: "/tmp/a.MKV"), for: .videoEnhance), "识别 MKV 视频", into: &failures)
         let discoveryFixture = FileManager.default.temporaryDirectory
             .appendingPathComponent("jgv-discovery-selftest-\(UUID().uuidString)", isDirectory: true)
@@ -1011,6 +1084,29 @@ extension SelfTest {
                 normalizedSize.width == 20 && normalizedSize.height == 40
         }
         check(normalizedOrientationIsCorrect, "真实 EXIF 竖拍图片转正并清除方向标记", into: &failures)
+        check(
+            MediaProcessor.requiresNormalizedImageInput(URL(fileURLWithPath: "/tmp/landscape.HEIC"), orientation: 1)
+                && MediaProcessor.requiresNormalizedImageInput(URL(fileURLWithPath: "/tmp/scan.tiff"), orientation: 1)
+                && MediaProcessor.requiresNormalizedImageInput(URL(fileURLWithPath: "/tmp/portrait.jpg"), orientation: 6)
+                && !MediaProcessor.requiresNormalizedImageInput(URL(fileURLWithPath: "/tmp/photo.JPG"), orientation: 1),
+            "非原生格式与旋转图片统一经 ImageIO 转换，正向 JPEG/PNG/WebP 直接推理",
+            into: &failures
+        )
+        let landscapeHEIC = orientationFixtureRoot.appendingPathComponent("landscape.heic")
+        let normalizedHEIC = orientationFixtureRoot.appendingPathComponent("landscape-normalized.png")
+        if writeLandscapeHEICFixture(to: landscapeHEIC) {
+            var normalizedHEICSize: (width: Int, height: Int)?
+            if (try? ImageQualityAuditor.writeOrientationNormalizedPNG(from: landscapeHEIC, to: normalizedHEIC)) != nil {
+                normalizedHEICSize = try? ImageQualityAuditor.orientedPixelSize(at: normalizedHEIC)
+            }
+            check(
+                normalizedHEICSize?.width == 1200 && normalizedHEICSize?.height == 700,
+                "正向横拍分块 HEIC 完整转换，不会被裁成 512×512 首块",
+                into: &failures
+            )
+        } else {
+            print("跳过：当前系统无法编码 HEIC 夹具，仅验证转换路线")
+        }
         try? FileManager.default.removeItem(at: orientationFixtureRoot)
     }
 
@@ -1099,6 +1195,34 @@ extension SelfTest {
             kCGImageDestinationLossyCompressionQuality: 1.0,
         ]
         CGImageDestinationAddImage(destination, image, properties as CFDictionary)
+        return CGImageDestinationFinalize(destination)
+    }
+
+    /// ImageIO stores HEIC images larger than 512 px as a grid of 512×512
+    /// tiles, the layout FFmpeg reduced to its first tile.
+    private static func writeLandscapeHEICFixture(to url: URL) -> Bool {
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                data: nil,
+                width: 1200,
+                height: 700,
+                bitsPerComponent: 8,
+                bytesPerRow: 1200 * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+              ) else { return false }
+        context.setFillColor(red: 0.9, green: 0.6, blue: 0.1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 600, height: 700))
+        context.setFillColor(red: 0.1, green: 0.4, blue: 0.8, alpha: 1)
+        context.fill(CGRect(x: 600, y: 0, width: 600, height: 700))
+        guard let image = context.makeImage(),
+              let destination = CGImageDestinationCreateWithURL(
+                url as CFURL,
+                "public.heic" as CFString,
+                1,
+                nil
+              ) else { return false }
+        CGImageDestinationAddImage(destination, image, [kCGImagePropertyOrientation: 1] as CFDictionary)
         return CGImageDestinationFinalize(destination)
     }
 }

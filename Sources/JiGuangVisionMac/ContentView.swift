@@ -524,7 +524,7 @@ struct ContentView: View {
                             .accessibilityIdentifier("processing.failureCount")
                     }
                     Spacer()
-                    if !model.failedItems.isEmpty && !model.isProcessing {
+                    if model.canRetryFailed {
                         Button("仅重试失败项", action: model.retryFailed)
                             .buttonStyle(.borderedProminent)
                             .tint(.orange)
