@@ -1,0 +1,632 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+
+// Single images and batches: faithful Real-ESRGAN upscaling and the generative engine.
+extension MediaProcessor {
+    /// Real-ESRGAN decodes upright JPEG, PNG and WebP directly. Rotated images
+    /// and every other format are rewritten by ImageIO as an upright PNG.
+    /// FFmpeg must not do this conversion: it demuxes only the first 512×512
+    /// tile of a grid HEIC, which silently replaced the whole photo.
+    public static func requiresNormalizedImageInput(_ input: URL, orientation: Int) -> Bool {
+        orientation != 1 || !SupportedMedia.nativeUpscaleExtensions.contains(input.pathExtension.lowercased())
+    }
+
+    /// Real-ESRGAN can consume a directory, so images that share an output
+    /// volume reuse one model/GPU initialization. Preparation and validation
+    /// stay per-file: malformed inputs and missing/bad outputs are isolated in
+    /// the same report rather than aborting valid neighbors.
+    func processFaithfulImageBatch(
+        inputs: [URL],
+        options: ProcessingOptions,
+        tools: ToolchainStatus,
+        outputDirectory: URL,
+        recoveryCheckpointHandler: RecoveryCheckpointHandler?,
+        progress: @escaping ProgressHandler
+    ) async throws -> BatchProcessingReport {
+        guard let realESRGAN = tools.realESRGAN,
+              let realESRGANModels = tools.realESRGANModels,
+              let ffmpeg = tools.ffmpeg else {
+            throw ProcessorError.missingTools(tools.missingSummary(for: .imageUpscale, options: options))
+        }
+        try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        let workRoot = outputDirectory.appendingPathComponent(".jgv-image-batch-\(UUID().uuidString)", isDirectory: true)
+        let preparedDirectory = workRoot.appendingPathComponent("prepared", isDirectory: true)
+        let inferenceDirectory = workRoot.appendingPathComponent("inference", isDirectory: true)
+        let finalDirectory = workRoot.appendingPathComponent("final", isDirectory: true)
+        try checkpointWorkingDirectory(
+            workRoot,
+            input: inputs.first,
+            handler: recoveryCheckpointHandler,
+            progress: progress
+        )
+        try FileManager.default.createDirectory(at: preparedDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: inferenceDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: finalDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workRoot) }
+
+        let inferenceScale = options.model.inferenceScale(for: options.scale)
+        var items: [FaithfulImageBatchItem] = []
+        var outputsByIndex = Array<URL?>(repeating: nil, count: inputs.count)
+        var failuresByIndex = Array<String?>(repeating: nil, count: inputs.count)
+
+        for (index, input) in inputs.enumerated() {
+            try checkCancellation()
+            let fraction = 0.1 * Double(index + 1) / Double(inputs.count)
+            do {
+                guard SupportedMedia.accepts(input, for: .imageUpscale) else {
+                    throw ProcessorError.unsupportedInput(input)
+                }
+                let sourceInput = try frozenFidelitySource(input, in: workRoot, options: options)
+                let orientedSize = try ImageQualityAuditor.orientedPixelSize(at: sourceInput)
+                guard orientedSize.width > 0, orientedSize.height > 0 else {
+                    throw ProcessorError.invalidMedia("无法读取图片尺寸：\(input.lastPathComponent)")
+                }
+                if options.requiresPhotoFidelityProcessing(for: input) {
+                    try PhotoFidelityProcessor.validateScaledSize(width: orientedSize.width, height: orientedSize.height, scale: options.scale)
+                }
+                let identifier = String(format: "%08d", index)
+                let orientation = ImageQualityAuditor.orientation(at: sourceInput)
+                let preparedInput: URL
+                if Self.requiresNormalizedImageInput(input, orientation: orientation) {
+                    progress(ProgressUpdate(
+                        fraction: fraction,
+                        stage: "准备批量图片 · \(index + 1)/\(inputs.count)",
+                        detail: orientation != 1
+                            ? "应用 EXIF 方向 \(orientation)：\(input.lastPathComponent)"
+                            : "转换图片格式：\(input.lastPathComponent)",
+                        input: input
+                    ))
+                    preparedInput = preparedDirectory.appendingPathComponent(identifier).appendingPathExtension("png")
+                    try await Task.detached(priority: .userInitiated) {
+                        try ImageQualityAuditor.writeOrientationNormalizedPNG(from: sourceInput, to: preparedInput)
+                    }.value
+                } else {
+                    preparedInput = preparedDirectory.appendingPathComponent(identifier)
+                        .appendingPathExtension(input.pathExtension.lowercased())
+                    if options.requiresPhotoFidelityProcessing(for: input) {
+                        // AI and interpolation must read the same frozen pixels.
+                        try FileManager.default.copyItem(at: sourceInput, to: preparedInput)
+                    } else {
+                        try stageBatchInput(from: input, to: preparedInput)
+                    }
+                }
+                let preferredOutput = uniqueOutputURL(
+                    directory: outputDirectory,
+                    baseName: "\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.scale)x",
+                    extension: "png"
+                )
+                let inferenceOutput = inferenceDirectory.appendingPathComponent(identifier).appendingPathExtension("png")
+                let stagedOutput = inferenceScale == options.scale
+                    ? inferenceOutput
+                    : finalDirectory.appendingPathComponent(identifier).appendingPathExtension("png")
+                items.append(FaithfulImageBatchItem(
+                    index: index,
+                    input: input,
+                    preparedInput: preparedInput,
+                    inputWidth: orientedSize.width,
+                    inputHeight: orientedSize.height,
+                    preferredOutput: preferredOutput,
+                    inferenceOutput: inferenceOutput,
+                    stagedOutput: stagedOutput
+                ))
+            } catch {
+                try rethrowIfCancelled(error)
+                failuresByIndex[index] = error.localizedDescription
+                progress(ProgressUpdate(
+                    fraction: fraction,
+                    stage: "文件处理失败",
+                    detail: "\(input.lastPathComponent)：\(error.localizedDescription)",
+                    kind: .failedFile,
+                    input: input
+                ))
+            }
+        }
+
+        if !items.isEmpty {
+            try checkCancellation()
+            progress(ProgressUpdate(
+                fraction: 0.1,
+                stage: "AI 批量图片超分",
+                detail: "一次加载 \(options.model.title) · \(items.count) 张 · \(options.scale)x"
+            ))
+            do {
+                let engineOutput = try await runner.run(
+                    executable: realESRGAN,
+                    arguments: realESRGANArguments(
+                        input: preparedDirectory,
+                        output: inferenceDirectory,
+                        models: realESRGANModels,
+                        options: options,
+                        inferenceScale: inferenceScale
+                    ),
+                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                    onOutput: realESRGANProgressForwarder(
+                        start: 0.1,
+                        end: 0.78,
+                        stage: "AI 批量图片超分",
+                        expectedItemCount: items.count,
+                        progress: progress
+                    )
+                )
+                if let issue = Self.realESRGANDiagnosticIssue(in: engineOutput) {
+                    throw ProcessorError.missingTools(issue)
+                }
+            } catch {
+                try rethrowIfCancelled(error)
+                for item in items {
+                    failuresByIndex[item.index] = error.localizedDescription
+                    progress(ProgressUpdate(
+                        fraction: 0.8,
+                        stage: "文件处理失败",
+                        detail: "\(item.input.lastPathComponent)：\(error.localizedDescription)",
+                        kind: .failedFile,
+                        input: item.input
+                    ))
+                }
+                items.removeAll()
+            }
+        }
+
+        var inferenceReadyItems: [FaithfulImageBatchItem] = []
+        for item in items {
+            try checkCancellation()
+            guard FileManager.default.fileExists(atPath: item.inferenceOutput.path) else {
+                let message = ProcessorError.invalidMedia("超分工具没有生成输出文件").localizedDescription
+                failuresByIndex[item.index] = message
+                progress(ProgressUpdate(
+                    fraction: 0.8,
+                    stage: "文件处理失败",
+                    detail: "\(item.input.lastPathComponent)：\(message)",
+                    kind: .failedFile,
+                    input: item.input
+                ))
+                continue
+            }
+            inferenceReadyItems.append(item)
+        }
+
+        if inferenceScale != options.scale, !inferenceReadyItems.isEmpty {
+            let resizeFailures = try await batchImageResizeFailures(
+                items: inferenceReadyItems,
+                inferenceScale: inferenceScale,
+                requestedScale: options.scale,
+                ffmpeg: ffmpeg,
+                progress: progress
+            )
+            for item in inferenceReadyItems {
+                guard let message = resizeFailures[item.index] else { continue }
+                failuresByIndex[item.index] = message
+                progress(ProgressUpdate(
+                    fraction: 0.88,
+                    stage: "文件处理失败",
+                    detail: "\(item.input.lastPathComponent)：\(message)",
+                    kind: .failedFile,
+                    input: item.input
+                ))
+            }
+        }
+
+        var validationItems: [FaithfulImageBatchItem] = []
+        for item in inferenceReadyItems where failuresByIndex[item.index] == nil {
+            try checkCancellation()
+            do {
+                try await applyPhotoFidelity(input: item.preparedInput, selectionInput: item.input,
+                                             stagedOutput: item.stagedOutput, options: options, fraction: 0.89, progress: progress)
+                try validateImageOutputMetadata(
+                    item.stagedOutput,
+                    expectedWidth: item.inputWidth * options.scale,
+                    expectedHeight: item.inputHeight * options.scale
+                )
+                validationItems.append(item)
+            } catch {
+                try rethrowIfCancelled(error)
+                failuresByIndex[item.index] = error.localizedDescription
+                progress(ProgressUpdate(
+                    fraction: 0.9,
+                    stage: "文件处理失败",
+                    detail: "\(item.input.lastPathComponent)：\(error.localizedDescription)",
+                    kind: .failedFile,
+                    input: item.input
+                ))
+            }
+        }
+
+        if !validationItems.isEmpty {
+            let decodeFailures = try await batchImageDecodeFailures(
+                items: validationItems,
+                requestedScale: options.scale,
+                ffmpeg: ffmpeg,
+                progress: progress
+            )
+            for item in validationItems {
+                guard let message = decodeFailures[item.index] else { continue }
+                failuresByIndex[item.index] = message
+                progress(ProgressUpdate(
+                    fraction: 0.92,
+                    stage: "文件处理失败",
+                    detail: "\(item.input.lastPathComponent)：\(message)",
+                    kind: .failedFile,
+                    input: item.input
+                ))
+            }
+        }
+
+        let qualityItems = validationItems.filter { failuresByIndex[$0.index] == nil }
+        if !qualityItems.isEmpty {
+            let processorConcurrency = min(
+                qualityItems.count,
+                Self.imageQualityAuditConcurrency(
+                    activeProcessorCount: ProcessInfo.processInfo.activeProcessorCount
+                )
+            )
+            let auditWaves = Self.imageQualityAuditExecutionWaves(
+                pixelCounts: qualityItems.map {
+                    Self.scaledPixelCount(
+                        width: $0.inputWidth,
+                        height: $0.inputHeight,
+                        scale: options.scale
+                    )
+                },
+                maximumConcurrentTasks: processorConcurrency
+            )
+            let concurrency = auditWaves.map(\.count).max() ?? 1
+            progress(ProgressUpdate(
+                fraction: 0.92,
+                stage: "并行结构质量闸门",
+                detail: "最多 \(concurrency) 路 / 96 MP · \(auditWaves.count) 波 · 共 \(qualityItems.count) 张 · 保持原顺序提交"
+            ))
+
+            var nextToCommit = 0
+            var pending: [Int: FaithfulImageAuditOutcome] = [:]
+            for wave in auditWaves {
+                try checkCancellation()
+                try await withThrowingTaskGroup(of: FaithfulImageAuditOutcome.self) { group in
+                    for position in wave {
+                    let item = qualityItems[position]
+                    group.addTask(priority: .utility) {
+                        do {
+                            try Task.checkCancellation()
+                            let metrics = try ImageQualityAuditor.audit(
+                                input: item.preparedInput,
+                                output: item.stagedOutput,
+                                profile: .faithful
+                            )
+                            try Task.checkCancellation()
+                            return FaithfulImageAuditOutcome(
+                                position: position,
+                                metrics: metrics,
+                                failure: nil
+                            )
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            return FaithfulImageAuditOutcome(
+                                position: position,
+                                metrics: nil,
+                                failure: error.localizedDescription
+                            )
+                        }
+                    }
+                    }
+
+                    while let outcome = try await group.next() {
+                        try checkCancellation()
+                        pending[outcome.position] = outcome
+
+                        while let ready = pending.removeValue(forKey: nextToCommit) {
+                            try checkCancellation()
+                            let item = qualityItems[nextToCommit]
+                            let base = 0.92 + 0.08 * Double(nextToCommit) / Double(qualityItems.count)
+                            let end = 0.92 + 0.08 * Double(nextToCommit + 1) / Double(qualityItems.count)
+
+                            if let quality = ready.metrics {
+                                do {
+                                    progress(ProgressUpdate(
+                                        fraction: max(base, end - 0.005),
+                                        stage: "结构质量闸门 · \(nextToCommit + 1)/\(qualityItems.count)",
+                                        detail: quality.summary,
+                                        kind: .log,
+                                        input: item.input
+                                    ))
+                                    let output = try commitValidatedOutput(
+                                        stagedOutput: item.stagedOutput,
+                                        preferredDestination: item.preferredOutput,
+                                        input: item.input,
+                                        recoveryCheckpointHandler: recoveryCheckpointHandler
+                                    )
+                                    outputsByIndex[item.index] = output
+                                    progress(ProgressUpdate(
+                                        fraction: end,
+                                        stage: "已完成",
+                                        detail: output.path,
+                                        kind: .completedFile,
+                                        input: item.input
+                                    ))
+                                } catch {
+                                    try rethrowIfCancelled(error)
+                                    try rethrowIfRecoveryCheckpointFailed(error)
+                                    failuresByIndex[item.index] = error.localizedDescription
+                                    progress(ProgressUpdate(
+                                        fraction: end,
+                                        stage: "文件处理失败",
+                                        detail: "\(item.input.lastPathComponent)：\(error.localizedDescription)",
+                                        kind: .failedFile,
+                                        input: item.input
+                                    ))
+                                }
+                            } else {
+                                let message = ready.failure ?? "图片质量审计失败"
+                                failuresByIndex[item.index] = message
+                                progress(ProgressUpdate(
+                                    fraction: end,
+                                    stage: "文件处理失败",
+                                    detail: "\(item.input.lastPathComponent)：\(message)",
+                                    kind: .failedFile,
+                                    input: item.input
+                                ))
+                            }
+                            nextToCommit += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        let outputs = outputsByIndex.compactMap { $0 }
+        let failures = inputs.enumerated().compactMap { index, input -> BatchProcessingFailure? in
+            failuresByIndex[index].map { BatchProcessingFailure(input: input, message: $0) }
+        }
+        return BatchProcessingReport(outputs: outputs, failures: failures)
+    }
+
+    func processGenerativeImage(
+        _ input: URL,
+        options: ProcessingOptions,
+        tools: ToolchainStatus,
+        recoveryCheckpointHandler: RecoveryCheckpointHandler?,
+        progress: @escaping ProgressHandler
+    ) async throws -> URL {
+        guard let modelDirectory = tools.generativeModels else {
+            throw ProcessorError.missingTools("缺少 VOSR 生成式模型包")
+        }
+        let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory)
+        let output = uniqueOutputURL(
+            directory: outputDirectory,
+            baseName: "\(input.deletingPathExtension().lastPathComponent)-GenAI-4x",
+            extension: "png"
+        )
+        let workRoot = outputDirectory.appendingPathComponent(".jgv-image-\(UUID().uuidString)", isDirectory: true)
+        try checkpointWorkingDirectory(
+            workRoot,
+            input: input,
+            handler: recoveryCheckpointHandler,
+            progress: progress
+        )
+        try FileManager.default.createDirectory(at: workRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workRoot) }
+        let stagedOutput = workRoot.appendingPathComponent("generated.png")
+        do {
+            try await generativeProcessor.process(
+                input: input,
+                output: stagedOutput,
+                modelDirectory: modelDirectory,
+                seed: options.generativeSeed,
+                colorAlignment: options.generativeColorAlignment,
+                progress: progress,
+                checkCancellation: { [weak self] in
+                    guard let self else { throw ProcessorError.cancelled }
+                    try self.checkCancellation()
+                }
+            )
+            try checkCancellation()
+            progress(ProgressUpdate(
+                fraction: 0.995,
+                stage: "质量闸门",
+                detail: "检查空白、透明、结构失配与重复拼块"
+            ))
+            let quality = try await Task.detached(priority: .utility) {
+                try ImageQualityAuditor.audit(input: input, output: stagedOutput, profile: .generative)
+            }.value
+            progress(ProgressUpdate(
+                fraction: 0.995,
+                stage: "质量闸门",
+                detail: quality.summary,
+                kind: .log
+            ))
+        } catch {
+            throw error
+        }
+        let committedOutput = try commitValidatedOutput(
+            stagedOutput: stagedOutput,
+            preferredDestination: output,
+            input: input,
+            recoveryCheckpointHandler: recoveryCheckpointHandler
+        )
+        progress(ProgressUpdate(
+            fraction: 1,
+            stage: "已完成",
+            detail: committedOutput.path,
+            kind: .completedFile,
+            input: input
+        ))
+        return committedOutput
+    }
+
+    func processImage(
+        _ input: URL,
+        options: ProcessingOptions,
+        tools: ToolchainStatus,
+        recoveryCheckpointHandler: RecoveryCheckpointHandler?,
+        progress: @escaping ProgressHandler
+    ) async throws -> URL {
+        guard let realESRGAN = tools.realESRGAN,
+              let realESRGANModels = tools.realESRGANModels,
+              let ffmpeg = tools.ffmpeg else {
+            throw ProcessorError.missingTools(tools.missingSummary(for: .imageUpscale, options: options))
+        }
+        let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory)
+        let output = uniqueOutputURL(
+            directory: outputDirectory,
+            baseName: "\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.scale)x",
+            extension: "png"
+        )
+        let workRoot = outputDirectory.appendingPathComponent(".jgv-image-\(UUID().uuidString)", isDirectory: true)
+        try checkpointWorkingDirectory(
+            workRoot,
+            input: input,
+            handler: recoveryCheckpointHandler,
+            progress: progress
+        )
+        try FileManager.default.createDirectory(at: workRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workRoot) }
+        let stagedOutput = workRoot.appendingPathComponent("output.png")
+
+        let sourceInput = try frozenFidelitySource(input, in: workRoot, options: options)
+        if options.requiresPhotoFidelityProcessing(for: input) {
+            let sourceSize = try ImageQualityAuditor.orientedPixelSize(at: sourceInput)
+            try PhotoFidelityProcessor.validateScaledSize(width: sourceSize.width, height: sourceSize.height, scale: options.scale)
+        }
+        let preparedInput: URL
+        let orientation = ImageQualityAuditor.orientation(at: sourceInput)
+        if Self.requiresNormalizedImageInput(input, orientation: orientation) {
+            progress(orientation != 1
+                ? ProgressUpdate(fraction: 0.04, stage: "规范图片方向", detail: "应用 EXIF 方向 \(orientation)，避免竖拍图片旋转")
+                : ProgressUpdate(fraction: 0.05, stage: "转换图片格式", detail: input.lastPathComponent))
+            preparedInput = workRoot.appendingPathComponent("oriented-input.png")
+            try await Task.detached(priority: .userInitiated) {
+                try ImageQualityAuditor.writeOrientationNormalizedPNG(from: sourceInput, to: preparedInput)
+            }.value
+        } else if options.requiresPhotoFidelityProcessing(for: input) {
+            preparedInput = workRoot.appendingPathComponent("frozen-input").appendingPathExtension(input.pathExtension)
+            try FileManager.default.copyItem(at: sourceInput, to: preparedInput)
+        } else {
+            preparedInput = input
+        }
+        let inputSize = try ImageQualityAuditor.orientedPixelSize(at: preparedInput)
+        guard inputSize.width > 0, inputSize.height > 0 else {
+            throw ProcessorError.invalidMedia("无法读取图片尺寸：\(input.lastPathComponent)")
+        }
+
+        progress(ProgressUpdate(fraction: 0.1, stage: options.imageAIStrength == 0 ? "原图插值" : "AI 图片超分", detail: "\(options.model.title) · \(options.scale)x"))
+        let inferenceScale = options.model.inferenceScale(for: options.scale)
+        let inferenceOutput = inferenceScale == options.scale
+            ? stagedOutput
+            : workRoot.appendingPathComponent("native-\(inferenceScale)x.png")
+        if options.imageAIStrength == 0 {
+            try await Task.detached(priority: .userInitiated) {
+                try PhotoFidelityProcessor.writeInterpolatedPNG(from: preparedInput, to: stagedOutput, scale: options.scale,
+                    checkCancellation: { try self.checkCancellation() })
+            }.value
+        } else {
+          do {
+            let engineOutput = try await runner.run(
+                executable: realESRGAN,
+                arguments: realESRGANArguments(
+                    input: preparedInput,
+                    output: inferenceOutput,
+                    models: realESRGANModels,
+                    options: options,
+                    inferenceScale: inferenceScale
+                ),
+                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                onOutput: realESRGANProgressForwarder(
+                    start: 0.1,
+                    end: inferenceScale == options.scale ? (options.requiresPhotoFidelityProcessing(for: input) ? 0.93 : 0.96) : 0.9,
+                    stage: "AI 图片超分",
+                    progress: progress
+                )
+            )
+            if let issue = Self.realESRGANDiagnosticIssue(in: engineOutput) {
+                throw ProcessorError.missingTools(issue)
+            }
+
+            if inferenceScale != options.scale {
+                try checkCancellation()
+                progress(ProgressUpdate(
+                    fraction: 0.91,
+                    stage: "生成目标倍率",
+                    detail: "原生 \(inferenceScale)x 推理 → 高质量 \(options.scale)x"
+                ))
+                _ = try await runner.run(
+                    executable: ffmpeg,
+                    arguments: [
+                        "-hide_banner", "-loglevel", "warning", "-y",
+                        "-i", inferenceOutput.path,
+                        "-frames:v", "1",
+                        "-update", "1",
+                        "-vf", resizeFilter(from: inferenceScale, to: options.scale),
+                        stagedOutput.path,
+                    ],
+                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                    onOutput: logForwarder(stage: "生成目标倍率", progress: progress)
+                )
+            }
+          } catch {
+            throw error
+          }
+        }
+        try checkCancellation()
+        guard FileManager.default.fileExists(atPath: stagedOutput.path) else {
+            throw ProcessorError.invalidMedia("超分工具没有生成输出文件")
+        }
+        try await applyPhotoFidelity(input: preparedInput, selectionInput: input,
+                                     stagedOutput: stagedOutput, options: options, progress: progress)
+        progress(ProgressUpdate(
+            fraction: 0.97,
+            stage: "质量闸门",
+            detail: "检查尺寸、解码、空白、透明、结构失配与重复拼块"
+        ))
+        do {
+            let quality = try await validateImageOutput(
+                stagedOutput,
+                input: preparedInput,
+                expectedWidth: inputSize.width * options.scale,
+                expectedHeight: inputSize.height * options.scale,
+                profile: .faithful,
+                ffmpeg: ffmpeg
+            )
+            progress(ProgressUpdate(
+                fraction: 0.99,
+                stage: "质量闸门",
+                detail: quality.summary,
+                kind: .log
+            ))
+        } catch {
+            throw error
+        }
+        let committedOutput = try commitValidatedOutput(
+            stagedOutput: stagedOutput,
+            preferredDestination: output,
+            input: input,
+            recoveryCheckpointHandler: recoveryCheckpointHandler
+        )
+        progress(ProgressUpdate(
+            fraction: 1,
+            stage: "已完成",
+            detail: committedOutput.path,
+            kind: .completedFile,
+            input: input
+        ))
+        return committedOutput
+    }
+
+    func validateImageOutput(
+        _ output: URL,
+        input: URL,
+        expectedWidth: Int,
+        expectedHeight: Int,
+        profile: ImageQualityProfile,
+        ffmpeg: URL
+    ) async throws -> ImageQualityMetrics {
+        try validateImageOutputMetadata(
+            output,
+            expectedWidth: expectedWidth,
+            expectedHeight: expectedHeight
+        )
+        try await validateImageDecodability(output, ffmpeg: ffmpeg)
+        return try await Task.detached(priority: .utility) {
+            try ImageQualityAuditor.audit(input: input, output: output, profile: profile)
+        }.value
+    }
+}

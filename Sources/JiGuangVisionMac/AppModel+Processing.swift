@@ -1,0 +1,403 @@
+import AppKit
+import Foundation
+import JiGuangVisionCore
+import UniformTypeIdentifiers
+
+// Starting, retrying and cancelling runs, and applying their progress.
+extension AppModel {
+    func start() {
+        if isRetryingFailedQueue {
+            retryFailed()
+            return
+        }
+        let preserveRecoveredOutputs = preservesRecoveredOutputsOnNextStart
+        let inputs = selectedFiles
+        Task { @MainActor in
+            if await self.beginProcessing(inputs: inputs, preservingCompletedOutputs: preserveRecoveredOutputs) {
+                self.preservesRecoveredOutputsOnNextStart = false
+            }
+        }
+    }
+
+    var canRetryFailed: Bool {
+        !isProcessing && !isScanningFiles && BatchProcessingFailure.retryableInputs(failedItems, for: mode) != nil
+    }
+
+    func retryFailed() {
+        guard !isProcessing, !isScanningFiles, !failedItems.isEmpty else { return }
+        guard let retryInputs = BatchProcessingFailure.retryableInputs(failedItems, for: mode) else {
+            alertMessage = "失败项与当前任务类型不符。请切换回原来的\(mode.expectsImages ? "视频" : "图片")任务后再重试。"
+            return
+        }
+        selectedFiles = retryInputs
+        retainFolderDiscoveryMarkersForCurrentQueue()
+        closePreview()
+        refreshModelRecommendation()
+        Task { @MainActor in await self.beginProcessing(inputs: retryInputs, preservingCompletedOutputs: true) }
+    }
+
+    @discardableResult
+    func beginProcessing(inputs: [URL], preservingCompletedOutputs: Bool) async -> Bool {
+        if let issue = options.validationIssue(for: mode) {
+            alertMessage = "处理参数无效：\(issue)"
+            return false
+        }
+        guard canStart, !inputs.isEmpty else { return false }
+        let resumedSession = restoredSessionPendingTakeover.flatMap { restored in
+            interruptedSession?.identifier == restored.identifier ? restored : nil
+        }
+        if let resumedSession {
+            for input in inputs {
+                do {
+                    guard try ProcessingSessionStore.readableRegularFileExists(at: input) else {
+                        alertMessage = "待恢复素材已不存在，任务尚未开始，原恢复记录仍保留。请重新点击“恢复任务”刷新队列：\n\(input.path)"
+                        return false
+                    }
+                } catch {
+                    alertMessage = "待恢复素材暂时不可读，任务尚未开始，原恢复记录仍保留：\n\(input.path)\n\(error.localizedDescription)"
+                    return false
+                }
+            }
+            for output in completedOutputs {
+                do {
+                    guard try ProcessingSessionStore.readableRegularFileExists(at: output) else {
+                        alertMessage = "已完成输出在接管前已不存在，任务尚未开始，原恢复记录仍保留。请重新点击“恢复任务”刷新结果：\n\(output.path)"
+                        return false
+                    }
+                } catch {
+                    alertMessage = "已完成输出在接管前暂时不可读，任务尚未开始，原恢复记录仍保留：\n\(output.path)\n\(error.localizedDescription)"
+                    return false
+                }
+            }
+            do {
+                isCleaningRecoveryArtifacts = true
+                defer { isCleaningRecoveryArtifacts = false }
+                let cleanupFailures = try await recoveryStoreWork { try $0.prepareSessionForResume(resumedSession) }
+                guard cleanupFailures.isEmpty else {
+                    reportRecoveryWorkDirectoryCleanupFailure(
+                        cleanupFailures,
+                        context: "恢复任务尚未开始；旧暂存目录无法安全清理，恢复记录与卡片均已保留"
+                    )
+                    return false
+                }
+            } catch {
+                reportRecoveryCleanupFailure(
+                    "恢复任务尚未开始；无法验证或准备原恢复记录，记录与卡片均已保留",
+                    error: error
+                )
+                return false
+            }
+        }
+
+        let existingOutputs = resumedSession == nil
+            ? (preservingCompletedOutputs ? completedOutputs : [])
+            : completedOutputs
+        let selectedMode = mode
+        let selectedOptions = options
+        activeProcessingSession = PendingProcessingSession(
+            identifier: resumedSession?.identifier ?? UUID(),
+            startedAt: resumedSession?.startedAt ?? Date(),
+            mode: selectedMode,
+            options: selectedOptions,
+            remainingInputs: inputs,
+            completedOutputs: existingOutputs
+        )
+        recoverySnapshotNeedsRewrite = false
+        recoveryCleanupPending = false
+        guard persistActiveProcessingSession(
+            failureContext: "无法创建任务恢复记录，处理没有开始"
+        ) else {
+            self.activeProcessingSession = nil
+            recoverySnapshotNeedsRewrite = false
+            stage = "无法开始处理"
+            stageDetail = "请解决恢复记录写入问题后重试"
+            return false
+        }
+        if !preservingCompletedOutputs || lastAttemptedDiagnosticInputs == nil {
+            lastAttemptedDiagnosticInputs = DiagnosticPrivacy.summarizeInputs(
+                inputs,
+                totalCount: inputs.count + existingOutputs.count
+            )
+        }
+        if resumedSession != nil {
+            interruptedSession = nil
+            restoredSessionPendingTakeover = nil
+        }
+        continuationSavePending = false
+        preservesSessionForTermination = false
+        recoveryRecordCleanupWarning = nil
+        isProcessing = true
+        processingActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .idleSystemSleepDisabled],
+            reason: "JiGuang Vision 正在处理图片或视频"
+        )
+        progress = 0
+        stage = "准备处理"
+        stageDetail = inputs.first?.lastPathComponent ?? ""
+        logLines.removeAll()
+        if !preservingCompletedOutputs {
+            completedOutputs.removeAll()
+            completedOutputPaths.removeAll(keepingCapacity: true)
+        }
+        failedItems.removeAll()
+        terminalDiagnosticFailure = nil
+        softwareEncoderFallbackDecision = nil
+        let progressMailbox = ProgressUpdateMailbox()
+        activeProgressMailbox = progressMailbox
+        let processingSessionIdentifier = activeProcessingSession!.identifier
+        let recoveryStore = processingSessionStore
+
+        processingTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let report = try await processor.processBatch(
+                    inputs: inputs,
+                    mode: selectedMode,
+                    options: selectedOptions,
+                    encoderFallbackHandler: { [weak self] request in
+                        guard let self else { return false }
+                        return await self.confirmSoftwareEncoderFallback(request)
+                    },
+                    recoveryCheckpointHandler: { change in
+                        // This synchronous append is the durable acknowledgement
+                        // for a work-directory intent or committed output. Core
+                        // does not create/clean the directory or return from the
+                        // output commit boundary until this call succeeds.
+                        try recoveryStore.append([change], to: processingSessionIdentifier)
+                    }
+                ) { [weak self] update in
+                    let shouldScheduleDrain = progressMailbox.submit(update)
+                    let requiresImmediateDrain: Bool
+                    switch update.kind {
+                    case .completedFile, .failedFile, .workingDirectory:
+                        requiresImmediateDrain = true
+                    case .stage, .log:
+                        requiresImmediateDrain = false
+                    }
+                    guard shouldScheduleDrain || requiresImmediateDrain else { return }
+                    Task { [weak self] in
+                        if !requiresImmediateDrain {
+                            try? await Task.sleep(for: .milliseconds(33))
+                        }
+                        await self?.drainProgressUpdates(from: progressMailbox)
+                    }
+                }
+                self.drainProgressUpdates(from: progressMailbox)
+                self.completedOutputs = Array(Set(existingOutputs + self.completedOutputs + report.outputs)).sorted {
+                    $0.path.localizedStandardCompare($1.path) == .orderedAscending
+                }
+                self.completedOutputPaths = Set(self.completedOutputs.map { $0.standardizedFileURL.path })
+                self.failedItems = report.failures
+                self.selectedFiles = report.failures.map(\.input)
+                self.retainFolderDiscoveryMarkersForCurrentQueue()
+                self.progress = 1
+                if report.failures.isEmpty {
+                    self.stage = "全部完成"
+                    self.stageDetail = "累计完成 \(self.completedOutputs.count) 个文件"
+                } else if report.outputs.isEmpty {
+                    self.stage = "本批文件均未完成"
+                    self.stageDetail = "\(report.failedCount) 个失败；可展开原因后只重试失败项"
+                } else {
+                    self.stage = "批量处理完成，部分文件失败"
+                    self.stageDetail = "成功 \(report.succeededCount) 个，失败 \(report.failedCount) 个"
+                }
+                self.appendLog("[批量汇总] 尝试 \(report.attemptedCount) 个，成功 \(report.succeededCount) 个，失败 \(report.failedCount) 个")
+                if !self.preservesSessionForTermination { self.announceTerminalState() }
+                await self.finishActiveProcessingSession()
+            } catch is CancellationError {
+                self.drainProgressUpdates(from: progressMailbox)
+                await self.applyInterruptedSessionState(terminalStage: "任务已取消")
+            } catch ProcessorError.cancelled {
+                self.drainProgressUpdates(from: progressMailbox)
+                await self.applyInterruptedSessionState(terminalStage: "任务已取消")
+            } catch ProcessorError.encoderFallbackDeclined {
+                self.drainProgressUpdates(from: progressMailbox)
+                self.appendLog("硬件视频编码不可用，用户取消了本次 CPU 编码回退")
+                await self.applyInterruptedSessionState(terminalStage: "任务已取消")
+            } catch ProcessorError.recoveryCheckpointFailed(let change, let detail) {
+                self.drainProgressUpdates(from: progressMailbox)
+                // A completed change means the output rename has already
+                // linearized. Fold it into memory before rewriting the full
+                // snapshot so retry can never process that input again.
+                self.applyRecoveryCheckpointChange(change)
+                let technicalDetail = ProcessorError.recoveryCheckpointFailed(
+                    change: change,
+                    detail: detail
+                ).localizedDescription
+                let safeSummary = DiagnosticPrivacy.safeFailureSummary(technicalDetail)
+                self.terminalDiagnosticFailure = technicalDetail
+                self.alertMessage = "\(safeSummary)\n\n已立即停止后续文件；完整技术信息已保留在折叠的处理日志中。"
+                self.appendLog(technicalDetail)
+                // Even when this was the final input, never enter the
+                // remaining-is-empty cleanup branch until a full snapshot has
+                // replaced the failed journal append. Otherwise a crash during
+                // record cleanup could resurrect the just-committed input.
+                if self.persistActiveProcessingSession(
+                    failureContext: "恢复检查点写入失败，且无法改写包含已发布输出的完整续跑点"
+                ) {
+                    await self.applyInterruptedSessionState(
+                        terminalStage: "处理已暂停",
+                        failureDetail: safeSummary
+                    )
+                } else {
+                    self.restoredSessionPendingTakeover = nil
+                    self.preservesRecoveredOutputsOnNextStart = false
+                    self.continuationSavePending = true
+                    let completedCount = self.completedOutputs.count
+                    let remainingCount = self.activeProcessingSession?.remainingInputs.count ?? 0
+                    self.stage = "续跑点尚未保存"
+                    self.stageDetail = "已完成 \(completedCount) 个，仍有 \(remainingCount) 个；请重试保存后再继续"
+                    if !self.preservesSessionForTermination { self.announceTerminalState() }
+                }
+            } catch {
+                self.drainProgressUpdates(from: progressMailbox)
+                if let processorError = error as? ProcessorError,
+                   case .missingTools = processorError {
+                    self.refreshTools()
+                }
+                let technicalDetail = error.localizedDescription
+                let safeSummary = DiagnosticPrivacy.safeFailureSummary(technicalDetail)
+                self.terminalDiagnosticFailure = technicalDetail
+                self.alertMessage = "\(safeSummary)\n\n完整技术信息已保留在折叠的处理日志中。"
+                self.appendLog(technicalDetail)
+                await self.applyInterruptedSessionState(
+                    terminalStage: "处理已暂停",
+                    failureDetail: safeSummary
+                )
+            }
+            self.isProcessing = false
+            self.processingTask = nil
+            self.activeProgressMailbox = nil
+            self.endProcessingActivity()
+            if !self.isTaskConfigurationFrozen && !self.selectedFiles.isEmpty {
+                self.refreshModelRecommendation()
+            }
+        }
+        return true
+    }
+
+    /// Every configuration mutator passes through here, so controls outside
+    /// the disabled settings form (such as the recommendation panel) cannot
+    /// change the saved options while a run uses an earlier snapshot.
+    func allowTaskConfigurationEditing() -> Bool {
+        guard !isProcessing else {
+            alertMessage = "任务正在处理，处理设置已锁定。请等待完成或先取消任务。"
+            return false
+        }
+        guard !isTaskConfigurationFrozen else {
+            alertMessage = continuationSavePending
+                ? "最新续跑点尚未保存。请先点击“重试保存续跑点”，避免已完成素材被重复处理。"
+                : "当前队列是已暂停任务的安全续跑点。请直接继续，或先选择“放弃剩余任务”再创建新任务。"
+            return false
+        }
+        return true
+    }
+
+    func announceTerminalState() {
+        let message = stageDetail.isEmpty ? stage : "\(stage)。\(stageDetail)"
+        NSAccessibility.post(
+            element: NSApp as Any,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: message,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ]
+        )
+    }
+
+    func confirmSoftwareEncoderFallback(_ request: EncoderFallbackRequest) -> Bool {
+        if let decision = softwareEncoderFallbackDecision { return decision }
+
+        let failedChecks = request.failedHardwareChecks
+            .map { "• \($0)" }
+            .joined(separator: "\n")
+        let decision = dialogs.choose(AppDialog(
+            style: .warning,
+            message: "Apple 硬件编码未通过预检",
+            detail: """
+            目标视频：\(request.targetSize.description)（\(request.requestedCodec.title)）
+
+            未通过的硬件预检：
+            \(failedChecks)
+
+            可以仅为本次任务改用 \(request.softwareEncoderTitle)。处理会更慢、耗电可能增加，但不会修改已保存的编码设置。
+            """,
+            buttons: ["仅本次改用 CPU", "取消任务"]
+        )) == 0
+        softwareEncoderFallbackDecision = decision
+        return decision
+    }
+
+    func cancel() {
+        preservesSessionForTermination = false
+        processor.cancel()
+        processingTask?.cancel()
+        stage = "正在取消…"
+    }
+
+    func drainProgressUpdates(from mailbox: ProgressUpdateMailbox) {
+        receive(mailbox.drain())
+    }
+
+    func receive(_ updates: [ProgressUpdate]) {
+        guard !updates.isEmpty else { return }
+        var newLogEntries: [String] = []
+
+        for update in updates {
+            switch update.kind {
+            case .stage:
+                if let sample = update.aiCostSample { aiCalibration.record(sample) }
+                if update.fraction > 0 { progress = max(progress, update.fraction) }
+                stage = update.stage
+                if !update.detail.isEmpty { stageDetail = update.detail }
+            case .log:
+                newLogEntries.append("[\(update.stage)] \(update.detail)")
+            case .completedFile:
+                newLogEntries.append("[完成] \(update.detail)")
+                if let input = update.input {
+                    applyRecoveryCheckpointChange(.completed(
+                        input: input,
+                        output: URL(fileURLWithPath: update.detail)
+                    ))
+                }
+            case .failedFile:
+                newLogEntries.append("[失败] \(update.detail)")
+            case .workingDirectory:
+                applyRecoveryCheckpointChange(.workDirectory(
+                    URL(fileURLWithPath: update.detail)
+                ))
+            }
+        }
+        appendLogs(newLogEntries)
+        if recoverySnapshotNeedsRewrite {
+            _ = persistActiveProcessingSession(
+                failureContext: "无法更新任务恢复记录；当前任务仍在运行，请勿强制退出"
+            )
+        }
+    }
+
+    func endProcessingActivity() {
+        if let processingActivity {
+            ProcessInfo.processInfo.endActivity(processingActivity)
+            self.processingActivity = nil
+        }
+    }
+
+    func appendLog(_ text: String) {
+        appendLogs([text])
+    }
+
+    func appendLogs(_ entries: [String]) {
+        let newLines = entries.flatMap { text in
+            text.split(whereSeparator: { $0.isNewline }).map(String.init)
+        }
+        guard !newLines.isEmpty else { return }
+        if newLines.count >= 800 {
+            logLines = Array(newLines.suffix(800))
+            return
+        }
+        let overflow = max(0, logLines.count + newLines.count - 800)
+        if overflow > 0 { logLines.removeFirst(overflow) }
+        logLines.append(contentsOf: newLines)
+    }
+}
