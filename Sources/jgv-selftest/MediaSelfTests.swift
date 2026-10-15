@@ -123,6 +123,30 @@ extension SelfTest {
             "超出分段的真实帧仍获得独立分段，异常时长至少保留一个分段",
             into: &failures
         )
+        check(
+            MediaProcessor.frameSequencePattern(in: URL(fileURLWithPath: "/tmp/50%off/a%dd", isDirectory: true))
+                == "/tmp/50%%off/a%%dd/%08d.png"
+                && MediaProcessor.frameSequencePattern(in: URL(fileURLWithPath: "/tmp/frames", isDirectory: true))
+                == "/tmp/frames/%08d.png",
+            "输出目录中的 % 在 FFmpeg 帧序列路径里按字面转义",
+            into: &failures
+        )
+        check(
+            MediaProcessor.frameRateArgument(30_000.0 / 1_001) == "30000/1001"
+                && MediaProcessor.frameRateArgument(30_000.0 / 1_001 * 2) == "60000/1001"
+                && MediaProcessor.frameRateArgument(24_000.0 / 1_001 * 4) == "96000/1001"
+                && MediaProcessor.frameRateArgument(25) == "25"
+                && MediaProcessor.frameRateArgument(12.5) == "25/2"
+                && MediaProcessor.frameRateArgument(2_997.0 / 100) == "2997/100",
+            "视频帧率以标准分数传给 FFmpeg，NTSC 帧率保持 1001 分母",
+            into: &failures
+        )
+        check(
+            MediaProcessor.frameRateArgument(1_234_567.0 / 41_152) == "30.000170"
+                && MediaProcessor.frameRateArgument(.nan) == "NaN",
+            "无法精确还原的帧率保留小数形式",
+            into: &failures
+        )
         let uninterruptedInterpolation = MediaProcessor.interpolationChunkFramePlan(
             sourceFrameCount: 608,
             interpolationFactor: 2,
