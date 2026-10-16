@@ -6,17 +6,14 @@ import UniformTypeIdentifiers
 extension AppModel {
     func chooseAndInstallGenerativeModels() {
         guard !isProcessing, !isGeneratingPreview, !isInstallingGenerativeModels, !isScanningFiles else { return }
-        let panel = NSOpenPanel()
-        panel.title = "选择 VOSR Core ML 模型包"
-        panel.message = "可选择 JiGuang-VOSR-CoreML.zip，或包含 models/vosr-coreml 的已解压目录。安装前会进行完整 SHA-256 校验。"
-        panel.prompt = "校验并安装"
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = true
-        panel.allowedContentTypes = [.zip]
-        if panel.runModal() == .OK, let source = panel.url {
-            installGenerativeModels(from: source)
-        }
+        let source = dialogs.chooseItems(AppOpenPanel(
+            title: "选择 VOSR Core ML 模型包",
+            message: "可选择 JiGuang-VOSR-CoreML.zip，或包含 models/vosr-coreml 的已解压目录。安装前会进行完整 SHA-256 校验。",
+            prompt: "校验并安装",
+            canChooseDirectories: true,
+            allowedContentTypes: [.zip]
+        )).first
+        if let source { installGenerativeModels(from: source) }
     }
 
     func installGenerativeModels(from source: URL) {

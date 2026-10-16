@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+- 内部重构：
+  - `AppModel` 按职责拆为素材输入、处理、任务恢复与模型建议等扩展文件，主文件从 1600 多行减到约 370 行。
+  - 所有提示框与文件面板改经 `AppDialogPresenting` 协议调用，便于测试，并与 AppKit 窗口解耦。
+  - `MediaProcessor` 按图片、视频分段、编码器、视频审计、媒体探测与工具输出拆分，主文件从 3400 多行减到约 480 行。
+  - 行为不变。
+
 - 项目切换到 Swift 6 语言模式（swift-tools-version 6.0），由编译器强制数据竞争安全；构建需要 Xcode 16 或更高版本。CI 的 macOS 14 Runner 改用 Xcode 16，不再用 Swift 5.10 构建。
 
 - 随附 FFmpeg 的许可证合规：

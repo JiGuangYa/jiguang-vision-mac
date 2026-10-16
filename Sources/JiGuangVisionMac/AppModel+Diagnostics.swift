@@ -24,14 +24,13 @@ extension AppModel {
     }
 
     func copyFullLog() {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "复制包含隐私信息的完整日志？"
-        alert.informativeText = "完整日志可能包含文件名、绝对路径、用户名、工具命令及原始输出。系统剪贴板还可能被其他应用或跨设备同步读取。"
-        alert.addButton(withTitle: "复制完整日志")
-        alert.addButton(withTitle: "取消")
-        alert.buttons.last?.keyEquivalent = "\u{1b}"
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard dialogs.choose(AppDialog(
+            style: .warning,
+            message: "复制包含隐私信息的完整日志？",
+            detail: "完整日志可能包含文件名、绝对路径、用户名、工具命令及原始输出。系统剪贴板还可能被其他应用或跨设备同步读取。",
+            buttons: ["复制完整日志", "取消"],
+            escapeButton: 1
+        )) == 0 else { return }
 
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(logLines.joined(separator: "\n"), forType: .string)
@@ -39,34 +38,30 @@ extension AppModel {
     }
 
     func exportDiagnostics() {
-        let disclosureAlert = NSAlert()
-        disclosureAlert.alertStyle = .informational
-        disclosureAlert.messageText = "导出哪一种诊断报告？"
-        disclosureAlert.informativeText = "脱敏报告会保留版本、设置、工具状态、匿名素材与错误分类，同时隐藏文件名、绝对路径、工具命令和原始日志。建议先发送脱敏报告。"
-        disclosureAlert.addButton(withTitle: "导出脱敏报告（推荐）")
-        disclosureAlert.addButton(withTitle: "导出完整报告…")
-        disclosureAlert.addButton(withTitle: "取消")
-        disclosureAlert.buttons.last?.keyEquivalent = "\u{1b}"
-
         let disclosure: DiagnosticDisclosure
-        switch disclosureAlert.runModal() {
-        case .alertFirstButtonReturn:
+        switch dialogs.choose(AppDialog(
+            style: .informational,
+            message: "导出哪一种诊断报告？",
+            detail: "脱敏报告会保留版本、设置、工具状态、匿名素材与错误分类，同时隐藏文件名、绝对路径、工具命令和原始日志。建议先发送脱敏报告。",
+            buttons: ["导出脱敏报告（推荐）", "导出完整报告…", "取消"],
+            escapeButton: 2
+        )) {
+        case 0:
             disclosure = .redacted
-        case .alertSecondButtonReturn:
+        case 1:
             guard confirmFullDiagnosticExport() else { return }
             disclosure = .full
         default:
             return
         }
 
-        let panel = NSSavePanel()
-        panel.title = disclosure == .redacted ? "导出脱敏诊断报告" : "导出完整诊断报告"
-        panel.prompt = "导出"
-        panel.allowedContentTypes = [.plainText]
-        panel.canCreateDirectories = true
         let privacySuffix = disclosure == .redacted ? "Redacted" : "Full"
-        panel.nameFieldStringValue = "JiGuang-Vision-Diagnostics-\(privacySuffix)-\(Self.fileTimestamp()).txt"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let url = dialogs.chooseSaveLocation(AppSavePanel(
+            title: disclosure == .redacted ? "导出脱敏诊断报告" : "导出完整诊断报告",
+            prompt: "导出",
+            allowedContentTypes: [.plainText],
+            suggestedName: "JiGuang-Vision-Diagnostics-\(privacySuffix)-\(Self.fileTimestamp()).txt"
+        )) else { return }
 
         do {
             try DiagnosticReportFileWriter.write(diagnosticReport(disclosure: disclosure), to: url)
@@ -79,14 +74,13 @@ extension AppModel {
     }
 
     private func confirmFullDiagnosticExport() -> Bool {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "确认导出完整诊断报告？"
-        alert.informativeText = "报告将包含文件与文件夹名、绝对路径、工具位置、完整命令、错误输出和逐行日志。仅在可信支持人员明确需要时分享。"
-        alert.addButton(withTitle: "继续导出完整报告")
-        alert.addButton(withTitle: "返回")
-        alert.buttons.last?.keyEquivalent = "\u{1b}"
-        return alert.runModal() == .alertFirstButtonReturn
+        dialogs.choose(AppDialog(
+            style: .warning,
+            message: "确认导出完整诊断报告？",
+            detail: "报告将包含文件与文件夹名、绝对路径、工具位置、完整命令、错误输出和逐行日志。仅在可信支持人员明确需要时分享。",
+            buttons: ["继续导出完整报告", "返回"],
+            escapeButton: 1
+        )) == 0
     }
 
     private func diagnosticReport(disclosure: DiagnosticDisclosure = .redacted) -> String {
