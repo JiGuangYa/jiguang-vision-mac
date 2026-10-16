@@ -1604,10 +1604,18 @@ public final class MediaProcessor: @unchecked Sendable {
 
             var processedFrames = sourceFrames
             var processedFrameCount = sourceCount
+            var encodeResizeFilter: String?
             if mode.performsUpscale {
                 guard let realESRGAN = tools.realESRGAN, let realESRGANModels = tools.realESRGANModels else { throw ProcessorError.missingTools("缺少 Real-ESRGAN") }
                 let inferenceScale = options.model.inferenceScale(for: options.scale)
-                let requiresResize = inferenceScale != options.scale
+                // RIFE needs frames at the target size; otherwise the encoder
+                // resizes while reading, without another set of PNG frames.
+                let requiresResize = Self.resizesVideoFramesBeforeEncoding(
+                    mode: mode, inferenceScale: inferenceScale, requestedScale: options.scale
+                )
+                if inferenceScale != options.scale && !requiresResize {
+                    encodeResizeFilter = resizeFilter(from: inferenceScale, to: options.scale)
+                }
                 try FileManager.default.createDirectory(at: upscaledFrames, withIntermediateDirectories: true)
                 progress(ProgressUpdate(
                     fraction: chunkBase + chunkSpan * 0.16,
@@ -1626,7 +1634,7 @@ public final class MediaProcessor: @unchecked Sendable {
                     maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                     onOutput: realESRGANProgressForwarder(
                         start: chunkBase + chunkSpan * 0.16,
-                        end: chunkBase + chunkSpan * (requiresResize ? (mode.performsInterpolation ? 0.52 : 0.70) : (mode.performsInterpolation ? 0.58 : 0.78)),
+                        end: chunkBase + chunkSpan * (requiresResize ? 0.52 : (mode.performsInterpolation ? 0.58 : 0.78)),
                         stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
                         expectedItemCount: sourceCount,
                         costKey: AIUpscaleCostKey(model: options.model, requestedScale: options.scale, usesTTA: options.useTTA),
@@ -1651,7 +1659,7 @@ public final class MediaProcessor: @unchecked Sendable {
                     try checkCancellation()
                     try FileManager.default.createDirectory(at: resizedFrames, withIntermediateDirectories: true)
                     progress(ProgressUpdate(
-                        fraction: chunkBase + chunkSpan * (mode.performsInterpolation ? 0.53 : 0.71),
+                        fraction: chunkBase + chunkSpan * 0.53,
                         stage: "生成目标倍率 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
                         detail: "原生 \(inferenceScale)x 推理 → 高质量 \(options.scale)x"
                     ))
@@ -1666,8 +1674,8 @@ public final class MediaProcessor: @unchecked Sendable {
                         ],
                         maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                         onOutput: ffmpegProgressForwarder(
-                            start: chunkBase + chunkSpan * (mode.performsInterpolation ? 0.53 : 0.71),
-                            end: chunkBase + chunkSpan * (mode.performsInterpolation ? 0.59 : 0.80),
+                            start: chunkBase + chunkSpan * 0.53,
+                            end: chunkBase + chunkSpan * 0.59,
                             stage: "生成目标倍率 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
                             expectedFrameCount: sourceCount,
                             progress: progress
@@ -1800,7 +1808,9 @@ public final class MediaProcessor: @unchecked Sendable {
             ))
             _ = try await runner.run(
                 executable: ffmpeg,
-                arguments: encodeArguments(frames: processedFrames, fps: targetFPS, encoder: encoder, output: segmentURL),
+                arguments: encodeArguments(
+                    frames: processedFrames, fps: targetFPS, encoder: encoder, resizeFilter: encodeResizeFilter, output: segmentURL
+                ),
                 maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                 onOutput: ffmpegProgressForwarder(
                     start: chunkBase + chunkSpan * 0.82,
@@ -2011,7 +2021,9 @@ public final class MediaProcessor: @unchecked Sendable {
         var bytesPerSourceFrame = sourceBytes
         if mode.performsUpscale {
             bytesPerSourceFrame += inferenceBytes
-            if inferenceScale != options.scale { bytesPerSourceFrame += enhancedBytes }
+            if Self.resizesVideoFramesBeforeEncoding(mode: mode, inferenceScale: inferenceScale, requestedScale: options.scale) {
+                bytesPerSourceFrame += enhancedBytes
+            }
         }
         if mode.performsInterpolation { bytesPerSourceFrame += enhancedBytes * interpolationMultiplier }
 
@@ -2057,6 +2069,9 @@ public final class MediaProcessor: @unchecked Sendable {
 
         let backend: Backend
         let quality: VideoQuality
+        /// FFmpeg 8 added VideoToolbox's `spatial_aq`; earlier builds reject
+        /// the whole command, so it is passed only when the encoder lists it.
+        var usesSpatialAQ = false
 
         var usesHardware: Bool {
             switch backend {
@@ -2097,13 +2112,13 @@ public final class MediaProcessor: @unchecked Sendable {
             case .hevcVideoToolbox:
                 return [
                     "-c:v", "hevc_videotoolbox", "-q:v", hardwareQuality,
-                    "-tag:v", "hvc1", "-allow_sw", "0", "-spatial_aq", "1",
-                ]
+                    "-tag:v", "hvc1", "-allow_sw", "0",
+                ] + (usesSpatialAQ ? ["-spatial_aq", "1"] : [])
             case .h264VideoToolbox:
                 return [
                     "-c:v", "h264_videotoolbox", "-q:v", hardwareQuality,
-                    "-profile:v", "high", "-allow_sw", "0", "-spatial_aq", "1",
-                ]
+                    "-profile:v", "high", "-allow_sw", "0",
+                ] + (usesSpatialAQ ? ["-spatial_aq", "1"] : [])
             case .hevcSoftware:
                 return ["-c:v", "libx265", "-preset", "medium", "-crf", hevcCRF, "-tag:v", "hvc1"]
             case .h264Software:
@@ -2125,6 +2140,26 @@ public final class MediaProcessor: @unchecked Sendable {
     /// revalidates current hardware availability.
     private final class EncoderSelectionCache {
         var values: [EncoderSelectionKey: VideoEncoder] = [:]
+        var videoToolboxSpatialAQ: Bool?
+    }
+
+    /// Whether this FFmpeg's VideoToolbox encoders accept `-spatial_aq`,
+    /// read once per operation from the encoder help.
+    private func videoToolboxSupportsSpatialAQ(ffmpeg: URL, selections: EncoderSelectionCache) async -> Bool {
+        if let known = selections.videoToolboxSpatialAQ { return known }
+        let help = (try? await runner.run(
+            executable: ffmpeg,
+            arguments: ["-hide_banner", "-h", "encoder=h264_videotoolbox"],
+            maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+            separatesStandardError: true
+        )) ?? ""
+        let supported = Self.videoToolboxHelpListsSpatialAQ(help)
+        selections.videoToolboxSpatialAQ = supported
+        return supported
+    }
+
+    public static func videoToolboxHelpListsSpatialAQ(_ help: String) -> Bool {
+        help.split(whereSeparator: \.isNewline).contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("-spatial_aq ") }
     }
 
     private func selectEncoder(
@@ -2167,8 +2202,9 @@ public final class MediaProcessor: @unchecked Sendable {
 
         var lastError: Error?
         var failedHardwareChecks: [String] = []
+        let spatialAQ = await videoToolboxSupportsSpatialAQ(ffmpeg: ffmpeg, selections: selections)
         for backend in candidates {
-            let candidate = VideoEncoder(backend: backend, quality: quality)
+            let candidate = VideoEncoder(backend: backend, quality: quality, usesSpatialAQ: spatialAQ)
             if !candidate.usesHardware, !failedHardwareChecks.isEmpty, let fallbackHandler {
                 let request = EncoderFallbackRequest(
                     requestedCodec: requestedCodec,
@@ -2300,13 +2336,27 @@ public final class MediaProcessor: @unchecked Sendable {
         )
     }
 
-    private func encodeArguments(frames: URL, fps: Double, encoder: VideoEncoder, output: URL) -> [String] {
+    private func encodeArguments(
+        frames: URL, fps: Double, encoder: VideoEncoder, resizeFilter: String? = nil, output: URL
+    ) -> [String] {
         [
             "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
             "-framerate", Self.frameRateArgument(fps),
             "-i", Self.frameSequencePattern(in: frames),
-            "-an", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-an", "-vf", Self.videoEncodeFilter(resize: resizeFilter),
         ] + encoder.arguments + ["-pix_fmt", "yuv420p", "-movflags", "+faststart", output.path]
+    }
+
+    /// Frames are resized to the requested scale as a separate PNG pass only
+    /// when RIFE interpolates them afterwards; otherwise the encoder does it.
+    public static func resizesVideoFramesBeforeEncoding(mode: TaskMode, inferenceScale: Int, requestedScale: Int) -> Bool {
+        mode.performsUpscale && inferenceScale != requestedScale && mode.performsInterpolation
+    }
+
+    /// The encoder's filter: an optional resize, then even dimensions for 4:2:0.
+    public static func videoEncodeFilter(resize: String?) -> String {
+        let evenDimensions = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+        return resize.map { "\($0),\(evenDimensions)" } ?? evenDimensions
     }
 
     private func realESRGANArguments(
@@ -2689,13 +2739,29 @@ public final class MediaProcessor: @unchecked Sendable {
             guard line.hasPrefix(lumaPrefix) else { return nil }
             return Double(line.dropFirst(lumaPrefix.count))
         }
-        return TemporalWindowAnalysis(
-            lumaSamples: lumaSamples,
-            freezeDurations: Self.longestFreezeDurations(
-                in: text,
-                analyzedDurations: windows.map(\.duration)
-            )
-        )
+        var freezeDurations = Self.longestFreezeDurations(in: text, analyzedDurations: windows.map(\.duration))
+        if Self.freezeEventsNeedPerWindowAnalysis(in: text, windowCount: windows.count) {
+            // Each window on its own, so every event belongs to that window.
+            freezeDurations = []
+            for window in windows {
+                try checkCancellation()
+                let single = try await analyzeTemporalWindows(
+                    in: video, windows: [window], includesLumaSamples: false, ffmpeg: ffmpeg
+                )
+                freezeDurations.append(single.freezeDurations.first ?? 0)
+            }
+        }
+        return TemporalWindowAnalysis(lumaSamples: lumaSamples, freezeDurations: freezeDurations)
+    }
+
+    /// FFmpeg 8 logs each detector under its instance name
+    /// (`[freezedetect@jgv2 @ …]`); FFmpeg 7 logs `[freezedetect @ …]` only, so
+    /// events from several windows cannot be told apart.
+    public static func freezeEventsNeedPerWindowAnalysis(in detectorOutput: String, windowCount: Int) -> Bool {
+        guard windowCount > 1 else { return false }
+        return detectorOutput.split(whereSeparator: { $0.isNewline }).contains { line in
+            line.contains("lavfi.freezedetect.") && freezeWindowIndex(in: String(line)) == nil
+        }
     }
 
     private func probe(_ input: URL, ffprobe: URL) async throws -> MediaProbe {

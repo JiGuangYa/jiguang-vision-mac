@@ -424,16 +424,17 @@ env \
   "$cli" interpolate "$test_dir/input.mp4" \
     --fps-factor 2 --codec h264 --video-quality compact --output "$encoder_failure_output" \
     >"$test_dir/encoder-failure.log"
+# Encoder help probes come first; only the preflight encodes are counted.
 assert_equal \
-  "$(sed -n '1p' "$test_dir/encoder-failure-calls.log" | rg -o 'size=[0-9]+x[0-9]+|h264_videotoolbox' | paste -s -d ',' -)" \
+  "$(rg 'color=black' "$test_dir/encoder-failure-calls.log" | sed -n '1p' | rg -o 'size=[0-9]+x[0-9]+|h264_videotoolbox' | paste -s -d ',' -)" \
   "size=64x48,h264_videotoolbox" \
   "硬件编码先检查目标尺寸"
 assert_equal \
-  "$(sed -n '2p' "$test_dir/encoder-failure-calls.log" | rg -o 'size=[0-9]+x[0-9]+|h264_videotoolbox' | paste -s -d ',' -)" \
+  "$(rg 'color=black' "$test_dir/encoder-failure-calls.log" | sed -n '2p' | rg -o 'size=[0-9]+x[0-9]+|h264_videotoolbox' | paste -s -d ',' -)" \
   "size=1280x720,h264_videotoolbox" \
   "目标失败后执行 720p 诊断"
 assert_equal \
-  "$(sed -n '3p' "$test_dir/encoder-failure-calls.log" | rg -o 'size=[0-9]+x[0-9]+|libx264' | paste -s -d ',' -)" \
+  "$(rg 'color=black' "$test_dir/encoder-failure-calls.log" | sed -n '3p' | rg -o 'size=[0-9]+x[0-9]+|libx264' | paste -s -d ',' -)" \
   "size=64x48,libx264" \
   "诊断后回退 CPU 目标预检"
 rg -q '1280×720 诊断通过，仅目标尺寸不可用' "$test_dir/encoder-failure.log" \
@@ -459,8 +460,26 @@ env \
 rg -q -- '-fps_mode passthrough -compression_level 1 .*source/%08d\.png' \
   "$test_dir/png-compression-calls.log" \
   || fail "视频画面提取没有使用快速无损 PNG"
-rg -q -- '-vf scale=iw\*2/4:ih\*2/4:flags=lanczos -compression_level 1 .*resized/%08d\.png' \
+# 仅超分时由编码器直接缩放到目标倍率，不再写一套缩放中间帧。
+if rg -q -- 'resized/%08d\.png' "$test_dir/png-compression-calls.log"; then
+  fail "仅超分的视频不应再写目标倍率中间帧"
+fi
+rg -q -- '-vf scale=iw\*2/4:ih\*2/4:flags=lanczos,scale=trunc\(iw/2\)\*2:trunc\(ih/2\)\*2 ' \
   "$test_dir/png-compression-calls.log" \
+  || fail "仅超分的视频没有在编码时缩放到目标倍率"
+# 补帧前 RIFE 需要目标尺寸的帧，这一缩放仍写快速无损 PNG。
+enhance_compression_output="$test_dir/enhance-compression-output"
+mkdir -p "$enhance_compression_output"
+env \
+  JGV_RESOURCES_DIR="$encoder_failure_resources" \
+  JGV_REAL_FFMPEG="$packaged_resources/tools/ffmpeg" \
+  JGV_FAIL_ENCODER_SIZE="1x1" \
+  JGV_FFMPEG_CALL_LOG="$test_dir/enhance-compression-calls.log" \
+  "$cli" enhance "$test_dir/input.mp4" \
+    --scale 2 --model realesrgan-x4plus --fps-factor 2 --codec h264 --video-quality compact \
+    --output "$enhance_compression_output" >/dev/null
+rg -q -- '-vf scale=iw\*2/4:ih\*2/4:flags=lanczos -compression_level 1 .*resized/%08d\.png' \
+  "$test_dir/enhance-compression-calls.log" \
   || fail "视频目标倍率缩放没有使用快速无损 PNG"
 assert_equal \
   "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$png_compression_output/input-AI-2x.mp4")" \
