@@ -86,7 +86,9 @@ final class AppModel: ObservableObject {
     @Published var logLines: [String] = []
     @Published var completedOutputs: [URL] = []
     @Published private(set) var failedItems: [BatchProcessingFailure] = []
-    @Published var alertMessage: String?
+    /// Messages waiting to be read, oldest first; the first is on screen.
+    /// Changed through `alertMessage` and `dismissAlert(_:)`.
+    @Published var pendingAlerts: [QueuedAlert] = []
     @Published private(set) var modelRecommendation: ModelRecommendationDecision?
     @Published private(set) var isAnalyzingRecommendation = false
     @Published private(set) var isScanningFiles = false
@@ -197,6 +199,10 @@ final class AppModel: ObservableObject {
         // corrupt files. The shared lifetime lease makes this independent of
         // whether SwiftUI initializes the model or delegate first.
         guard processInstanceLease.isHeld else { return }
+        // GUI regression for the alert queue; isolated test launches only.
+        if uiSmokeTestRoot != nil, let queued = ProcessInfo.processInfo.environment["JGV_UI_SMOKE_QUEUED_ALERTS"] {
+            for message in queued.split(separator: "|") { alertMessage = String(message) }
+        }
         switch activeProcessingSessionStore.loadForLaunch() {
         case .noSession:
             break
