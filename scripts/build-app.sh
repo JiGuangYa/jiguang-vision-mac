@@ -262,12 +262,33 @@ if command -v brew >/dev/null 2>&1; then
   fi
 fi
 
-"$script_dir/bundle-macho-dependencies.sh" \
+bundle_origins="$stage_dir/bundled-origins.tsv"
+if [[ "$using_packaged_resources" == "1" ]]; then
+  : > "$bundle_origins"
+else
+  printf 'Contents/Resources/tools/ffmpeg\t%s\nContents/Resources/tools/ffprobe\t%s\n' \
+    "$ffmpeg_source" "$ffprobe_source" > "$bundle_origins"
+fi
+JGV_BUNDLE_ORIGINS="$bundle_origins" "$script_dir/bundle-macho-dependencies.sh" \
   "$stage_app/Contents/Frameworks" \
   "$stage_app/Contents/Resources/tools/realesrgan-ncnn-vulkan" \
   "$stage_app/Contents/Resources/tools/rife-ncnn-vulkan" \
   "$stage_app/Contents/Resources/tools/ffmpeg" \
   "$stage_app/Contents/Resources/tools/ffprobe"
+if [[ "$using_packaged_resources" == "1" ]]; then
+  # FFmpeg and its libraries come from the previous verified package, so its
+  # component manifest and license files describe them.
+  packaged_licenses="$packaged_app_bundle/Contents/Resources/licenses"
+  if [[ -f "$packaged_licenses/BUNDLED-COMPONENTS.tsv" ]]; then
+    install -m 644 "$packaged_licenses/BUNDLED-COMPONENTS.tsv" "$stage_app/Contents/Resources/licenses/BUNDLED-COMPONENTS.tsv"
+    ditto "$packaged_licenses/homebrew" "$stage_app/Contents/Resources/licenses/homebrew"
+  else
+    echo "警告：上一版应用缺少 BUNDLED-COMPONENTS.tsv；本次包不能用于发布。" >&2
+  fi
+else
+  "$script_dir/record-bundled-components.sh" "$stage_app" "$bundle_origins"
+fi
+rm -f "$bundle_origins"
 
 xattr -cr "$stage_app"
 xattr -d com.apple.FinderInfo "$stage_app" 2>/dev/null || true

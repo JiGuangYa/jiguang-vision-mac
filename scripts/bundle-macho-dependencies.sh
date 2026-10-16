@@ -102,6 +102,10 @@ while IFS=$'\t' read -r original target; do
     if [[ ! -f "$bundled" ]]; then
       install -m 755 "$resolved" "$bundled"
       printf '%s\t%s\n' "$resolved" "$bundled" >> "$queue_file"
+      # 记录来源，供许可证清单与对应源代码打包使用。
+      if [[ -n "${JGV_BUNDLE_ORIGINS:-}" ]]; then
+        printf 'Contents/Frameworks/%s\t%s\n' "$dependency_basename" "$resolved" >> "$JGV_BUNDLE_ORIGINS"
+      fi
     fi
 
     if [[ "$target" == "$frameworks_dir/"* ]]; then

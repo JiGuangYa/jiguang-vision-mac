@@ -28,7 +28,7 @@ JiGuang Vision 是面向 Apple Silicon 的原生 macOS 本地 AI 影像增强工
 
 ## 支持边界
 
-- 支持 macOS 13 或更高版本的 Apple Silicon Mac。
+- 支持 macOS 13 或更高版本的 Apple Silicon Mac。CI 只在 macOS 14、15、26 上构建与测试，macOS 13 未经自动化验证。
 - 应用推理完全在本机执行；发布包不要求用户安装 Python。
 - 默认应用不内置约 681 MB 的 VOSR Core ML 模型，需要单独安装经过 SHA-256 校验的模型包。
 - VOSR 属于实验性创意重建路线，可能改变人脸、文字、标志和微小物体，不应视为事实恢复；当前输出不保留透明度，需要透明背景时应选择忠实超分。界面在处理方式、开始操作和双引擎对比旁说明该限制，检查器隐藏后仍保留开始前提示。

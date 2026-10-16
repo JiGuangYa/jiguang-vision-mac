@@ -168,6 +168,22 @@ verify_app() {
   [[ -x "$app/Contents/Resources/tools/rife-ncnn-vulkan" ]] || fail "$label 缺少 RIFE"
   [[ -f "$app/Contents/Resources/licenses/SPARKLE-LICENSE.txt" ]] || fail "$label 缺少 Sparkle 完整许可证"
 
+  # Every bundled FFmpeg binary and Homebrew library must be listed with its
+  # formula, and every listed formula must ship its license texts.
+  components="$app/Contents/Resources/licenses/BUNDLED-COMPONENTS.tsv"
+  [[ -f "$components" ]] || fail "$label 缺少打包组件清单 BUNDLED-COMPONENTS.tsv"
+  while IFS= read -r bundled; do
+    awk -F'\t' -v file="$bundled" 'NR > 1 && $1 == file { found = 1 } END { exit !found }' "$components" \
+      || fail "$label 的组件清单未列出：$bundled"
+  done < <(
+    printf 'Contents/Resources/tools/ffmpeg\nContents/Resources/tools/ffprobe\n'
+    find "$app/Contents/Frameworks" -maxdepth 1 -type f -name '*.dylib' | sed "s#^$app/##"
+  )
+  while IFS= read -r formula; do
+    [[ -n "$(ls -A "$app/Contents/Resources/licenses/homebrew/$formula" 2>/dev/null)" ]] \
+      || fail "$label 缺少 $formula 的许可证文件"
+  done < <(awk -F'\t' 'NR > 1 { print $2 }' "$components" | sort -u)
+
   if [[ -n "$minimum_sdk" ]]; then
     for executable in \
       "$app/Contents/MacOS/JiGuangVisionMac" \

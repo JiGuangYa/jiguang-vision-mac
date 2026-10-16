@@ -184,6 +184,30 @@ jobs:
           "dist/JiGuang Vision.app"
           "dist/JiGuang-Vision.zip"
 
+      - name: Check third-party source coverage
+        run: ./scripts/package-third-party-sources.sh --check "dist/JiGuang Vision.app"
+
+      - name: Package third-party sources for release
+        if: >-
+          startsWith(github.ref, 'refs/tags/v') ||
+          (github.event_name == 'workflow_dispatch' && inputs.run_notarization)
+        run: >-
+          ./scripts/package-third-party-sources.sh
+          "dist/JiGuang Vision.app"
+          dist/JiGuang-Vision-third-party-sources.tar.gz
+
+      - name: Upload third-party sources for release
+        if: >-
+          startsWith(github.ref, 'refs/tags/v') ||
+          (github.event_name == 'workflow_dispatch' && inputs.run_notarization)
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: third-party-sources-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/JiGuang-Vision-third-party-sources.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
       - name: Run deterministic packaged-media smoke
         run: ./scripts/ci-media-smoke.sh "dist/JiGuang Vision.app" | tee "${RUNNER_TEMP}/media-smoke.log"
 
@@ -442,6 +466,12 @@ jobs:
           name: notarized-package-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist
 
+      - name: Download third-party sources
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: third-party-sources-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/release
+
       - name: Preflight Sparkle key, archive, version monotonicity, and signed feed
         run: |
           : "${SPARKLE_PRIVATE_KEY:?缺少 SPARKLE_PRIVATE_KEY，禁止上传未签名更新。}"
@@ -525,6 +555,7 @@ jobs:
           gh release upload "$RELEASE_TAG" \
             dist/release/JiGuang-Vision.zip \
             dist/release/JiGuang-VOSR-CoreML.zip \
+            dist/release/JiGuang-Vision-third-party-sources.tar.gz \
             --repo "$GITHUB_REPOSITORY"
 
           asset_id="$(
@@ -547,6 +578,7 @@ jobs:
           app_sha256="$(shasum -a 256 dist/release/JiGuang-Vision.zip | awk '{print $1}')"
           vosr_sha256="$(shasum -a 256 dist/release/JiGuang-VOSR-CoreML.zip | awk '{print $1}')"
           appcast_sha256="$(shasum -a 256 dist/release/appcast.xml | awk '{print $1}')"
+          sources_sha256="$(shasum -a 256 dist/release/JiGuang-Vision-third-party-sources.tar.gz | awk '{print $1}')"
           remote_app_digest="$(
             gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
               --jq '[.assets[] | select(.name == "JiGuang-Vision.zip")] | if length == 1 then .[0].digest else empty end'
@@ -569,6 +601,14 @@ jobs:
           }
           [[ "$remote_appcast_digest" == "sha256:$appcast_sha256" ]] || {
             echo "GitHub appcast 资产摘要不匹配：$remote_appcast_digest" >&2
+            exit 1
+          }
+          remote_sources_digest="$(
+            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
+              --jq '[.assets[] | select(.name == "JiGuang-Vision-third-party-sources.tar.gz")] | if length == 1 then .[0].digest else empty end'
+          )"
+          [[ "$remote_sources_digest" == "sha256:$sources_sha256" ]] || {
+            echo "GitHub 第三方源代码资产摘要不匹配：$remote_sources_digest" >&2
             exit 1
           }
 

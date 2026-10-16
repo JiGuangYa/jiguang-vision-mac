@@ -243,6 +243,18 @@ done
 
 find "$project_dir/scripts" -type f -name '*.sh' -exec bash -n {} +
 
+# The GPL build of FFmpeg ships with its component manifest, license texts and
+# a source archive on every Release; keep the notice and the release flow in step.
+notices="$project_dir/Resources/THIRD_PARTY_NOTICES.md"
+for required_text in "BUNDLED-COMPONENTS.tsv" "licenses/homebrew" "JiGuang-Vision-third-party-sources.tar.gz" "--enable-gpl --enable-version3"; do
+  grep -Fq -- "$required_text" "$notices" || fail "THIRD_PARTY_NOTICES.md 缺少第三方源代码说明：$required_text"
+done
+for required_script in record-bundled-components.sh package-third-party-sources.sh; do
+  [[ -x "$project_dir/scripts/$required_script" ]] || fail "缺少可执行脚本 scripts/$required_script"
+done
+grep -Fq "dist/release/JiGuang-Vision-third-party-sources.tar.gz" "$project_dir/.github/workflows/ci.yml" \
+  || fail "Release 流程没有上传第三方源代码包"
+
 if ! awk '
   /^swift - <<.SWIFT.$/ {
     blockCount += 1
@@ -303,4 +315,4 @@ fi
   fi
 )
 
-echo "项目验证通过：版本/构建一致、清单有效且与安装器 16 项哈希一致、模型安装与打包脚本按清单校验、Shell 语法正确、GUI 驱动可编译、预览合成、素材缓存与推荐回归通过、Swift 包可解析"
+echo "项目验证通过：版本/构建一致、清单有效且与安装器 16 项哈希一致、模型安装与打包脚本按清单校验、Shell 语法正确、第三方源代码说明与发布流程一致、GUI 驱动可编译、预览合成、素材缓存与推荐回归通过、Swift 包可解析"
