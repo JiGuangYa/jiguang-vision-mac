@@ -13,7 +13,7 @@
 
 ## 一键准备并安装
 
-要求：macOS 13 或更高版本、Apple Silicon Mac，已安装 Xcode Command Line Tools。当前 Real-ESRGAN 后端为 arm64 原生构建，暂不宣称支持 Intel Mac。部署目标仍为 macOS 13，但 GitHub Actions 没有 macOS 13 Runner，自动化测试只覆盖 macOS 14、15 和 26；macOS 13 上的兼容性未经 CI 验证。
+要求：macOS 13 或更高版本、Apple Silicon Mac，已安装 Xcode 16 或更高版本的 Command Line Tools（项目使用 Swift 6 语言模式）。当前 Real-ESRGAN 后端为 arm64 原生构建，暂不宣称支持 Intel Mac。部署目标仍为 macOS 13，但 GitHub Actions 没有 macOS 13 Runner，自动化测试只覆盖 macOS 14、15 和 26；macOS 13 上的兼容性未经 CI 验证。
 
 ```bash
 ./scripts/setup-macos.sh --install
