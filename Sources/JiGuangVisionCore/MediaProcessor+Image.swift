@@ -129,27 +129,20 @@ extension MediaProcessor {
                 detail: "一次加载 \(options.model.title) · \(items.count) 张 · \(options.scale)x"
             ))
             do {
-                let engineOutput = try await runner.run(
+                try await runRealESRGAN(
                     executable: realESRGAN,
-                    arguments: realESRGANArguments(
-                        input: preparedDirectory,
-                        output: inferenceDirectory,
-                        models: realESRGANModels,
-                        options: options,
-                        inferenceScale: inferenceScale
-                    ),
-                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                    onOutput: realESRGANProgressForwarder(
-                        start: 0.1,
-                        end: 0.78,
-                        stage: "AI 批量图片超分",
-                        expectedItemCount: items.count,
-                        progress: progress
-                    )
+                    input: preparedDirectory,
+                    output: inferenceDirectory,
+                    outputIsDirectory: true,
+                    models: realESRGANModels,
+                    options: options,
+                    inferenceScale: inferenceScale,
+                    start: 0.1,
+                    end: 0.78,
+                    stage: "AI 批量图片超分",
+                    expectedItemCount: items.count,
+                    progress: progress
                 )
-                if let issue = Self.realESRGANDiagnosticIssue(in: engineOutput) {
-                    throw ProcessorError.missingTools(issue)
-                }
             } catch {
                 try rethrowIfCancelled(error)
                 for item in items {
@@ -525,26 +518,18 @@ extension MediaProcessor {
             }.value
         } else {
           do {
-            let engineOutput = try await runner.run(
+            try await runRealESRGAN(
                 executable: realESRGAN,
-                arguments: realESRGANArguments(
-                    input: preparedInput,
-                    output: inferenceOutput,
-                    models: realESRGANModels,
-                    options: options,
-                    inferenceScale: inferenceScale
-                ),
-                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                onOutput: realESRGANProgressForwarder(
-                    start: 0.1,
-                    end: inferenceScale == options.scale ? (options.requiresPhotoFidelityProcessing(for: input) ? 0.93 : 0.96) : 0.9,
-                    stage: "AI 图片超分",
-                    progress: progress
-                )
+                input: preparedInput,
+                output: inferenceOutput,
+                models: realESRGANModels,
+                options: options,
+                inferenceScale: inferenceScale,
+                start: 0.1,
+                end: inferenceScale == options.scale ? (options.requiresPhotoFidelityProcessing(for: input) ? 0.93 : 0.96) : 0.9,
+                stage: "AI 图片超分",
+                progress: progress
             )
-            if let issue = Self.realESRGANDiagnosticIssue(in: engineOutput) {
-                throw ProcessorError.missingTools(issue)
-            }
 
             if inferenceScale != options.scale {
                 try checkCancellation()

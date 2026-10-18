@@ -139,7 +139,7 @@ private final class LockedRealESRGANProgress: @unchecked Sendable {
 
 // External tool arguments, and turning their output into progress and diagnostics.
 extension MediaProcessor {
-    func realESRGANArguments(
+    package func realESRGANArguments(
         input: URL,
         output: URL,
         models: URL,
@@ -150,7 +150,7 @@ extension MediaProcessor {
             "-i", input.path,
             "-o", output.path,
             "-s", String(inferenceScale),
-            "-n", options.model.rawValue,
+            "-n", options.model.engineModelName(forInferenceScale: inferenceScale),
             "-m", models.path,
             "-t", String(options.tileSize),
             "-g", "0",

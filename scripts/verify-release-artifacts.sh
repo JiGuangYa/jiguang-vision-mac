@@ -168,6 +168,10 @@ verify_app() {
   [[ -x "$app/Contents/Resources/tools/rife-ncnn-vulkan" ]] || fail "$label 缺少 RIFE"
   [[ -f "$app/Contents/Resources/licenses/SPARKLE-LICENSE.txt" ]] || fail "$label 缺少 Sparkle 完整许可证"
 
+  [[ -f "$app/Contents/Resources/licenses/REAL-ESRGAN-BSD-3-CLAUSE.txt" ]] || fail "$label 缺少 Real-ESRGAN 权重完整许可证"
+  cmp -s "$project_dir/Resources/REAL-ESRGAN-BSD-3-CLAUSE.txt" "$app/Contents/Resources/licenses/REAL-ESRGAN-BSD-3-CLAUSE.txt" \
+    || fail "$label 的 Real-ESRGAN 权重许可证与原文不一致"
+
   # Every bundled FFmpeg binary and Homebrew library must be listed with its
   # formula, and every listed formula must ship its license texts.
   components="$app/Contents/Resources/licenses/BUNDLED-COMPONENTS.tsv"

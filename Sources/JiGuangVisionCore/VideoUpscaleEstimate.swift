@@ -61,13 +61,21 @@ public struct VideoUpscaleEstimateSummary: Sendable, Equatable {
 
 public enum VideoUpscaleEstimate {
     /// Seconds per input megapixel measured on an Apple M4 (10-core GPU) with
-    /// the bundled backend on 640×360 frames, excluding model loading. Used
+    /// the bundled backend on 640×360 frames, excluding model loading; photoFast
+    /// uses the measured speed ratios noted below. Used
     /// until this Mac records its own speed; other Macs can differ several-fold.
     public static func referenceSecondsPerInputMegapixel(for key: AIUpscaleCostKey) -> Double {
         let base: Double
         switch key.model {
         case .general, .fidelity:
             base = ReferenceSpeed.photo
+        case .photoFast:
+            // 2026-10-18, Apple M4: 32 testsrc2 frames at 640×360, bundled engine
+            // called directly with -g 0 -f png in one comparison run. x4plus x4:
+            // 308.75 s; x2plus x2: 95.67 s; WDN x4v3 x4: 18.88 s.
+            // Use only the 3.2× / 16.4× ratios: concurrent load may explain why
+            // the absolute 41.88 s/MP baseline differs from ReferenceSpeed.photo.
+            base = ReferenceSpeed.photo / (key.inferenceScale == 2 ? 3.2 : 16.4)
         case .animeDetailed:
             base = ReferenceSpeed.illustration
         case .anime:

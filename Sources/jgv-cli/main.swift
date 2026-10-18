@@ -414,7 +414,7 @@ struct JiGuangVisionCLI {
           jgv-cli interpolate <视频> [--fps-factor 2|4] [选项]
           jgv-cli enhance <视频> [--scale 2|3|4] [--fps-factor 2|4] [选项]
 
-        模型：realesrgan-x4plus | realesrnet-x4plus | realesr-animevideov3 | realesrgan-x4plus-anime
+        模型：realesrgan-x4plus | realesrnet-x4plus | photo-fast | realesr-animevideov3 | realesrgan-x4plus-anime
         图片输出（image / batch-image）：
           --format png|heic|jpeg|avif（默认 png；AVIF 需要系统支持）
           --quality standard|high|maximum（有损输出质量，默认 high）
@@ -422,7 +422,7 @@ struct JiGuangVisionCLI {
         其他选项：
           --ai-strength 0...1（忠实图片：原图插值与 AI 输出的融合比例）
           --protect-text（忠实图片：自动检测文字区域，仅保留原图插值）
-          --tile 0|128|256|512
+          --tile 0|32|64|128|256|512（0 为自动，仅显存不足时递减重试）
           --seed 0...999999
           --color-alignment adaptive|none
           --chunk-gb 2...16

@@ -76,6 +76,34 @@ assert_equal "$fidelity_size" "48x40" "照片保真模型 2x 尺寸"
 "$cli" audit-image "$test_dir/fidelity-input.png" "$test_dir/fidelity-input-AI-2x.png" \
   --scale 2 --engine faithful >/dev/null
 
+# 照片快速的原生 2×、轻量 4×，以及 x2plus 奇数分块的 alpha。
+for scale in 2 4; do
+  fast_output="$test_dir/fast-photo-$scale"
+  "$cli" image "$test_dir/input.png" --scale "$scale" --model photo-fast --output "$fast_output" >/dev/null
+  assert_equal "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$fast_output/input-AI-${scale}x.png")" \
+    "$((24 * scale))x$((20 * scale))" "照片快速 ${scale}x 尺寸"
+done
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "testsrc=size=65x63:rate=1,format=rgba,colorchannelmixer=aa=0.5" \
+  -frames:v 1 "$test_dir/fast-odd.png"
+for variant in plain tta; do
+  tta_args=()
+  [[ "$variant" != tta ]] || tta_args=(--tta)
+  "$cli" image "$test_dir/fast-odd.png" --tile 64 --scale 2 --model photo-fast \
+    ${tta_args[@]+"${tta_args[@]}"} --output "$test_dir/fast-odd-$variant" >/dev/null
+  odd_output="$test_dir/fast-odd-$variant/fast-odd-AI-2x.png"
+  assert_equal "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$odd_output")" \
+    "130x126" "照片快速奇数透明图片 $variant 尺寸"
+  # Ignore the existing two-pixel engine border artifact; interior alpha must
+  # preserve the fixture's 128 within ±8 in both plain and TTA runs.
+  alpha_range="$(ffmpeg -hide_banner -loglevel error -i "$odd_output" \
+    -vf 'alphaextract,crop=iw-4:ih-4:2:2' -f rawvideo -pix_fmt gray - \
+    | od -An -tu1 -v | awk 'BEGIN { min=255; max=0 } { for (i=1; i<=NF; i++) { if ($i<min) min=$i; if ($i>max) max=$i } } END { print min, max }')"
+  read -r alpha_min alpha_max <<< "$alpha_range"
+  [[ "$alpha_min" -ge 120 && "$alpha_min" -le 136 && "$alpha_max" -ge 120 && "$alpha_max" -le 136 ]] \
+    || fail "照片快速奇数图片 $variant 内部 alpha 超出 128±8（最小 ${alpha_min}，最大 ${alpha_max}）"
+done
+
 # 批量中间项损坏时必须继续完成后续文件，并用退出码 2 表示“部分成功”。
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i "testsrc2=size=28x20:rate=1" -frames:v 1 "$test_dir/batch-a.png"
@@ -378,6 +406,13 @@ ffmpeg -hide_banner -loglevel error -y \
   -metadata title="JGV Regression Source" \
   -metadata:s:a:0 language=eng -metadata:s:a:1 language=zho \
   -c:v libx264 -pix_fmt yuv420p -c:a aac "$test_dir/input.mp4"
+
+"$cli" video-upscale "$test_dir/input.mp4" --scale 2 --model photo-fast \
+  --codec h264 --video-quality compact --output "$test_dir/fast-video" >/dev/null
+assert_equal "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$test_dir/fast-video/input-AI-2x.mp4")" \
+  "128x96" "照片快速视频 2x 尺寸"
+"$cli" audit-video "$test_dir/input.mp4" "$test_dir/fast-video/input-AI-2x.mp4" \
+  --scale 2 --expected-fps 4 --expected-frames 4 >/dev/null
 
 "$cli" enhance "$test_dir/input.mp4" \
   --scale 2 --fps-factor 2 --model realesrgan-x4plus \

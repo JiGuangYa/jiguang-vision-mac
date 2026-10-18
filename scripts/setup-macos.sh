@@ -125,10 +125,91 @@ else
   fi
 fi
 
+fast_photo_files=(
+  realesrgan-x2plus.bin realesrgan-x2plus.param
+  realesr-general-wdn-x4v3.bin realesr-general-wdn-x4v3.param
+)
+fast_photo_hashes=(
+  6fb1c4138f2fe971f981cb8e702b2e0a5d446bdf8e32cc09eea15c411f75f6d9
+  536ebe27c91c4c029711b5d165fd73015c1e7637824676481f5fa3d461e1519e
+  e1a48f579154b22e556a0e0d328c6525cac4e9887f964ec72eb9c8a821ea1231
+  a75bce9a2cab3629e2d75da7b65bf0367281b805239e6030b73514f44ed7efb1
+)
+
+fast_photo_models_ready() {
+  local directory="${1:-$real_models_dir}"
+  local index
+  for index in "${!fast_photo_files[@]}"; do
+    hash_matches "$directory/${fast_photo_files[$index]}" "${fast_photo_hashes[$index]}" || return 1
+  done
+}
+
+fetch_fast_photo_models() {
+  local destination="$1"
+  local download_token="${GH_TOKEN:-}"
+  if [[ -z "$download_token" ]] && command -v gh >/dev/null 2>&1; then
+    download_token="$(gh auth token 2>/dev/null)" || download_token=""
+  fi
+  local metadata="$destination/release.json"
+  local repo_api="https://api.github.com/repos/JiGuangYa/jiguang-vision-mac"
+  if [[ -n "$download_token" ]]; then
+    curl --http1.1 -L --fail --retry 3 --silent --show-error \
+      -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $download_token" \
+      "$repo_api/releases/tags/model-assets-v1" --output "$metadata" || return 1
+  fi
+  local model_file download_url asset_name asset_id index
+  local curl_headers=()
+  for model_file in "${fast_photo_files[@]}"; do
+    download_url="https://github.com/JiGuangYa/jiguang-vision-mac/releases/download/model-assets-v1/$model_file"
+    if [[ -n "$download_token" ]]; then
+      index=0
+      asset_id=""
+      while asset_name="$(plutil -extract "assets.$index.name" raw -o - "$metadata" 2>/dev/null)"; do
+        if [[ "$asset_name" == "$model_file" ]]; then
+          asset_id="$(plutil -extract "assets.$index.id" raw -o - "$metadata")" || return 1
+          break
+        fi
+        index=$((index + 1))
+      done
+      [[ "$asset_id" =~ ^[0-9]+$ ]] || return 1
+      download_url="$repo_api/releases/assets/$asset_id"
+      curl_headers=(-H "Accept: application/octet-stream" -H "Authorization: Bearer $download_token")
+    fi
+    curl --http1.1 -L --fail --retry 5 --retry-all-errors --retry-delay 2 \
+      --silent --show-error ${curl_headers[@]+"${curl_headers[@]}"} \
+      "$download_url" --output "$destination/$model_file" || return 1
+  done
+  fast_photo_models_ready "$destination"
+}
+
+if fast_photo_models_ready; then
+  echo "照片快速模型已准备。"
+else
+  temp_fast_photo="$(mktemp -d /tmp/jgv-fast-photo-models.XXXXXX)"
+  temp_dirs+=("$temp_fast_photo")
+  echo "正在从本仓库 model-assets-v1 下载照片快速模型（约 36 MB）…"
+  if ! fetch_fast_photo_models "$temp_fast_photo"; then
+    if command -v uv >/dev/null 2>&1 && command -v ncnnoptimize >/dev/null 2>&1; then
+      echo "下载或校验失败，正在从官方权重转换照片快速模型…"
+      "$script_dir/build-x2plus-model.sh" "$temp_fast_photo"
+      "$script_dir/build-general-v3-model.sh" "$temp_fast_photo"
+    else
+      echo "照片快速模型下载或校验失败。请确认本仓库 model-assets-v1 Release 已上传四个模型文件，私有仓库需有读取权限的 GH_TOKEN 或已登录的 gh；或安装 uv 和 ncnnoptimize 后重试官方权重转换。" >&2
+      exit 1
+    fi
+  fi
+  fast_photo_models_ready "$temp_fast_photo" || { echo "照片快速模型校验失败，已停止。" >&2; exit 1; }
+  for model_file in "${fast_photo_files[@]}"; do
+    install -m 644 "$temp_fast_photo/$model_file" "$real_models_dir/$model_file"
+  done
+fi
+
 real_binary_is_modern() {
+  # Upstream help exits 255; match its text without failing under pipefail.
   [[ -x "$tools_dir/realesrgan-ncnn-vulkan" ]] && \
   file "$tools_dir/realesrgan-ncnn-vulkan" | grep -q "arm64" && \
-  otool -L "$tools_dir/realesrgan-ncnn-vulkan" | grep -q "libncnn"
+  otool -L "$tools_dir/realesrgan-ncnn-vulkan" | grep -q "libncnn" && \
+  ("$tools_dir/realesrgan-ncnn-vulkan" -h 2>&1 || true) | grep -q realesrgan-x2plus
 }
 
 if real_binary_is_modern; then

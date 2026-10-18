@@ -33,7 +33,9 @@ mkdir -p "$fixture_resources/tools" \
   "$fixture_resources/models/realesrgan" \
   "$fixture_resources/models/rife-v4.6" \
   "$test_dir/output"
-for model_file in realesrgan-x4plus.bin realesrgan-x4plus.param; do
+for model_file in realesrgan-x4plus.bin realesrgan-x4plus.param \
+  realesrgan-x2plus.bin realesrgan-x2plus.param \
+  realesr-general-wdn-x4v3.bin realesr-general-wdn-x4v3.param; do
   : > "$fixture_resources/models/realesrgan/$model_file"
 done
 for model_file in flownet.bin flownet.param; do

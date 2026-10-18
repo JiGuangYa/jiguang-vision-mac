@@ -246,6 +246,9 @@ find "$project_dir/scripts" -type f -name '*.sh' -exec bash -n {} +
 # The GPL build of FFmpeg ships with its component manifest, license texts and
 # a source archive on every Release; keep the notice and the release flow in step.
 notices="$project_dir/Resources/THIRD_PARTY_NOTICES.md"
+[[ -s "$project_dir/Resources/REAL-ESRGAN-BSD-3-CLAUSE.txt" ]] || fail "缺少 Real-ESRGAN 权重完整许可证"
+grep -Fq 'Contents/Resources/licenses/REAL-ESRGAN-BSD-3-CLAUSE.txt' "$notices" \
+  || fail "THIRD_PARTY_NOTICES.md 缺少 Real-ESRGAN 权重许可证路径"
 for required_text in "BUNDLED-COMPONENTS.tsv" "licenses/homebrew" "JiGuang-Vision-third-party-sources.tar.gz" "--enable-gpl --enable-version3"; do
   grep -Fq -- "$required_text" "$notices" || fail "THIRD_PARTY_NOTICES.md 缺少第三方源代码说明：$required_text"
 done
