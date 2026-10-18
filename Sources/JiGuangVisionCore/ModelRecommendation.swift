@@ -15,7 +15,7 @@ public enum VisualContentFamily: String, Codable, Sendable {
 public extension UpscaleModel {
     var contentFamily: VisualContentFamily {
         switch self {
-        case .general, .fidelity: return .photo
+        case .general, .fidelity, .photoFast: return .photo
         case .anime, .animeDetailed: return .illustration
         }
     }

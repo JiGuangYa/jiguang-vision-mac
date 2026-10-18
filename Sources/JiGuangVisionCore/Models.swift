@@ -72,6 +72,7 @@ public enum GenerativeColorAlignment: String, CaseIterable, Codable, Identifiabl
 public enum UpscaleModel: String, CaseIterable, Codable, Identifiable, Sendable {
     case general = "realesrgan-x4plus"
     case fidelity = "realesrnet-x4plus"
+    case photoFast = "photo-fast"
     case anime = "realesr-animevideov3"
     case animeDetailed = "realesrgan-x4plus-anime"
 
@@ -81,6 +82,7 @@ public enum UpscaleModel: String, CaseIterable, Codable, Identifiable, Sendable 
         switch self {
         case .general: return "照片增强（锐利）"
         case .fidelity: return "照片保真（自然）"
+        case .photoFast: return "照片快速（轻量）"
         case .anime: return "动漫视频（快速）"
         case .animeDetailed: return "动漫插画（细节）"
         }
@@ -90,6 +92,7 @@ public enum UpscaleModel: String, CaseIterable, Codable, Identifiable, Sendable 
         switch self {
         case .general: return "真实照片：强化纹理与锐度，观感更鲜明"
         case .fidelity: return "人像与写实照片：减少纹理臆造，结果更自然"
+        case .photoFast: return "速度最快、内存占用最低；2× 用专用 2× 模型，细节少于照片增强"
         case .anime: return "动画视频：速度最快，适合连续帧"
         case .animeDetailed: return "漫画、AI 插画首选：保留线稿、网点和边缘细节"
         }
@@ -101,12 +104,23 @@ public enum UpscaleModel: String, CaseIterable, Codable, Identifiable, Sendable 
     public func inferenceScale(for requestedScale: Int) -> Int {
         switch self {
         case .anime: return requestedScale
+        case .photoFast: return requestedScale == 2 ? 2 : 4
         case .general, .fidelity, .animeDetailed: return 4
+        }
+    }
+
+    public func engineModelName(forInferenceScale scale: Int) -> String {
+        switch self {
+        case .photoFast: return scale == 2 ? "realesrgan-x2plus" : "realesr-general-wdn-x4v3"
+        case .general, .fidelity, .anime, .animeDetailed: return rawValue
         }
     }
 
     public var requiredModelFilenames: [String] {
         switch self {
+        case .photoFast:
+            return ["realesrgan-x2plus.bin", "realesrgan-x2plus.param",
+                    "realesr-general-wdn-x4v3.bin", "realesr-general-wdn-x4v3.param"]
         case .anime:
             return [2, 3, 4].flatMap { scale in
                 ["realesr-animevideov3-x\(scale).param", "realesr-animevideov3-x\(scale).bin"]

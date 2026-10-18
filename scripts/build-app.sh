@@ -64,6 +64,10 @@ for candidate in \
   "$tools_dir/rife-ncnn-vulkan" \
   "$models_dir/realesrgan/realesrgan-x4plus.bin" \
   "$models_dir/realesrgan/realesrnet-x4plus.bin" \
+  "$models_dir/realesrgan/realesrgan-x2plus.bin" \
+  "$models_dir/realesrgan/realesrgan-x2plus.param" \
+  "$models_dir/realesrgan/realesr-general-wdn-x4v3.bin" \
+  "$models_dir/realesrgan/realesr-general-wdn-x4v3.param" \
   "$models_dir/rife-v4.6/flownet.bin"; do
   if [[ -e "$candidate" && "$(ls -ldO "$candidate")" == *dataless* ]]; then
     tools_dir="$packaged_resources/tools"
@@ -92,6 +96,10 @@ for required in \
   "$models_dir/realesrgan/realesrgan-x4plus.param" \
   "$models_dir/realesrgan/realesrnet-x4plus.bin" \
   "$models_dir/realesrgan/realesrnet-x4plus.param" \
+  "$models_dir/realesrgan/realesrgan-x2plus.bin" \
+  "$models_dir/realesrgan/realesrgan-x2plus.param" \
+  "$models_dir/realesrgan/realesr-general-wdn-x4v3.bin" \
+  "$models_dir/realesrgan/realesr-general-wdn-x4v3.param" \
   "$models_dir/rife-v4.6/flownet.bin" \
   "$models_dir/rife-v4.6/flownet.param"; do
   if [[ ! -f "$required" ]]; then
@@ -241,6 +249,7 @@ install -m 644 "$project_dir/packaging/Info.plist" "$stage_app/Contents/Info.pli
 install -m 644 "$project_dir/Resources/Brand/AppIcon.png" "$stage_app/Contents/Resources/AppIcon.png"
 install -m 644 "$project_dir/Resources/THIRD_PARTY_NOTICES.md" "$stage_app/Contents/Resources/THIRD_PARTY_NOTICES.md"
 install -m 644 "$project_dir/LICENSE" "$stage_app/Contents/Resources/licenses/JIGUANG-VISION-LICENSE"
+install -m 644 "$project_dir/Resources/REAL-ESRGAN-BSD-3-CLAUSE.txt" "$stage_app/Contents/Resources/licenses/REAL-ESRGAN-BSD-3-CLAUSE.txt"
 install -m 644 "$project_dir/Resources/VOSR-DINOV2-APACHE-2.0.txt" "$stage_app/Contents/Resources/licenses/VOSR-DINOV2-APACHE-2.0.txt"
 install -m 644 "$project_dir/Resources/STABLE-DIFFUSION-2.1-OPENRAIL++-M.txt" "$stage_app/Contents/Resources/licenses/STABLE-DIFFUSION-2.1-OPENRAIL++-M.txt"
 install -m 644 "$project_dir/Resources/VOSR-COREML-README.md" "$stage_app/Contents/Resources/licenses/VOSR-COREML-README.md"

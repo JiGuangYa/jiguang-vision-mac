@@ -535,29 +535,22 @@ extension MediaProcessor {
                     stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
                     detail: "\(options.model.title) · \(options.scale)x"
                 ))
-                let engineOutput = try await runner.run(
+                try await runRealESRGAN(
                     executable: realESRGAN,
-                    arguments: realESRGANArguments(
-                        input: sourceFrames,
-                        output: upscaledFrames,
-                        models: realESRGANModels,
-                        options: options,
-                        inferenceScale: inferenceScale
-                    ),
-                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                    onOutput: realESRGANProgressForwarder(
-                        start: chunkBase + chunkSpan * 0.16,
-                        end: chunkBase + chunkSpan * (requiresResize ? 0.52 : (mode.performsInterpolation ? 0.58 : 0.78)),
-                        stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                        expectedItemCount: sourceCount,
-                        costKey: AIUpscaleCostKey(model: options.model, requestedScale: options.scale, usesTTA: options.useTTA),
-                        inputMegapixels: Double(probe.width) * Double(probe.height) / 1_000_000,
-                        progress: progress
-                    )
+                    input: sourceFrames,
+                    output: upscaledFrames,
+                    outputIsDirectory: true,
+                    models: realESRGANModels,
+                    options: options,
+                    inferenceScale: inferenceScale,
+                    start: chunkBase + chunkSpan * 0.16,
+                    end: chunkBase + chunkSpan * (requiresResize ? 0.52 : (mode.performsInterpolation ? 0.58 : 0.78)),
+                    stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                    expectedItemCount: sourceCount,
+                    costKey: AIUpscaleCostKey(model: options.model, requestedScale: options.scale, usesTTA: options.useTTA),
+                    inputMegapixels: Double(probe.width) * Double(probe.height) / 1_000_000,
+                    progress: progress
                 )
-                if let issue = Self.realESRGANDiagnosticIssue(in: engineOutput) {
-                    throw ProcessorError.missingTools(issue)
-                }
                 let upscaledCount = countFrames(in: upscaledFrames)
                 guard upscaledCount == sourceCount else {
                     throw ProcessorError.outputValidationFailed(

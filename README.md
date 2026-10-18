@@ -24,7 +24,7 @@
 1. 检查 FFmpeg，缺少时通过 Homebrew 安装，并在发布包中打包 FFmpeg、FFprobe 及所需动态库；
 2. 下载 Real-ESRGAN 模型，并用当前版 ncnn/MoltenVK 构建原生 arm64 后端（兼容 M5 与 macOS 26）；
 3. 只下载 RIFE 4.6 所需的通用二进制和模型，跳过压缩包中约 400 MB 的旧模型；
-4. 校验所有 AI 二进制和模型的 SHA-256；
+4. 校验所有 AI 二进制和模型的 SHA-256；照片快速模型从本仓库 `model-assets-v1` Release 获取，私有仓库优先使用 `GH_TOKEN`，未设置时尝试本机已登录的 `gh` 读取资产；下载失败时可用 `uv` 和 `ncnnoptimize` 从官方权重转换，并复核固定产物哈希；
 5. 构建自包含的应用和 ZIP 发布包、临时签名，并安装 `JiGuang Vision.app` 到 `/Applications`。最终用户运行应用不需要 Homebrew。
 
 默认应用包不内置 681 MB 的生成式模型。同版本 GitHub Release 会同时提供应用 ZIP 与 `JiGuang-VOSR-CoreML.zip`；若要使用“生成式重绘（实验）”，可在应用的“本机环境”中直接打开 Release 下载页，下载后点击“安装 VOSR 模型包…”选择该 ZIP，不需要打开终端。应用会在解压前拒绝路径穿越、符号链接和异常体积，逐个核对 16 个 Core ML 图与权重的大小及 SHA-256，安装后再次复核，并在替换旧模型时保留带时间戳的安全备份。GUI 与 CLI 通过同一把目标锁串行化安装；旧模型使用内核原子交换替换，不会出现目标目录短暂缺失。复制与校验阶段可以安全取消；进入交换后会完整复核，并以持久化 marker 在崩溃后继续备份或原子回滚。若极端故障令回滚也失败，界面和 CLI 会明确显示警告及实际生效的模型状态。
@@ -64,7 +64,7 @@
 
 处理设置会自动保存。应用使用 macOS 本地 Vision 分析当前浏览素材，判断真实照片或漫画插画并显示置信度与标签证据；GUI 分析最多一路，快速切换时取消旧请求，已开始的底层分析安全收尾后再处理下一项。推荐与预览核对同一源文件版本，刷新损坏或缺失的素材会清除旧建议；未改变文件的刷新会保留关闭建议及撤销采用的状态。建议不会上传素材，也不会未经确认修改模型。“比较忠实超分模型”启动时重新分析当前输入，对 320×320 人脸或主体局部分别执行两条候选模型；“忠实 / 生成式局部对比”对同一个 128×128 局部分别运行 Real-ESRGAN 与 VOSR，以统一 4x 尺寸并排展示。对比生成期间若源文件被替换，会拒绝旧结果并清理临时目录，允许重试。两个对比窗口都只在用户点击后修改选项，不会自动开始整图处理；CLI 抽样策略和处理参数格式不变。
 
-模型按素材选择：真实照片可选“增强（锐利）”或“保真（自然）”；漫画、AI 插画优先选“动漫插画（细节）”；连续动画视频优先选“动漫视频（快速）”。照片增强会强化感知纹理，照片保真使用官方 Real-ESRNet MSE 权重减少 GAN 纹理臆造并优先保持结构。视频可以选择自动、HEVC 或 H.264 编码，并提供节省空间、均衡和高质量三档。高级设置支持 Real-ESRGAN TTA 自集成增强；它会显著变慢，适合少量重要素材。
+模型按素材选择：真实照片可选“照片增强（锐利）”、“照片保真（自然）”或“照片快速（轻量）”；漫画、AI 插画优先选“动漫插画（细节）”；连续动画视频优先选“动漫视频（快速）”。照片增强会强化感知纹理，照片保真使用官方 Real-ESRNet MSE 权重减少 GAN 纹理臆造并优先保持结构。照片快速在 2× 使用原生 x2plus，在 3× / 4× 使用轻量的 realesr-general-wdn-x4v3（3× 先推理 4× 再以 Lanczos 缩小），细节少于照片增强，适合干净原图、批量预览和 8 GB Mac；默认模型与自动推荐保持不变。视频可以选择自动、HEVC 或 H.264 编码，并提供节省空间、均衡和高质量三档。显存分块选“自动”时，Real-ESRGAN 仅遇到内存分配错误才按 0 → 128 → 64 → 32 重试，8 GiB 及以下机器从 128 开始；手动分块不自动调整。单张、批量组及视频分段都先清理失败推理的暂存输出再重跑，最终成品仍通过完整验收后按序提交。高级设置支持 Real-ESRGAN TTA 自集成增强；它会显著变慢，适合少量重要素材。
 
 照片有假字或塑料感时，在忠实超分检查器选择“低 AI 感预设”：自然模型、25% AI 与原图插值融合，并自动保护文字。降低 AI 强度会减少新增细节，0% 跳过神经网络，仅做原图插值。Apple Vision 只提供文字位置，不重画识别出的字符串；保护区仍可能模糊，不能恢复原图已缺失的笔画。模糊小字可能漏检，可点击“框选保护区域…”补充整块告示牌、标志或其他敏感细节；支持鼠标拖动和百分比键盘微调。手动框按当前素材文件与 SHA-256 保存，源文件改变后必须重新框选，不能跨文件套用。旧设置与旧续跑任务保持原有行为；这些选项不作用于视频或生成式重绘。局部模型/引擎对比展示未经此处融合的原始模型效果。启用后的输出名为 `-Natural-倍率x.<所选格式扩展名>`，不会覆盖已有成品。
 
@@ -95,6 +95,7 @@
 .build/release/jgv-cli audit-video source.mp4 output.mp4 --scale 2 --expected-fps 60
 .build/release/jgv-cli batch-image a.jpg b.jpg c.jpg -- --scale 2 --model realesrnet-x4plus --output output-directory
 .build/release/jgv-cli image input.jpg --scale 2
+.build/release/jgv-cli image input.jpg --scale 2 --model photo-fast
 .build/release/jgv-cli image input.jpg --scale 2 --format heic --quality high
 .build/release/jgv-cli batch-image a.jpg b.png -- --scale 2 --format jpeg --quality maximum
 .build/release/jgv-cli image input.jpg --scale 2 --model realesrnet-x4plus --ai-strength 0.25 --protect-text
@@ -109,6 +110,7 @@
 ```bash
 ./scripts/validate-project.sh
 swift run jgv-selftest
+./scripts/test-fast-photo-download.sh
 ./scripts/regression-test.sh
 ./scripts/regression-generative.sh
 ./scripts/build-app.sh
