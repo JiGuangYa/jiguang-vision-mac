@@ -299,6 +299,8 @@ struct JiGuangVisionCLI {
 
     private static func parseOptions(_ arguments: [String], mode: TaskMode) throws -> ProcessingOptions {
         var options = ProcessingOptions()
+        var displayTarget: DisplayTarget?
+        var displayFit: DisplayFit?
         var explicitScale: Int?
         var usedFaithfulOnlyOption: String?
         var usedGenerativeOnlyOption: String?
@@ -327,6 +329,24 @@ struct JiGuangVisionCLI {
             guard index + 1 < arguments.count else { throw CLIError("\(flag) 缺少值") }
             let value = arguments[index + 1]
             switch flag {
+            case "--fit-display":
+                guard mode == .imageUpscale else { throw CLIError("--fit-display 仅支持图片任务") }
+                if let preset = DisplayTarget.presets.first(where: { $0.name.lowercased() == value.lowercased() }) {
+                    displayTarget = preset
+                } else {
+                    let parts = value.lowercased().split(separator: "x", omittingEmptySubsequences: false)
+                    guard parts.count == 2, let width = Int(parts[0]), let height = Int(parts[1]) else {
+                        throw CLIError("--fit-display 需要 WxH 或 4k|5k|6k")
+                    }
+                    let target = DisplayTarget(width: width, height: height, name: "自定尺寸")
+                    guard target.isValid else { throw CLIError("目标显示器尺寸必须在 1–32768 像素之间") }
+                    displayTarget = target
+                }
+            case "--display-fit":
+                guard mode == .imageUpscale, let fit = DisplayFit(rawValue: value) else {
+                    throw CLIError("--display-fit 仅支持图片任务，值为 fill|fit")
+                }
+                displayFit = fit
             case "--format":
                 guard mode == .imageUpscale else { throw CLIError("--format 仅支持图片任务") }
                 guard let format = ImageOutputFormat(rawValue: value) else { throw CLIError("未知图片格式：\(value)") }
@@ -373,6 +393,13 @@ struct JiGuangVisionCLI {
             }
             index += 2
         }
+        if let displayTarget {
+            guard explicitScale == nil else { throw CLIError("--fit-display 不能与 --scale 同时使用") }
+            options.imageOutputSizing = .display(displayTarget, displayFit ?? .fill)
+        } else if displayFit != nil {
+            throw CLIError("--display-fit 需要 --fit-display")
+        }
+        if let issue = options.validationIssue(for: mode), displayTarget != nil { throw CLIError(issue) }
         if mode != .imageUpscale && (options.imageEngine == .generative || usedGenerativeOnlyOption != nil) {
             throw CLIError("生成式引擎和参数仅支持 image 图片任务")
         }
@@ -410,6 +437,7 @@ struct JiGuangVisionCLI {
           jgv-cli batch-image <图片> [更多图片…] -- [图片处理选项]
           jgv-cli audit-video <原片> <输出> --scale 1|2|3|4 --expected-fps FPS [--expected-frames 数量]
           jgv-cli image <图片> [--engine faithful|generative] [--scale 2|3|4] [--model 模型] [--output 目录]
+          图片尺寸：--fit-display WxH|4k|5k|6k [--display-fit fill|fit]（与 --scale 互斥）
           jgv-cli video-upscale <视频> [选项]
           jgv-cli interpolate <视频> [--fps-factor 2|4] [选项]
           jgv-cli enhance <视频> [--scale 2|3|4] [--fps-factor 2|4] [选项]

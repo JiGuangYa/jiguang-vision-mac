@@ -70,6 +70,10 @@
 
 图片的“处理方式”必须按目标选择：默认“忠实超分”尽量保持人物、文字和结构，支持 2x–4x；“生成式重绘（实验）”固定 4x，会利用随机种子创造新的可信纹理，感知观感可能更强，但并不代表恢复了真实细节。它可能改写五官、文字、标志、证件和微小物体，且当前生成式输出不保留透明度，透明或半透明区域会变为不透明；需要透明背景时请选择忠实超分。生成式输出名独立使用 `-GenAI-4x.<所选格式扩展名>`，界面在处理方式、开始操作和双引擎对比旁用文字与警示图标说明限制。相同输入和种子可复现，较大图片使用共享全局噪声的重叠分块以减少接缝。
 
+忠实图片的“输出尺寸”可选“按倍率”（默认，保持原有 2×–4× 行为）或“适配显示器”。目标菜单先列已连接显示器当前显示模式的实际像素（不是逻辑点数），再列不重复的 4K（3840×2160）、5K（5120×2880）、6K（6016×3384）预设；已保存但断开的显示器继续按保存的像素尺寸处理。默认“填满（居中裁切）”会在画布上标出保留区域，方向与色彩规范化后先裁切再推理；“完整保留”不裁切，结果按比例落在目标范围内。系统自动选择最小够用的 2× / 4× 档（原生 4× 模型仍推理 4×），然后以 Lanczos 精确缩放；原图已覆盖目标时跳过 AI，超过 4× 时提示继续插值放大。文件名使用目标尺寸，例如 `photo-AI-3840x2160.heic` 或 `photo-AI-fit3840x2160.png`。
+
+适配显示器 v1 只支持忠实超分，不能与照片保真处理（降低 AI 强度、自动文字保护或手动保护框）同时使用；照片保真模型本身可正常选择。任务逐张处理并保持输入提交顺序，每张需要 AI 的图片重新加载模型，暂不复用合并推理。设置中会禁用不兼容选项；设为壁纸和成品对比留待后续阶段。
+
 两条图片路线都可选择 PNG、HEIC、JPEG，以及系统编码器支持时的 AVIF。默认仍为 PNG，旧设置与旧续跑记录保持 PNG 输出；有损格式提供“标准 / 高 / 最高”（80% / 90% / 97%）三档质量，默认“高”，并嵌入 sRGB 配置文件。PNG 直接保留通过质量闸门的暂存文件，不再次编码；JPEG 使用 `.jpg` 扩展名，确有透明或半透明像素时自动改存 PNG，不透明的 RGBA 图片仍可输出 JPEG。支持透明的格式会在编码后检查透明度，系统编码器未保留时该文件报错，不提交丢失透明度的结果。结构质量闸门始终在无损 PNG 上执行，之后才编码并完整解码验收，继续按原输入顺序原子提交。
 
 忠实超分会在推理前把带有非 sRGB 配置文件的图片（如 Display P3 / Adobe RGB）真正转换为 sRGB，并保留 alpha，修复引擎忽略 ICC 导致的颜色偏淡；未带配置文件的图片按 sRGB 处理。生成式 PNG 保持原有源 RGB 色彩空间，有损输出前再转换为 sRGB。
@@ -97,6 +101,9 @@
 .build/release/jgv-cli image input.jpg --scale 2
 .build/release/jgv-cli image input.jpg --scale 2 --model photo-fast
 .build/release/jgv-cli image input.jpg --scale 2 --format heic --quality high
+.build/release/jgv-cli image input.jpg --fit-display 4k --format heic
+.build/release/jgv-cli image input.jpg --fit-display 1920x1080 --display-fit fit
+.build/release/jgv-cli batch-image a.jpg b.png -- --fit-display 5k --display-fit fill
 .build/release/jgv-cli batch-image a.jpg b.png -- --scale 2 --format jpeg --quality maximum
 .build/release/jgv-cli image input.jpg --scale 2 --model realesrnet-x4plus --ai-strength 0.25 --protect-text
 .build/release/jgv-cli image input.jpg --engine generative --seed 42 --color-alignment adaptive
@@ -104,6 +111,8 @@
 .build/release/jgv-cli enhance input.mp4 --scale 2 --fps-factor 2
 .build/release/jgv-cli enhance input.mp4 --scale 2 --fps-factor 2 --codec hevc --video-quality high --tta
 ```
+
+`image` 和 `batch-image` 的 `--fit-display` 与 `--scale` 互斥；`--display-fit fill|fit` 默认为 `fill`，需要同时指定 `--fit-display`。
 
 ## 开发与测试
 

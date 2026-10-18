@@ -159,6 +159,7 @@ public final class MediaProcessor: @unchecked Sendable {
 
         if mode == .imageUpscale,
            options.imageEngine == .faithful,
+           options.imageOutputSizing == .scale,
            options.imageAIStrength > 0,
            inputs.count > 1 {
             return try await processFaithfulImageGroups(
@@ -341,7 +342,7 @@ public final class MediaProcessor: @unchecked Sendable {
         switch mode {
         case .imageUpscale where options.usesGenerativeImageEngine(for: mode):
             base = "\(input.deletingPathExtension().lastPathComponent)-GenAI-4x"
-        case .imageUpscale: base = "\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.scale)x"
+        case .imageUpscale: base = "\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.imageOutputSizing.fileSuffix(scale: options.scale))"
         case .videoUpscale: base = "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x"
         case .videoInterpolate: base = "\(input.deletingPathExtension().lastPathComponent)-RIFE-\(options.interpolationFactor)xFPS"
         case .videoEnhance: base = "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x-RIFE-\(options.interpolationFactor)xFPS"

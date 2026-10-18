@@ -127,6 +127,7 @@ final class AppModel: ObservableObject {
     var modelInstallRequiresAttention = false
     var recommendationGeneration = 0
     var recommendationSourceRevision: WorkspaceSourceRevision?
+    @Published var workspacePreviewPixelSize: CGSize?
     var workspacePreviewInput: URL?
     var workspacePreviewSourceRevision: WorkspaceSourceRevision?
     var unavailableWorkspacePreviewInput: URL?
@@ -323,7 +324,7 @@ final class AppModel: ObservableObject {
     }
 
     var canGenerateEnginePreview: Bool {
-        mode == .imageUpscale && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isInstallingGenerativeModels &&
+        mode == .imageUpscale && options.imageOutputSizing == .scale && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isInstallingGenerativeModels &&
             !isScanningFiles && !isLoadingWorkspacePreview && toolStatus.imageReady && toolStatus.generativeImageReady
     }
 

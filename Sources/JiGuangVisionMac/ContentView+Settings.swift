@@ -111,6 +111,7 @@ extension ContentView {
                     Picker(selection: $model.options.imageEngine) {
                         ForEach(ImageProcessingEngine.allCases) { engine in
                             Text(engine.title).tag(engine)
+                                .disabled(engine == .generative && model.options.imageOutputSizing != .scale)
                         }
                     } label: {
                         Text("处理方式")
@@ -119,6 +120,9 @@ extension ContentView {
                     .pickerStyle(.menu)
                     .accessibilityLabel("处理方式")
                     .accessibilityIdentifier("settings.imageEngine")
+                    if model.options.imageOutputSizing != .scale {
+                        Text("适配显示器目前仅支持忠实超分").font(.caption).foregroundStyle(.secondary)
+                    }
                     if model.usesGenerativeImageEngine {
                         GenerativeOutputNotice()
                             .accessibilityIdentifier("settings.generativeOutputNotice")
@@ -224,7 +228,14 @@ extension ContentView {
     private var qualitySection: some View {
         let faithfulImage = model.mode == .imageUpscale && !model.usesGenerativeImageEngine
         return Section {
-            if faithfulImage { photoFidelityRows }
+            if faithfulImage {
+                photoFidelityRows.disabled(model.options.imageOutputSizing != .scale)
+                if model.options.imageOutputSizing != .scale {
+                    Text("适配显示器暂不能与低 AI 感预设或文字保护同时使用")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                displaySizingRows
+            }
             if model.usesGenerativeImageEngine {
                 LabeledContent("放大倍率") {
                     Label("4x · VOSR 固定", systemImage: "lock.fill")
@@ -246,13 +257,15 @@ extension ContentView {
                 .pickerStyle(.menu)
                 .accessibilityIdentifier("settings.colorAlignment")
             } else {
-                Picker("放大倍率", selection: $model.options.scale) {
-                    Text("2x").tag(2)
-                    Text("3x").tag(3)
-                    Text("4x").tag(4)
+                if !faithfulImage || model.options.imageOutputSizing == .scale {
+                    Picker("放大倍率", selection: $model.options.scale) {
+                        Text("2x").tag(2)
+                        Text("3x").tag(3)
+                        Text("4x").tag(4)
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("settings.upscaleFactor")
                 }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("settings.upscaleFactor")
                 Picker("显存分块", selection: $model.options.tileSize) {
                     Text("自动").tag(0)
                     Text("128").tag(128)
@@ -267,6 +280,68 @@ extension ContentView {
         } footer: {
             if faithfulImage {
                 Text("局部模型对比显示原始模型结果，不含此处的融合和文字保护。")
+            }
+        }
+    }
+
+    private var selectedDisplayTarget: DisplayTarget {
+        if case .display(let target, _) = model.options.imageOutputSizing { return target }
+        return displayCatalog.targets.first ?? DisplayTarget.presets[0]
+    }
+
+    private var selectedDisplayFit: DisplayFit {
+        if case .display(_, let fit) = model.options.imageOutputSizing { return fit }
+        return .fill
+    }
+
+    @ViewBuilder
+    private var displaySizingRows: some View {
+        let hasFidelity = model.options.imageAIStrength != 1 || model.options.protectImageText
+            || model.options.imageProtectionSelections.contains { !$0.rectangles.isEmpty }
+        Picker("输出尺寸", selection: Binding(
+            get: { model.options.imageOutputSizing != .scale },
+            set: { model.options.imageOutputSizing = $0 ? .display(selectedDisplayTarget, .fill) : .scale }
+        )) {
+            Text("按倍率").tag(false)
+            Text("适配显示器").tag(true).disabled(hasFidelity)
+        }
+        .accessibilityIdentifier("settings.imageOutputSizing")
+        if hasFidelity && model.options.imageOutputSizing == .scale {
+            Text("使用适配显示器前，请将 AI 强度恢复为 100%，关闭文字保护并清除手动保护框。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        if case .display(let target, _) = model.options.imageOutputSizing {
+            Picker("目标", selection: Binding(
+                get: { selectedDisplayTarget },
+                set: { model.options.imageOutputSizing = .display($0, selectedDisplayFit) }
+            )) {
+                ForEach(displayCatalog.menuTargets(selected: target), id: \.self) { item in
+                    let disconnected = item.displayUUID != nil && displayCatalog.screen(for: item) == nil
+                    Text("\(item.name)\(disconnected ? "（未连接）" : "") · \(item.width)×\(item.height)").tag(item)
+                }
+            }
+            .accessibilityIdentifier("settings.displayTarget")
+            Picker("适配方式", selection: Binding(
+                get: { selectedDisplayFit },
+                set: { model.options.imageOutputSizing = .display(selectedDisplayTarget, $0) }
+            )) {
+                Text("填满（居中裁切）").tag(DisplayFit.fill)
+                Text("完整保留").tag(DisplayFit.fit)
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("settings.displayFit")
+            if model.workspacePreviewInput == model.browsingURL,
+               let size = model.workspacePreviewPixelSize, size.width > 0, size.height > 0 {
+                let plan = ImageTargetPlan.plan(sourceWidth: Int(size.width), sourceHeight: Int(size.height),
+                    sizing: model.options.imageOutputSizing, scale: model.options.scale)
+                if plan.requestedScale == nil {
+                    Text("原图已覆盖目标尺寸，将直接缩放、不经过 AI")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if plan.exceedsModel {
+                    Text("目标超过 4×，AI 放大 4× 后继续用 Lanczos 放大")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
     }
