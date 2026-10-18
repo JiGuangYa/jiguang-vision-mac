@@ -27,6 +27,7 @@ extension ContentView {
             }
             modelSection
             if model.mode.performsUpscale { qualitySection }
+            if model.mode.expectsImages { imageOutputSection }
             if model.mode.performsInterpolation {
                 Section("帧率") {
                     Picker("目标帧率", selection: $model.options.interpolationFactor) {
@@ -42,6 +43,32 @@ extension ContentView {
             advancedSection
         }
         .disabled(model.isProcessing || model.isInstallingGenerativeModels || model.isTaskConfigurationFrozen || model.isEditingImageProtection)
+    }
+
+    private var imageOutputSection: some View {
+        Section("图片输出") {
+            Picker("输出格式", selection: $model.options.imageOutputFormat) {
+                ForEach(ImageOutputFormat.allCases) { format in
+                    Text(format.title).tag(format)
+                        .disabled(format == .avif && !format.isAvailable)
+                }
+            }
+            .accessibilityIdentifier("settings.imageOutputFormat")
+            if model.options.imageOutputFormat == .avif && !ImageOutputFormat.avif.isAvailable {
+                Text("此 Mac 不支持 AVIF 编码，请改选 HEIC 或 PNG")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if model.options.imageOutputFormat.isLossy {
+                Picker("输出质量", selection: $model.options.imageOutputQuality) {
+                    ForEach(ImageOutputQuality.allCases) { Text($0.title).tag($0) }
+                }
+                .accessibilityIdentifier("settings.imageOutputQuality")
+            }
+            if model.options.imageOutputFormat == .jpeg {
+                Text("含透明像素的图片会自动改存 PNG")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 
     /// Native grouped forms show their few advanced options as a permanent

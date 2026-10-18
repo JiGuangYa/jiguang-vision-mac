@@ -4,12 +4,13 @@ import ImageIO
 
 // Single images and batches: faithful Real-ESRGAN upscaling and the generative engine.
 extension MediaProcessor {
-    /// Real-ESRGAN decodes upright JPEG, PNG and WebP directly. Rotated images
-    /// and every other format are rewritten by ImageIO as an upright PNG.
+    /// Real-ESRGAN ignores ICC profiles. Rotated, wide-gamut and non-native
+    /// inputs are rewritten by ImageIO as an upright sRGB PNG.
     /// FFmpeg must not do this conversion: it demuxes only the first 512×512
     /// tile of a grid HEIC, which silently replaced the whole photo.
     public static func requiresNormalizedImageInput(_ input: URL, orientation: Int) -> Bool {
         orientation != 1 || !SupportedMedia.nativeUpscaleExtensions.contains(input.pathExtension.lowercased())
+            || ImageQualityAuditor.hasNonSRGBColorProfile(at: input)
     }
 
     /// Real-ESRGAN can consume a directory, so images that share an output
@@ -68,7 +69,7 @@ extension MediaProcessor {
                 let identifier = String(format: "%08d", index)
                 let orientation = ImageQualityAuditor.orientation(at: sourceInput)
                 let preparedInput: URL
-                if Self.requiresNormalizedImageInput(input, orientation: orientation) {
+                if Self.requiresNormalizedImageInput(sourceInput, orientation: orientation) {
                     progress(ProgressUpdate(
                         fraction: fraction,
                         stage: "准备批量图片 · \(index + 1)/\(inputs.count)",
@@ -91,11 +92,8 @@ extension MediaProcessor {
                         try stageBatchInput(from: input, to: preparedInput)
                     }
                 }
-                let preferredOutput = uniqueOutputURL(
-                    directory: outputDirectory,
-                    baseName: "\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.scale)x",
-                    extension: "png"
-                )
+                let preferredOutput = outputDirectory.appendingPathComponent("\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.scale)x")
+                    .appendingPathExtension(options.imageOutputFormat.fileExtension)
                 let inferenceOutput = inferenceDirectory.appendingPathComponent(identifier).appendingPathExtension("png")
                 let stagedOutput = inferenceScale == options.scale
                     ? inferenceOutput
@@ -329,9 +327,16 @@ extension MediaProcessor {
                                         kind: .log,
                                         input: item.input
                                     ))
+                                    let encoded = try encodeImageOutput(
+                                        item.stagedOutput, in: workRoot, options: options,
+                                        expectedWidth: item.inputWidth * options.scale,
+                                        expectedHeight: item.inputHeight * options.scale,
+                                        input: item.input, progress: progress
+                                    )
                                     let output = try commitValidatedOutput(
-                                        stagedOutput: item.stagedOutput,
-                                        preferredDestination: item.preferredOutput,
+                                        stagedOutput: encoded.url,
+                                        preferredDestination: item.preferredOutput.deletingPathExtension()
+                                            .appendingPathExtension(encoded.format.fileExtension),
                                         input: item.input,
                                         recoveryCheckpointHandler: recoveryCheckpointHandler
                                     )
@@ -391,11 +396,8 @@ extension MediaProcessor {
             throw ProcessorError.missingTools("缺少 VOSR 生成式模型包")
         }
         let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory)
-        let output = uniqueOutputURL(
-            directory: outputDirectory,
-            baseName: "\(input.deletingPathExtension().lastPathComponent)-GenAI-4x",
-            extension: "png"
-        )
+        let output = outputDirectory.appendingPathComponent("\(input.deletingPathExtension().lastPathComponent)-GenAI-4x")
+            .appendingPathExtension(options.imageOutputFormat.fileExtension)
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-\(UUID().uuidString)", isDirectory: true)
         try checkpointWorkingDirectory(
             workRoot,
@@ -437,9 +439,15 @@ extension MediaProcessor {
         } catch {
             throw error
         }
+        let sourceSize = try ImageQualityAuditor.orientedPixelSize(at: input)
+        let encoded = try encodeImageOutput(
+            stagedOutput, in: workRoot, options: options,
+            expectedWidth: sourceSize.width * 4, expectedHeight: sourceSize.height * 4,
+            input: input, progress: progress
+        )
         let committedOutput = try commitValidatedOutput(
-            stagedOutput: stagedOutput,
-            preferredDestination: output,
+            stagedOutput: encoded.url,
+            preferredDestination: output.deletingPathExtension().appendingPathExtension(encoded.format.fileExtension),
             input: input,
             recoveryCheckpointHandler: recoveryCheckpointHandler
         )
@@ -466,11 +474,8 @@ extension MediaProcessor {
             throw ProcessorError.missingTools(tools.missingSummary(for: .imageUpscale, options: options))
         }
         let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory)
-        let output = uniqueOutputURL(
-            directory: outputDirectory,
-            baseName: "\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.scale)x",
-            extension: "png"
-        )
+        let output = outputDirectory.appendingPathComponent("\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.scale)x")
+            .appendingPathExtension(options.imageOutputFormat.fileExtension)
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-\(UUID().uuidString)", isDirectory: true)
         try checkpointWorkingDirectory(
             workRoot,
@@ -489,7 +494,7 @@ extension MediaProcessor {
         }
         let preparedInput: URL
         let orientation = ImageQualityAuditor.orientation(at: sourceInput)
-        if Self.requiresNormalizedImageInput(input, orientation: orientation) {
+        if Self.requiresNormalizedImageInput(sourceInput, orientation: orientation) {
             progress(orientation != 1
                 ? ProgressUpdate(fraction: 0.04, stage: "规范图片方向", detail: "应用 EXIF 方向 \(orientation)，避免竖拍图片旋转")
                 : ProgressUpdate(fraction: 0.05, stage: "转换图片格式", detail: input.lastPathComponent))
@@ -595,9 +600,14 @@ extension MediaProcessor {
         } catch {
             throw error
         }
+        let encoded = try encodeImageOutput(
+            stagedOutput, in: workRoot, options: options,
+            expectedWidth: inputSize.width * options.scale, expectedHeight: inputSize.height * options.scale,
+            input: input, progress: progress
+        )
         let committedOutput = try commitValidatedOutput(
-            stagedOutput: stagedOutput,
-            preferredDestination: output,
+            stagedOutput: encoded.url,
+            preferredDestination: output.deletingPathExtension().appendingPathExtension(encoded.format.fileExtension),
             input: input,
             recoveryCheckpointHandler: recoveryCheckpointHandler
         )
@@ -609,6 +619,48 @@ extension MediaProcessor {
             input: input
         ))
         return committedOutput
+    }
+
+    package func encodeImageOutput(
+        _ stagedPNG: URL,
+        in workDirectory: URL,
+        options: ProcessingOptions,
+        expectedWidth: Int,
+        expectedHeight: Int,
+        input: URL,
+        progress: ProgressHandler
+    ) throws -> EncodedImageOutput {
+        try checkCancellation()
+        if options.imageOutputFormat == .png {
+            // The lossless staging output has already passed the quality gate.
+            // Preserve the original PNG path without decoding or scanning again.
+            return try ImageOutputEncoder.encode(
+                stagedPNG: stagedPNG, into: workDirectory, format: .png, quality: options.imageOutputQuality
+            )
+        }
+        // VOSR keeps its source RGB space. Preserve its PNG output, but convert
+        // wide-gamut pixels before the lossy encoder attaches an sRGB profile.
+        var encodingInput = stagedPNG
+        if options.imageOutputFormat.isLossy, options.imageEngine == .generative,
+           ImageQualityAuditor.hasNonSRGBColorProfile(at: stagedPNG) {
+            encodingInput = workDirectory.appendingPathComponent("srgb-generated.png")
+            try ImageQualityAuditor.writeOrientationNormalizedPNG(from: stagedPNG, to: encodingInput)
+        }
+        try checkCancellation()
+        let encoded = try ImageOutputEncoder.encode(
+            stagedPNG: encodingInput, into: workDirectory,
+            format: options.imageOutputFormat, quality: options.imageOutputQuality
+        )
+        try checkCancellation()
+        try ImageOutputEncoder.validateEncoded(
+            encoded.url, expectedWidth: expectedWidth, expectedHeight: expectedHeight,
+            expectsAlpha: encoded.sourceHasTransparentPixels == true
+        )
+        if encoded.fellBackToPNGForTransparency {
+            progress(ProgressUpdate(fraction: 0.995, stage: "图片编码",
+                detail: "含透明像素，JPEG 已改存 PNG", kind: .log, input: input))
+        }
+        return encoded
     }
 
     func validateImageOutput(

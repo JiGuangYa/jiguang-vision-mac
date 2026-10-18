@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 
 public enum TaskMode: String, CaseIterable, Codable, Identifiable, Sendable {
     case imageUpscale
@@ -162,8 +163,64 @@ public enum VideoQuality: String, CaseIterable, Codable, Identifiable, Sendable 
     }
 }
 
+public enum ImageOutputFormat: String, CaseIterable, Codable, Identifiable, Sendable {
+    case png, heic, jpeg, avif
+
+    public var id: String { rawValue }
+    public var title: String {
+        switch self {
+        case .png: "PNG（无损）"
+        case .heic: "HEIC（高效）"
+        case .jpeg: "JPEG（兼容）"
+        case .avif: "AVIF（高效）"
+        }
+    }
+    public var fileExtension: String { self == .jpeg ? "jpg" : rawValue }
+    public var typeIdentifier: String { "public.\(rawValue)" }
+    public var isLossy: Bool { self != .png }
+    public var supportsAlpha: Bool { self != .jpeg }
+
+    public static let available: [ImageOutputFormat] = supportedFormats(
+        typeIdentifiers: CGImageDestinationCopyTypeIdentifiers() as? [String] ?? []
+    )
+    public var isAvailable: Bool { Self.available.contains(self) }
+
+    public static func supportedFormats(typeIdentifiers: [String]) -> [ImageOutputFormat] {
+        allCases.filter { typeIdentifiers.contains($0.typeIdentifier) }
+    }
+
+    public init(from decoder: any Decoder) throws {
+        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .png
+    }
+}
+
+public enum ImageOutputQuality: String, CaseIterable, Codable, Identifiable, Sendable {
+    case standard, high, maximum
+
+    public var id: String { rawValue }
+    public var title: String {
+        switch self {
+        case .standard: "标准"
+        case .high: "高"
+        case .maximum: "最高"
+        }
+    }
+    public var compressionQuality: Double {
+        switch self {
+        case .standard: 0.8
+        case .high: 0.9
+        case .maximum: 0.97
+        }
+    }
+    public init(from decoder: any Decoder) throws {
+        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .high
+    }
+}
+
 public struct ProcessingOptions: Codable, Sendable, Equatable {
     public var imageEngine: ImageProcessingEngine
+    public var imageOutputFormat: ImageOutputFormat
+    public var imageOutputQuality: ImageOutputQuality
     public var scale: Int
     public var interpolationFactor: Int
     public var model: UpscaleModel
@@ -183,6 +240,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
 
     public init(
         imageEngine: ImageProcessingEngine = .faithful,
+        imageOutputFormat: ImageOutputFormat = .png,
+        imageOutputQuality: ImageOutputQuality = .high,
         scale: Int = 2,
         interpolationFactor: Int = 2,
         model: UpscaleModel = .general,
@@ -200,6 +259,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         imageProtectionSelections: [ImageProtectionSelection] = []
     ) {
         self.imageEngine = imageEngine
+        self.imageOutputFormat = imageOutputFormat
+        self.imageOutputQuality = imageOutputQuality
         self.scale = scale
         self.interpolationFactor = interpolationFactor
         self.model = model
@@ -217,7 +278,13 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.imageProtectionSelections = imageProtectionSelections
     }
 
-    public func validationIssue(for mode: TaskMode) -> String? {
+    public func validationIssue(
+        for mode: TaskMode,
+        availableImageFormats: [ImageOutputFormat] = ImageOutputFormat.available
+    ) -> String? {
+        if mode == .imageUpscale, imageOutputFormat == .avif, !availableImageFormats.contains(.avif) {
+            return "此 Mac 不支持 AVIF 编码，请改选 HEIC 或 PNG"
+        }
         if mode == .imageUpscale && imageEngine == .faithful {
             guard imageAIStrength.isFinite, (0...1).contains(imageAIStrength) else {
                 return "AI 增强强度必须在 0%–100% 之间"
@@ -259,6 +326,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
+        case imageOutputFormat, imageOutputQuality
         case imageEngine, scale, interpolationFactor, model, tileSize, outputDirectory
         case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata
         case generativeSeed, generativeColorAlignment
@@ -267,6 +335,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        imageOutputFormat = try values.decodeIfPresent(ImageOutputFormat.self, forKey: .imageOutputFormat) ?? .png
+        imageOutputQuality = try values.decodeIfPresent(ImageOutputQuality.self, forKey: .imageOutputQuality) ?? .high
         imageEngine = try values.decodeIfPresent(ImageProcessingEngine.self, forKey: .imageEngine) ?? .faithful
         scale = try values.decodeIfPresent(Int.self, forKey: .scale) ?? 2
         interpolationFactor = try values.decodeIfPresent(Int.self, forKey: .interpolationFactor) ?? 2
