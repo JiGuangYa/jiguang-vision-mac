@@ -69,6 +69,7 @@ struct SelfTest {
 
         await runProcessRunnerTests(into: &failures)
         runMediaTests(into: &failures)
+        runImageOutputFormatTests(into: &failures)
         runVideoChunkTests(into: &failures)
         runPreviewCropTests(into: &failures)
         runPhotoFidelityTests(into: &failures)

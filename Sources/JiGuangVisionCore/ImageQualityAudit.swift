@@ -263,6 +263,19 @@ public enum ImageQualityAuditor {
         [5, 6, 7, 8].contains(orientation) ? (height, width) : (width, height)
     }
 
+    public static func hasNonSRGBColorProfile(at url: URL) -> Bool {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let profileName = properties[kCGImagePropertyProfileName] as? String else { return false }
+        // Vendors ship different ICC bytes for the same sRGB space. Inspect the
+        // profile name before creating an image so those inputs stay untouched.
+        if profileName.localizedCaseInsensitiveContains("sRGB") { return false }
+        guard let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let colorSpace = image.colorSpace,
+              let srgb = CGColorSpace(name: CGColorSpace.sRGB) else { return false }
+        return colorSpace.name != CGColorSpace.sRGB && !CFEqual(colorSpace, srgb)
+    }
+
     public static func writeOrientationNormalizedPNG(from sourceURL: URL, to destinationURL: URL) throws {
         guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
@@ -285,11 +298,20 @@ public enum ImageQualityAuditor {
               ) else {
             throw ImageQualityAuditError.cannotCreateSample
         }
+        guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                data: nil, width: image.width, height: image.height,
+                bitsPerComponent: 8, bytesPerRow: 0, space: srgb,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { throw ImageQualityAuditError.cannotCreateSample }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        guard let normalized = context.makeImage() else { throw ImageQualityAuditError.cannotCreateSample }
         var outputProperties = properties
+        outputProperties.removeValue(forKey: kCGImagePropertyProfileName)
         outputProperties[kCGImagePropertyOrientation] = 1
         outputProperties[kCGImagePropertyPixelWidth] = image.width
         outputProperties[kCGImagePropertyPixelHeight] = image.height
-        CGImageDestinationAddImage(destination, image, outputProperties as CFDictionary)
+        CGImageDestinationAddImage(destination, normalized, outputProperties as CFDictionary)
         guard CGImageDestinationFinalize(destination) else {
             throw ImageQualityAuditError.cannotCreateSample
         }

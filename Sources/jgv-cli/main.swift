@@ -327,6 +327,14 @@ struct JiGuangVisionCLI {
             guard index + 1 < arguments.count else { throw CLIError("\(flag) 缺少值") }
             let value = arguments[index + 1]
             switch flag {
+            case "--format":
+                guard mode == .imageUpscale else { throw CLIError("--format 仅支持图片任务") }
+                guard let format = ImageOutputFormat(rawValue: value) else { throw CLIError("未知图片格式：\(value)") }
+                options.imageOutputFormat = format
+            case "--quality":
+                guard mode == .imageUpscale else { throw CLIError("--quality 仅支持图片任务") }
+                guard let quality = ImageOutputQuality(rawValue: value) else { throw CLIError("未知图片质量：\(value)") }
+                options.imageOutputQuality = quality
             case "--ai-strength":
                 usedPhotoFidelityOption = flag
                 options.imageAIStrength = Double(value) ?? -1
@@ -407,6 +415,10 @@ struct JiGuangVisionCLI {
           jgv-cli enhance <视频> [--scale 2|3|4] [--fps-factor 2|4] [选项]
 
         模型：realesrgan-x4plus | realesrnet-x4plus | realesr-animevideov3 | realesrgan-x4plus-anime
+        图片输出（image / batch-image）：
+          --format png|heic|jpeg|avif（默认 png；AVIF 需要系统支持）
+          --quality standard|high|maximum（有损输出质量，默认 high）
+          含透明像素的图片选择 JPEG 时自动改存 PNG。
         其他选项：
           --ai-strength 0...1（忠实图片：原图插值与 AI 输出的融合比例）
           --protect-text（忠实图片：自动检测文字区域，仅保留原图插值）

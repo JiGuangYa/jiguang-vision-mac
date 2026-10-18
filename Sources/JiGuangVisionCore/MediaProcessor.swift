@@ -346,7 +346,7 @@ public final class MediaProcessor: @unchecked Sendable {
         case .videoInterpolate: base = "\(input.deletingPathExtension().lastPathComponent)-RIFE-\(options.interpolationFactor)xFPS"
         case .videoEnhance: base = "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x-RIFE-\(options.interpolationFactor)xFPS"
         }
-        return directory.appendingPathComponent(base).appendingPathExtension(mode.expectsImages ? "png" : "mp4")
+        return directory.appendingPathComponent(base).appendingPathExtension(mode.expectsImages ? options.imageOutputFormat.fileExtension : "mp4")
     }
 
     func uniqueOutputURL(directory: URL, baseName: String, extension ext: String) -> URL {

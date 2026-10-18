@@ -58,6 +58,8 @@ public struct DiagnosticFailureSummary: Sendable, Equatable {
 }
 
 public struct DiagnosticProcessingSummary: Sendable, Equatable {
+    public let imageOutputFormat: ImageOutputFormat
+    public let imageOutputQuality: ImageOutputQuality
     public let imageEngine: ImageProcessingEngine
     public let scale: Int
     public let interpolationFactor: Int
@@ -73,6 +75,8 @@ public struct DiagnosticProcessingSummary: Sendable, Equatable {
     public let generativeColorAlignment: GenerativeColorAlignment
 
     fileprivate init(options: ProcessingOptions) {
+        imageOutputFormat = options.imageOutputFormat
+        imageOutputQuality = options.imageOutputQuality
         imageEngine = options.imageEngine
         scale = options.scale
         interpolationFactor = options.interpolationFactor
@@ -274,6 +278,8 @@ public enum DiagnosticPrivacy {
         处理设置（路径字段已隐藏）
         ----------------------------------------
         图片引擎：\(options.imageEngine.title)
+        图片输出格式：\(options.imageOutputFormat.title)
+        图片输出质量：\(options.imageOutputQuality.title)
         超分倍率：\(options.scale)x
         补帧倍率：\(options.interpolationFactor)x
         超分模型：\(options.model.title)
