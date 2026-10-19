@@ -493,6 +493,7 @@ func runSmokeTest() -> Int32 {
         "CFFIXED_USER_HOME": isolatedHome,
         "CFPREFERENCES_AVOID_DAEMON": "1",
         "JGV_UI_SMOKE_TEST_ROOT": testHome,
+        "JGV_UI_SMOKE_COMPLETION_GATE": testHome + "/completion-gate",
         "JGV_UI_SMOKE_SLOW_READY": slowReadyPath,
         "JGV_UI_SMOKE_SLOW_RELEASE": slowReleasePath,
         "JGV_UI_SMOKE_STUBBORN_PID": stubbornPIDPath,
@@ -1075,7 +1076,33 @@ func runSmokeTest() -> Int32 {
                 } == true)
         }
         try require("processing.start", label: "应用设置后开始", enabled: true)
+        // Hold the existing engine wrapper until the real app is in the
+        // background; a tiny fixture must not finish before hide takes effect.
+        let completionGate = URL(fileURLWithPath: testHome).appendingPathComponent("completion-gate")
+        try Data().write(to: completionGate)
         try press("processing.start")
+        try waitFor("完成提醒夹具就绪", application: application) {
+            FileManager.default.fileExists(atPath: completionGate.path + ".ready")
+        }
+        guard application.hide() else { throw SmokeFailure.message("无法将测试应用切到后台") }
+        try waitFor("应用进入后台", application: application) { !application.isActive }
+        try FileManager.default.removeItem(at: completionGate)
+        let badgeLog = URL(fileURLWithPath: testHome).appendingPathComponent("completion-badge.log")
+        try waitFor("后台部分失败 Dock 角标", application: application, timeout: 180) {
+            guard let log = try? String(contentsOf: badgeLog, encoding: .utf8) else { return false }
+            return log.contains("finished:!\n")
+        }
+        let badgeEvents = try String(contentsOf: badgeLog, encoding: .utf8)
+        guard badgeEvents.contains("progress:2\n"), badgeEvents.contains("progress:1\n"),
+              badgeEvents.contains("progress:none\n") else {
+            throw SmokeFailure.message("Dock 没有按文件完成/失败递减到零")
+        }
+        application.unhide()
+        application.activate(options: [])
+        try waitFor("回到应用清除结果角标", application: application) {
+            guard application.isActive, let log = try? String(contentsOf: badgeLog, encoding: .utf8) else { return false }
+            return log.hasSuffix("active:none\n")
+        }
         try waitFor("批量部分失败结果", application: application, timeout: 180) {
             description("processing.stage") == "批量处理完成，部分文件失败" &&
                 find(root, identifier: "processing.retryFailures") != nil
@@ -1181,6 +1208,10 @@ func runSmokeTest() -> Int32 {
                 && find(root, identifier: "result.setWallpaper") != nil
         }
         try require("result.compare.mode")
+        // Verify availability without changing the window fullscreen state.
+        try require("result.compare.fullscreen", enabled: true)
+        try require("result.compare.originalLabel", label: "原图")
+        try require("result.compare.resultLabel", label: "结果")
         try require("result.setWallpaper")
         // Never press the wallpaper action. The isolated app also injects a
         // no-op workspace as a second guard against changing the real desktop.

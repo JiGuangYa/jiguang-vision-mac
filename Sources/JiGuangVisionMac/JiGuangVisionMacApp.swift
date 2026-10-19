@@ -158,6 +158,10 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        model?.completionNotifier.applicationBecameActive()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         instanceLease.release()
     }
