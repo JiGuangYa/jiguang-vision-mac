@@ -155,7 +155,7 @@ public final class MediaProcessor: @unchecked Sendable {
     ) async throws -> BatchProcessingReport {
         resetCancellation()
         let tools = try validatedTools(for: mode, options: options)
-        guard !inputs.isEmpty else { return BatchProcessingReport(outputs: [], failures: []) }
+        guard !inputs.isEmpty else { return BatchProcessingReport(completions: [], failures: []) }
 
         if mode == .imageUpscale,
            options.imageEngine == .faithful,
@@ -190,7 +190,7 @@ public final class MediaProcessor: @unchecked Sendable {
         recoveryCheckpointHandler: RecoveryCheckpointHandler?,
         progress: @escaping ProgressHandler
     ) async throws -> BatchProcessingReport {
-        var outputs: [URL] = []
+        var completions: [BatchProcessingCompletion] = []
         var failures: [BatchProcessingFailure] = []
         let encoderSelections = EncoderSelectionCache()
         for (index, input) in inputs.enumerated() {
@@ -212,7 +212,7 @@ public final class MediaProcessor: @unchecked Sendable {
                     recoveryCheckpointHandler: recoveryCheckpointHandler,
                     progress: mappedProgress
                 )
-                outputs.append(output)
+                completions.append(BatchProcessingCompletion(input: input, output: output))
             } catch is CancellationError {
                 throw CancellationError()
             } catch let error as ProcessorError {
@@ -234,7 +234,7 @@ public final class MediaProcessor: @unchecked Sendable {
                 ))
             }
         }
-        return BatchProcessingReport(outputs: outputs, failures: failures)
+        return BatchProcessingReport(completions: completions, failures: failures)
     }
 
     func validatedTools(for mode: TaskMode, options: ProcessingOptions) throws -> ToolchainStatus {

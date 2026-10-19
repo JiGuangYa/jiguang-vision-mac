@@ -26,6 +26,8 @@ final class AppModel: ObservableObject {
     }
     @Published var selectedFiles: [URL] = [] {
         didSet {
+            let previousPaths = Set(oldValue)
+            if selectedFiles.contains(where: { !previousPaths.contains($0) }) { showsImageResults = false }
             reconcileBrowsingSelection(previousFiles: oldValue)
             if selectedFiles != oldValue { refreshVideoUpscaleEstimate() }
         }
@@ -84,6 +86,10 @@ final class AppModel: ObservableObject {
     @Published var stage = "等待开始"
     @Published var stageDetail = ""
     @Published var logLines: [String] = []
+    @Published var imageResults: [ImageResult] = []
+    @Published var showsImageResults = false
+    @Published var selectedImageResultID: UUID?
+    var wallpaperSetter = WallpaperSetter()
     @Published var completedOutputs: [URL] = []
     @Published var failedItems: [BatchProcessingFailure] = []
     /// Messages waiting to be read, oldest first; the first is on screen.
@@ -206,6 +212,9 @@ final class AppModel: ObservableObject {
         // corrupt files. The shared lifetime lease makes this independent of
         // whether SwiftUI initializes the model or delegate first.
         guard processInstanceLease.isHeld else { return }
+        WorkspaceMediaLoader.shared.onMemoryPressure = {
+            Task { await ComparisonImagePipeline.shared.purge() }
+        }
         // GUI regression for the alert queue; isolated test launches only.
         if uiSmokeTestRoot != nil, let queued = ProcessInfo.processInfo.environment["JGV_UI_SMOKE_QUEUED_ALERTS"] {
             for message in queued.split(separator: "|") { alertMessage = String(message) }

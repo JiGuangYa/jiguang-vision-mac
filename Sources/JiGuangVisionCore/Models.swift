@@ -566,12 +566,29 @@ public struct BatchProcessingFailure: Sendable, Equatable {
     }
 }
 
+public struct BatchProcessingCompletion: Sendable, Equatable {
+    public let input: URL
+    public let output: URL
+
+    public init(input: URL, output: URL) {
+        self.input = input
+        self.output = output
+    }
+}
+
 public struct BatchProcessingReport: Sendable, Equatable {
-    public let outputs: [URL]
+    public let completions: [BatchProcessingCompletion]
+    public var outputs: [URL] { completions.map(\.output) }
     public let failures: [BatchProcessingFailure]
 
     public init(outputs: [URL], failures: [BatchProcessingFailure]) {
-        self.outputs = outputs
+        // Compatibility for callers that only have output URLs. Processing
+        // paths always use the paired initializer below.
+        self.init(completions: outputs.map { BatchProcessingCompletion(input: $0, output: $0) }, failures: failures)
+    }
+
+    public init(completions: [BatchProcessingCompletion], failures: [BatchProcessingFailure]) {
+        self.completions = completions
         self.failures = failures
     }
 
