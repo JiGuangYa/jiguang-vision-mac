@@ -127,6 +127,9 @@ extension AppModel {
         preservesSessionForTermination = false
         recoveryRecordCleanupWarning = nil
         isProcessing = true
+        completionCounts = CompletionBadge(total: inputs.count)
+        completionNotifier.batchStarted()
+        completionNotifier.updateBadge(remaining: completionCounts.remaining)
         processingActivity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .idleSystemSleepDisabled],
             reason: "JiGuang Vision 正在处理图片或视频"
@@ -223,6 +226,7 @@ extension AppModel {
                 }
                 self.appendLog("[批量汇总] 尝试 \(report.attemptedCount) 个，成功 \(report.succeededCount) 个，失败 \(report.failedCount) 个")
                 if !self.preservesSessionForTermination { self.announceTerminalState() }
+                self.notifyBatchFinished(report.failures.isEmpty ? .succeeded : .failed)
                 await self.finishActiveProcessingSession()
             } catch is CancellationError {
                 self.drainProgressUpdates(from: progressMailbox)
@@ -240,6 +244,12 @@ extension AppModel {
                 // linearized. Fold it into memory before rewriting the full
                 // snapshot so retry can never process that input again.
                 self.applyRecoveryCheckpointChange(change)
+                if case .completed = change {
+                    // Commit succeeded, but the checkpoint error prevented
+                    // the normal completedFile event from being emitted.
+                    self.completionCounts.receive(ProgressUpdate(fraction: 0, stage: "", kind: .completedFile))
+                    self.completionNotifier.updateBadge(remaining: self.completionCounts.remaining)
+                }
                 let technicalDetail = ProcessorError.recoveryCheckpointFailed(
                     change: change,
                     detail: detail
@@ -268,6 +278,7 @@ extension AppModel {
                     self.stage = "续跑点尚未保存"
                     self.stageDetail = "已完成 \(completedCount) 个，仍有 \(remainingCount) 个；请重试保存后再继续"
                     if !self.preservesSessionForTermination { self.announceTerminalState() }
+                    self.notifyBatchFinished(.interrupted)
                 }
             } catch {
                 self.drainProgressUpdates(from: progressMailbox)
@@ -311,6 +322,11 @@ extension AppModel {
             return false
         }
         return true
+    }
+
+    func notifyBatchFinished(_ outcome: CompletionBadge.Outcome) {
+        completionNotifier.batchFinished(outcome, counts: completionCounts,
+            preservingSessionForTermination: preservesSessionForTermination)
     }
 
     func announceTerminalState() {
@@ -373,6 +389,8 @@ extension AppModel {
             case .log:
                 newLogEntries.append("[\(update.stage)] \(update.detail)")
             case .completedFile:
+                completionCounts.receive(update)
+                completionNotifier.updateBadge(remaining: completionCounts.remaining)
                 newLogEntries.append("[完成] \(update.detail)")
                 if let input = update.input {
                     applyRecoveryCheckpointChange(.completed(
@@ -381,6 +399,8 @@ extension AppModel {
                     ))
                 }
             case .failedFile:
+                completionCounts.receive(update)
+                completionNotifier.updateBadge(remaining: completionCounts.remaining)
                 newLogEntries.append("[失败] \(update.detail)")
             case .workingDirectory:
                 applyRecoveryCheckpointChange(.workDirectory(

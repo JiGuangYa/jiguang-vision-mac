@@ -50,6 +50,7 @@ private struct ProcessingLogView: View, Equatable {
 
 struct ContentView: View {
     @ObservedObject var model: AppModel
+    @StateObject private var fullscreen = ComparisonFullscreenController()
     @StateObject var displayCatalog = DisplayCatalog()
     @VisionAccessibility private var accessibility
     @Environment(\.dynamicTypeSize) var dynamicTypeSize
@@ -72,7 +73,10 @@ struct ContentView: View {
         workspace
         .modifier(WorkspaceInspectorModifier(
             wide: windowWidth >= 1000,
-            showsInspector: $showsInspector,
+            showsInspector: Binding(
+                get: { showsInspector && !fullscreen.isComparingFullscreen },
+                set: { if !fullscreen.isComparingFullscreen { showsInspector = $0 } }
+            ),
             showsSheet: $showsSettingsSheet,
             onSheetDismiss: {
                 guard let request = pendingImageProtectionRequest else { return }
@@ -85,6 +89,10 @@ struct ContentView: View {
             WorkspaceWindowSizeReader { windowSize = $0 }
                 .frame(width: 0, height: 0)
                 .accessibilityHidden(true)
+        }
+        .background {
+            ComparisonFullscreenWindowReader(controller: fullscreen)
+                .frame(width: 0, height: 0).accessibilityHidden(true)
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .background { alertHost }
@@ -116,7 +124,14 @@ struct ContentView: View {
             }
         }
         .toolbar {
-            ToolbarItem(placement: .principal) { compactModePicker }
+            ToolbarItem(placement: .principal) {
+                if fullscreen.isComparingFullscreen {
+                    actionBarStatus.frame(maxWidth: 300)
+                } else { compactModePicker }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                if fullscreen.isComparingFullscreen { actionBarControls }
+            }
             ToolbarItemGroup(placement: .automatic) {
                 Button(action: model.chooseFiles) {
                     Label("添加文件", systemImage: "plus")
@@ -161,11 +176,19 @@ struct ContentView: View {
                 .help("显示或隐藏处理设置（⌥⌘I）")
                 .accessibilityValue(windowWidth >= 1000 ? (showsInspector ? "检查器已显示" : "检查器已隐藏") : (showsSettingsSheet ? "设置面板已显示" : "设置面板已隐藏"))
                 .accessibilityIdentifier("toolbar.inspector")
+                .disabled(fullscreen.isComparingFullscreen)
             }
         }
         .onAppear {
+            fullscreen.hasComparison = { [weak model = model] in model?.selectedImageResult != nil }
             model.refreshTools()
             accessibility.recordIsolatedTestConfiguration()
+        }
+        .onChange(of: fullscreen.isComparingFullscreen) { active in
+            if active { showsSettingsSheet = false }
+        }
+        .onChange(of: model.selectedImageResult?.id) { id in
+            if id == nil, fullscreen.isComparingFullscreen { fullscreen.toggle() }
         }
         .onChange(of: model.isGeneratingPreview) { active in
             if active { showsSettingsSheet = false }
@@ -235,11 +258,11 @@ struct ContentView: View {
         // detail minima must never push the bottom actions outside the window.
         GeometryReader { viewport in
           VStack(spacing: 0) {
-            if model.interruptedSession != nil {
+            if model.interruptedSession != nil && !fullscreen.isComparingFullscreen {
                 ScrollView { interruptedSessionPanel.padding(12) }
                     .frame(maxHeight: min(140, viewport.size.height * 0.22))
             }
-            if !model.environmentReady {
+            if !model.environmentReady && !fullscreen.isComparingFullscreen {
                 Label(model.environmentSummary, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
@@ -254,7 +277,7 @@ struct ContentView: View {
                 GeometryReader { content in
                     VStack(spacing: 0) {
                         if let result = model.selectedImageResult {
-                            ResultComparisonView(result: result, model: model)
+                            ResultComparisonView(result: result, model: model, fullscreen: fullscreen)
                                 .id(result.id)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else if let url = model.browsingURL {
@@ -274,11 +297,15 @@ struct ContentView: View {
                         }
                         WorkspaceQueue(model: model, previewRevision: workspacePreviewRevision,
                                        maximumHeight: content.size.height - 168)
+                            .frame(height: fullscreen.isComparingFullscreen ? 0 : nil)
+                            .clipped()
+                            .accessibilityHidden(fullscreen.isComparingFullscreen)
+                            .disabled(fullscreen.isComparingFullscreen)
                     }
                     .frame(width: content.size.width, height: content.size.height)
                 }
             }
-            if model.isProcessing || !model.completedOutputs.isEmpty || !model.failedItems.isEmpty || model.recoveryWarning != nil {
+            if !fullscreen.isComparingFullscreen && (model.isProcessing || !model.completedOutputs.isEmpty || !model.failedItems.isEmpty || model.recoveryWarning != nil) {
                 DisclosureGroup("处理详情", isExpanded: $showsProcessingDetails) {
                     ScrollView { progressPanel.padding(12) }
                         .frame(maxHeight: min(180, viewport.size.height * (model.interruptedSession == nil ? 0.34 : 0.20)))
@@ -295,6 +322,7 @@ struct ContentView: View {
             return handleDrop(providers)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
+          if !fullscreen.isComparingFullscreen {
             actionBar
                 .visionFloatingGlass(.bar) { bar in
                     bar
@@ -304,6 +332,7 @@ struct ContentView: View {
                         .overlay(alignment: .top) { Divider() }
                 }
                 .visionFloatingGlassMargin([.horizontal, .bottom], 8)
+          }
         }
         .onChange(of: model.failedItems.count) { count in
             if count > 0 { showsProcessingDetails = true }

@@ -51,4 +51,12 @@ if [[ "$arguments" == *"shutdown-stubborn"* ]]; then
   exec /bin/sleep 60
 fi
 
+if [[ -n "${JGV_UI_SMOKE_COMPLETION_GATE:-}" && -f "$JGV_UI_SMOKE_COMPLETION_GATE" ]]; then
+  printf 'ready' > "${JGV_UI_SMOKE_COMPLETION_GATE}.ready"
+  trap 'exit 143' TERM INT
+  while [[ -f "$JGV_UI_SMOKE_COMPLETION_GATE" ]]; do
+    sleep 0.05
+  done
+fi
+
 exec "$real_tool" "$@"

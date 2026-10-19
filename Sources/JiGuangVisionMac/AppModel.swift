@@ -82,6 +82,8 @@ final class AppModel: ObservableObject {
     var videoWorkloadTask: Task<Void, Never>?
     var videoWorkloads: [URL: VideoWorkload] = [:]
     let aiCalibration: AIUpscaleCalibrationStore
+    let completionNotifier = CompletionNotifier()
+    var completionCounts = CompletionBadge(total: 0)
     @Published var progress = 0.0
     @Published var stage = "等待开始"
     @Published var stageDetail = ""

@@ -2,10 +2,15 @@ import SwiftUI
 
 struct UpdateSettingsView: View {
     @ObservedObject var updateController: UpdateController
+    @AppStorage("notifiesOnCompletion") private var notifiesOnCompletion = true
     @State private var token = ""
 
     var body: some View {
         Form {
+            Section("完成提醒") {
+                Toggle("处理在后台完成时发送通知", isOn: $notifiesOnCompletion)
+                    .accessibilityIdentifier("settings.notifiesOnCompletion")
+            }
             Section("自动更新") {
                 Toggle(
                     "自动检查更新",
@@ -62,7 +67,7 @@ struct UpdateSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520, height: 390)
+        .frame(width: 520, height: 460)
         .padding()
         .onAppear { updateController.refreshSettings() }
     }

@@ -5,9 +5,11 @@ import SwiftUI
 struct ResultComparisonView: View {
     let result: ImageResult
     @ObservedObject var model: AppModel
+    @ObservedObject var fullscreen: ComparisonFullscreenController
     @VisionAccessibility private var accessibility
     @Environment(\.displayScale) private var backingScale
     @State private var mode = ComparisonMode.slider
+    @State private var usesActualPixels = false
     @State private var zoom: CGFloat = 1
     @State private var pan = CGSize.zero
     @State private var split = 0.5
@@ -28,6 +30,10 @@ struct ResultComparisonView: View {
                 Text(result.title).font(.caption.monospacedDigit()).lineLimit(1)
                 Spacer()
                 ResultWallpaperMenu(result: result, model: model)
+                Button(fullscreen.isComparingFullscreen ? "退出全屏对比" : "全屏", action: fullscreen.toggle)
+                    .keyboardShortcut("f", modifiers: [.command, .shift])
+                    .disabled(fullscreen.isTransitioning)
+                    .accessibilityIdentifier("result.compare.fullscreen")
             }.padding(10)
             HStack {
                 Picker("对比模式", selection: $mode) {
@@ -43,8 +49,11 @@ struct ResultComparisonView: View {
                             .accessibilityLabel("缩小")
                         Button { setZoom(zoom * 1.5, canvas: canvasSize(proxy.size)) } label: { Image(systemName: "plus.magnifyingglass") }
                             .accessibilityLabel("放大")
-                        Button("适应窗口") { zoom = 1; pan = .zero }
-                        Button("1:1") { setZoom(actualZoom(canvasSize(proxy.size)), canvas: canvasSize(proxy.size)) }
+                        Button("适应窗口") { usesActualPixels = false; zoom = 1; pan = .zero }
+                        Button("1:1") {
+                            setZoom(actualZoom(canvasSize(proxy.size)), canvas: canvasSize(proxy.size))
+                            usesActualPixels = true
+                        }
                             .accessibilityIdentifier("result.compare.actualPixels")
                         Text("\(Int((zoom * 100).rounded()))%\(showsOriginal && mode == .toggle ? " · 原图" : "")")
                             .font(.caption.monospacedDigit())
@@ -69,9 +78,9 @@ struct ResultComparisonView: View {
                             if pinchOrigin == nil { pinchOrigin = zoom }
                             setZoom((pinchOrigin ?? zoom) * value, canvas: size)
                         }.onEnded { _ in pinchOrigin = nil })
-                        .onChange(of: size) { setZoom(zoom, canvas: $0) }
-                        .onChange(of: backingScale) { _ in setZoom(zoom, canvas: size) }
-                        .onChange(of: mode) { _ in pan = .zero; zoom = 1 }
+                        .onChange(of: size) { updateViewport($0) }
+                        .onChange(of: backingScale) { _ in updateViewport(size) }
+                        .onChange(of: mode) { _ in usesActualPixels = false; pan = .zero; zoom = 1 }
                 }
             }
         }
@@ -108,6 +117,13 @@ struct ResultComparisonView: View {
                         pane(original: false, size: size)
                             .frame(width: size.width * (1 - split), alignment: .trailing).clipped()
                     }
+                    // Labels stay at the canvas corners, outside the sliding
+                    // pane clips. Draw the divider last so its handle stays visible.
+                    HStack {
+                        comparisonLabel(original: true)
+                        Spacer()
+                        comparisonLabel(original: false)
+                    }.frame(width: size.width)
                     Rectangle().fill(accessibility.emphasizesBoundaries ? Color.primary : Color.accentColor)
                         .frame(width: accessibility.emphasizesBoundaries ? 3 : 2, height: size.height)
                         .overlay {
@@ -135,19 +151,32 @@ struct ResultComparisonView: View {
             dimension: sourceDimension, viewport: ComparisonViewport(size: size, padding: 18, zoom: zoom, offset: pan))
             .frame(width: size.width, height: size.height)
             .overlay(alignment: .topLeading) {
-                Text(original ? "原图" : "结果").font(.caption).padding(6)
-                    .background(Color(nsColor: .windowBackgroundColor)).padding(6)
+                if mode != .slider { comparisonLabel(original: original) }
             }
             .accessibilityLabel(original ? "原图" : "结果")
             .id(original ? result.input : result.output)
+    }
+
+    private func comparisonLabel(original: Bool) -> some View {
+        Text(original ? "原图" : "结果").font(.caption).padding(6)
+            .background(Color(nsColor: .windowBackgroundColor)).padding(6)
+            .allowsHitTesting(false)
+            .accessibilityLabel(original ? "原图" : "结果")
+            .accessibilityIdentifier(original ? "result.compare.originalLabel" : "result.compare.resultLabel")
     }
 
     private func actualZoom(_ canvas: CGSize) -> CGFloat {
         ComparisonResolution.actualPixelZoom(imageSize: imageSize, canvasSize: canvas,
             sideBySide: mode == .sideBySide, padding: 18, backingScale: backingScale, interfaceScale: 1)
     }
+    private func updateViewport(_ canvas: CGSize) {
+        let actualPixels = usesActualPixels
+        setZoom(actualPixels ? actualZoom(canvas) : zoom, canvas: canvas)
+        usesActualPixels = actualPixels
+    }
     private func setZoom(_ value: CGFloat, canvas: CGSize) {
         guard value.isFinite else { return }
+        usesActualPixels = false
         zoom = min(max(value, min(actualZoom(canvas), 1)), max(actualZoom(canvas), 12))
         clampPan(canvas: canvas)
     }
@@ -202,13 +231,14 @@ private struct ComparisonImagePane: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            PreviewTransparencyGrid()
+            Color(nsColor: .underPageBackgroundColor)
             if let raster = (dimension <= 4096 ? overview ?? raster : raster)?.cropped(to: region),
                let crop = viewport.crop(imageSize: raster.pixelSize,
                    rasterSize: ComparisonPixelSize(width: raster.image.width, height: raster.image.height)),
                let image = raster.image.cropping(to: crop.pixels) {
                 Image(decorative: image, scale: 1).resizable()
                     .frame(width: crop.frame.width, height: crop.frame.height)
+                    .background { PreviewTransparencyGrid().clipped() }
                     .position(x: crop.frame.midX, y: crop.frame.midY)
                     .transaction { $0.animation = nil }
             } else if failed {

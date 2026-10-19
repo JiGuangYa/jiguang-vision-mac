@@ -210,7 +210,8 @@ extension AppModel {
             stage = terminalStage
             stageDetail = "无法确认剩余队列；为避免重复处理，请重新添加仍需处理的素材"
             appendLog("[任务续跑] 活动任务缺少恢复状态，已阻止原队列直接重跑")
-            announceTerminalState()
+            if !preservesSessionForTermination { announceTerminalState() }
+            notifyBatchFinished(failureDetail == nil ? .cancelled : .interrupted)
             return
         }
 
@@ -237,6 +238,7 @@ extension AppModel {
             stageDetail = "取消生效前，\(completedCount) 个文件均已完成并提交"
             appendLog("[任务续跑] 取消边界前所有输出均已提交，无剩余队列")
             if !preservesSessionForTermination { announceTerminalState() }
+            notifyBatchFinished(failureDetail == nil ? .cancelled : .interrupted)
             preservesSessionForTermination = false
             await finishActiveProcessingSession()
             return
@@ -251,6 +253,7 @@ extension AppModel {
             stage = "续跑点尚未保存"
             stageDetail = "已完成 \(completedCount) 个，仍有 \(remaining.count) 个；请重试保存后再继续"
             if !preservesSessionForTermination { announceTerminalState() }
+            notifyBatchFinished(.interrupted)
             return
         }
 
@@ -272,6 +275,7 @@ extension AppModel {
         modelRecommendation = nil
         appendLog("[任务续跑] \(continuationDetail)")
         if !preservesSessionForTermination { announceTerminalState() }
+        notifyBatchFinished(failureDetail == nil ? .cancelled : .interrupted)
     }
 
     func retryContinuationSave() {
