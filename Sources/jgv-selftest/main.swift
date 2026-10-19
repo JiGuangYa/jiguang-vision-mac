@@ -72,6 +72,7 @@ struct SelfTest {
         runFastPhotoModelTests(into: &failures)
         await runRealESRGANRetryTests(into: &failures)
         runImageOutputFormatTests(into: &failures)
+        await runDisplayFitTests(into: &failures)
         runVideoChunkTests(into: &failures)
         runPreviewCropTests(into: &failures)
         runPhotoFidelityTests(into: &failures)

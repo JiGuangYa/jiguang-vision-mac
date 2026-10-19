@@ -1,4 +1,5 @@
 import AppKit
+import JiGuangVisionCore
 import SwiftUI
 
 /// Inspector presentation changes the hosted content width. Breakpoints must
@@ -101,6 +102,8 @@ struct WorkspaceInspectorModifier<Panel: View>: ViewModifier {
 
 struct WorkspaceCanvas: View {
     let url: URL
+    var outputSizing: ImageOutputSizing = .scale
+    var isProcessing: Bool = false
     let onLoadStarted: () -> Void
     let onLoadCompleted: (WorkspaceMedia?) -> Void
     @VisionAccessibility private var accessibility
@@ -109,6 +112,15 @@ struct WorkspaceCanvas: View {
     private var floatsHeader: Bool { accessibility.floatsControlsOnGlass }
     @State private var failure: String?
     @State private var revision = 0
+
+    private func showsPlannedCrop(for media: WorkspaceMedia) -> Bool {
+        guard !media.isVideo, !isProcessing,
+              media.pixelWidth > 0, media.pixelHeight > 0,
+              media.image.width > 0, media.image.height > 0,
+              case .display(_, .fill) = outputSizing else { return false }
+        return true
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -147,8 +159,20 @@ struct WorkspaceCanvas: View {
                 ZStack {
                     Color(nsColor: .underPageBackgroundColor)
                     if let media {
+                        let availableWidth = max(1, geometry.size.width - 40)
+                        let availableHeight = max(1, geometry.size.height - 32)
+                        let factor = min(availableWidth / CGFloat(media.image.width), availableHeight / CGFloat(media.image.height))
+                        let showsCrop = showsPlannedCrop(for: media)
                         PreviewImageSurface(image: media.image)
-                            .frame(width: max(1, geometry.size.width - 40), height: max(1, geometry.size.height - 32))
+                            .frame(width: showsCrop ? CGFloat(media.image.width) * factor : availableWidth,
+                                   height: showsCrop ? CGFloat(media.image.height) * factor : availableHeight)
+                            .overlay {
+                                if showsCrop {
+                                    let plan = ImageTargetPlan.plan(sourceWidth: media.pixelWidth, sourceHeight: media.pixelHeight,
+                                        sizing: outputSizing, scale: 2)
+                                    PlannedCropOverlay(plan: plan)
+                                }
+                            }
                             .accessibilityLabel("\(url.lastPathComponent)，\(media.dimensions)")
                     } else if let failure {
                         ViewThatFits(in: .vertical) {
@@ -387,5 +411,32 @@ private struct PreviewHeaderBoundsKey: PreferenceKey {
 
     static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
         value = value ?? nextValue()
+    }
+}
+
+private struct PlannedCropOverlay: View {
+    let plan: ImageTargetPlan
+
+    var body: some View {
+        GeometryReader { proxy in
+            let region = plan.normalizedSourceRegion
+            let rect = CGRect(x: region.minX * proxy.size.width, y: region.minY * proxy.size.height,
+                              width: region.width * proxy.size.width, height: region.height * proxy.size.height)
+            Path { path in
+                path.addRect(CGRect(origin: .zero, size: proxy.size))
+                path.addRect(rect)
+            }
+            .fill(.black.opacity(0.45), style: FillStyle(eoFill: true))
+            Path { $0.addRect(rect) }.stroke(.white, style: StrokeStyle(lineWidth: 1, dash: [6, 4]))
+            Text("保留区域 · 输出 \(plan.pixelSizeText)")
+                .font(.caption).foregroundStyle(.white)
+                .padding(6).background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
+                .frame(maxWidth: max(1, rect.width - 12), alignment: .leading)
+                .offset(x: rect.minX + 6, y: rect.minY + 6)
+        }
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("保留区域，输出 \(plan.pixelSizeText)")
+        .accessibilityIdentifier("workspace.preview.plannedCrop")
     }
 }

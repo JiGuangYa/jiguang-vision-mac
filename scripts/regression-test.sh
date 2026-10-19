@@ -104,6 +104,51 @@ for variant in plain tta; do
     || fail "照片快速奇数图片 $variant 内部 alpha 超出 128±8（最小 ${alpha_min}，最大 ${alpha_max}）"
 done
 
+# 适配显示器：先裁切、按图选择倍率、精确缩放与透明度。
+ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=960x600:rate=1" \
+  -frames:v 1 "$test_dir/display-small.png"
+for fit in fill fit; do
+  "$cli" image "$test_dir/display-small.png" --fit-display 1920x1080 --display-fit "$fit" \
+    --model photo-fast --output "$test_dir/display-$fit" >"$test_dir/display-$fit.log" 2>&1
+  suffix="1920x1080"
+  expected="1920x1080"
+  if [[ "$fit" == fit ]]; then suffix="fit1920x1080"; expected="1728x1080"; fi
+  assert_equal "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x \
+    "$test_dir/display-$fit/display-small-AI-$suffix.png")" "$expected" "显示器 $fit 输出尺寸"
+  rg -q '推理倍率 2x' "$test_dir/display-$fit.log" || fail "显示器 $fit 没有选择 2 倍推理"
+done
+ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=4000x3000:rate=1" \
+  -frames:v 1 "$test_dir/display-large.png"
+"$cli" image "$test_dir/display-large.png" --fit-display 1920x1080 \
+  --output "$test_dir/display-skip" >"$test_dir/display-skip.log" 2>&1
+rg -q '未使用 AI 放大' "$test_dir/display-skip.log" || fail "大图没有跳过 AI"
+if rg -q 'queueC=|推理倍率|AI 图片超分' "$test_dir/display-skip.log"; then fail "大图仍调用了引擎"; fi
+assert_equal "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x \
+  "$test_dir/display-skip/display-large-AI-1920x1080.png")" "1920x1080" "跳过 AI 的精确尺寸"
+ffmpeg -hide_banner -loglevel error -y -f lavfi \
+  -i "testsrc=size=960x600:rate=1,format=rgba,colorchannelmixer=aa=0.5" -frames:v 1 "$test_dir/display-alpha.png"
+"$cli" image "$test_dir/display-alpha.png" --fit-display 1920x1080 --display-fit fit --format png \
+  --model photo-fast --output "$test_dir/display-alpha" >"$test_dir/display-alpha.log" 2>&1
+alpha_output="$test_dir/display-alpha/display-alpha-AI-fit1920x1080.png"
+assert_equal "$(ffprobe -v error -select_streams v:0 -show_entries stream=pix_fmt -of csv=p=0 "$alpha_output")" \
+  "rgba" "显示器缩放 PNG 像素格式保留 rgba"
+alpha_range="$(ffmpeg -hide_banner -loglevel error -i "$alpha_output" \
+  -vf 'alphaextract,crop=iw-8:ih-8:4:4' -f rawvideo -pix_fmt gray - \
+  | od -An -tu1 -v | awk 'BEGIN { min=255; max=0 } { for (i=1; i<=NF; i++) { if ($i<min) min=$i; if ($i>max) max=$i } } END { print min, max }')"
+read -r alpha_min alpha_max <<< "$alpha_range"
+[[ "$alpha_min" -ge 120 && "$alpha_max" -le 136 ]] || fail "显示器输出未保持半透明 alpha"
+ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=1920x1200:rate=1" \
+  -frames:v 1 "$test_dir/display-medium.png"
+"$cli" batch-image "$test_dir/display-small.png" "$test_dir/display-medium.png" "$test_dir/display-large.png" -- \
+  --fit-display 4k --model photo-fast --output "$test_dir/display-batch" >"$test_dir/display-batch.log" 2>&1
+rg -q '批量汇总：尝试 3，成功 3，失败 0' "$test_dir/display-batch.log" || fail "显示器批量未全部成功"
+expected_order="$(printf '输出：%s/display-batch/display-%s-AI-3840x2160.png\n' "$test_dir" small "$test_dir" medium "$test_dir" large)"
+assert_equal "$(rg '^输出：' "$test_dir/display-batch.log")" "$expected_order" "不同尺寸的显示器批处理保持输入顺序"
+for name in small medium large; do
+  assert_equal "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x \
+    "$test_dir/display-batch/display-$name-AI-3840x2160.png")" "3840x2160" "显示器批量 $name 尺寸"
+done
+
 # 批量中间项损坏时必须继续完成后续文件，并用退出码 2 表示“部分成功”。
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i "testsrc2=size=28x20:rate=1" -frames:v 1 "$test_dir/batch-a.png"

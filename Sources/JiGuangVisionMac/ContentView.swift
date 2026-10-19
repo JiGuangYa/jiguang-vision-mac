@@ -50,6 +50,7 @@ private struct ProcessingLogView: View, Equatable {
 
 struct ContentView: View {
     @ObservedObject var model: AppModel
+    @StateObject var displayCatalog = DisplayCatalog()
     @VisionAccessibility private var accessibility
     @Environment(\.dynamicTypeSize) var dynamicTypeSize
     @State private var isDropTarget = false
@@ -253,7 +254,7 @@ struct ContentView: View {
                 GeometryReader { content in
                     VStack(spacing: 0) {
                         if let url = model.browsingURL {
-                            WorkspaceCanvas(url: url, onLoadStarted: { model.workspacePreviewDidStart(url) }) { media in
+                            WorkspaceCanvas(url: url, outputSizing: model.options.imageOutputSizing, isProcessing: model.isProcessing, onLoadStarted: { model.workspacePreviewDidStart(url) }) { media in
                                 // Refresh the selected thumbnail after a new
                                 // decode or retry, including missing sources.
                                 guard model.browsingURL == url else { return }

@@ -3,7 +3,7 @@ import JiGuangVisionCore
 
 extension AppModel {
     var canEditPhotoFidelity: Bool {
-        mode == .imageUpscale && options.imageEngine == .faithful && !isProcessing && !isGeneratingPreview &&
+        mode == .imageUpscale && options.imageEngine == .faithful && options.imageOutputSizing == .scale && !isProcessing && !isGeneratingPreview &&
         !isInstallingGenerativeModels && !isScanningFiles && !isTaskConfigurationFrozen && !isEditingImageProtection
     }
 

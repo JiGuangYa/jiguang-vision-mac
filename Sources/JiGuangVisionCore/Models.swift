@@ -233,6 +233,7 @@ public enum ImageOutputQuality: String, CaseIterable, Codable, Identifiable, Sen
 
 public struct ProcessingOptions: Codable, Sendable, Equatable {
     public var imageEngine: ImageProcessingEngine
+    public var imageOutputSizing: ImageOutputSizing
     public var imageOutputFormat: ImageOutputFormat
     public var imageOutputQuality: ImageOutputQuality
     public var scale: Int
@@ -254,6 +255,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
 
     public init(
         imageEngine: ImageProcessingEngine = .faithful,
+        imageOutputSizing: ImageOutputSizing = .scale,
         imageOutputFormat: ImageOutputFormat = .png,
         imageOutputQuality: ImageOutputQuality = .high,
         scale: Int = 2,
@@ -273,6 +275,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         imageProtectionSelections: [ImageProtectionSelection] = []
     ) {
         self.imageEngine = imageEngine
+        self.imageOutputSizing = imageOutputSizing
         self.imageOutputFormat = imageOutputFormat
         self.imageOutputQuality = imageOutputQuality
         self.scale = scale
@@ -296,6 +299,13 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         for mode: TaskMode,
         availableImageFormats: [ImageOutputFormat] = ImageOutputFormat.available
     ) -> String? {
+        if mode == .imageUpscale, case .display(let target, _) = imageOutputSizing {
+            guard target.isValid else { return "目标显示器尺寸必须在 1–32768 像素之间" }
+            guard imageEngine == .faithful else { return "适配显示器目前仅支持忠实超分" }
+            if imageAIStrength != 1 || protectImageText || imageProtectionSelections.contains(where: { !$0.rectangles.isEmpty }) {
+                return "适配显示器暂不能与低 AI 感预设或文字保护同时使用"
+            }
+        }
         if mode == .imageUpscale, imageOutputFormat == .avif, !availableImageFormats.contains(.avif) {
             return "此 Mac 不支持 AVIF 编码，请改选 HEIC 或 PNG"
         }
@@ -340,7 +350,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case imageOutputFormat, imageOutputQuality
+        case imageOutputSizing, imageOutputFormat, imageOutputQuality
         case imageEngine, scale, interpolationFactor, model, tileSize, outputDirectory
         case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata
         case generativeSeed, generativeColorAlignment
@@ -349,6 +359,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        imageOutputSizing = (try? values.decodeIfPresent(ImageOutputSizing.self, forKey: .imageOutputSizing)) ?? .scale
         imageOutputFormat = try values.decodeIfPresent(ImageOutputFormat.self, forKey: .imageOutputFormat) ?? .png
         imageOutputQuality = try values.decodeIfPresent(ImageOutputQuality.self, forKey: .imageOutputQuality) ?? .high
         imageEngine = try values.decodeIfPresent(ImageProcessingEngine.self, forKey: .imageEngine) ?? .faithful

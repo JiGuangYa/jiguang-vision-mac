@@ -340,11 +340,13 @@ extension AppModel {
         workspacePreviewInput = input
         unavailableWorkspacePreviewInput = nil
         isLoadingWorkspacePreview = true
+        workspacePreviewPixelSize = nil
     }
 
     func workspacePreviewDidFinish(_ input: URL, media: WorkspaceMedia?) {
         guard browsingURL == input, workspacePreviewInput == input else { return }
         isLoadingWorkspacePreview = false
+        workspacePreviewPixelSize = media.map { CGSize(width: $0.pixelWidth, height: $0.pixelHeight) }
         workspacePreviewSourceRevision = media?.sourceRevision
         guard let media else {
             unavailableWorkspacePreviewInput = input

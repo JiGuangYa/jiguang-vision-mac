@@ -25,6 +25,7 @@ extension MediaProcessor {
         recoveryCheckpointHandler: RecoveryCheckpointHandler?,
         progress: @escaping ProgressHandler
     ) async throws -> BatchProcessingReport {
+        assert(options.imageOutputSizing == .scale, "合并推理只支持按倍率输出")
         guard let realESRGAN = tools.realESRGAN,
               let realESRGANModels = tools.realESRGANModels,
               let ffmpeg = tools.ffmpeg else {
@@ -467,7 +468,7 @@ extension MediaProcessor {
             throw ProcessorError.missingTools(tools.missingSummary(for: .imageUpscale, options: options))
         }
         let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory)
-        let output = outputDirectory.appendingPathComponent("\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.scale)x")
+        let output = outputDirectory.appendingPathComponent("\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.imageOutputSizing.fileSuffix(scale: options.scale))")
             .appendingPathExtension(options.imageOutputFormat.fileExtension)
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-\(UUID().uuidString)", isDirectory: true)
         try checkpointWorkingDirectory(
@@ -485,76 +486,118 @@ extension MediaProcessor {
             let sourceSize = try ImageQualityAuditor.orientedPixelSize(at: sourceInput)
             try PhotoFidelityProcessor.validateScaledSize(width: sourceSize.width, height: sourceSize.height, scale: options.scale)
         }
-        let preparedInput: URL
+        let normalizedInput: URL
         let orientation = ImageQualityAuditor.orientation(at: sourceInput)
         if Self.requiresNormalizedImageInput(sourceInput, orientation: orientation) {
             progress(orientation != 1
                 ? ProgressUpdate(fraction: 0.04, stage: "规范图片方向", detail: "应用 EXIF 方向 \(orientation)，避免竖拍图片旋转")
                 : ProgressUpdate(fraction: 0.05, stage: "转换图片格式", detail: input.lastPathComponent))
-            preparedInput = workRoot.appendingPathComponent("oriented-input.png")
+            normalizedInput = workRoot.appendingPathComponent("oriented-input.png")
             try await Task.detached(priority: .userInitiated) {
-                try ImageQualityAuditor.writeOrientationNormalizedPNG(from: sourceInput, to: preparedInput)
+                try ImageQualityAuditor.writeOrientationNormalizedPNG(from: sourceInput, to: normalizedInput)
             }.value
         } else if options.requiresPhotoFidelityProcessing(for: input) {
-            preparedInput = workRoot.appendingPathComponent("frozen-input").appendingPathExtension(input.pathExtension)
-            try FileManager.default.copyItem(at: sourceInput, to: preparedInput)
+            normalizedInput = workRoot.appendingPathComponent("frozen-input").appendingPathExtension(input.pathExtension)
+            try FileManager.default.copyItem(at: sourceInput, to: normalizedInput)
         } else {
-            preparedInput = input
+            normalizedInput = input
         }
-        let inputSize = try ImageQualityAuditor.orientedPixelSize(at: preparedInput)
+        let inputSize = try ImageQualityAuditor.orientedPixelSize(at: normalizedInput)
         guard inputSize.width > 0, inputSize.height > 0 else {
             throw ProcessorError.invalidMedia("无法读取图片尺寸：\(input.lastPathComponent)")
         }
 
-        progress(ProgressUpdate(fraction: 0.1, stage: options.imageAIStrength == 0 ? "原图插值" : "AI 图片超分", detail: "\(options.model.title) · \(options.scale)x"))
-        let inferenceScale = options.model.inferenceScale(for: options.scale)
-        let inferenceOutput = inferenceScale == options.scale
-            ? stagedOutput
-            : workRoot.appendingPathComponent("native-\(inferenceScale)x.png")
-        if options.imageAIStrength == 0 {
+        let plan = ImageTargetPlan.plan(sourceWidth: inputSize.width, sourceHeight: inputSize.height,
+                                        sizing: options.imageOutputSizing, scale: options.scale)
+        let preparedInput: URL
+        if plan.sourceCrop != nil {
+            try checkCancellation()
+            preparedInput = workRoot.appendingPathComponent("cropped-input.png")
+            let cropOutput = preparedInput
             try await Task.detached(priority: .userInitiated) {
-                try PhotoFidelityProcessor.writeInterpolatedPNG(from: preparedInput, to: stagedOutput, scale: options.scale,
-                    checkCancellation: { try self.checkCancellation() })
+                try plan.writeCroppedPNG(from: normalizedInput, to: cropOutput)
             }.value
         } else {
-          do {
-            try await runRealESRGAN(
-                executable: realESRGAN,
-                input: preparedInput,
-                output: inferenceOutput,
-                models: realESRGANModels,
-                options: options,
-                inferenceScale: inferenceScale,
-                start: 0.1,
-                end: inferenceScale == options.scale ? (options.requiresPhotoFidelityProcessing(for: input) ? 0.93 : 0.96) : 0.9,
-                stage: "AI 图片超分",
-                progress: progress
-            )
-
-            if inferenceScale != options.scale {
-                try checkCancellation()
-                progress(ProgressUpdate(
-                    fraction: 0.91,
-                    stage: "生成目标倍率",
-                    detail: "原生 \(inferenceScale)x 推理 → 高质量 \(options.scale)x"
-                ))
-                _ = try await runner.run(
-                    executable: ffmpeg,
-                    arguments: [
-                        "-hide_banner", "-loglevel", "warning", "-y",
-                        "-i", inferenceOutput.path,
-                        "-frames:v", "1",
-                        "-update", "1",
-                        "-vf", resizeFilter(from: inferenceScale, to: options.scale),
-                        stagedOutput.path,
-                    ],
-                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                    onOutput: logForwarder(stage: "生成目标倍率", progress: progress)
-                )
+            preparedInput = normalizedInput
+        }
+        if plan.exceedsModel {
+            progress(ProgressUpdate(fraction: 0.08, stage: "输出尺寸",
+                detail: "目标超过 4×，AI 放大 4× 后继续用 Lanczos 放大", kind: .log))
+        }
+        if case .display = options.imageOutputSizing {
+            let resizeInput: URL
+            if let requestedScale = plan.requestedScale {
+                let inferenceScale = options.model.inferenceScale(for: requestedScale)
+                let inferenceOutput = workRoot.appendingPathComponent("native-\(inferenceScale)x.png")
+                progress(ProgressUpdate(fraction: 0.1, stage: "AI 图片超分",
+                    detail: "\(options.model.title) · 推理倍率 \(inferenceScale)x", kind: .log))
+                try await runRealESRGAN(executable: realESRGAN, input: preparedInput, output: inferenceOutput,
+                    models: realESRGANModels, options: options, inferenceScale: inferenceScale,
+                    start: 0.1, end: 0.9, stage: "AI 图片超分", progress: progress)
+                resizeInput = inferenceOutput
+            } else {
+                progress(ProgressUpdate(fraction: 0.1, stage: "输出尺寸",
+                    detail: "原图已覆盖目标尺寸，未使用 AI 放大", kind: .log))
+                resizeInput = preparedInput
             }
-          } catch {
-            throw error
-          }
+            try checkCancellation()
+            let actualSize = try ImageQualityAuditor.orientedPixelSize(at: resizeInput)
+            if plan.requestedScale != nil && actualSize.width == plan.finalWidth && actualSize.height == plan.finalHeight {
+                try FileManager.default.moveItem(at: resizeInput, to: stagedOutput)
+            } else {
+                try await resizeDisplayImage(resizeInput, to: stagedOutput, plan: plan, ffmpeg: ffmpeg, progress: progress)
+            }
+        } else {
+            progress(ProgressUpdate(fraction: 0.1, stage: options.imageAIStrength == 0 ? "原图插值" : "AI 图片超分", detail: "\(options.model.title) · \(options.scale)x"))
+            let inferenceScale = options.model.inferenceScale(for: options.scale)
+            let inferenceOutput = inferenceScale == options.scale
+                ? stagedOutput
+                : workRoot.appendingPathComponent("native-\(inferenceScale)x.png")
+            if options.imageAIStrength == 0 {
+                try await Task.detached(priority: .userInitiated) {
+                    try PhotoFidelityProcessor.writeInterpolatedPNG(from: preparedInput, to: stagedOutput, scale: options.scale,
+                        checkCancellation: { try self.checkCancellation() })
+                }.value
+            } else {
+              do {
+                try await runRealESRGAN(
+                    executable: realESRGAN,
+                    input: preparedInput,
+                    output: inferenceOutput,
+                    models: realESRGANModels,
+                    options: options,
+                    inferenceScale: inferenceScale,
+                    start: 0.1,
+                    end: inferenceScale == options.scale ? (options.requiresPhotoFidelityProcessing(for: input) ? 0.93 : 0.96) : 0.9,
+                    stage: "AI 图片超分",
+                    progress: progress
+                )
+
+                if inferenceScale != options.scale {
+                    try checkCancellation()
+                    progress(ProgressUpdate(
+                        fraction: 0.91,
+                        stage: "生成目标倍率",
+                        detail: "原生 \(inferenceScale)x 推理 → 高质量 \(options.scale)x"
+                    ))
+                    _ = try await runner.run(
+                        executable: ffmpeg,
+                        arguments: [
+                            "-hide_banner", "-loglevel", "warning", "-y",
+                            "-i", inferenceOutput.path,
+                            "-frames:v", "1",
+                            "-update", "1",
+                            "-vf", resizeFilter(from: inferenceScale, to: options.scale),
+                            stagedOutput.path,
+                        ],
+                        maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                        onOutput: logForwarder(stage: "生成目标倍率", progress: progress)
+                    )
+                }
+              } catch {
+                throw error
+              }
+            }
         }
         try checkCancellation()
         guard FileManager.default.fileExists(atPath: stagedOutput.path) else {
@@ -571,8 +614,8 @@ extension MediaProcessor {
             let quality = try await validateImageOutput(
                 stagedOutput,
                 input: preparedInput,
-                expectedWidth: inputSize.width * options.scale,
-                expectedHeight: inputSize.height * options.scale,
+                expectedWidth: plan.finalWidth,
+                expectedHeight: plan.finalHeight,
                 profile: .faithful,
                 ffmpeg: ffmpeg
             )
@@ -587,7 +630,7 @@ extension MediaProcessor {
         }
         let encoded = try encodeImageOutput(
             stagedOutput, in: workRoot, options: options,
-            expectedWidth: inputSize.width * options.scale, expectedHeight: inputSize.height * options.scale,
+            expectedWidth: plan.finalWidth, expectedHeight: plan.finalHeight,
             input: input, progress: progress
         )
         let committedOutput = try commitValidatedOutput(
@@ -604,6 +647,18 @@ extension MediaProcessor {
             input: input
         ))
         return committedOutput
+    }
+
+    package func resizeDisplayImage(
+        _ input: URL, to output: URL, plan: ImageTargetPlan, ffmpeg: URL, progress: @escaping ProgressHandler
+    ) async throws {
+        try checkCancellation()
+        _ = try await runner.run(executable: ffmpeg, arguments: [
+            "-hide_banner", "-loglevel", "warning", "-y", "-i", input.path,
+            "-frames:v", "1", "-update", "1", "-vf",
+            "scale=\(plan.finalWidth):\(plan.finalHeight):flags=lanczos", output.path,
+        ], maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+        onOutput: logForwarder(stage: "生成目标尺寸", progress: progress))
     }
 
     package func encodeImageOutput(
