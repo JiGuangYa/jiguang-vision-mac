@@ -428,7 +428,7 @@ private struct PlannedCropOverlay: View {
             }
             .fill(.black.opacity(0.45), style: FillStyle(eoFill: true))
             Path { $0.addRect(rect) }.stroke(.white, style: StrokeStyle(lineWidth: 1, dash: [6, 4]))
-            Text("保留区域 · 输出 \(plan.finalWidth)×\(plan.finalHeight)")
+            Text("保留区域 · 输出 \(plan.pixelSizeText)")
                 .font(.caption).foregroundStyle(.white)
                 .padding(6).background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
                 .frame(maxWidth: max(1, rect.width - 12), alignment: .leading)
@@ -436,7 +436,7 @@ private struct PlannedCropOverlay: View {
         }
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("保留区域，输出 \(plan.finalWidth)×\(plan.finalHeight)")
+        .accessibilityLabel("保留区域，输出 \(plan.pixelSizeText)")
         .accessibilityIdentifier("workspace.preview.plannedCrop")
     }
 }

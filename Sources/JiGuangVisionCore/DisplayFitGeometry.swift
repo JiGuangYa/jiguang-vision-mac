@@ -14,6 +14,7 @@ public struct DisplayTarget: Codable, Sendable, Hashable {
     }
 
     public var isValid: Bool { (1...32768).contains(width) && (1...32768).contains(height) }
+    public var pixelSizeText: String { "\(String(width))×\(String(height))" }
     public static let presets = [
         DisplayTarget(width: 3840, height: 2160, name: "4K"),
         DisplayTarget(width: 5120, height: 2880, name: "5K"),
@@ -61,7 +62,7 @@ public enum ImageOutputSizing: Codable, Sendable, Hashable {
         switch self {
         case .scale: return "按倍率"
         case .display(let target, let fit):
-            return "适配显示器 · \(target.width)×\(target.height) · \(fit == .fill ? "填满" : "完整保留")"
+            return "适配显示器 · \(target.pixelSizeText) · \(fit == .fill ? "填满" : "完整保留")"
         }
     }
 }
@@ -83,6 +84,8 @@ public struct ImageTargetPlan: Sendable, Equatable {
     public let finalHeight: Int
     public let exceedsModel: Bool
     public let normalizedSourceRegion: CGRect
+
+    public var pixelSizeText: String { "\(String(finalWidth))×\(String(finalHeight))" }
 
     /// Callers validate source dimensions and the saved target before planning.
     public static func plan(sourceWidth: Int, sourceHeight: Int, sizing: ImageOutputSizing, scale: Int) -> Self {

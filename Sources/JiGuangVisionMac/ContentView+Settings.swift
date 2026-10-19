@@ -317,7 +317,7 @@ extension ContentView {
             )) {
                 ForEach(displayCatalog.menuTargets(selected: target), id: \.self) { item in
                     let disconnected = item.displayUUID != nil && displayCatalog.screen(for: item) == nil
-                    Text("\(item.name)\(disconnected ? "（未连接）" : "") · \(item.width)×\(item.height)").tag(item)
+                    Text("\(item.name)\(disconnected ? "（未连接）" : "") · \(item.pixelSizeText)").tag(item)
                 }
             }
             .accessibilityIdentifier("settings.displayTarget")

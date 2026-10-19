@@ -7,6 +7,11 @@ import JiGuangVisionCore
 extension SelfTest {
     static func runDisplayFitTests(into failures: inout [String]) async {
         let target = DisplayTarget.presets[0]
+        let textTarget = DisplayTarget(width: 4096, height: 2304, name: "测试显示器")
+        check(textTarget.pixelSizeText == "4096×2304", "显示器像素尺寸文本不含千位分隔符", into: &failures)
+        let textPlan = ImageTargetPlan.plan(sourceWidth: 2048, sourceHeight: 1152,
+            sizing: .display(DisplayTarget(width: 4096, height: 4096, name: "测试边界"), .fit), scale: 2)
+        check(textPlan.pixelSizeText == "4096×2304", "规划尺寸文本使用最终像素且不含千位分隔符", into: &failures)
         func plan(_ width: Int, _ height: Int, _ fit: DisplayFit = .fill) -> ImageTargetPlan {
             ImageTargetPlan.plan(sourceWidth: width, sourceHeight: height, sizing: .display(target, fit), scale: 3)
         }
