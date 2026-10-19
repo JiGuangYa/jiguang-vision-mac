@@ -41,7 +41,7 @@ JiGuang Vision 是面向 Apple Silicon 的原生 macOS 本地 AI 影像增强工
 
 ## 发布判断
 
-当前待发布版本为 `v1.4.0` / build 31：包含 v1.2.0 预览优先工作台、v1.3.0 照片“低 AI 感”预设与文字保护，以及液态玻璃界面、视频超分耗时预估、帧精确分段、安装加固、Swift 6 与 FFmpeg 源代码合规等改动。Sparkle appcast 中最新正式版本仍为 `v1.1.0`，v1.2.0 与 v1.3.0 未正式发布；正式 Release 状态以 GitHub 发布结果为准，不把本地 ad-hoc 包等同于 Developer ID 公证发行版。
+当前版本为 `v1.5.0` / build 32，于 2026-10-19 以 ad-hoc 签名的 GitHub 下载包发布。它包含未正式推送的 v1.4.0 的全部改动，以及并入 WallpaperLift 的壁纸功能：HEIC/JPEG/AVIF 输出与 Display P3 校正、照片快速模型与显存不足时的分块重试、适配显示器、结果配对与前后对比、设为壁纸、完成提醒与全屏对比。本机没有 Developer ID 证书，也没有 Sparkle EdDSA 私钥，因此本版本未经公证，appcast 中最新版本仍为 `v1.1.0`，已安装用户不会收到自动更新。恢复 Developer ID 证书、公证凭据和 Sparkle 私钥后，才能发布可自动更新的公证版本。
 
 ## v1.1.0 验收基线
 
