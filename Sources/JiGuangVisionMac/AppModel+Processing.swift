@@ -150,6 +150,9 @@ extension AppModel {
         processingTask = Task { [weak self] in
             guard let self else { return }
             do {
+                let sourceSizes = await Task.detached {
+                    selectedMode.expectsImages ? inputs.map { ComparisonImagePipeline.pixelSize(at: $0) } : []
+                }.value
                 let report = try await processor.processBatch(
                     inputs: inputs,
                     mode: selectedMode,
@@ -187,6 +190,23 @@ extension AppModel {
                     $0.path.localizedStandardCompare($1.path) == .orderedAscending
                 }
                 self.completedOutputPaths = Set(self.completedOutputs.map { $0.standardizedFileURL.path })
+                if selectedMode.expectsImages {
+                    let results = await Task.detached {
+                        report.completions.map { completion in
+                            let source = inputs.firstIndex(of: completion.input).flatMap { sourceSizes[$0] }
+                            let region = source.map {
+                                ImageTargetPlan.plan(sourceWidth: $0.width, sourceHeight: $0.height,
+                                    sizing: selectedOptions.imageOutputSizing, scale: selectedOptions.scale).normalizedSourceRegion
+                            } ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+                            return ImageResult(input: completion.input, output: completion.output,
+                                sizing: selectedOptions.imageOutputSizing, sourceRegion: region, completedAt: Date(),
+                                sourceSize: source, outputSize: ComparisonImagePipeline.pixelSize(at: completion.output))
+                        }
+                    }.value
+                    self.imageResults.append(contentsOf: results)
+                    if self.selectedImageResultID == nil { self.selectedImageResultID = results.first?.id }
+                    if report.failures.isEmpty, !results.isEmpty { self.showsImageResults = true }
+                }
                 self.failedItems = report.failures
                 self.selectedFiles = report.failures.map(\.input)
                 self.retainFolderDiscoveryMarkersForCurrentQueue()

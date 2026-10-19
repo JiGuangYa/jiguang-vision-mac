@@ -326,44 +326,79 @@ struct WorkspaceQueue: View {
                         resize(to: height + (direction == .increment ? 20 : -20))
                     }
             } else { Divider() }
-            HStack(spacing: 8) {
-                Button { expanded.toggle() } label: {
-                    Label("素材队列", systemImage: expanded ? "chevron.down" : "chevron.right")
-                }
-                .visionIconButtonStyle()
-                .accessibilityValue(expanded ? "已展开" : "已折叠")
-                .help(expanded ? "折叠素材队列，扩大预览空间" : "展开素材队列")
-                .accessibilityIdentifier("workspace.queue.toggle")
-                Text("\(model.selectedFiles.count) 个文件").foregroundStyle(.secondary)
-                    .accessibilityIdentifier("workspace.queue.count")
-                Spacer()
-                Button("清空", action: model.clearFiles)
-                    .visionIconButtonStyle()
-                    .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen)
-                    .accessibilityLabel("清空任务列表")
-                    .accessibilityIdentifier("queue.clear")
-            }.font(.caption.weight(.medium)).padding(.horizontal, 16).padding(.vertical, 10)
-            if expanded {
-                List(selection: Binding<URL?>(
-                    get: { model.browsingURL },
-                    set: { if let url = $0 { model.selectBrowsingFile(url) } }
-                )) {
-                    ForEach(model.selectedFiles, id: \.self) { url in
-                        WorkspaceQueueRow(
-                            url: url,
-                            previewRevision: url == model.browsingURL ? previewRevision : 0,
-                            canRemove: !model.isProcessing && !model.isScanningFiles && !model.isTaskConfigurationFrozen,
-                            owner: model
-                        )
-                        .equatable()
-                        .tag(url)
+            if model.mode.expectsImages {
+                Picker("浏览内容", selection: $model.showsImageResults) {
+                    Text("队列").tag(false)
+                    Text("结果（\(model.imageResults.count)）").tag(true)
+                }.pickerStyle(.segmented).padding(.horizontal, 16).padding(.top, 6)
+                    .accessibilityIdentifier("workspace.queueResultsToggle")
+            }
+            if model.mode.expectsImages && model.showsImageResults {
+                HStack {
+                    Text("结果（\(model.imageResults.count)）")
+                        .accessibilityIdentifier("result.count")
+                    Spacer()
+                    Button("清除结果列表", action: model.clearImageResults)
+                        .accessibilityIdentifier("result.clear")
+                }.font(.caption).padding(.horizontal, 16).padding(.vertical, 8)
+                List(selection: Binding<UUID?>(get: { model.selectedImageResultID }, set: model.selectImageResult)) {
+                    ForEach(model.imageResults) { result in
+                        HStack {
+                            Text(result.input.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                            Spacer()
+                            Text("\(result.dimensions) · \(result.output.pathExtension.uppercased())")
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                        .tag(result.id)
+                        .accessibilityIdentifier("result.item.\(result.input.lastPathComponent)")
+                        .contextMenu {
+                            Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([result.output]) }
+                            ResultWallpaperMenu(result: result, model: model)
+                            Button("从列表移除") { model.removeImageResult(result.id) }
+                        }
                     }
+                }.listStyle(.inset).frame(height: max(60, height - 72))
+                    .accessibilityIdentifier("result.list")
+            } else {
+                HStack(spacing: 8) {
+                    Button { expanded.toggle() } label: {
+                        Label("素材队列", systemImage: expanded ? "chevron.down" : "chevron.right")
+                    }
+                    .visionIconButtonStyle()
+                    .accessibilityValue(expanded ? "已展开" : "已折叠")
+                    .help(expanded ? "折叠素材队列，扩大预览空间" : "展开素材队列")
+                    .accessibilityIdentifier("workspace.queue.toggle")
+                    Text("\(model.selectedFiles.count) 个文件").foregroundStyle(.secondary)
+                        .accessibilityIdentifier("workspace.queue.count")
+                    Spacer()
+                    Button("清空", action: model.clearFiles)
+                        .visionIconButtonStyle()
+                        .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen)
+                        .accessibilityLabel("清空任务列表")
+                        .accessibilityIdentifier("queue.clear")
+                }.font(.caption.weight(.medium)).padding(.horizontal, 16).padding(.vertical, 10)
+                if expanded && !model.selectedFiles.isEmpty {
+                    List(selection: Binding<URL?>(
+                        get: { model.browsingURL },
+                        set: { if let url = $0 { model.selectBrowsingFile(url) } }
+                    )) {
+                        ForEach(model.selectedFiles, id: \.self) { url in
+                            WorkspaceQueueRow(
+                                url: url,
+                                previewRevision: url == model.browsingURL ? previewRevision : 0,
+                                canRemove: !model.isProcessing && !model.isScanningFiles && !model.isTaskConfigurationFrozen,
+                                owner: model
+                            )
+                            .equatable()
+                            .tag(url)
+                        }
+                    }
+                    .listStyle(.inset)
+                    // One content background under the floating glass controls.
+                    .scrollContentBackground(accessibility.floatsControlsOnGlass ? .hidden : .automatic)
+                    .frame(height: max(60, height - 42))
+                    .accessibilityIdentifier("queue.list")
                 }
-                .listStyle(.inset)
-                // One content background under the floating glass controls.
-                .scrollContentBackground(accessibility.floatsControlsOnGlass ? .hidden : .automatic)
-                .frame(height: max(60, height - 42))
-                .accessibilityIdentifier("queue.list")
             }
         }
     }

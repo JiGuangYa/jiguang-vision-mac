@@ -65,6 +65,10 @@ struct SelfTest {
             return
         }
 
+        if arguments.count == 4, arguments[1] == "--comparison-batch-fixture" {
+            exit(await runComparisonBatchFixture(root: URL(fileURLWithPath: arguments[2]), grouped: arguments[3] == "grouped"))
+        }
+
         var failures: [String] = []
 
         await runProcessRunnerTests(into: &failures)
@@ -73,6 +77,7 @@ struct SelfTest {
         await runRealESRGANRetryTests(into: &failures)
         runImageOutputFormatTests(into: &failures)
         await runDisplayFitTests(into: &failures)
+        await runComparisonTests(into: &failures)
         runVideoChunkTests(into: &failures)
         runPreviewCropTests(into: &failures)
         runPhotoFidelityTests(into: &failures)
@@ -87,7 +92,10 @@ struct SelfTest {
         await runGenerativeTests(into: &failures)
 
         let batchReport = BatchProcessingReport(
-            outputs: [URL(fileURLWithPath: "/tmp/a-output.png"), URL(fileURLWithPath: "/tmp/c-output.png")],
+            completions: [
+                BatchProcessingCompletion(input: URL(fileURLWithPath: "/tmp/a.png"), output: URL(fileURLWithPath: "/tmp/a-output.png")),
+                BatchProcessingCompletion(input: URL(fileURLWithPath: "/tmp/c.png"), output: URL(fileURLWithPath: "/tmp/c-output.png"))
+            ],
             failures: [BatchProcessingFailure(input: URL(fileURLWithPath: "/tmp/b.png"), message: "测试失败")]
         )
         check(batchReport.attemptedCount == 3, "批量报告统计全部尝试项", into: &failures)

@@ -1163,6 +1163,27 @@ func runSmokeTest() -> Int32 {
                 find(root, identifier: "processing.failureCount") == nil &&
                 find(root, identifier: "processing.retryFailures") == nil
         }
+        try require("workspace.queueResultsToggle")
+        try require("result.count", label: "结果（2）")
+        let resultList = try element("result.list")
+        func resultRows(_ node: AXUIElement) -> [AXUIElement] {
+            if attribute(node, kAXRoleAttribute as CFString) as? String == kAXRowRole as String { return [node] }
+            let children = attribute(node, kAXChildrenAttribute as CFString) as? [AXUIElement] ?? []
+            return children.flatMap(resultRows)
+        }
+        guard let resultRow = resultRows(resultList).last else {
+            throw SmokeFailure.message("结果列表没有可选择的行")
+        }
+        let selectionStatus = AXUIElementSetAttributeValue(resultRow, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+        guard selectionStatus == .success else { throw SmokeFailure.message("无法选择结果行") }
+        try waitFor("选中结果后显示对比控件", application: application) {
+            find(root, identifier: "result.compare.mode") != nil
+                && find(root, identifier: "result.setWallpaper") != nil
+        }
+        try require("result.compare.mode")
+        try require("result.setWallpaper")
+        // Never press the wallpaper action. The isolated app also injects a
+        // no-op workspace as a second guard against changing the real desktop.
         guard FileManager.default.fileExists(atPath: repairedOutput.path),
               imageHasPixelSize(repairedOutput, width: 48, height: 40) else {
             throw SmokeFailure.message("修复后的失败项没有生成可完整解码的 2x 输出")

@@ -172,7 +172,7 @@ extension MediaProcessor {
                         guard let firstInput = groupInputs.first else {
                             return FaithfulImageJobOutcome(
                                 index: resultIndex,
-                                report: BatchProcessingReport(outputs: [], failures: [])
+                                report: BatchProcessingReport(completions: [], failures: [])
                             )
                         }
                         let base = Double(job.inputRange.lowerBound) / Double(inputs.count)
@@ -227,7 +227,7 @@ extension MediaProcessor {
         }
 
         return BatchProcessingReport(
-            outputs: reports.compactMap { $0 }.flatMap(\.outputs),
+            completions: reports.compactMap { $0 }.flatMap(\.completions),
             failures: reports.compactMap { $0 }.flatMap(\.failures)
         )
     }

@@ -372,11 +372,13 @@ extension MediaProcessor {
             }
         }
 
-        let outputs = outputsByIndex.compactMap { $0 }
+        let completions = inputs.enumerated().compactMap { index, input in
+            outputsByIndex[index].map { BatchProcessingCompletion(input: input, output: $0) }
+        }
         let failures = inputs.enumerated().compactMap { index, input -> BatchProcessingFailure? in
             failuresByIndex[index].map { BatchProcessingFailure(input: input, message: $0) }
         }
-        return BatchProcessingReport(outputs: outputs, failures: failures)
+        return BatchProcessingReport(completions: completions, failures: failures)
     }
 
     func processGenerativeImage(

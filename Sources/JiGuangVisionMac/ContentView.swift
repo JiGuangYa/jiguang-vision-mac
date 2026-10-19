@@ -246,14 +246,18 @@ struct ContentView: View {
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if model.selectedFiles.isEmpty {
+            if model.selectedFiles.isEmpty && !(model.mode.expectsImages && !model.imageResults.isEmpty) {
                 dropZone
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .padding(24)
             } else {
                 GeometryReader { content in
                     VStack(spacing: 0) {
-                        if let url = model.browsingURL {
+                        if let result = model.selectedImageResult {
+                            ResultComparisonView(result: result, model: model)
+                                .id(result.id)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if let url = model.browsingURL {
                             WorkspaceCanvas(url: url, outputSizing: model.options.imageOutputSizing, isProcessing: model.isProcessing, onLoadStarted: { model.workspacePreviewDidStart(url) }) { media in
                                 // Refresh the selected thumbnail after a new
                                 // decode or retry, including missing sources.
@@ -262,6 +266,10 @@ struct ContentView: View {
                                 workspacePreviewRevision &+= 1
                             }
                                 .id(url)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                        if model.browsingURL == nil && model.selectedImageResult == nil {
+                            Text(model.showsImageResults ? "选择一条结果查看对比" : "队列为空")
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
                         WorkspaceQueue(model: model, previewRevision: workspacePreviewRevision,

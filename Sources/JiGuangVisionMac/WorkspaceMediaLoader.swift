@@ -96,6 +96,12 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
     private var peakDecodes = 0
     private var completedDecodes = 0
     private var pressureSource: DispatchSourceMemoryPressure?
+    private var memoryPressureHandler: (@Sendable () -> Void)?
+    /// The app can release other caches without coupling this loader to Core.
+    var onMemoryPressure: (@Sendable () -> Void)? {
+        get { lock.withLock { memoryPressureHandler } }
+        set { lock.withLock { memoryPressureHandler = newValue } }
+    }
     var cachedByteCount: Int { lock.withLock { cost } }
 
     struct Diagnostics: Sendable {
@@ -117,6 +123,9 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
         source.setEventHandler { [weak self] in
             guard let self, let events = self.pressureSource?.data else { return }
             self.setCacheConstrained(events.contains(.warning) || events.contains(.critical))
+            if events.contains(.warning) || events.contains(.critical) {
+                self.onMemoryPressure?()
+            }
         }
         source.resume()
     }
