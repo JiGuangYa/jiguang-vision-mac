@@ -1,0 +1,237 @@
+import CryptoKit
+import Foundation
+import JiGuangVisionCore
+
+extension SelfTest {
+    static func runUpdateTests(into failures: inout [String]) {
+        runUpdateDownloadPolicyTests(into: &failures)
+        do {
+            let json = """
+            {"version":"1.6.0","build":113,"minimumSystemVersion":"13.0",
+             "archive":"JiGuang-Vision-1.6.0-113.zip","length":123,"signature":"c2ln","notes":"更新说明"}
+            """
+            let decoded = try JSONDecoder().decode(UpdateManifest.self, from: Data(json.utf8))
+            check(decoded.build == 113 && decoded.length == 123 && decoded.notes == "更新说明"
+                  && decoded.archiveURL(relativeTo: UpdateConfiguration.feedURL)?.absoluteString
+                    == "https://apps.jiguang.fun/updates/vision/JiGuang-Vision-1.6.0-113.zip",
+                  "更新清单解码并将 ZIP 定位到同级目录", into: &failures)
+            for archive in ["", "../other.zip", "sub/app.zip", "/app.zip", ".hidden.zip", "app.dmg"] {
+                check(updateManifest(archive: archive).archiveURL(relativeTo: UpdateConfiguration.feedURL) == nil,
+                      "更新清单拒绝文件名：\(archive)", into: &failures)
+            }
+            let withoutNotes = try JSONDecoder().decode(UpdateManifest.self, from: Data(json.replacingOccurrences(of: ",\"notes\":\"更新说明\"", with: "").utf8))
+            check(withoutNotes.notes == nil, "更新说明可以省略", into: &failures)
+            check(decoded.runsOnThisSystem && updateManifest(system: "10").runsOnThisSystem,
+                  "更新最低系统版本接受已支持系统", into: &failures)
+            for system in ["99.0", "next", "", "13..0", "-1", "13.0.0.1"] {
+                check(!updateManifest(system: system).runsOnThisSystem,
+                      "更新最低系统版本拒绝：\(system)", into: &failures)
+            }
+
+            let key = Curve25519.Signing.PrivateKey()
+            let publicKey = key.publicKey.rawRepresentation.base64EncodedString()
+            let data = Data("archive".utf8)
+            let signature = try key.signature(for: data).base64EncodedString()
+            check(UpdateInstaller.isValidSignature(signature, of: data, publicKey: publicKey),
+                  "更新签名接受正确密钥和内容", into: &failures)
+            check(!UpdateInstaller.isValidSignature(signature, of: Data("archivE".utf8), publicKey: publicKey),
+                  "更新签名拒绝篡改内容", into: &failures)
+            let otherSignature = try Curve25519.Signing.PrivateKey().signature(for: data).base64EncodedString()
+            check(!UpdateInstaller.isValidSignature(otherSignature, of: data, publicKey: publicKey)
+                  && !UpdateInstaller.isValidSignature("not base64", of: data, publicKey: publicKey)
+                  && !UpdateInstaller.isValidSignature(signature, of: data, publicKey: "invalid"),
+                  "更新签名拒绝其他密钥与无效编码", into: &failures)
+            check(UpdateInstaller.teamIdentifierMatches(nil, required: nil)
+                  && UpdateInstaller.teamIdentifierMatches("TEAM", required: nil),
+                  "临时签名不要求 Team ID", into: &failures)
+            check(UpdateInstaller.teamIdentifierMatches("TEAM", required: "TEAM"),
+                  "更新 Team ID 接受相同团队", into: &failures)
+            check(!UpdateInstaller.teamIdentifierMatches("OTHER", required: "TEAM")
+                  && !UpdateInstaller.teamIdentifierMatches(nil, required: "TEAM"),
+                  "更新 Team ID 拒绝不同或缺失团队", into: &failures)
+
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("jgv-update-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let fixture = UpdateFixture(root: root, key: key)
+            let (archive, manifest) = try fixture.makeUpdate(build: 113)
+            let staged = try fixture.stage(archive, manifest)
+            check(staged.manifest == manifest && staged.bundleURL.lastPathComponent == "JiGuang Vision.app",
+                  "更新暂存接受签名有效的新应用", into: &failures)
+
+            func rejects(_ name: String, _ operation: () throws -> Void) {
+                do {
+                    try operation()
+                    check(false, name, into: &failures)
+                } catch {
+                    check(true, name, into: &failures)
+                }
+            }
+            rejects("更新暂存拒绝不匹配的 Team ID") {
+                _ = try fixture.stage(archive, manifest, team: "TEAM")
+            }
+            rejects("更新暂存拒绝长度不符") {
+                _ = try fixture.stage(archive, UpdateManifest(
+                    version: manifest.version, build: manifest.build, minimumSystemVersion: "13.0",
+                    archive: manifest.archive, length: manifest.length + 1, signature: manifest.signature
+                ))
+            }
+            var tampered = try Data(contentsOf: archive)
+            tampered[tampered.count / 2] ^= 0xFF
+            let tamperedArchive = root.appendingPathComponent("tampered.zip")
+            try tampered.write(to: tamperedArchive)
+            rejects("更新暂存拒绝篡改后的 ZIP 签名") { _ = try fixture.stage(tamperedArchive, manifest) }
+            for (name, build, manifestBuild, identifier, signed) in [
+                ("旧构建", 111, 111, UpdateFixture.bundleIdentifier, true),
+                ("相同构建", 112, 112, UpdateFixture.bundleIdentifier, true),
+                ("清单与实际构建不同", 113, 114, UpdateFixture.bundleIdentifier, true),
+                ("其他应用", 113, 113, "com.example.Other", true),
+                ("未签名应用", 113, 113, UpdateFixture.bundleIdentifier, false),
+            ] {
+                let (candidate, metadata) = try fixture.makeUpdate(
+                    build: build, manifestBuild: manifestBuild, identifier: identifier, signed: signed
+                )
+                rejects("更新暂存拒绝\(name)") { _ = try fixture.stage(candidate, metadata) }
+            }
+            let emptyZIP = root.appendingPathComponent("empty.zip")
+            let emptyDirectory = root.appendingPathComponent("not-an-app")
+            try FileManager.default.createDirectory(at: emptyDirectory, withIntermediateDirectories: true)
+            try Data("test".utf8).write(to: emptyDirectory.appendingPathComponent("file"))
+            try UpdateFixture.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", emptyDirectory.path, emptyZIP.path])
+            rejects("更新暂存拒绝没有应用的 ZIP") {
+                _ = try fixture.stage(emptyZIP, fixture.metadata(for: emptyZIP, build: 113))
+            }
+            let multiple = root.appendingPathComponent("multiple")
+            try fixture.makeApp(at: multiple.appendingPathComponent("First.app"), build: 113)
+            try fixture.makeApp(at: multiple.appendingPathComponent("Second.app"), build: 113)
+            let multipleZIP = root.appendingPathComponent("multiple.zip")
+            try UpdateFixture.run("/usr/bin/ditto", ["-c", "-k", multiple.path, multipleZIP.path])
+            rejects("更新暂存拒绝多个顶层应用") {
+                _ = try fixture.stage(multipleZIP, fixture.metadata(for: multipleZIP, build: 113))
+            }
+
+            let installed = root.appendingPathComponent("Applications/JiGuang Vision.app")
+            try fixture.makeApp(at: installed, build: 112)
+            try UpdateInstaller.install(staged, replacing: installed)
+            let info = try PropertyListSerialization.propertyList(
+                from: Data(contentsOf: installed.appendingPathComponent("Contents/Info.plist")), format: nil
+            ) as? [String: Any]
+            check(info?["CFBundleVersion"] as? String == "113"
+                  && !FileManager.default.fileExists(atPath: staged.bundleURL.path)
+                  && !FileManager.default.fileExists(atPath: UpdateInstaller.swapURL(for: installed).path),
+                  "更新原子替换后新包就位并删除 swap 包", into: &failures)
+            check(UpdateInstaller.swapURL(for: installed).lastPathComponent == ".JiGuang Vision.app.update"
+                  && UpdateInstaller.canReplaceWithoutAuthorization(installed) && UpdateInstaller.canUpdate(installed),
+                  "可写安装目录可直接更新，swap 名称正确", into: &failures)
+            check(!UpdateInstaller.canUpdate(URL(fileURLWithPath: "/private/var/folders/xy/AppTranslocation/ABC/d/JiGuang Vision.app")),
+                  "隔离运行的应用不能更新", into: &failures)
+        } catch {
+            check(false, "自动更新自检夹具失败：\(error.localizedDescription)", into: &failures)
+        }
+    }
+
+    private static func runUpdateDownloadPolicyTests(into failures: inout [String]) {
+        let retryableCodes: [URLError.Code] = [
+            .networkConnectionLost, .timedOut, .notConnectedToInternet,
+            .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .secureConnectionFailed,
+        ]
+        for code in retryableCodes {
+            check(UpdateDownloadPolicy.isRetryable(URLError(code)),
+                  "更新下载重试网络错误：\(code.rawValue)", into: &failures)
+        }
+        let nonRetryableCodes: [URLError.Code] = [
+            .cancelled, .badServerResponse, .badURL, .unsupportedURL,
+            .cannotCreateFile, .cannotWriteToFile, .cannotMoveFile, .serverCertificateUntrusted,
+        ]
+        for code in nonRetryableCodes {
+            check(!UpdateDownloadPolicy.isRetryable(URLError(code)),
+                  "更新下载不重试取消、响应或本地错误：\(code.rawValue)", into: &failures)
+        }
+        check(UpdateDownloadPolicy.isRetryable(NSError(domain: NSURLErrorDomain, code: URLError.networkConnectionLost.rawValue)),
+              "更新下载识别桥接的网络错误", into: &failures)
+        check(!UpdateDownloadPolicy.isRetryable(CancellationError())
+              && !UpdateDownloadPolicy.isRetryable(CocoaError(.fileWriteNoPermission))
+              && !UpdateDownloadPolicy.isRetryable(UpdateInstaller.UpdateError.invalidSignature),
+              "更新下载不重试任务取消、文件写入或校验失败", into: &failures)
+
+        let delays: [(Int, Duration?)] = [
+            (-1, nil), (0, nil), (1, .seconds(5)), (2, .seconds(15)), (3, .seconds(45)), (4, nil), (5, nil),
+        ]
+        for (attempt, delay) in delays {
+            check(UpdateDownloadPolicy.retryDelay(afterAttempt: attempt) == delay,
+                  "更新下载第 \(attempt) 次失败的退避时间与停止条件", into: &failures)
+        }
+        for (statusCode, initial, resumed) in [
+            (200, true, true), (206, false, true), (204, false, false),
+            (301, false, false), (404, false, false), (416, false, false),
+            (429, false, false), (500, false, false),
+        ] {
+            check(UpdateDownloadPolicy.acceptsStatusCode(statusCode, resuming: false) == initial,
+                  "更新清单与首次下载的 HTTP 状态：\(statusCode)", into: &failures)
+            check(UpdateDownloadPolicy.acceptsStatusCode(statusCode, resuming: true) == resumed,
+                  "更新续传的 HTTP 状态：\(statusCode)", into: &failures)
+        }
+    }
+
+    private static func updateManifest(archive: String = "JiGuang-Vision.zip", system: String = "13.0") -> UpdateManifest {
+        UpdateManifest(version: "1.6.0", build: 113, minimumSystemVersion: system, archive: archive, length: 1, signature: "")
+    }
+}
+
+private struct UpdateFixture {
+    static let bundleIdentifier = "com.jiguang.visionmac"
+    let root: URL
+    let key: Curve25519.Signing.PrivateKey
+
+    func stage(_ archive: URL, _ manifest: UpdateManifest, team: String? = nil) throws -> StagedUpdate {
+        try UpdateInstaller.stage(
+            archive: archive, manifest: manifest, publicKey: key.publicKey.rawRepresentation.base64EncodedString(),
+            into: root.appendingPathComponent("staged-\(UUID().uuidString)"),
+            bundleIdentifier: Self.bundleIdentifier, currentBuild: 112, requiredTeamIdentifier: team
+        )
+    }
+
+    func makeUpdate(build: Int, manifestBuild: Int? = nil, identifier: String = Self.bundleIdentifier, signed: Bool = true) throws -> (URL, UpdateManifest) {
+        let source = root.appendingPathComponent("build-\(UUID().uuidString)/JiGuang Vision.app")
+        try makeApp(at: source, build: build, identifier: identifier, signed: signed)
+        let archive = root.appendingPathComponent("JiGuang-Vision-\(UUID().uuidString).zip")
+        try Self.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", source.path, archive.path])
+        return (archive, try metadata(for: archive, build: manifestBuild ?? build))
+    }
+
+    func metadata(for archive: URL, build: Int) throws -> UpdateManifest {
+        let data = try Data(contentsOf: archive)
+        return UpdateManifest(version: "1.6.0", build: build, minimumSystemVersion: "13.0",
+                              archive: archive.lastPathComponent, length: Int64(data.count),
+                              signature: try key.signature(for: data).base64EncodedString())
+    }
+
+    func makeApp(at url: URL, build: Int, identifier: String = Self.bundleIdentifier, signed: Bool = true) throws {
+        let macOS = url.appendingPathComponent("Contents/MacOS")
+        try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
+        let executable = macOS.appendingPathComponent("JiGuangVisionMac")
+        try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: executable.path)
+        let info: [String: Any] = [
+            "CFBundleExecutable": "JiGuangVisionMac", "CFBundleIdentifier": identifier,
+            "CFBundlePackageType": "APPL", "CFBundleVersion": String(build), "CFBundleShortVersionString": "1.6.0"
+        ]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: url.appendingPathComponent("Contents/Info.plist"))
+        if signed { try Self.run("/usr/bin/codesign", ["--force", "--sign", "-", url.path]) }
+        else { try Self.run("/usr/bin/codesign", ["--remove-signature", executable.path]) }
+    }
+
+    static func run(_ executable: String, _ arguments: [String]) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw NSError(domain: "UpdateSelfTests", code: Int(process.terminationStatus),
+                          userInfo: [NSLocalizedDescriptionKey: "夹具命令失败：\(executable)"])
+        }
+    }
+}

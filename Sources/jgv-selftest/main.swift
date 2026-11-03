@@ -89,7 +89,7 @@ struct SelfTest {
         runRecoveryTests(into: &failures)
         runRecoveryBaselineCacheTests(into: &failures)
         runVideoEstimateTests(into: &failures)
-        runUpdateTokenScopeTests(into: &failures)
+        runUpdateTests(into: &failures)
         await runGenerativeTests(into: &failures)
 
         let batchReport = BatchProcessingReport(

@@ -13,15 +13,14 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   fail "当前验证包含 AppKit 与 macOS Info.plist 检查，必须在 macOS 运行"
 fi
 
-for command_name in git swift swiftc plutil awk xmllint sips iconutil; do
+for command_name in git swift swiftc plutil awk sips iconutil; do
   command -v "$command_name" >/dev/null 2>&1 || fail "缺少命令：$command_name"
 done
 [[ -x /usr/libexec/PlistBuddy ]] || fail "缺少 /usr/libexec/PlistBuddy"
 
-version_file="$project_dir/VERSION"
 info_plist="$project_dir/packaging/Info.plist"
 changelog="$project_dir/CHANGELOG.md"
-appcast="$project_dir/appcast.xml"
+update_source="$project_dir/Sources/JiGuangVisionCore/UpdateInstaller.swift"
 model_manifest="$project_dir/Resources/VOSR-COREML-MANIFEST.json"
 installer_source="$project_dir/Sources/JiGuangVisionCore/GenerativeModelInstaller.swift"
 install_models_script="$project_dir/scripts/install-generative-models.sh"
@@ -38,10 +37,8 @@ workspace_media_script="$project_dir/scripts/workspace-media-test.sh"
 workspace_recommendation_script="$project_dir/scripts/workspace-recommendation-test.sh"
 app_icon="$project_dir/Resources/Brand/AppIcon.png"
 
-[[ -f "$version_file" ]] || fail "缺少 VERSION"
 [[ -f "$info_plist" ]] || fail "缺少 packaging/Info.plist"
 [[ -f "$changelog" ]] || fail "缺少 CHANGELOG.md"
-[[ -f "$appcast" ]] || fail "缺少 appcast.xml"
 [[ -f "$model_manifest" ]] || fail "缺少 Resources/VOSR-COREML-MANIFEST.json"
 [[ -f "$installer_source" ]] || fail "缺少 Sources/JiGuangVisionCore/GenerativeModelInstaller.swift"
 [[ -f "$install_models_script" ]] || fail "缺少 scripts/install-generative-models.sh"
@@ -58,20 +55,20 @@ app_icon="$project_dir/Resources/Brand/AppIcon.png"
 [[ -f "$workspace_recommendation_script" ]] || fail "缺少 scripts/workspace-recommendation-test.sh"
 [[ -f "$app_icon" ]] || fail "缺少 Resources/Brand/AppIcon.png"
 
-declared_version="$(tr -d '[:space:]' < "$version_file")"
-[[ "$declared_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-  || fail "VERSION 不是三段式语义版本：$declared_version"
-
+release_version="$("$script_dir/release-version.sh")"
+declared_version="$(sed -n '1p' <<< "$release_version")"
 plutil -lint "$info_plist" >/dev/null
-plist_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info_plist")"
-plist_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$info_plist")"
+if ! swift -e '
+import Foundation
+let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
+let info = try PropertyListSerialization.propertyList(from: data, format: nil) as! [String: Any]
+exit(info.keys.contains { $0 == "CFBundleShortVersionString" || $0 == "CFBundleVersion" || $0.hasPrefix("SU") } ? 1 : 0)
+' "$info_plist"; then
+  fail "packaging/Info.plist 不得包含版本、构建号或 SU 开头的键"
+fi
 plist_display_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$info_plist")"
 plist_bundle_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$info_plist")"
 plist_icon_file="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$info_plist")"
-[[ "$plist_version" == "$declared_version" ]] \
-  || fail "VERSION（${declared_version}）与 Info.plist（${plist_version}）不一致"
-[[ "$plist_build" =~ ^[1-9][0-9]*$ ]] \
-  || fail "CFBundleVersion 必须是正整数：$plist_build"
 [[ "$plist_display_name" == "JiGuang Vision" ]] || fail "CFBundleDisplayName 必须是 JiGuang Vision"
 [[ "$plist_bundle_name" == "JiGuang Vision" ]] || fail "CFBundleName 必须是 JiGuang Vision"
 [[ "$plist_icon_file" == "AppIcon.icns" ]] || fail "CFBundleIconFile 必须是 AppIcon.icns"
@@ -83,67 +80,20 @@ icon_alpha="$(sips -g hasAlpha "$app_icon" | awk '/hasAlpha:/{print $2}')"
   || fail "AppIcon.png 必须是 1024 × 1024"
 [[ "$icon_alpha" == "yes" ]] || fail "AppIcon.png 必须包含透明通道"
 
-feed_url="$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$info_plist")"
-public_update_key="$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$info_plist")"
-automatic_checks="$(/usr/libexec/PlistBuddy -c 'Print :SUEnableAutomaticChecks' "$info_plist")"
-send_profile="$(/usr/libexec/PlistBuddy -c 'Print :SUSendProfileInfo' "$info_plist")"
-verify_before_extraction="$(/usr/libexec/PlistBuddy -c 'Print :SUVerifyUpdateBeforeExtraction' "$info_plist")"
-require_signed_feed="$(/usr/libexec/PlistBuddy -c 'Print :SURequireSignedFeed' "$info_plist")"
-signed_feed_expiration="$(/usr/libexec/PlistBuddy -c 'Print :SUSignedFeedFailureExpirationInterval' "$info_plist")"
-[[ "$feed_url" == https://* ]] || fail "Sparkle 更新源必须使用 HTTPS"
-[[ "$automatic_checks" == "true" ]] || fail "必须启用 Sparkle 自动检查更新"
-[[ "$send_profile" == "false" ]] || fail "Sparkle 不得发送系统画像"
-[[ "$verify_before_extraction" == "true" ]] \
-  || fail "必须在解压前验证 Sparkle 更新签名"
-[[ "$require_signed_feed" == "true" ]] || fail "必须强制验证 Sparkle feed 签名"
-[[ "$signed_feed_expiration" == "0" ]] \
-  || fail "Sparkle feed 签名失败必须 fail closed（过期时间为 0）"
+feed_url="$(sed -n 's/.*static let feedURL = URL(string: "\([^"]*\)".*/\1/p' "$update_source")"
+[[ "$feed_url" == "https://apps.jiguang.fun/updates/vision/update.json" ]] || fail "更新源必须是正式地址"
+swiftc -typecheck "$script_dir/update-signing.swift" || fail "更新签名脚本无法通过 typecheck"
+bash -n "$script_dir/publish-update.sh" "$script_dir/release-version.sh" || fail "更新发布与版本脚本语法错误"
+
+public_update_key="$(sed -n 's/.*static let publicKey = "\([^"]*\)".*/\1/p' "$update_source")"
 if ! swift -e '
 import Foundation
-guard let key = Data(base64Encoded: CommandLine.arguments[1]), key.count == 32 else {
-  throw NSError(domain: "ProjectValidation", code: 1)
-}
+guard let key = Data(base64Encoded: CommandLine.arguments[1]), key.count == 32 else { exit(1) }
 ' "$public_update_key"; then
-  fail "SUPublicEDKey 不是 32 字节 Ed25519 公钥"
-fi
-xmllint --noout "$appcast"
-grep -q '<!-- sparkle-signatures:' "$appcast" \
-  || fail "appcast.xml 缺少 Sparkle feed 签名"
-
-appcast_state="$(swift -e '
-import Foundation
-
-let document = try XMLDocument(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
-let currentVersion = CommandLine.arguments[2]
-let currentBuild = Int(CommandLine.arguments[3])!
-var maximumBuild = 0
-var exactCurrentEntry = false
-var conflictingCurrentEntry = false
-for case let item as XMLElement in try document.nodes(forXPath: "//*[local-name()=\"item\"]") {
-    func childValue(_ name: String) throws -> String? {
-        try item.nodes(forXPath: "./*[local-name()=\"\(name)\"]").first?.stringValue
-    }
-    guard let buildText = try childValue("version"), let build = Int(buildText) else { continue }
-    maximumBuild = max(maximumBuild, build)
-    if try childValue("shortVersionString") == currentVersion {
-        if build == currentBuild {
-            exactCurrentEntry = true
-        } else {
-            conflictingCurrentEntry = true
-        }
-    }
-}
-print("\(maximumBuild)\t\(exactCurrentEntry ? 1 : 0)\t\(conflictingCurrentEntry ? 1 : 0)")
-' "$appcast" "$declared_version" "$plist_build")" \
-  || fail "无法解析 appcast 版本序列"
-IFS=$'\t' read -r appcast_max_build appcast_has_current appcast_conflicts <<< "$appcast_state"
-[[ "$appcast_conflicts" == "0" ]] \
-  || fail "appcast 中同一短版本对应了不同 CFBundleVersion"
-if [[ "$appcast_has_current" == "0" && "$plist_build" -le "$appcast_max_build" ]]; then
-  fail "未发布构建号 $plist_build 必须严格大于 appcast 最大构建号 $appcast_max_build"
+  fail "UpdateConfiguration.publicKey 不是 32 字节 Base64 Ed25519 公钥（发布前必须替换占位符）"
 fi
 
-changelog_heading_count="$(grep -Fc "## [$declared_version] - " "$changelog" || true)"
+changelog_heading_count="$(awk -v heading="## [$declared_version] - " 'index($0, heading) == 1 { count++ } END { print count+0 }' "$changelog")"
 [[ "$changelog_heading_count" == "1" ]] \
   || fail "CHANGELOG 必须且只能包含一个 $declared_version 发布标题"
 
@@ -255,8 +205,8 @@ done
 for required_script in record-bundled-components.sh package-third-party-sources.sh; do
   [[ -x "$project_dir/scripts/$required_script" ]] || fail "缺少可执行脚本 scripts/$required_script"
 done
-grep -Fq "dist/release/JiGuang-Vision-third-party-sources.tar.gz" "$project_dir/.github/workflows/ci.yml" \
-  || fail "Release 流程没有上传第三方源代码包"
+grep -Fq "dist/JiGuang-Vision-third-party-sources.tar.gz" "$project_dir/.github/workflows/ci.yml" \
+  || fail "CI 流程没有上传第三方源代码包"
 
 if ! awk '
   /^swift - <<.SWIFT.$/ {
@@ -318,4 +268,4 @@ fi
   fi
 )
 
-echo "项目验证通过：版本/构建一致、清单有效且与安装器 16 项哈希一致、模型安装与打包脚本按清单校验、Shell 语法正确、第三方源代码说明与发布流程一致、GUI 驱动可编译、预览合成、素材缓存与推荐回归通过、Swift 包可解析"
+echo "项目验证通过：自动版本与更新配置有效、签名脚本可编译、清单与安装器 16 项哈希一致、模型脚本按清单校验、Shell 语法正确、第三方源代码说明与 CI 一致、GUI 驱动可编译、预览合成、素材缓存与推荐回归通过、Swift 包可解析"

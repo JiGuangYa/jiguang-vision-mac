@@ -50,6 +50,7 @@ private struct ProcessingLogView: View, Equatable {
 
 struct ContentView: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var updateController: UpdateController
     @StateObject private var fullscreen = ComparisonFullscreenController()
     @StateObject var displayCatalog = DisplayCatalog()
     @VisionAccessibility private var accessibility
@@ -258,6 +259,15 @@ struct ContentView: View {
         // detail minima must never push the bottom actions outside the window.
         GeometryReader { viewport in
           VStack(spacing: 0) {
+            if let update = updateController.readyUpdate,
+               !updateController.isBannerDismissed, !fullscreen.isComparingFullscreen {
+                UpdateBanner(
+                    update: update, currentVersion: updateController.currentVersion,
+                    needsPassword: updateController.needsPassword, canRestart: model.canRestartForUpdate,
+                    restart: updateController.restartToUpdate,
+                    dismiss: { updateController.isBannerDismissed = true }
+                )
+            }
             if model.interruptedSession != nil && !fullscreen.isComparingFullscreen {
                 ScrollView { interruptedSessionPanel.padding(12) }
                     .frame(maxHeight: min(140, viewport.size.height * 0.22))
