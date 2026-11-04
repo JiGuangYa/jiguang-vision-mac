@@ -49,6 +49,18 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Cold-launch odoc events have already been handled by SwiftUI, which creates the main window.
+        // Route subsequent odoc events around SwiftUI's external event handling: on macOS 27.3,
+        // activating this single-instance Window for an external event closes it, and the app
+        // exits when its last window closes. Do not use handlesExternalEvents(matching: []):
+        // with a 27.x SDK, it prevents window creation when cold-launching with files.
+        NSAppleEventManager.shared().setEventHandler(
+            self,
+            andSelector: #selector(handleOpenDocumentsEvent(_:withReplyEvent:)),
+            forEventClass: AEEventClass(kCoreEventClass),
+            andEventID: AEEventID(kAEOpenDocuments)
+        )
+
         guard let instanceLeaseError = instanceLease.acquisitionError else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -68,6 +80,22 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
         model.openExternalURLs(urls)
     }
 
+    @objc private func handleOpenDocumentsEvent(
+        _ event: NSAppleEventDescriptor,
+        withReplyEvent reply: NSAppleEventDescriptor
+    ) {
+        guard let directObject = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject)) else { return }
+        let urls: [URL]
+        if directObject.numberOfItems > 0 {
+            urls = (1...directObject.numberOfItems).compactMap { directObject.atIndex($0)?.fileURLValue }
+        } else {
+            urls = directObject.fileURLValue.map { [$0] } ?? []
+        }
+        guard !urls.isEmpty else { return }
+        application(NSApplication.shared, open: urls)
+    }
+
+    // Shared entry point for cold-launch opens via SwiftUI and runtime opens via the odoc handler.
     func application(_ application: NSApplication, open urls: [URL]) {
         guard instanceLease.isHeld else { return }
         if let model {
