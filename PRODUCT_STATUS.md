@@ -41,7 +41,9 @@ JiGuang Vision 是面向 Apple Silicon 的原生 macOS 本地 AI 影像增强工
 
 ## 发布判断
 
-当前版本为 `v1.5.0` / build 32，于 2026-10-19 以 ad-hoc 签名的 GitHub 下载包发布。它包含未正式推送的 v1.4.0 的全部改动，以及并入 WallpaperLift 的壁纸功能：HEIC/JPEG/AVIF 输出与 Display P3 校正、照片快速模型与显存不足时的分块重试、适配显示器、结果配对与前后对比、设为壁纸、完成提醒与全屏对比。本机尚未配置 Developer ID 证书，因此该下载包未经公证。当前工作分支已改用自托管更新；版本号由标签生成，build 由提交数生成。签名密钥已创建，需要备份到 1Password；发布前还需完成本机打包与端到端安装验收。第一个带新更新机制的版本需在每台 Mac 上手动安装一次。
+当前版本为 `v1.6.0` / build 119，于 2026-11-04 通过 `https://apps.jiguang.fun/updates/vision/update.json` 自托管发布。它用自托管更新替换了旧更新组件和 GitHub 令牌机制，并修复了 macOS 27.3 上应用运行时打开素材会退出的问题。本机尚未配置 Developer ID 证书，因此安装包仍为 ad-hoc 签名、未经公证。1.5.0 及更早版本需要在每台 Mac 上手动安装一次 1.6.0，之后由应用自动更新。签名私钥只在本机登录钥匙串中，必须备份到 1Password。生成式模型包仍从 GitHub `v1.5.0` Release 下载。
+
+`v1.5.0` / build 32 于 2026-10-19 以 ad-hoc 签名的 GitHub 下载包发布，包含未正式推送的 v1.4.0 的全部改动，以及并入 WallpaperLift 的壁纸功能：HEIC/JPEG/AVIF 输出与 Display P3 校正、照片快速模型与显存不足时的分块重试、适配显示器、结果配对与前后对比、设为壁纸、完成提醒与全屏对比。
 
 ## v1.1.0 验收基线
 
