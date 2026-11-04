@@ -378,6 +378,33 @@ func firstVerticalScrollBar(_ element: AXUIElement) -> AXUIElement? {
     return nil
 }
 
+func pumpRunLoop(_ interval: TimeInterval) {
+    let deadline = Date().addingTimeInterval(interval)
+    RunLoop.current.run(until: deadline)
+    let remaining = deadline.timeIntervalSinceNow
+    if remaining > 0 {
+        usleep(useconds_t(remaining * 1_000_000))
+    }
+}
+
+func waitForActivity(
+    _ description: String,
+    application: NSRunningApplication,
+    active: Bool,
+    timeout: TimeInterval = 3
+) throws -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while true {
+        guard !application.isTerminated else {
+            throw SmokeFailure.message("应用在等待\(description)时意外退出")
+        }
+        if application.isActive == active { return true }
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0 else { return false }
+        pumpRunLoop(min(0.1, remaining))
+    }
+}
+
 func waitFor(
     _ description: String,
     application: NSRunningApplication,
@@ -390,7 +417,7 @@ func waitFor(
             throw SmokeFailure.message("应用在等待\(description)时意外退出")
         }
         if condition() { return }
-        usleep(100_000)
+        pumpRunLoop(0.1)
     } while Date() < deadline
     throw SmokeFailure.message("等待\(description)超时")
 }
@@ -1084,7 +1111,18 @@ func runSmokeTest() -> Int32 {
         try waitFor("完成提醒夹具就绪", application: application) {
             FileManager.default.fileExists(atPath: completionGate.path + ".ready")
         }
-        guard application.hide() else { throw SmokeFailure.message("无法将测试应用切到后台") }
+        // On macOS 27.3 hide() can return false even when it takes effect, so
+        // judge by the observed activation state and fall back to Finder.
+        _ = application.hide()
+        if try !waitForActivity("应用进入后台", application: application, active: false) {
+            guard let finder = NSRunningApplication.runningApplications(
+                withBundleIdentifier: "com.apple.finder"
+            ).first else {
+                throw SmokeFailure.message("找不到正在运行的 Finder，无法通过激活 Finder 将测试应用切到后台")
+            }
+            print("测试应用 3 秒后仍处于活跃状态，回退到激活 Finder 以切到后台")
+            _ = finder.activate(options: [])
+        }
         try waitFor("应用进入后台", application: application) { !application.isActive }
         try FileManager.default.removeItem(at: completionGate)
         let badgeLog = URL(fileURLWithPath: testHome).appendingPathComponent("completion-badge.log")
@@ -1097,8 +1135,12 @@ func runSmokeTest() -> Int32 {
               badgeEvents.contains("progress:none\n") else {
             throw SmokeFailure.message("Dock 没有按文件完成/失败递减到零")
         }
-        application.unhide()
-        application.activate(options: [])
+        _ = application.unhide()
+        _ = application.activate(options: [])
+        if try !waitForActivity("应用回到前台", application: application, active: true) {
+            print("测试应用 3 秒后仍未激活，回退到 AX 将应用切到前台")
+            _ = AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        }
         try waitFor("回到应用清除结果角标", application: application) {
             guard application.isActive, let log = try? String(contentsOf: badgeLog, encoding: .utf8) else { return false }
             return log.hasSuffix("active:none\n")
