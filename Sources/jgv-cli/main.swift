@@ -479,15 +479,6 @@ struct JiGuangVisionCLI {
             return version
         }
 
-        let sourceVersion = URL(
-            fileURLWithPath: FileManager.default.currentDirectoryPath,
-            isDirectory: true
-        ).appendingPathComponent("VERSION")
-        if let version = try? String(contentsOf: sourceVersion, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !version.isEmpty {
-            return version
-        }
         return "开发版"
     }
 }

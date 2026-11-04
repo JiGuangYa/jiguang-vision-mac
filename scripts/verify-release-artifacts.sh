@@ -53,7 +53,6 @@ done
 source_app="$1"
 source_zip="$2"
 app_name="$(basename "$source_app")"
-declared_version="$(tr -d '[:space:]' < "$project_dir/VERSION")"
 
 [[ "$(uname -s)" == "Darwin" ]] || fail "只能在 macOS 上验证应用签名"
 for command_name in codesign ditto file otool unzip xcrun; do
@@ -62,6 +61,10 @@ done
 [[ -d "$source_app" ]] || fail "找不到应用：$source_app"
 [[ -f "$source_zip" ]] || fail "找不到 ZIP：$source_zip"
 [[ -f "$source_app/Contents/Info.plist" ]] || fail "应用缺少 Info.plist"
+declared_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$source_app/Contents/Info.plist")"
+declared_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$source_app/Contents/Info.plist")"
+[[ "$declared_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$declared_build" =~ ^[1-9][0-9]*$ ]] \
+  || fail "应用版本或构建号无效"
 
 if unzip -Z1 "$source_zip" | awk '/^\// || /(^|\/)\.\.($|\/)/ { bad=1 } END { exit !bad }'; then
   fail "ZIP 包含绝对路径或路径穿越项"
@@ -91,40 +94,20 @@ xattr -cr "$loose_app" "$zip_app"
 verify_app() {
   local app="$1"
   local label="$2"
-  local plist_version plist_display_name plist_icon_file signature_info candidate_signature feed_url public_key sparkle_version
-  local verify_before_extraction require_signed_feed signed_feed_expiration
+  local plist_version plist_build plist_display_name plist_icon_file signature_info candidate_signature
   local executable build_details platform sdk_version
 
   plist_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
   [[ "$plist_version" == "$declared_version" ]] \
-    || fail "${label} 版本为 ${plist_version}，与 VERSION $declared_version 不一致"
+    || fail "${label} 版本为 ${plist_version}，与待验证应用 $declared_version 不一致"
+  plist_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")"
+  [[ "$plist_build" == "$declared_build" ]] || fail "$label 的构建号与待验证应用不一致"
   plist_display_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$app/Contents/Info.plist")"
   plist_icon_file="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$app/Contents/Info.plist")"
   [[ "$plist_display_name" == "JiGuang Vision" ]] || fail "$label 的产品名称不正确：$plist_display_name"
   [[ "$plist_icon_file" == "AppIcon.icns" ]] || fail "$label 的图标声明不正确：$plist_icon_file"
   [[ -f "$app/Contents/Resources/AppIcon.icns" ]] || fail "$label 缺少 AppIcon.icns"
   [[ -f "$app/Contents/Resources/AppIcon.png" ]] || fail "$label 缺少标题栏品牌图标"
-  feed_url="$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$app/Contents/Info.plist")"
-  [[ "$feed_url" == "https://raw.githubusercontent.com/JiGuangYa/jiguang-vision-mac/main/appcast.xml" ]] \
-    || fail "$label 的私有仓库更新源不正确：$feed_url"
-  public_key="$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$app/Contents/Info.plist")"
-  [[ "$(printf '%s' "$public_key" | base64 --decode | wc -c | tr -d ' ')" == "32" ]] \
-    || fail "$label 的 SUPublicEDKey 不是 32-byte Ed25519 公钥"
-  verify_before_extraction="$(/usr/libexec/PlistBuddy -c 'Print :SUVerifyUpdateBeforeExtraction' "$app/Contents/Info.plist")"
-  require_signed_feed="$(/usr/libexec/PlistBuddy -c 'Print :SURequireSignedFeed' "$app/Contents/Info.plist")"
-  signed_feed_expiration="$(/usr/libexec/PlistBuddy -c 'Print :SUSignedFeedFailureExpirationInterval' "$app/Contents/Info.plist")"
-  [[ "$verify_before_extraction" == "true" ]] \
-    || fail "$label 未启用解压前更新签名验证"
-  [[ "$require_signed_feed" == "true" ]] || fail "$label 未强制验证签名 feed"
-  [[ "$signed_feed_expiration" == "0" ]] \
-    || fail "$label 的签名 feed 失败策略不是 fail closed"
-  [[ -f "$app/Contents/Frameworks/Sparkle.framework/Resources/Info.plist" ]] \
-    || fail "$label 缺少 Sparkle.framework Info.plist"
-  sparkle_version="$(
-    /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
-      "$app/Contents/Frameworks/Sparkle.framework/Resources/Info.plist"
-  )"
-  [[ "$sparkle_version" == "2.9.2" ]] || fail "$label 嵌入的 Sparkle 版本不是 2.9.2：$sparkle_version"
   codesign --verify --deep --strict --verbose=2 "$app"
   signature_info="$(codesign -dv --verbose=4 "$app" 2>&1)"
   if [[ "$expected_signature" == "ad-hoc" ]]; then
@@ -166,7 +149,6 @@ verify_app() {
   [[ -x "$app/Contents/Resources/tools/ffprobe" ]] || fail "$label 缺少 FFprobe"
   [[ -x "$app/Contents/Resources/tools/realesrgan-ncnn-vulkan" ]] || fail "$label 缺少 Real-ESRGAN"
   [[ -x "$app/Contents/Resources/tools/rife-ncnn-vulkan" ]] || fail "$label 缺少 RIFE"
-  [[ -f "$app/Contents/Resources/licenses/SPARKLE-LICENSE.txt" ]] || fail "$label 缺少 Sparkle 完整许可证"
 
   [[ -f "$app/Contents/Resources/licenses/REAL-ESRGAN-BSD-3-CLAUSE.txt" ]] || fail "$label 缺少 Real-ESRGAN 权重完整许可证"
   cmp -s "$project_dir/Resources/REAL-ESRGAN-BSD-3-CLAUSE.txt" "$app/Contents/Resources/licenses/REAL-ESRGAN-BSD-3-CLAUSE.txt" \

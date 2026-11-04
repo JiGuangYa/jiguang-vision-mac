@@ -22,21 +22,6 @@ output_zip="$2"
 [[ -d "$app_path" && -f "$app_path/Contents/Info.plist" ]] || fail "找不到有效应用：$app_path"
 main_executable="$app_path/Contents/MacOS/JiGuangVisionMac"
 [[ -x "$main_executable" ]] || fail "应用缺少主程序"
-sparkle_framework="$app_path/Contents/Frameworks/Sparkle.framework"
-sparkle_binary="$(find "$sparkle_framework/Versions" -mindepth 2 -maxdepth 2 -type f -name Sparkle -print -quit)"
-[[ -n "$sparkle_binary" ]] || fail "应用缺少 Sparkle.framework 主二进制"
-sparkle_version_dir="$(dirname "$sparkle_binary")"
-sparkle_installer="$sparkle_version_dir/XPCServices/Installer.xpc"
-sparkle_downloader="$sparkle_version_dir/XPCServices/Downloader.xpc"
-sparkle_autoupdate="$sparkle_version_dir/Autoupdate"
-sparkle_updater="$sparkle_version_dir/Updater.app"
-for sparkle_component in \
-  "$sparkle_installer" \
-  "$sparkle_downloader" \
-  "$sparkle_autoupdate" \
-  "$sparkle_updater"; do
-  [[ -e "$sparkle_component" ]] || fail "Sparkle 发行结构不完整：$sparkle_component"
-done
 for command_name in codesign ditto file security spctl swift xcrun; do
   command -v "$command_name" >/dev/null 2>&1 || fail "缺少命令：$command_name"
 done
@@ -55,14 +40,11 @@ trap cleanup EXIT
 xattr -cr "$app_path"
 
 # 先签所有裸 Mach-O，再按路径深度由内向外签 bundle，最后签主应用。
-# 这会覆盖 Sparkle 等 Framework 内的 XPC/App 嵌套结构，而不依赖 --deep 的隐式行为。
+# 覆盖 Framework 内的 XPC/App 嵌套结构，不依赖 --deep 的隐式行为。
 while IFS= read -r candidate; do
   if file "$candidate" | grep -q 'Mach-O'; then
     case "$candidate" in
-      */Sparkle.framework/*)
-        continue
-        ;;
-      "$main_executable"|*/Contents/MacOS/*|*/Sparkle.framework/Versions/*/Sparkle)
+      "$main_executable"|*/Contents/MacOS/*)
         continue
         ;;
     esac
@@ -77,9 +59,6 @@ done < <(find "$app_path/Contents" -type f)
 
 while IFS=$'\t' read -r _depth bundle; do
   [[ -n "$bundle" ]] || continue
-  case "$bundle" in
-    "$sparkle_framework"|"$sparkle_framework"/*) continue ;;
-  esac
   codesign --force \
     --sign "$JGV_DEVELOPER_ID_APPLICATION" \
     --options runtime \
@@ -94,35 +73,6 @@ done < <(
     | awk '{ path=$0; depth=gsub("/", "/", path); print depth "\t" $0 }' \
     | sort -rn
 )
-
-# Sparkle 官方手工签名顺序：Installer、Downloader、Autoupdate、Updater、
-# framework。只有 Downloader.xpc 允许保留它自己的 entitlement。
-codesign --force \
-  --sign "$JGV_DEVELOPER_ID_APPLICATION" \
-  --options runtime --timestamp \
-  "$sparkle_installer"
-codesign --force \
-  --sign "$JGV_DEVELOPER_ID_APPLICATION" \
-  --options runtime --timestamp \
-  --preserve-metadata=entitlements \
-  "$sparkle_downloader"
-codesign --force \
-  --sign "$JGV_DEVELOPER_ID_APPLICATION" \
-  --options runtime --timestamp \
-  "$sparkle_autoupdate"
-codesign --force \
-  --sign "$JGV_DEVELOPER_ID_APPLICATION" \
-  --options runtime --timestamp \
-  "$sparkle_updater"
-codesign --force \
-  --sign "$JGV_DEVELOPER_ID_APPLICATION" \
-  --options runtime --timestamp \
-  "$sparkle_framework"
-
-if codesign -d --entitlements :- "$sparkle_autoupdate" 2>/dev/null \
-  | grep -q 'com.apple.application-identifier'; then
-  fail "Sparkle Autoupdate 错误保留了 application-identifier entitlement"
-fi
 
 codesign --force \
   --sign "$JGV_DEVELOPER_ID_APPLICATION" \

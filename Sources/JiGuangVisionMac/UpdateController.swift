@@ -1,126 +1,205 @@
-import Combine
+import AppKit
 import Foundation
 import JiGuangVisionCore
-import Sparkle
+import Security
 
 @MainActor
 final class UpdateController: ObservableObject {
-    private let tokenStore: GitHubUpdateTokenStore
-    private let standardController: SPUStandardUpdaterController
-    private let requestPolicy: UpdateRequestPolicy
+    @Published private(set) var isChecking = false
+    @Published private(set) var readyUpdate: StagedUpdate?
+    @Published var isBannerDismissed = false
 
-    @Published private(set) var hasGitHubToken = false
-    /// Mirrors Sparkle's KVO-observable flag so the menu item and settings
-    /// button re-enable when a check finishes, not on an unrelated refresh.
-    @Published private(set) var canCheckForUpdates = false
-    @Published private(set) var tokenStatusMessage: String?
-    @Published private var settingsRevision = 0
+    let appURL: URL
+    let currentVersion: String
+    private let bundleIdentifier: String?
+    private let currentBuild: Int?
+    private let feedURL: URL
+    private let updatesDirectory: URL
+    private let environment: [String: String]
+    private let session = URLSession(configuration: .ephemeral)
+    private weak var model: AppModel?
+    private var periodicCheck: Task<Void, Never>?
 
-    init(tokenStore: GitHubUpdateTokenStore = GitHubUpdateTokenStore()) {
-        self.tokenStore = tokenStore
-        let requestPolicy = UpdateRequestPolicy()
-        self.requestPolicy = requestPolicy
-        standardController = SPUStandardUpdaterController(
-            startingUpdater: false,
-            updaterDelegate: requestPolicy,
-            userDriverDelegate: nil
-        )
-        reloadAuthorizationHeader()
-        standardController.updater.publisher(for: \.canCheckForUpdates)
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$canCheckForUpdates)
-        standardController.startUpdater()
+    init(bundle: Bundle = .main, defaults: UserDefaults = .standard) {
+        appURL = bundle.bundleURL
+        bundleIdentifier = bundle.bundleIdentifier
+        currentVersion = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "开发版"
+        currentBuild = (bundle.infoDictionary?["CFBundleVersion"] as? String).flatMap(Int.init)
+        environment = ProcessInfo.processInfo.environment
+        feedURL = Self.feedOverride(in: defaults) ?? UpdateConfiguration.feedURL
+        updatesDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(bundle.bundleIdentifier ?? "com.jiguang.visionmac", isDirectory: true)
+            .appendingPathComponent("Updates", isDirectory: true)
     }
 
-    var automaticallyChecksForUpdates: Bool {
-        standardController.updater.automaticallyChecksForUpdates
+    var isEnabled: Bool {
+        appURL.pathExtension == "app" && bundleIdentifier != nil && currentBuild != nil
+            && environment["JGV_UI_SMOKE_TEST_ROOT"] == nil && environment["JGV_DISABLE_UPDATES"] != "1"
     }
 
-    var automaticallyDownloadsUpdates: Bool {
-        standardController.updater.automaticallyDownloadsUpdates
-    }
+    var needsPassword: Bool { !UpdateInstaller.canReplaceWithoutAuthorization(appURL) }
 
-    var allowsAutomaticDownloads: Bool {
-        standardController.updater.allowsAutomaticUpdates
+    func start(model: AppModel) {
+        self.model = model
+        guard isEnabled, model.processInstanceLease.isHeld, periodicCheck == nil else { return }
+        // A previous staged build was not installed; fetch and verify it again.
+        try? FileManager.default.removeItem(at: updatesDirectory)
+        if UpdateInstaller.canUpdate(appURL) {
+            try? FileManager.default.removeItem(at: UpdateInstaller.swapURL(for: appURL))
+        }
+        periodicCheck = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            while !Task.isCancelled {
+                await self?.check(userInitiated: false)
+                try? await Task.sleep(for: UpdateConfiguration.checkInterval)
+            }
+        }
     }
 
     func checkForUpdates() {
-        standardController.checkForUpdates(nil)
+        Task { await check(userInitiated: true) }
     }
 
-    func setAutomaticallyChecksForUpdates(_ enabled: Bool) {
-        standardController.updater.automaticallyChecksForUpdates = enabled
-        settingsRevision &+= 1
-    }
-
-    func setAutomaticallyDownloadsUpdates(_ enabled: Bool) {
-        standardController.updater.automaticallyDownloadsUpdates = enabled
-        settingsRevision &+= 1
-    }
-
-    func refreshSettings() {
-        reloadAuthorizationHeader()
-        settingsRevision &+= 1
-    }
-
-    @discardableResult
-    func saveGitHubToken(_ token: String) -> Bool {
-        do {
-            try tokenStore.save(token)
-            reloadAuthorizationHeader()
-            tokenStatusMessage = hasGitHubToken ? "访问令牌已安全保存到 macOS 钥匙串。" : "未保存令牌。"
-            return hasGitHubToken
-        } catch {
-            tokenStatusMessage = error.localizedDescription
-            return false
+    func restartToUpdate() {
+        guard isEnabled, UpdateInstaller.canUpdate(appURL), let update = readyUpdate else { return }
+        guard model?.canRestartForUpdate == true else {
+            UpdateAlerts.showBusy()
+            return
         }
-    }
-
-    func removeGitHubToken() {
         do {
-            try tokenStore.remove()
-            reloadAuthorizationHeader()
-            tokenStatusMessage = "已从 macOS 钥匙串移除访问令牌。"
-        } catch {
-            tokenStatusMessage = error.localizedDescription
-        }
-    }
-
-    private func reloadAuthorizationHeader() {
-        do {
-            if let token = try tokenStore.token() {
-                standardController.updater.httpHeaders = [
-                    "Accept": "application/octet-stream",
-                    "Authorization": "Bearer \(token)",
-                ]
-                hasGitHubToken = true
+            if needsPassword {
+                try UpdateInstaller.installWithAdministratorPrivileges(update, replacing: appURL)
             } else {
-                standardController.updater.httpHeaders = ["Accept": "application/octet-stream"]
-                hasGitHubToken = false
+                try UpdateInstaller.install(update, replacing: appURL)
             }
+            readyUpdate = nil
+            try UpdateInstaller.relaunch(appURL)
+            NSApp.terminate(nil)
+        } catch is CancellationError {
+            return
         } catch {
-            standardController.updater.httpHeaders = ["Accept": "application/octet-stream"]
-            hasGitHubToken = false
-            tokenStatusMessage = error.localizedDescription
-        }
-    }
-}
-
-/// Keeps the GitHub token on GitHub. Sparkle sends `httpHeaders` with the
-/// feed, update and release-notes requests. The feed URL is fixed in
-/// Info.plist, but the other two come from the appcast, so the token is
-/// removed from an update download outside GitHub and release notes
-/// outside GitHub are not fetched while a token is set.
-@MainActor
-final class UpdateRequestPolicy: NSObject, SPUUpdaterDelegate {
-    func updater(_ updater: SPUUpdater, willDownloadUpdate item: SUAppcastItem, with request: NSMutableURLRequest) {
-        if !UpdateTokenScope.allowsToken(for: request.url) {
-            request.setValue(nil, forHTTPHeaderField: "Authorization")
+            UpdateAlerts.showFailure(error)
         }
     }
 
-    func updater(_ updater: SPUUpdater, shouldDownloadReleaseNotesForUpdate updateItem: SUAppcastItem) -> Bool {
-        guard updater.httpHeaders?["Authorization"] != nil, let url = updateItem.releaseNotesURL else { return true }
-        return UpdateTokenScope.allowsToken(for: url)
+    func installReadyUpdateOnQuit() {
+        periodicCheck?.cancel()
+        guard isEnabled, model?.processInstanceLease.isHeld == true,
+              UpdateInstaller.canUpdate(appURL), let update = readyUpdate, !needsPassword else { return }
+        readyUpdate = nil
+        try? UpdateInstaller.install(update, replacing: appURL)
+    }
+
+    private func check(userInitiated: Bool) async {
+        guard isEnabled, model?.processInstanceLease.isHeld == true, !isChecking,
+              let bundleIdentifier, let currentBuild else { return }
+        guard UpdateInstaller.canUpdate(appURL) else {
+            if userInitiated { UpdateAlerts.showMoveToApplications() }
+            return
+        }
+        isChecking = true
+        defer { isChecking = false }
+        do {
+            let manifest = try await fetchManifest()
+            let newestBuild = max(currentBuild, readyUpdate?.manifest.build ?? 0)
+            guard manifest.build > newestBuild, manifest.runsOnThisSystem else {
+                if userInitiated {
+                    if let readyUpdate { offerRestart(for: readyUpdate) }
+                    else { UpdateAlerts.showUpToDate(version: currentVersion) }
+                }
+                return
+            }
+            let requiredTeamIdentifier = try Self.currentTeamIdentifier()
+            let archive = try await download(manifest)
+            let directory = updatesDirectory.appendingPathComponent(String(manifest.build), isDirectory: true)
+            let update = try await Task.detached(priority: .utility) {
+                defer { try? FileManager.default.removeItem(at: archive) }
+                return try UpdateInstaller.stage(
+                    archive: archive, manifest: manifest, into: directory,
+                    bundleIdentifier: bundleIdentifier, currentBuild: currentBuild,
+                    requiredTeamIdentifier: requiredTeamIdentifier
+                )
+            }.value
+            if let previous = readyUpdate {
+                try? FileManager.default.removeItem(at: previous.bundleURL.deletingLastPathComponent())
+            }
+            readyUpdate = update
+            isBannerDismissed = false
+            if userInitiated { offerRestart(for: update) }
+        } catch {
+            if userInitiated { UpdateAlerts.showFailure(error) }
+        }
+    }
+
+    private func offerRestart(for update: StagedUpdate) {
+        if UpdateAlerts.confirmRestart(for: update, needsPassword: needsPassword) { restartToUpdate() }
+    }
+
+    private func fetchManifest() async throws -> UpdateManifest {
+        let request = URLRequest(url: feedURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        let (data, response) = try await session.data(for: request)
+        try Self.checkStatus(of: response)
+        return try JSONDecoder().decode(UpdateManifest.self, from: data)
+    }
+
+    private func download(_ manifest: UpdateManifest) async throws -> URL {
+        guard let url = manifest.archiveURL(relativeTo: feedURL) else { throw UpdateInstaller.UpdateError.invalidArchive }
+        var attempt = 1
+        var resumeData: Data?
+        while true {
+            try Task.checkCancellation()
+            let temporaryURL: URL
+            let response: URLResponse
+            do {
+                if let resumeData {
+                    (temporaryURL, response) = try await session.download(resumeFrom: resumeData)
+                } else {
+                    (temporaryURL, response) = try await session.download(for: URLRequest(url: url, timeoutInterval: 60))
+                }
+            } catch {
+                guard UpdateDownloadPolicy.isRetryable(error),
+                      let delay = UpdateDownloadPolicy.retryDelay(afterAttempt: attempt) else { throw error }
+                resumeData = (error as? URLError)?.downloadTaskResumeData
+                try await Task.sleep(for: delay)
+                attempt += 1
+                continue
+            }
+            defer { try? FileManager.default.removeItem(at: temporaryURL) }
+            try Self.checkStatus(of: response, resuming: resumeData != nil)
+            try FileManager.default.createDirectory(at: updatesDirectory, withIntermediateDirectories: true)
+            let archive = updatesDirectory.appendingPathComponent(manifest.archive)
+            try? FileManager.default.removeItem(at: archive)
+            try FileManager.default.moveItem(at: temporaryURL, to: archive)
+            return archive
+        }
+    }
+
+    private static func checkStatus(of response: URLResponse, resuming: Bool = false) throws {
+        guard let response = response as? HTTPURLResponse,
+              UpdateDownloadPolicy.acceptsStatusCode(response.statusCode, resuming: resuming) else {
+            throw URLError(.badServerResponse)
+        }
+    }
+
+    private static func currentTeamIdentifier() throws -> String? {
+        var code: SecCode?
+        var staticCode: SecStaticCode?
+        var information: CFDictionary?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
+              SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess else {
+            throw UpdateInstaller.UpdateError.installFailed("无法读取当前应用的代码签名。")
+        }
+        return (information as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String
+    }
+
+    // Only command-line arguments can override the feed; stored preferences cannot.
+    private static func feedOverride(in defaults: UserDefaults) -> URL? {
+        guard let value = defaults.volatileDomain(forName: UserDefaults.argumentDomain)["UpdateFeedURL"] as? String,
+              let url = URL(string: value), url.host != nil,
+              url.scheme == "https" || (url.scheme == "http" && ["localhost", "127.0.0.1"].contains(url.host)) else {
+            return nil
+        }
+        return url
     }
 }

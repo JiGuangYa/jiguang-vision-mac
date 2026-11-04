@@ -53,7 +53,10 @@ cd "$project_dir"
 build_product jgv-cli
 build_product jgv-selftest
 "$selftest" >/dev/null
-assert_equal "$("$cli" version)" "JiGuang Vision $(cat VERSION)" "CLI 版本与发布清单一致"
+packaged_app="$project_dir/dist/JiGuang Vision.app"
+packaged_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$packaged_app/Contents/Info.plist")"
+assert_equal "$("$packaged_app/Contents/Resources/jgv-cli" version)" "JiGuang Vision $packaged_version" "包内 CLI 版本与应用一致"
+assert_equal "$("$cli" version)" "JiGuang Vision 开发版" "裸 CLI 使用开发版标识"
 
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i "testsrc2=size=24x20:rate=1" -frames:v 1 "$test_dir/input.png"

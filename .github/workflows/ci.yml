@@ -32,29 +32,19 @@ on:
         required: false
         type: boolean
         default: false
-      publish_release:
-        description: Commit the signed appcast to main, then publish a new non-overwriting Release
-        required: false
-        type: boolean
-        default: false
-      release_tag:
-        description: Existing v-prefixed git tag used by manual release publishing
-        required: false
-        type: string
-        default: ''
 
 concurrency:
   group: >-
     ${{
       (startsWith(github.ref, 'refs/tags/v') ||
-       (github.event_name == 'workflow_dispatch' && (inputs.run_notarization || inputs.publish_release))) &&
-      format('release-{0}', inputs.release_tag || github.ref_name) ||
+       (github.event_name == 'workflow_dispatch' && inputs.run_notarization)) &&
+      format('release-{0}', github.ref_name) ||
       format('ci-{0}-{1}', github.workflow, github.ref)
     }}
   cancel-in-progress: >-
     ${{
       !(startsWith(github.ref, 'refs/tags/v') ||
-        (github.event_name == 'workflow_dispatch' && (inputs.run_notarization || inputs.publish_release)))
+        (github.event_name == 'workflow_dispatch' && inputs.run_notarization))
     }}
 
 permissions:
@@ -74,37 +64,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Validate exact release ref before expensive work
-        if: >-
-          startsWith(github.ref, 'refs/tags/v') ||
-          (github.event_name == 'workflow_dispatch' && inputs.publish_release)
-        run: |
-          expected_tag="v$(tr -d '[:space:]' < VERSION)"
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            release_tag="$GITHUB_REF_NAME"
-          else
-            [[ "$INPUT_RUN_NOTARIZATION" == "true" ]] || {
-              echo "publish_release 必须与 run_notarization 同时启用。" >&2
-              exit 1
-            }
-            release_tag="$INPUT_RELEASE_TAG"
-          fi
-          [[ "$release_tag" == "$expected_tag" ]] || {
-            echo "发布标签必须精确等于 ${expected_tag}，实际为 ${release_tag:-<空>}。" >&2
-            exit 1
-          }
-          git fetch --no-tags --force origin \
-            "refs/tags/$release_tag:refs/tags/$release_tag"
-          tag_commit="$(git rev-parse "refs/tags/$release_tag^{}")"
-          workflow_commit="$(git rev-parse "$GITHUB_SHA^{}")"
-          [[ "$tag_commit" == "$workflow_commit" ]] || {
-            echo "工作流提交 $workflow_commit 与标签 $release_tag 的提交 $tag_commit 不一致。" >&2
-            exit 1
-          }
-        env:
-          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
-          INPUT_RUN_NOTARIZATION: ${{ inputs.run_notarization }}
+        with:
+          fetch-depth: 0
 
       - name: Prepare native preview test fixtures
         run: |
@@ -128,6 +89,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
 
       # The package uses Swift 6 language mode; the macos-14 image defaults to
       # Xcode 15.4 (Swift 5.10), so select its newest Xcode 16.
@@ -163,6 +126,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
 
       - name: Restore verified AI tool cache
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
@@ -247,6 +212,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
 
       - name: Download verified ad-hoc package
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
@@ -290,6 +257,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
 
       - name: Download verified ad-hoc package
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
@@ -329,6 +298,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
 
       - name: Install media dependencies
         run: |
@@ -378,6 +349,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
 
       - name: Download verified ad-hoc package
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
@@ -419,262 +392,4 @@ jobs:
           path: dist/JiGuang-Vision-notarized.zip
           if-no-files-found: error
           retention-days: 14
-          compression-level: 0
-
-  publish-sparkle-release:
-    name: Publish notarized ZIP and authenticated private-repo appcast
-    if: >-
-      startsWith(github.ref, 'refs/tags/v') ||
-      (github.event_name == 'workflow_dispatch' && inputs.run_notarization && inputs.publish_release)
-    needs: sign-and-notarize
-    runs-on: macos-26
-    timeout-minutes: 60
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout release source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-
-      - name: Resolve tag, bind commit, and load current signed feed
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            release_tag="$GITHUB_REF_NAME"
-          else
-            release_tag="$INPUT_RELEASE_TAG"
-          fi
-          [[ -n "$release_tag" ]] || {
-            echo "手动发布必须提供 release_tag。" >&2
-            exit 1
-          }
-          [[ "$release_tag" == "v$(tr -d '[:space:]' < VERSION)" ]] || {
-            echo "release_tag 与 VERSION 不一致：$release_tag / $(cat VERSION)" >&2
-            exit 1
-          }
-          git fetch --no-tags --force origin \
-            "refs/tags/$release_tag:refs/tags/$release_tag"
-          tag_commit="$(git rev-parse "refs/tags/$release_tag^{}")"
-          workflow_commit="$(git rev-parse "$GITHUB_SHA^{}")"
-          [[ "$tag_commit" == "$workflow_commit" ]] || {
-            echo "工作流提交 $workflow_commit 与标签提交 $tag_commit 不一致。" >&2
-            exit 1
-          }
-          git fetch origin main --depth=1
-          git show origin/main:appcast.xml > "${RUNNER_TEMP}/previous-appcast.xml" || {
-            echo "origin/main 缺少 appcast.xml，禁止发布。" >&2
-            exit 1
-          }
-          echo "RELEASE_TAG=$release_tag" >> "$GITHUB_ENV"
-        env:
-          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
-
-      - name: Download notarized package
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          name: notarized-package-${{ github.run_id }}-${{ github.run_attempt }}
-          path: dist
-
-      - name: Download third-party sources
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          name: third-party-sources-${{ github.run_id }}-${{ github.run_attempt }}
-          path: dist/release
-
-      - name: Preflight Sparkle key, archive, version monotonicity, and signed feed
-        run: |
-          : "${SPARKLE_PRIVATE_KEY:?缺少 SPARKLE_PRIVATE_KEY，禁止上传未签名更新。}"
-          preflight_dir="${RUNNER_TEMP}/sparkle-preflight"
-          mkdir -p "$preflight_dir"
-          ./scripts/generate-appcast.sh \
-            dist/JiGuang-Vision-notarized.zip \
-            "$RELEASE_TAG" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/assets/1" \
-            "$preflight_dir" \
-            "${RUNNER_TEMP}/previous-appcast.xml"
-        env:
-          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
-          JGV_SWIFT_SCRATCH_PATH: ${{ runner.temp }}/jgv-appcast-swift
-
-      - name: Download and verify pinned VOSR model package
-        run: |
-          mkdir -p dist/release
-          gh release download "$VOSR_SOURCE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern JiGuang-VOSR-CoreML.zip \
-            --dir dist/release
-          actual_sha256="$(shasum -a 256 dist/release/JiGuang-VOSR-CoreML.zip | awk '{print $1}')"
-          [[ "$actual_sha256" == "$VOSR_COREML_ARCHIVE_SHA256" ]] || {
-            echo "VOSR ZIP SHA-256 不匹配：$actual_sha256" >&2
-            exit 1
-          }
-          ./scripts/install-generative-models.sh dist/release/JiGuang-VOSR-CoreML.zip
-          echo "VOSR ZIP SHA-256 已匹配固定发行摘要：$actual_sha256"
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VOSR_SOURCE_TAG: ${{ inputs.vosr_release_tag || 'v1.0.26' }}
-
-      - name: Refuse an existing Release before mutation
-        run: |
-          error_file="${RUNNER_TEMP}/release-lookup-error.log"
-          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
-            > /dev/null 2> "$error_file"; then
-            echo "Release $RELEASE_TAG 已存在；正式 Release 不允许覆盖或 clobber。" >&2
-            exit 1
-          fi
-          grep -q 'HTTP 404' "$error_file" || {
-            echo "无法可靠确认 Release 是否存在：" >&2
-            cat "$error_file" >&2
-            exit 1
-          }
-        env:
-          GH_TOKEN: ${{ github.token }}
-
-      - name: Stage draft, commit appcast to main, then publish atomically
-        run: |
-          draft_created=0
-          appcast_pushed=0
-          release_published=0
-          cleanup_failed_release() {
-            status="$?"
-            trap - EXIT
-            if [[ "$status" != "0" && "$draft_created" == "1" ]]; then
-              if [[ "$appcast_pushed" == "0" ]]; then
-                echo "发布失败；删除尚未写入 main feed 的 draft Release。" >&2
-                gh release delete "$RELEASE_TAG" \
-                  --repo "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
-              elif [[ "$release_published" == "0" ]]; then
-                echo "appcast 已安全推送但 draft 发布失败；保留 draft 供立即恢复，禁止删除资产。" >&2
-              fi
-            fi
-            exit "$status"
-          }
-          trap cleanup_failed_release EXIT
-
-          install -m 644 \
-            dist/JiGuang-Vision-notarized.zip \
-            dist/release/JiGuang-Vision.zip
-          gh release create "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --verify-tag \
-            --draft \
-            --title "JiGuang Vision $RELEASE_TAG" \
-            --generate-notes
-          draft_created=1
-          gh release upload "$RELEASE_TAG" \
-            dist/release/JiGuang-Vision.zip \
-            dist/release/JiGuang-VOSR-CoreML.zip \
-            dist/release/JiGuang-Vision-third-party-sources.tar.gz \
-            --repo "$GITHUB_REPOSITORY"
-
-          asset_id="$(
-            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
-              --jq '[.assets[] | select(.name == "JiGuang-Vision.zip")] | if length == 1 then .[0].id else empty end'
-          )"
-          [[ "$asset_id" =~ ^[1-9][0-9]*$ ]] || {
-            echo "无法取得唯一的 JiGuang-Vision.zip asset id。" >&2
-            exit 1
-          }
-          asset_url="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"
-          ./scripts/generate-appcast.sh \
-            dist/JiGuang-Vision-notarized.zip \
-            "$RELEASE_TAG" "$asset_url" dist/release \
-            "${RUNNER_TEMP}/previous-appcast.xml"
-          gh release upload "$RELEASE_TAG" \
-            dist/release/appcast.xml \
-            --repo "$GITHUB_REPOSITORY"
-
-          app_sha256="$(shasum -a 256 dist/release/JiGuang-Vision.zip | awk '{print $1}')"
-          vosr_sha256="$(shasum -a 256 dist/release/JiGuang-VOSR-CoreML.zip | awk '{print $1}')"
-          appcast_sha256="$(shasum -a 256 dist/release/appcast.xml | awk '{print $1}')"
-          sources_sha256="$(shasum -a 256 dist/release/JiGuang-Vision-third-party-sources.tar.gz | awk '{print $1}')"
-          remote_app_digest="$(
-            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
-              --jq '[.assets[] | select(.name == "JiGuang-Vision.zip")] | if length == 1 then .[0].digest else empty end'
-          )"
-          remote_vosr_digest="$(
-            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
-              --jq '[.assets[] | select(.name == "JiGuang-VOSR-CoreML.zip")] | if length == 1 then .[0].digest else empty end'
-          )"
-          remote_appcast_digest="$(
-            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
-              --jq '[.assets[] | select(.name == "appcast.xml")] | if length == 1 then .[0].digest else empty end'
-          )"
-          [[ "$remote_app_digest" == "sha256:$app_sha256" ]] || {
-            echo "GitHub 应用资产摘要不匹配：$remote_app_digest" >&2
-            exit 1
-          }
-          [[ "$remote_vosr_digest" == "sha256:$vosr_sha256" ]] || {
-            echo "GitHub VOSR 资产摘要不匹配：$remote_vosr_digest" >&2
-            exit 1
-          }
-          [[ "$remote_appcast_digest" == "sha256:$appcast_sha256" ]] || {
-            echo "GitHub appcast 资产摘要不匹配：$remote_appcast_digest" >&2
-            exit 1
-          }
-          remote_sources_digest="$(
-            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
-              --jq '[.assets[] | select(.name == "JiGuang-Vision-third-party-sources.tar.gz")] | if length == 1 then .[0].digest else empty end'
-          )"
-          [[ "$remote_sources_digest" == "sha256:$sources_sha256" ]] || {
-            echo "GitHub 第三方源代码资产摘要不匹配：$remote_sources_digest" >&2
-            exit 1
-          }
-
-          main_worktree="${RUNNER_TEMP}/jgv-main-appcast-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          base_main="$(git rev-parse origin/main)"
-          git worktree add --detach "$main_worktree" "$base_main"
-          install -m 644 dist/release/appcast.xml "$main_worktree/appcast.xml"
-          git -C "$main_worktree" config user.name "github-actions[bot]"
-          git -C "$main_worktree" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git -C "$main_worktree" add appcast.xml
-          [[ "$(git -C "$main_worktree" diff --cached --name-only)" == "appcast.xml" ]] || {
-            echo "安全检查失败：appcast 提交必须且只能修改 appcast.xml。" >&2
-            exit 1
-          }
-          if git -C "$main_worktree" diff --cached --quiet; then
-            echo "新 Release 没有产生 appcast 变化，拒绝发布。" >&2
-            exit 1
-          fi
-          git -C "$main_worktree" commit -m "Update Sparkle appcast for $RELEASE_TAG"
-          remote_main="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
-          [[ "$remote_main" == "$base_main" ]] || {
-            echo "main 在发布期间发生变化；未覆盖他人提交。" >&2
-            exit 1
-          }
-          git -C "$main_worktree" push origin HEAD:refs/heads/main
-          appcast_pushed=1
-
-          for attempt in 1 2 3; do
-            if gh release edit "$RELEASE_TAG" \
-              --repo "$GITHUB_REPOSITORY" --draft=false; then
-              release_published=1
-              break
-            fi
-            sleep "$((attempt * 2))"
-          done
-          [[ "$release_published" == "1" ]] || {
-            echo "appcast 已提交 main，但 GitHub draft 连续三次发布失败。" >&2
-            exit 1
-          }
-          [[ "$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" == "false" ]] || {
-            echo "Release 发布后仍处于 draft 状态。" >&2
-            exit 1
-          }
-          trap - EXIT
-          echo "Release 已完成：全预检 → draft 资产 → main appcast → 正式 publish。"
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
-          JGV_SWIFT_SCRATCH_PATH: ${{ runner.temp }}/jgv-appcast-swift
-
-      - name: Upload release evidence
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: sparkle-release-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            dist/release/JiGuang-Vision.zip
-            dist/release/appcast.xml
-          if-no-files-found: error
-          retention-days: 30
           compression-level: 0

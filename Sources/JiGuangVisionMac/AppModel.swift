@@ -253,6 +253,15 @@ final class AppModel: ObservableObject {
         }
     }
 
+    @Published var isWaitingForTermination = false
+
+    /// Shared by the quit path and the updater: no prompt or asynchronous cleanup.
+    var canRestartForUpdate: Bool {
+        processInstanceLease.isHeld && !isWaitingForTermination && !isProcessing && !isGeneratingPreview
+            && !isInstallingGenerativeModels && !isScanningFiles && !isCleaningRecoveryArtifacts
+            && !continuationSavePending && !recoveryCleanupPending
+    }
+
     var canStart: Bool {
         let interruptedSessionIsPrepared = interruptedSession == nil || isTaskConfigurationLocked
         return processInstanceLease.isHeld &&
