@@ -11,12 +11,9 @@ app_bundle="$dist_dir/$app_name"
 zip_bundle="$dist_dir/JiGuang-Vision.zip"
 legacy_app_bundle="$dist_dir/JiGuang Vision Mac.app"
 legacy_zip_bundle="$dist_dir/JiGuang-Vision-Mac.zip"
-declared_version="$(tr -d '[:space:]' < "$project_dir/VERSION")"
-plist_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$project_dir/packaging/Info.plist")"
-if [[ -z "$declared_version" || "$declared_version" != "$plist_version" ]]; then
-  echo "VERSION（${declared_version}）与 Info.plist（${plist_version}）不一致" >&2
-  exit 1
-fi
+release_version="$("$script_dir/release-version.sh")"
+declared_version="$(sed -n '1p' <<< "$release_version")"
+declared_build="$(sed -n '2p' <<< "$release_version")"
 
 # Command Line Tools 27 currently ships a SwiftUI SDK whose @State macro plugin
 # is absent. Prefer the bundled 26.5 SDK in that specific local-only setup;
@@ -135,7 +132,9 @@ stage_app="$stage_dir/$app_name"
 stage_zip="$stage_dir/JiGuang-Vision.zip"
 mkdir -p "$stage_app/Contents/MacOS" "$stage_app/Contents/Frameworks" "$stage_app/Contents/Resources/tools" "$stage_app/Contents/Resources/models/realesrgan" "$stage_app/Contents/Resources/models/rife-v4.6" "$stage_app/Contents/Resources/licenses"
 if [[ "$using_packaged_resources" == "1" ]]; then
-  ditto "$packaged_app_bundle/Contents/Frameworks" "$stage_app/Contents/Frameworks"
+  while IFS= read -r library; do
+    ditto "$library" "$stage_app/Contents/Frameworks/$(basename "$library")"
+  done < <(find "$packaged_app_bundle/Contents/Frameworks" -maxdepth 1 -name '*.dylib')
 fi
 
 install -m 755 "$build_scratch/release/JiGuangVisionMac" "$stage_app/Contents/MacOS/JiGuangVisionMac"
@@ -195,46 +194,6 @@ if [[ -z "$swift_sdkroot" && "$selected_developer_dir" != "/Library/Developer/Co
   fi
 fi
 
-sparkle_dependency="$(
-  otool -L "$main_executable" \
-    | awk '/@rpath\/Sparkle\.framework\// { print $1; exit }'
-)"
-if [[ -z "$sparkle_dependency" ]]; then
-  echo "主程序没有链接 Sparkle.framework；拒绝生成缺少更新运行时的发行包。" >&2
-  exit 1
-fi
-sparkle_source="$build_scratch/release/Sparkle.framework"
-if [[ ! -d "$sparkle_source" ]]; then
-  echo "SwiftPM 构建产物缺少 Sparkle.framework：$sparkle_source" >&2
-  exit 1
-fi
-ditto "$sparkle_source" "$stage_app/Contents/Frameworks/Sparkle.framework"
-if ! otool -l "$main_executable" \
-  | awk '/cmd LC_RPATH/{wanted=1; next} wanted && /path /{print $2; wanted=0}' \
-  | grep -Fx '@executable_path/../Frameworks' >/dev/null; then
-  install_name_tool -add_rpath '@executable_path/../Frameworks' "$main_executable"
-fi
-sparkle_relative="${sparkle_dependency#@rpath/}"
-if [[ ! -f "$stage_app/Contents/Frameworks/$sparkle_relative" ]]; then
-  echo "嵌入后的 Sparkle.framework 无法满足运行时依赖：$sparkle_dependency" >&2
-  exit 1
-fi
-sparkle_framework="$stage_app/Contents/Frameworks/Sparkle.framework"
-sparkle_version_dir="$stage_app/Contents/Frameworks/$(dirname "$sparkle_relative")"
-sparkle_installer="$sparkle_version_dir/XPCServices/Installer.xpc"
-sparkle_downloader="$sparkle_version_dir/XPCServices/Downloader.xpc"
-sparkle_autoupdate="$sparkle_version_dir/Autoupdate"
-sparkle_updater="$sparkle_version_dir/Updater.app"
-for sparkle_component in \
-  "$sparkle_installer" \
-  "$sparkle_downloader" \
-  "$sparkle_autoupdate" \
-  "$sparkle_updater"; do
-  if [[ ! -e "$sparkle_component" ]]; then
-    echo "Sparkle 发行结构不完整：$sparkle_component" >&2
-    exit 1
-  fi
-done
 install -m 755 "$tools_dir/realesrgan-ncnn-vulkan" "$stage_app/Contents/Resources/tools/realesrgan-ncnn-vulkan"
 install -m 755 "$tools_dir/rife-ncnn-vulkan" "$stage_app/Contents/Resources/tools/rife-ncnn-vulkan"
 install -m 755 "$ffmpeg_source" "$stage_app/Contents/Resources/tools/ffmpeg"
@@ -243,6 +202,8 @@ ditto "$models_dir/realesrgan" "$stage_app/Contents/Resources/models/realesrgan"
 install -m 644 "$models_dir/rife-v4.6/flownet.bin" "$stage_app/Contents/Resources/models/rife-v4.6/flownet.bin"
 install -m 644 "$models_dir/rife-v4.6/flownet.param" "$stage_app/Contents/Resources/models/rife-v4.6/flownet.param"
 install -m 644 "$project_dir/packaging/Info.plist" "$stage_app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $declared_version" "$stage_app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $declared_build" "$stage_app/Contents/Info.plist"
 "$script_dir/generate-app-icon.sh" \
   "$project_dir/Resources/Brand/AppIcon.png" \
   "$stage_app/Contents/Resources/AppIcon.icns"
@@ -254,7 +215,6 @@ install -m 644 "$project_dir/Resources/VOSR-DINOV2-APACHE-2.0.txt" "$stage_app/C
 install -m 644 "$project_dir/Resources/STABLE-DIFFUSION-2.1-OPENRAIL++-M.txt" "$stage_app/Contents/Resources/licenses/STABLE-DIFFUSION-2.1-OPENRAIL++-M.txt"
 install -m 644 "$project_dir/Resources/VOSR-COREML-README.md" "$stage_app/Contents/Resources/licenses/VOSR-COREML-README.md"
 install -m 644 "$project_dir/Resources/VOSR-COREML-MANIFEST.json" "$stage_app/Contents/Resources/licenses/VOSR-COREML-MANIFEST.json"
-install -m 644 "$project_dir/Resources/SPARKLE-LICENSE.txt" "$stage_app/Contents/Resources/licenses/SPARKLE-LICENSE.txt"
 
 if [[ -d "$project_dir/vendor/licenses" ]]; then
   ditto "$project_dir/vendor/licenses" "$stage_app/Contents/Resources/licenses"
@@ -301,17 +261,11 @@ rm -f "$bundle_origins"
 
 xattr -cr "$stage_app"
 xattr -d com.apple.FinderInfo "$stage_app" 2>/dev/null || true
-# 显式由内向外签名，覆盖 Sparkle.framework 中的 Updater.app、Autoupdate、
-# XPC Services，以及 Resources 下不会被 codesign --deep 自动识别的命令行工具。
+# 显式由内向外签名，包括 Resources 下不会被 --deep 自动识别的命令行工具。
 while IFS= read -r candidate; do
   if file "$candidate" | grep -q "Mach-O"; then
     case "$candidate" in
-      */Sparkle.framework/*)
-        # Sparkle helpers follow the framework's documented per-component
-        # signing sequence below; their entitlement rules are not uniform.
-        continue
-        ;;
-      "$main_executable"|*/Contents/MacOS/*|*/Sparkle.framework/Versions/*/Sparkle)
+      "$main_executable"|*/Contents/MacOS/*)
         # codesign treats bundle executables as their enclosing bundle. Their
         # wrapper is signed in the depth-sorted pass below after inner code.
         continue
@@ -325,9 +279,6 @@ while IFS= read -r candidate; do
 done < <(find "$stage_app/Contents" -type f)
 while IFS=$'\t' read -r _depth nested_bundle; do
   [[ -n "$nested_bundle" ]] || continue
-  case "$nested_bundle" in
-    "$sparkle_framework"|"$sparkle_framework"/*) continue ;;
-  esac
   codesign --force \
     --sign - \
     --preserve-metadata=entitlements \
@@ -340,17 +291,6 @@ done < <(
     | awk '{ path=$0; depth=gsub("/", "/", path); print depth "\t" $0 }' \
     | sort -rn
 )
-# Sparkle's official manual signing order deliberately preserves entitlements
-# only for Downloader.xpc. In particular, preserving Autoupdate's ad-hoc
-# application-identifier would leave an identifier not owned by our signing
-# identity and can make Developer ID/notarization builds invalid later.
-codesign --force --sign - "$sparkle_installer"
-codesign --force --sign - \
-  --preserve-metadata=entitlements \
-  "$sparkle_downloader"
-codesign --force --sign - "$sparkle_autoupdate"
-codesign --force --sign - "$sparkle_updater"
-codesign --force --sign - "$sparkle_framework"
 codesign --force --sign - "$stage_app"
 codesign --verify --deep --strict "$stage_app"
 ditto -c -k --norsrc --keepParent "$stage_app" "$stage_zip"
@@ -410,7 +350,7 @@ if [[ -d "$previous_app_bundle" ]]; then
 fi
 
 echo "构建完成：$app_bundle"
-echo "版本：$declared_version"
+echo "版本：$declared_version（构建 $declared_build）"
 echo "可分发压缩包：$zip_bundle"
 echo "ZIP 已在隔离 PATH 下通过签名与包内工具验证，松散应用也已通过无扩展属性副本复核。"
 echo "提示：若项目位于 iCloud/文稿，文件提供器稍后可能给松散 app 添加 FinderInfo；分发请使用 ZIP，安装脚本会清理后重新签名。"

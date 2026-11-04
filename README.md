@@ -7,7 +7,7 @@
 - RIFE 视频补帧
 - 先超分、再补帧
 
-应用使用原生 SwiftUI 界面，推理由 Real-ESRGAN ncnn Vulkan 和 RIFE ncnn Vulkan 完成本地执行，Apple Silicon 通过 Vulkan / MoltenVK 使用 Apple GPU；视频解码、硬件编码和音轨处理由 FFmpeg 完成。图片任务还提供独立的实验性 VOSR 0.5B 生成式重绘引擎，使用原生 Core ML/Metal 离线执行，不依赖 Python。应用更新由 Sparkle 2.9.2 提供 EdDSA 签名验证。
+应用使用原生 SwiftUI 界面，推理由 Real-ESRGAN ncnn Vulkan 和 RIFE ncnn Vulkan 完成本地执行，Apple Silicon 通过 Vulkan / MoltenVK 使用 Apple GPU；视频解码、硬件编码和音轨处理由 FFmpeg 完成。图片任务还提供独立的实验性 VOSR 0.5B 生成式重绘引擎，使用原生 Core ML/Metal 离线执行，不依赖 Python。应用从自托管更新源下载更新，通过 Ed25519 与 macOS 代码签名双重验证。
 
 产品代码、界面与处理工作流独立维护；Real-ESRGAN、RIFE、VOSR、FFmpeg 等第三方组件按各自许可证使用，详见版权声明。
 
@@ -39,9 +39,37 @@
 
 ## 自动更新
 
-应用会每天自动检查一次更新，也可以从应用菜单或“设置 → 自动更新”立即检查。更新包必须同时通过 Sparkle Ed25519 签名、应用代码签名和发布门禁；更新检查不会发送系统画像。
+打包后的应用在启动 5 秒后检查一次 `https://apps.jiguang.fun/updates/vision/update.json`，之后每 4 小时检查一次；也可从“JiGuang Vision → 检查更新…”手动检查。检查始终自动启用，设置中只保留完成提醒，不再需要 GitHub 访问令牌。自动检查失败保持静默，手动检查会说明错误、提示已是最新版本或询问是否重新启动。
 
-仓库保持私有时，GitHub 的普通 Release 下载页不能直接作为 Sparkle 下载源。应用因此使用 GitHub API 资产地址，并允许在设置中保存一枚只读 fine-grained token；token 仅保存在本机 macOS 钥匙串，不写入偏好设置、诊断或日志。该 token 只需读取 `JiGuangYa/jiguang-vision-mac` 仓库 Contents 的权限。仓库将来公开后可以移除 token。
+只有 build 更大、且满足最低 macOS 版本的更新才会下载到 `~/Library/Caches/com.jiguang.visionmac/Updates`。下载遇到可重试的网络错误时，优先续传（无续传数据则重新下载），依次等待 5、15、45 秒，总共最多尝试 4 次。解压前校验 ZIP 长度与内置公钥的 Ed25519 签名，解压后校验唯一顶层应用、bundle ID、构建号和全部架构及嵌套代码的严格签名。当前应用有 Team ID 时，新包还必须属于同一团队；ad-hoc 签名没有 Team ID，仍须通过其他全部校验。解压与校验在后台执行，每次启动会清理上次暂存包和残留交换包。
+
+校验完成后，工作区顶部显示“已下载”横幅，全屏对比时隐藏。关闭横幅只隐藏提示。正常退出时通过原子交换安装，也可点击“重新启动以更新”；处理中、预览生成、模型安装、扫描或恢复记录收尾期间不能立即重启。应用或所在目录不可直接写入、或应用属于 root 时，退出不会安装；点击重新启动会请求管理员密码，取消密码提示不会报错。
+
+从只读卷或 Gatekeeper 的 AppTranslocation 目录运行时不更新，需先移到“应用程序”。裸 `swift run`、设置了 `JGV_UI_SMOKE_TEST_ROOT` 的界面测试，以及 `JGV_DISABLE_UPDATES=1` 的进程完全禁用检查、下载与安装。运行时验证脚本会显式设置后者。
+
+测试入口是启动参数 `-UpdateFeedURL <url>`，仅从 UserDefaults 参数域读取；接受 HTTPS，或 `localhost` / `127.0.0.1` 的 HTTP 地址。测试源仍须使用真实更新密钥签名。相关代码和脚本：
+
+- `Sources/JiGuangVisionCore/UpdateManifest.swift`、`UpdateInstaller.swift`：清单、验签、暂存校验与替换。
+- `Sources/JiGuangVisionMac/UpdateController.swift`、`UpdateBanner.swift`：检查、下载、横幅和提示；`JiGuangVisionMacApp.swift` 接入菜单与退出安装。
+- `Sources/jgv-selftest/UpdateSelfTests.swift`：更新自检。
+- `scripts/update-signing.swift`、`publish-update.sh`、`release-version.sh`：密钥、发布和版本生成。
+
+## 发布更新
+
+```bash
+# 先更新 CHANGELOG.md，再为发布提交创建标签。
+git tag vX.Y.Z
+./scripts/build-app.sh
+./scripts/publish-update.sh [release-notes.txt]
+```
+
+版本号由 `scripts/release-version.sh` 选取 HEAD 可追溯的最高 `vX.Y.Z` 标签，build 是 `git rev-list --count HEAD`；可用 `APP_VERSION` / `APP_BUILD` 覆盖，脚本会验证三段式版本和正整数构建号。`build-app.sh` 将两者写入成品 Info.plist，源模板不保存版本值。
+
+发布脚本先核对 `dist/JiGuang Vision.app` 与 `dist/JiGuang-Vision.zip` 内的版本和 build、严格代码签名、对应标签、钥匙串公钥及服务器已发布 build。随后签名 ZIP，先上传 `JiGuang-Vision-<version>-<build>.zip`，再原子替换 `update.json`，最后核对服务端 build 并逐字节比较下载回的 ZIP。只有 HTTP 404 视为尚未发布；其他服务器错误会中止。可通过 `UPDATE_SSH_TARGET`、`UPDATE_REMOTE_DIR`、`UPDATE_FEED_URL` 覆盖默认服务器 `root@64.81.112.34`、目录 `/var/www/updates/vision` 和正式 feed。正式发行仍应先按需要完成 Developer ID 签名与公证，并保留匹配的 app/ZIP；第三方源代码及可选模型包继续单独分发。
+
+签名密钥已在发布用的 Mac 上创建，公钥写在 `UpdateConfiguration.publicKey`。换电脑时，从 1Password 恢复“JiGuang Vision update signing”这条登录钥匙串条目，再用 `swift scripts/update-signing.swift public-key` 核对公钥。不要重新运行 `create-key`，否则新密钥和已安装的副本不匹配。`public-key` 与 `sign <file>` 找不到密钥会报错，绝不自动生成。
+
+**签名密钥必须备份到 1Password。** 私钥只保存在本机登录钥匙串，位置为“钥匙串访问 → 登录 → JiGuang Vision update signing”；脚本不打印私钥、不写私钥文件。密钥丢失后，已安装副本再也收不到可验证的更新，只能逐台手动重装。第一个带新更新机制的版本也需要在每台 Mac 上手动安装一次。
 
 ## 使用
 
@@ -132,7 +160,13 @@
 
 ```bash
 ./scripts/validate-project.sh
-swift run jgv-selftest
+swift build --disable-sandbox -c debug -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete -Xswiftc -warn-concurrency
+swift build --disable-sandbox -c release -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete -Xswiftc -warn-concurrency
+.build/debug/jgv-selftest
+.build/release/jgv-selftest
+bash -n scripts/publish-update.sh scripts/release-version.sh scripts/build-app.sh scripts/validate-project.sh
+swiftc -typecheck scripts/update-signing.swift
+./scripts/release-version.sh
 ./scripts/test-fast-photo-download.sh
 ./scripts/regression-test.sh
 ./scripts/regression-generative.sh
@@ -144,7 +178,7 @@ swift run jgv-selftest
 ./scripts/package-generative-models.sh
 ```
 
-`validate-project.sh` 是不依赖 AI 模型的快速发布前门禁：核对 `VERSION`、Info.plist、Sparkle feed/公钥/appcast 与更新记录，验证模型清单和全部 Shell 语法，真实提取并 typecheck GUI 冒烟测试的内嵌 Swift 驱动，再检查 Swift 包解析与行尾空白。GitHub Actions 会在 macOS 14、15、26 原生 Apple Silicon Runner 上分别以 Debug/Release、警告即错误和完整严格并发模式构建及运行全部自检；macOS 26 还会构建自包含应用、验证 ZIP/嵌套签名/Sparkle 运行时，并执行确定性媒体冒烟。真实 GPU 全回归、VOSR Core ML 和 Accessibility GUI 回归可在带对应标签的自托管 Mac 上按需启动。
+`validate-project.sh` 是不依赖 AI 模型的发布前门禁：核对自动版本与 CHANGELOG 标题、Info.plist 无版本和旧更新键、正式 feed 和 32 字节 Base64 公钥，typecheck 更新签名脚本，验证模型清单、Shell 语法、GUI 驱动、预览合成、素材缓存与推荐回归、Swift 包解析与行尾空白。公钥仍为占位符时，脚本会在更新配置检查处明确失败，阻止继续发行。CI 配置保留 macOS 14/15/26 的 Debug/Release 严格构建、自检、打包与签名验证，当前 CI 停用；自托管更新由本机发布脚本执行。真实 GPU、VOSR Core ML 与 Accessibility GUI 回归仍需对应环境。
 
 当前机器如果只安装 Apple Command Line Tools，通常不包含 XCTest/Testing 模块，因此项目提供了不依赖 Xcode 测试框架的 `jgv-selftest`。`ui-smoke-test.sh` 会启动已经打包的应用，通过 macOS Accessibility API 验证关键控件与任务设置，并真实执行“部分失败 → 仅重试失败项”、“首项完成 → 取消 → 只续跑剩余项”和“顽固外部进程忽略 TERM → 退出等待并确认 PID 消失”三条完整链路。测试实例使用独立的临时用户目录，不会读取或修改真实设置与任务恢复记录；若检测到应用已在运行则直接拒绝测试。运行前需在“系统设置 → 隐私与安全性 → 辅助功能”中授权当前终端。安装完整 Xcode 并不会改变应用功能。
 
@@ -152,4 +186,4 @@ swift run jgv-selftest
 
 性能实测与硬件基准记录见 [BENCHMARKS.md](BENCHMARKS.md)，候选模型的实测取舍见 [MODEL_EVALUATION.md](MODEL_EVALUATION.md)，当前能力与支持边界见 [PRODUCT_STATUS.md](PRODUCT_STATUS.md)。
 
-构建结果位于 `dist/JiGuang Vision.app`，适合分发的应用压缩包为 `dist/JiGuang-Vision.zip`；生成式模型包为 `dist/JiGuang-VOSR-CoreML.zip`，发布时应与同版本应用一并上传。普通本地构建使用明确的 ad-hoc 签名；正式 `v*` 标签只有在 GitHub Secrets 提供 Developer ID 证书和 Apple 公证凭据后才会通过签名、公证、Stapling、Gatekeeper、Sparkle EdDSA appcast 和 Release 发布门禁。发布链拒绝覆盖既有 Release 或资产：所有预检完成后建立新的 draft，安全更新 `main` 上的 appcast 后才公开，避免失败重跑让旧下载 URL 失效。测试与打包脚本默认把 Swift 模块缓存放在 `/tmp` 的本地临时目录，避免 iCloud 文件提供器驱逐 `.build` 内容后让编译随机停滞；可用 `JGV_SWIFT_SCRATCH_PATH` 指定持久的本地缓存。项目若放在 iCloud 同步的“文稿”目录，文件提供器可能稍后给松散 `.app` 重新附加 FinderInfo；ZIP 已在临时目录解压并通过严格签名验证，分发时应以 ZIP 为准，`setup-macos.sh --install` 也会在复制到 `/Applications` 后清理扩展属性并重新签名。第三方版权信息见 [THIRD_PARTY_NOTICES.md](Resources/THIRD_PARTY_NOTICES.md)。
+构建结果位于 `dist/JiGuang Vision.app`，适合分发的应用压缩包为 `dist/JiGuang-Vision.zip`；生成式模型包为 `dist/JiGuang-VOSR-CoreML.zip`，发布时应与同版本应用一并上传。普通本地构建使用明确的 ad-hoc 签名；Developer ID 签名与公证需另行配置 Apple 凭据，使用 `scripts/sign-and-notarize.sh` 完成签名、公证、Stapling 与 Gatekeeper 验证。自托管更新发布步骤见上文。测试与打包脚本默认把 Swift 模块缓存放在 `/tmp` 的本地临时目录，避免 iCloud 文件提供器驱逐 `.build` 内容后让编译随机停滞；可用 `JGV_SWIFT_SCRATCH_PATH` 指定持久的本地缓存。项目若放在 iCloud 同步的“文稿”目录，文件提供器可能稍后给松散 `.app` 重新附加 FinderInfo；ZIP 已在临时目录解压并通过严格签名验证，分发时应以 ZIP 为准，`setup-macos.sh --install` 也会在复制到 `/Applications` 后清理扩展属性并重新签名。第三方版权信息见 [THIRD_PARTY_NOTICES.md](Resources/THIRD_PARTY_NOTICES.md)。

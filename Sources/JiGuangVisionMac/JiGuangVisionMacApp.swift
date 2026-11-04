@@ -27,6 +27,7 @@ enum JiGuangInstanceLease {
 @MainActor
 final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
     private weak var model: AppModel?
+    private weak var updateController: UpdateController?
     private var pendingURLs: [URL] = []
     private var terminationIsWaitingForWork = false
     private let instanceLease = JiGuangInstanceLease.shared
@@ -59,9 +60,11 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
         NSApplication.shared.terminate(nil)
     }
 
-    func connect(to model: AppModel) {
+    func connect(to model: AppModel, updateController: UpdateController) {
         guard instanceLease.isHeld else { return }
         self.model = model
+        self.updateController = updateController
+        updateController.start(model: model)
         guard !pendingURLs.isEmpty else { return }
         let urls = pendingURLs
         pendingURLs.removeAll()
@@ -81,6 +84,10 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
         if terminationIsWaitingForWork { return .terminateLater }
         guard instanceLease.isHeld else { return .terminateNow }
         guard let model else { return .terminateNow }
+        if model.canRestartForUpdate {
+            model.closePreview()
+            return .terminateNow
+        }
         if model.canRetryRecoveryCleanup {
             let alert = NSAlert()
             alert.alertStyle = .warning
@@ -144,6 +151,7 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
         preservingProcessing: Bool
     ) -> NSApplication.TerminateReply {
         terminationIsWaitingForWork = true
+        model.isWaitingForTermination = true
         Task { [weak self, weak sender] in
             guard let self else {
                 sender?.reply(toApplicationShouldTerminate: false)
@@ -153,6 +161,7 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
             if canTerminate { canTerminate = await model.prepareForModelInstallTermination() }
             if canTerminate { await model.prepareForPreviewTermination() }
             self.terminationIsWaitingForWork = false
+            model.isWaitingForTermination = false
             sender?.reply(toApplicationShouldTerminate: canTerminate)
         }
         return .terminateLater
@@ -163,6 +172,7 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        updateController?.installReadyUpdateOnQuit()
         instanceLease.release()
     }
 }
@@ -175,17 +185,17 @@ struct JiGuangVisionMacApp: App {
 
     var body: some Scene {
         Window("JiGuang Vision", id: "main") {
-            ContentView(model: model)
+            ContentView(model: model, updateController: updateController)
                 // The unified toolbar adds 52 pt; keep the complete window at 760 × 620.
                 .frame(minWidth: 760, minHeight: 568)
-                .onAppear { appDelegate.connect(to: model) }
+                .onAppear { appDelegate.connect(to: model, updateController: updateController) }
         }
         .defaultSize(width: 1180, height: 820)
         .windowToolbarStyle(.unified(showsTitle: true))
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("检查更新…") { updateController.checkForUpdates() }
-                    .disabled(!updateController.canCheckForUpdates)
+                    .disabled(!updateController.isEnabled || updateController.isChecking)
             }
             CommandGroup(after: .newItem) {
                 Button("选择文件…") { model.chooseFiles() }
@@ -228,7 +238,7 @@ struct JiGuangVisionMacApp: App {
         }
 
         Settings {
-            UpdateSettingsView(updateController: updateController)
+            GeneralSettingsView()
         }
     }
 }
