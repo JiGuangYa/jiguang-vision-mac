@@ -84,10 +84,7 @@ final class AppModel: ObservableObject {
     let aiCalibration: AIUpscaleCalibrationStore
     let completionNotifier = CompletionNotifier()
     var completionCounts = CompletionBadge(total: 0)
-    @Published var progress = 0.0
-    @Published var stage = "等待开始"
-    @Published var stageDetail = ""
-    @Published var logLines: [String] = []
+    let live = LiveProgress()
     @Published var imageResults: [ImageResult] = []
     @Published var showsImageResults = false
     @Published var selectedImageResultID: UUID?
@@ -106,7 +103,6 @@ final class AppModel: ObservableObject {
     @Published var enginePreviewComparison: EnginePreviewComparison?
     @Published var isGeneratingPreview = false
     @Published var isEditingImageProtection = false
-    @Published var previewStage = ""
     @Published var isCancellingPreview = false
     var previewGeneration = 0
     @Published var isInstallingGenerativeModels = false

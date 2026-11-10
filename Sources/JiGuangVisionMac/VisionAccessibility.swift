@@ -62,12 +62,12 @@ struct VisionAccessibility: DynamicProperty {
             reduceMotion: systemReduceMotion || flags.contains("reduce-motion"),
             increasedContrast: systemContrast == .increased || flags.contains("increased-contrast"),
             showBorders: systemShowBorders || flags.contains("show-borders"),
-            systemValues: [
+            systemValues: Self.testConfiguration.root != nil ? [
                 "reduceTransparency": systemReduceTransparency,
                 "reduceMotion": systemReduceMotion,
                 "increasedContrast": systemContrast == .increased,
                 "showBorders": systemShowBorders
-            ]
+            ] : [:]
         )
     }
 

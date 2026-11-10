@@ -9,7 +9,7 @@ extension AppModel {
         isCancellingPreview = false
         previewGeneration += 1
         let generation = previewGeneration
-        previewStage = "准备智能裁切"
+        live.previewStage = "准备智能裁切"
         let fallbackFamily = options.model.contentFamily
         previewTask = Task { [weak self] in
             guard let self else { return }
@@ -33,12 +33,12 @@ extension AppModel {
                 ) { detail in
                     Task { @MainActor in
                         guard self.previewGeneration == generation, self.isGeneratingPreview, !self.isCancellingPreview else { return }
-                        self.previewStage = detail
+                        self.live.previewStage = detail
                     }
                 }
                 unpresentedDirectory = comparison.workingDirectory
                 guard !Task.isCancelled else {
-                    self.previewStage = "预览已取消"
+                    self.live.previewStage = "预览已取消"
                     return
                 }
                 let currentRevision = await WorkspaceSourceRevision.read(input)
@@ -48,13 +48,13 @@ extension AppModel {
                 }
                 self.previewComparison = comparison
                 unpresentedDirectory = nil
-                self.previewStage = "局部对比已完成"
+                self.live.previewStage = "局部对比已完成"
             } catch is CancellationError {
-                self.previewStage = "预览已取消"
+                self.live.previewStage = "预览已取消"
             } catch ProcessorError.cancelled {
-                self.previewStage = "预览已取消"
+                self.live.previewStage = "预览已取消"
             } catch {
-                self.previewStage = "预览失败"
+                self.live.previewStage = "预览失败"
                 self.alertMessage = "局部对比生成失败：\(error.localizedDescription)"
             }
         }
@@ -67,7 +67,7 @@ extension AppModel {
         isCancellingPreview = false
         previewGeneration += 1
         let generation = previewGeneration
-        previewStage = "准备双引擎局部对比"
+        live.previewStage = "准备双引擎局部对比"
         let faithfulModel = options.model
         let seed = options.generativeSeed
         let colorAlignment = options.generativeColorAlignment
@@ -93,12 +93,12 @@ extension AppModel {
                 ) { detail in
                     Task { @MainActor in
                         guard self.previewGeneration == generation, self.isGeneratingPreview, !self.isCancellingPreview else { return }
-                        self.previewStage = detail
+                        self.live.previewStage = detail
                     }
                 }
                 unpresentedDirectory = comparison.workingDirectory
                 guard !Task.isCancelled else {
-                    self.previewStage = "预览已取消"
+                    self.live.previewStage = "预览已取消"
                     return
                 }
                 let currentRevision = await WorkspaceSourceRevision.read(input)
@@ -108,13 +108,13 @@ extension AppModel {
                 }
                 self.enginePreviewComparison = comparison
                 unpresentedDirectory = nil
-                self.previewStage = "双引擎局部对比已完成"
+                self.live.previewStage = "双引擎局部对比已完成"
             } catch is CancellationError {
-                self.previewStage = "预览已取消"
+                self.live.previewStage = "预览已取消"
             } catch ProcessorError.cancelled {
-                self.previewStage = "预览已取消"
+                self.live.previewStage = "预览已取消"
             } catch {
-                self.previewStage = "预览失败"
+                self.live.previewStage = "预览失败"
                 self.alertMessage = "双引擎局部对比生成失败：\(error.localizedDescription)"
             }
         }
@@ -126,7 +126,7 @@ extension AppModel {
         previewProcessor.cancel()
         previewTask?.cancel()
         // Keep the launch gate closed until the cancelled worker has unwound.
-        previewStage = "正在取消预览…"
+        live.previewStage = "正在取消预览…"
     }
 
     /// Keep the application alive until the exact inference process and the

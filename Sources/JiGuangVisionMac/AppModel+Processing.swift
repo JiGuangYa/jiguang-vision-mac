@@ -109,8 +109,8 @@ extension AppModel {
         ) else {
             self.activeProcessingSession = nil
             recoverySnapshotNeedsRewrite = false
-            stage = "无法开始处理"
-            stageDetail = "请解决恢复记录写入问题后重试"
+            live.stage = "无法开始处理"
+            live.stageDetail = "请解决恢复记录写入问题后重试"
             return false
         }
         if !preservingCompletedOutputs || lastAttemptedDiagnosticInputs == nil {
@@ -134,10 +134,10 @@ extension AppModel {
             options: [.userInitiated, .idleSystemSleepDisabled],
             reason: "JiGuang Vision 正在处理图片或视频"
         )
-        progress = 0
-        stage = "准备处理"
-        stageDetail = inputs.first?.lastPathComponent ?? ""
-        logLines.removeAll()
+        live.progress = 0
+        live.stage = "准备处理"
+        live.stageDetail = inputs.first?.lastPathComponent ?? ""
+        live.logLines.removeAll()
         if !preservingCompletedOutputs {
             completedOutputs.removeAll()
             completedOutputPaths.removeAll(keepingCapacity: true)
@@ -213,16 +213,16 @@ extension AppModel {
                 self.failedItems = report.failures
                 self.selectedFiles = report.failures.map(\.input)
                 self.retainFolderDiscoveryMarkersForCurrentQueue()
-                self.progress = 1
+                self.live.progress = 1
                 if report.failures.isEmpty {
-                    self.stage = "全部完成"
-                    self.stageDetail = "累计完成 \(self.completedOutputs.count) 个文件"
+                    self.live.stage = "全部完成"
+                    self.live.stageDetail = "累计完成 \(self.completedOutputs.count) 个文件"
                 } else if report.outputs.isEmpty {
-                    self.stage = "本批文件均未完成"
-                    self.stageDetail = "\(report.failedCount) 个失败；可展开原因后只重试失败项"
+                    self.live.stage = "本批文件均未完成"
+                    self.live.stageDetail = "\(report.failedCount) 个失败；可展开原因后只重试失败项"
                 } else {
-                    self.stage = "批量处理完成，部分文件失败"
-                    self.stageDetail = "成功 \(report.succeededCount) 个，失败 \(report.failedCount) 个"
+                    self.live.stage = "批量处理完成，部分文件失败"
+                    self.live.stageDetail = "成功 \(report.succeededCount) 个，失败 \(report.failedCount) 个"
                 }
                 self.appendLog("[批量汇总] 尝试 \(report.attemptedCount) 个，成功 \(report.succeededCount) 个，失败 \(report.failedCount) 个")
                 if !self.preservesSessionForTermination { self.announceTerminalState() }
@@ -275,8 +275,8 @@ extension AppModel {
                     self.continuationSavePending = true
                     let completedCount = self.completedOutputs.count
                     let remainingCount = self.activeProcessingSession?.remainingInputs.count ?? 0
-                    self.stage = "续跑点尚未保存"
-                    self.stageDetail = "已完成 \(completedCount) 个，仍有 \(remainingCount) 个；请重试保存后再继续"
+                    self.live.stage = "续跑点尚未保存"
+                    self.live.stageDetail = "已完成 \(completedCount) 个，仍有 \(remainingCount) 个；请重试保存后再继续"
                     if !self.preservesSessionForTermination { self.announceTerminalState() }
                     self.notifyBatchFinished(.interrupted)
                 }
@@ -330,7 +330,7 @@ extension AppModel {
     }
 
     func announceTerminalState() {
-        let message = stageDetail.isEmpty ? stage : "\(stage)。\(stageDetail)"
+        let message = live.stageDetail.isEmpty ? live.stage : "\(live.stage)。\(live.stageDetail)"
         NSAccessibility.post(
             element: NSApp as Any,
             notification: .announcementRequested,
@@ -368,7 +368,7 @@ extension AppModel {
         preservesSessionForTermination = false
         processor.cancel()
         processingTask?.cancel()
-        stage = "正在取消…"
+        live.stage = "正在取消…"
     }
 
     func drainProgressUpdates(from mailbox: ProgressUpdateMailbox) {
@@ -383,9 +383,9 @@ extension AppModel {
             switch update.kind {
             case .stage:
                 if let sample = update.aiCostSample { aiCalibration.record(sample) }
-                if update.fraction > 0 { progress = max(progress, update.fraction) }
-                stage = update.stage
-                if !update.detail.isEmpty { stageDetail = update.detail }
+                if update.fraction > 0, update.fraction > live.progress { live.progress = update.fraction }
+                if live.stage != update.stage { live.stage = update.stage }
+                if !update.detail.isEmpty, live.stageDetail != update.detail { live.stageDetail = update.detail }
             case .log:
                 newLogEntries.append("[\(update.stage)] \(update.detail)")
             case .completedFile:
@@ -432,12 +432,14 @@ extension AppModel {
             text.split(whereSeparator: { $0.isNewline }).map(String.init)
         }
         guard !newLines.isEmpty else { return }
+        var lines = live.logLines
         if newLines.count >= 800 {
-            logLines = Array(newLines.suffix(800))
-            return
+            lines = Array(newLines.suffix(800))
+        } else {
+            let overflow = max(0, lines.count + newLines.count - 800)
+            if overflow > 0 { lines.removeFirst(overflow) }
+            lines.append(contentsOf: newLines)
         }
-        let overflow = max(0, logLines.count + newLines.count - 800)
-        if overflow > 0 { logLines.removeFirst(overflow) }
-        logLines.append(contentsOf: newLines)
+        live.logLines = lines
     }
 }

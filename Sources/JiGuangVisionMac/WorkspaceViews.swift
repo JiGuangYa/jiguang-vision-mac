@@ -278,6 +278,7 @@ struct WorkspaceThumbnail: View {
 
 struct WorkspaceQueue: View {
     @ObservedObject var model: AppModel
+    let fullscreen: ComparisonFullscreenController
     let previewRevision: UInt64
     var maximumHeight: CGFloat = 300
     @VisionAccessibility private var accessibility
@@ -353,7 +354,7 @@ struct WorkspaceQueue: View {
                         .accessibilityIdentifier("result.item.\(result.input.lastPathComponent)")
                         .contextMenu {
                             Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([result.output]) }
-                            ResultWallpaperMenu(result: result, model: model)
+                            ResultWallpaperMenu(result: result, model: model, fullscreen: fullscreen)
                             Button("从列表移除") { model.removeImageResult(result.id) }
                         }
                     }

@@ -136,9 +136,9 @@ extension AppModel {
         preservesRecoveredOutputsOnNextStart = false
         restoredSessionPendingTakeover = nil
         continuationSavePending = false
-        progress = 0
-        stage = "等待开始"
-        stageDetail = ""
+        live.progress = 0
+        live.stage = "等待开始"
+        live.stageDetail = ""
         closePreview()
         refreshModelRecommendation()
     }

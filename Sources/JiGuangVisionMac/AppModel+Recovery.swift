@@ -100,9 +100,9 @@ extension AppModel {
             remaining,
             totalCount: remaining.count + outputs.count
         )
-        progress = outputs.isEmpty ? 0 : Double(outputs.count) / Double(max(1, outputs.count + remaining.count))
-        stage = remaining.isEmpty ? "已恢复完成结果" : "已恢复上次未完成任务"
-        stageDetail = remaining.isEmpty
+        live.progress = outputs.isEmpty ? 0 : Double(outputs.count) / Double(max(1, outputs.count + remaining.count))
+        live.stage = remaining.isEmpty ? "已恢复完成结果" : "已恢复上次未完成任务"
+        live.stageDetail = remaining.isEmpty
             ? "找到 \(outputs.count) 个已完成文件；恢复点仍安全保留"
             : "待继续 \(remaining.count) 个，已完成 \(outputs.count) 个；开始时安全接管恢复点"
         var notices: [String] = []
@@ -189,9 +189,9 @@ extension AppModel {
         if discardingPreparedContinuation {
             selectedFiles.removeAll()
             folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
-            progress = retainedOutputCount > 0 ? 1 : 0
-            stage = "剩余任务已放弃"
-            stageDetail = retainedOutputCount > 0
+            live.progress = retainedOutputCount > 0 ? 1 : 0
+            live.stage = "剩余任务已放弃"
+            live.stageDetail = retainedOutputCount > 0
                 ? "已完成的 \(retainedOutputCount) 个输出仍然保留"
                 : "没有输出文件被删除"
             refreshModelRecommendation()
@@ -207,8 +207,8 @@ extension AppModel {
             folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
             preservesRecoveredOutputsOnNextStart = false
             continuationSavePending = false
-            stage = terminalStage
-            stageDetail = "无法确认剩余队列；为避免重复处理，请重新添加仍需处理的素材"
+            live.stage = terminalStage
+            live.stageDetail = "无法确认剩余队列；为避免重复处理，请重新添加仍需处理的素材"
             appendLog("[任务续跑] 活动任务缺少恢复状态，已阻止原队列直接重跑")
             if !preservesSessionForTermination { announceTerminalState() }
             notifyBatchFinished(failureDetail == nil ? .cancelled : .interrupted)
@@ -233,9 +233,9 @@ extension AppModel {
             folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
             preservesRecoveredOutputsOnNextStart = false
             continuationSavePending = false
-            progress = 1
-            stage = "全部完成"
-            stageDetail = "取消生效前，\(completedCount) 个文件均已完成并提交"
+            live.progress = 1
+            live.stage = "全部完成"
+            live.stageDetail = "取消生效前，\(completedCount) 个文件均已完成并提交"
             appendLog("[任务续跑] 取消边界前所有输出均已提交，无剩余队列")
             if !preservesSessionForTermination { announceTerminalState() }
             notifyBatchFinished(failureDetail == nil ? .cancelled : .interrupted)
@@ -250,8 +250,8 @@ extension AppModel {
             restoredSessionPendingTakeover = nil
             preservesRecoveredOutputsOnNextStart = false
             continuationSavePending = true
-            stage = "续跑点尚未保存"
-            stageDetail = "已完成 \(completedCount) 个，仍有 \(remaining.count) 个；请重试保存后再继续"
+            live.stage = "续跑点尚未保存"
+            live.stageDetail = "已完成 \(completedCount) 个，仍有 \(remaining.count) 个；请重试保存后再继续"
             if !preservesSessionForTermination { announceTerminalState() }
             notifyBatchFinished(.interrupted)
             return
@@ -263,12 +263,12 @@ extension AppModel {
         selectedFiles = remaining
         retainFolderDiscoveryMarkersForCurrentQueue()
         preservesRecoveredOutputsOnNextStart = !completedOutputs.isEmpty
-        progress = completedOutputs.isEmpty
+        live.progress = completedOutputs.isEmpty
             ? 0
             : Double(completedOutputs.count) / Double(max(1, completedOutputs.count + remaining.count))
-        stage = terminalStage
+        live.stage = terminalStage
         let continuationDetail = "已完成 \(completedCount) 个，剩余 \(remaining.count) 个已安全保存；继续时不会重复处理"
-        stageDetail = failureDetail.map { "\($0)；\(continuationDetail)" } ?? continuationDetail
+        live.stageDetail = failureDetail.map { "\($0)；\(continuationDetail)" } ?? continuationDetail
         recommendationTask?.cancel()
         recommendationTask = nil
         isAnalyzingRecommendation = false
@@ -342,7 +342,7 @@ extension AppModel {
             recoveryPersistenceWarning = nil
             recoveryRecordCleanupWarning = nil
             recoveryWorkDirectoryWarning = nil
-            stageDetail = "残留暂存目录与恢复记录已清理"
+            live.stageDetail = "残留暂存目录与恢复记录已清理"
             appendLog("[任务恢复] 残留暂存目录与恢复记录已清除")
         } catch {
             reportRecoveryCleanupFailure("仍无法清除残留恢复记录，可修复权限或磁盘问题后重试", error: error)
@@ -375,13 +375,13 @@ extension AppModel {
         do {
             try processingSessionStore.save(activeProcessingSession)
             recoverySnapshotNeedsRewrite = false
-            recoveryPersistenceWarning = nil
+            if recoveryPersistenceWarning != nil { recoveryPersistenceWarning = nil }
             return true
         } catch {
             let message = "\(failureContext)：\(error.localizedDescription)"
             let shouldAlert = recoveryPersistenceWarning != message
             recoverySnapshotNeedsRewrite = true
-            recoveryPersistenceWarning = message
+            if shouldAlert { recoveryPersistenceWarning = message }
             appendLog("[任务恢复] \(message)")
             if shouldAlert { alertMessage = message }
             return false
@@ -395,8 +395,8 @@ extension AppModel {
             let cleanupFailures = try await recoveryStoreWork { try $0.clearSessionArtifacts(for: activeProcessingSession) }
             guard cleanupFailures.isEmpty else {
                 recoveryCleanupPending = true
-                if stageDetail.contains("临时文件已清理") {
-                    stageDetail = "部分暂存目录尚未清理；恢复记录已保留，可重试清理"
+                if live.stageDetail.contains("临时文件已清理") {
+                    live.stageDetail = "部分暂存目录尚未清理；恢复记录已保留，可重试清理"
                 }
                 reportRecoveryWorkDirectoryCleanupFailure(
                     cleanupFailures,
