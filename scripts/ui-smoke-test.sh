@@ -1506,6 +1506,32 @@ func runSmokeTest() -> Int32 {
             FileManager.default.fileExists(atPath: stubbornPIDFile.path) &&
                 find(root, identifier: "processing.cancel") != nil
         }
+
+        guard let processingWindow = (attribute(root, kAXWindowsAttribute as CFString) as? [AXUIElement])?
+            .first(where: { find($0, identifier: "processing.cancel") != nil })
+            ?? attribute(root, kAXMainWindowAttribute as CFString).map({ $0 as! AXUIElement }) else {
+            throw SmokeFailure.message("找不到处理期间的主窗口")
+        }
+        guard let closeButtonValue = attribute(processingWindow, kAXCloseButtonAttribute as CFString) else {
+            throw SmokeFailure.message("找不到主窗口关闭按钮")
+        }
+        let closeButton = closeButtonValue as! AXUIElement
+        try press(closeButton, description: "主窗口关闭按钮")
+        try waitFor("处理期间关闭窗口确认", application: application) {
+            find(root, role: kAXButtonRole as String, name: "继续处理") != nil &&
+                find(root, role: kAXButtonRole as String, name: "退出并稍后恢复") != nil
+        }
+        guard let continueProcessing = find(root, role: kAXButtonRole as String, name: "继续处理") else {
+            throw SmokeFailure.message("找不到继续处理按钮")
+        }
+        try press(continueProcessing, description: "继续处理")
+        try waitFor("继续处理后主窗口保留", application: application) {
+            find(root, role: kAXButtonRole as String, name: "退出并稍后恢复") == nil &&
+                find(root, identifier: "processing.cancel") != nil &&
+                (attribute(root, kAXWindowsAttribute as CFString) as? [AXUIElement])?.isEmpty == false
+        }
+        print("处理期间关闭窗口确认通过：继续处理后主窗口保留")
+
         guard let stubbornPID = try? String(contentsOf: stubbornPIDFile, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines),
               let stubbornProcessIdentifier = pid_t(stubbornPID),
