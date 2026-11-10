@@ -325,9 +325,8 @@ final class AppModel: ObservableObject {
     var canRetryRecoveryCleanup: Bool { !isProcessing && !isCleaningRecoveryArtifacts && recoveryCleanupPending }
 
     var isRetryingFailedQueue: Bool {
-        guard !failedItems.isEmpty else { return false }
-        return failedItems.map { $0.input.standardizedFileURL.path }
-            == selectedFiles.map { $0.standardizedFileURL.path }
+        guard !failedItems.isEmpty, failedItems.count == selectedFiles.count else { return false }
+        return zip(failedItems, selectedFiles).allSatisfy { $0.input.standardizedFileURL.path == $1.standardizedFileURL.path }
     }
 
     var showsModelRecommendation: Bool {

@@ -6,8 +6,11 @@ import Security
 @MainActor
 final class UpdateController: ObservableObject {
     @Published private(set) var isChecking = false
-    @Published private(set) var readyUpdate: StagedUpdate?
+    @Published private(set) var readyUpdate: StagedUpdate? {
+        didSet { needsPassword = readyUpdate != nil && !UpdateInstaller.canReplaceWithoutAuthorization(appURL) }
+    }
     @Published var isBannerDismissed = false
+    private(set) var needsPassword = false
 
     let appURL: URL
     let currentVersion: String
@@ -37,8 +40,6 @@ final class UpdateController: ObservableObject {
             && environment["JGV_UI_SMOKE_TEST_ROOT"] == nil && environment["JGV_DISABLE_UPDATES"] != "1"
     }
 
-    var needsPassword: Bool { !UpdateInstaller.canReplaceWithoutAuthorization(appURL) }
-
     func start(model: AppModel) {
         self.model = model
         guard isEnabled, model.processInstanceLease.isHeld, periodicCheck == nil else { return }
@@ -67,7 +68,7 @@ final class UpdateController: ObservableObject {
             return
         }
         do {
-            if needsPassword {
+            if !UpdateInstaller.canReplaceWithoutAuthorization(appURL) {
                 try UpdateInstaller.installWithAdministratorPrivileges(update, replacing: appURL)
             } else {
                 try UpdateInstaller.install(update, replacing: appURL)
@@ -85,7 +86,8 @@ final class UpdateController: ObservableObject {
     func installReadyUpdateOnQuit() {
         periodicCheck?.cancel()
         guard isEnabled, model?.processInstanceLease.isHeld == true,
-              UpdateInstaller.canUpdate(appURL), let update = readyUpdate, !needsPassword else { return }
+              UpdateInstaller.canUpdate(appURL), let update = readyUpdate,
+              UpdateInstaller.canReplaceWithoutAuthorization(appURL) else { return }
         readyUpdate = nil
         try? UpdateInstaller.install(update, replacing: appURL)
     }
@@ -137,6 +139,7 @@ final class UpdateController: ObservableObject {
     }
 
     private func offerRestart(for update: StagedUpdate) {
+        let needsPassword = !UpdateInstaller.canReplaceWithoutAuthorization(appURL)
         if UpdateAlerts.confirmRestart(for: update, needsPassword: needsPassword) { restartToUpdate() }
     }
 

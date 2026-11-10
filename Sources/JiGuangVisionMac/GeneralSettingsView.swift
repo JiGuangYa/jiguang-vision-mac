@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct GeneralSettingsView: View {
-    @AppStorage("notifiesOnCompletion") private var notifiesOnCompletion = true
+    @AppStorage(CompletionNotificationPreference.key) private var notifiesOnCompletion = CompletionNotificationPreference.defaultValue
 
     var body: some View {
         Form {
