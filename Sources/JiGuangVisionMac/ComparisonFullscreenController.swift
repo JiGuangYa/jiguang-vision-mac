@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Interposes only fullscreen presentation; SwiftUI keeps receiving all of
-/// its other window delegate messages, including close and resize handling.
+/// Interposes fullscreen presentation and windowShouldClose while still
+/// forwarding window delegate messages to SwiftUI's original delegate.
 @MainActor
 final class ComparisonFullscreenController: NSObject, ObservableObject, NSWindowDelegate {
     @Published private(set) var isComparingFullscreen = false
@@ -14,6 +14,8 @@ final class ComparisonFullscreenController: NSObject, ObservableObject, NSWindow
     private var keyMonitor: Any?
     private var enteredFullscreen = false
     var hasComparison: () -> Bool = { false }
+    /// True while quitting would show a prompt or wait for cleanup.
+    var requiresTerminationReview: () -> Bool = { false }
 
     func attach(to window: NSWindow?) {
         guard self.window !== window else { return }
@@ -90,6 +92,14 @@ final class ComparisonFullscreenController: NSObject, ObservableObject, NSWindow
         isTransitioning = false
         isComparingFullscreen = false
         enteredFullscreen = false
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if originalDelegate?.windowShouldClose?(sender) == false { return false }
+        guard requiresTerminationReview() else { return true }
+        // Closing the only Window quits the app before the quit prompts can run.
+        DispatchQueue.main.async { NSApp.terminate(nil) }
+        return false
     }
 
     func window(_ window: NSWindow, willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions)
