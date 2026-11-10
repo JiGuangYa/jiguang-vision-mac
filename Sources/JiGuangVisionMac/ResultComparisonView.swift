@@ -4,7 +4,7 @@ import SwiftUI
 
 struct ResultComparisonView: View {
     let result: ImageResult
-    @ObservedObject var model: AppModel
+    let model: AppModel
     @ObservedObject var fullscreen: ComparisonFullscreenController
     @VisionAccessibility private var accessibility
     @Environment(\.displayScale) private var backingScale
@@ -18,6 +18,7 @@ struct ResultComparisonView: View {
     @State private var movesDivider = false
     @State private var pinchOrigin: CGFloat?
     @State private var canvasHasFocus = false
+    @State private var outputExists = true
 
     private enum ComparisonMode: String, CaseIterable {
         case toggle = "点击切换", sideBySide = "左右并排", slider = "滑块"
@@ -29,7 +30,7 @@ struct ResultComparisonView: View {
             HStack {
                 Text(result.title).font(.caption.monospacedDigit()).lineLimit(1)
                 Spacer()
-                ResultWallpaperMenu(result: result, model: model)
+                ResultWallpaperMenu(result: result, model: model, fullscreen: fullscreen)
                 Button(fullscreen.isComparingFullscreen ? "退出全屏对比" : "全屏", action: fullscreen.toggle)
                     .keyboardShortcut("f", modifiers: [.command, .shift])
                     .disabled(fullscreen.isTransitioning)
@@ -54,9 +55,11 @@ struct ResultComparisonView: View {
                             setZoom(actualZoom(canvasSize(proxy.size)), canvas: canvasSize(proxy.size))
                             usesActualPixels = true
                         }
+                            .accessibilityLabel("实际像素（1:1）")
                             .accessibilityIdentifier("result.compare.actualPixels")
                         Text("\(Int((zoom * 100).rounded()))%\(showsOriginal && mode == .toggle ? " · 原图" : "")")
                             .font(.caption.monospacedDigit())
+                            .accessibilityLabel("缩放 \(Int((zoom * 100).rounded()))%")
                         Spacer()
                     }.buttonStyle(.borderless).padding(.horizontal, 10).frame(height: 28)
                     let size = canvasSize(proxy.size)
@@ -78,6 +81,13 @@ struct ResultComparisonView: View {
                             if pinchOrigin == nil { pinchOrigin = zoom }
                             setZoom((pinchOrigin ?? zoom) * value, canvas: size)
                         }.onEnded { _ in pinchOrigin = nil })
+                        .accessibilityZoomAction { action in
+                            switch action.direction {
+                            case .zoomIn: setZoom(zoom * 1.5, canvas: size)
+                            case .zoomOut: setZoom(zoom / 1.5, canvas: size)
+                            @unknown default: break
+                            }
+                        }
                         .onChange(of: size) { updateViewport($0) }
                         .onChange(of: backingScale) { _ in updateViewport(size) }
                         .onChange(of: mode) { _ in usesActualPixels = false; pan = .zero; zoom = 1 }
@@ -88,6 +98,14 @@ struct ResultComparisonView: View {
         .transaction { if accessibility.reduceMotion { $0.animation = nil } }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("result.compare")
+        .task(id: result.id) { refreshOutputExists() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshOutputExists()
+        }
+    }
+
+    private func refreshOutputExists() {
+        outputExists = FileManager.default.fileExists(atPath: result.output.path)
     }
 
     private func canvasSize(_ size: CGSize) -> CGSize {
@@ -95,7 +113,7 @@ struct ResultComparisonView: View {
     }
 
     @ViewBuilder private func comparison(size: CGSize) -> some View {
-        if !FileManager.default.fileExists(atPath: result.output.path) {
+        if !outputExists {
             VStack(spacing: 12) {
                 Text("结果文件已不存在")
                 Button("从列表移除") { model.removeImageResult(result.id) }
@@ -109,6 +127,9 @@ struct ResultComparisonView: View {
                     }
                 } else if mode == .toggle {
                     pane(original: showsOriginal, size: size)
+                        .accessibilityAction(named: Text(showsOriginal ? "显示结果" : "显示原图")) {
+                            showsOriginal.toggle()
+                        }
                 } else {
                     // Disjoint clips prevent transparent results showing the source beneath them.
                     HStack(spacing: 0) {
@@ -238,7 +259,9 @@ private struct ComparisonImagePane: View {
                let image = raster.image.cropping(to: crop.pixels) {
                 Image(decorative: image, scale: 1).resizable()
                     .frame(width: crop.frame.width, height: crop.frame.height)
-                    .background { PreviewTransparencyGrid().clipped() }
+                    .background {
+                        if PreviewImageSurface.hasAlpha(image) { PreviewTransparencyGrid().clipped() }
+                    }
                     .position(x: crop.frame.midX, y: crop.frame.midY)
                     .transaction { $0.animation = nil }
             } else if failed {

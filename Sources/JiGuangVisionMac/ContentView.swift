@@ -20,48 +20,19 @@ private final class DropURLCollector: @unchecked Sendable {
     }
 }
 
-/// Re-renders only when log lines change, not on every progress tick, and
-/// keeps the newest line in view as tool output arrives.
-private struct ProcessingLogView: View, Equatable {
-    private static let bottomAnchor = "processing.log.bottom"
-
-    let lines: [String]
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(spacing: 0) {
-                    Text(lines.joined(separator: "\n"))
-                        .font(.system(.caption2, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                    Color.clear
-                        .frame(height: 1)
-                        .id(Self.bottomAnchor)
-                }
-            }
-            .onAppear { proxy.scrollTo(Self.bottomAnchor, anchor: .bottom) }
-            .onChange(of: lines) { _ in proxy.scrollTo(Self.bottomAnchor, anchor: .bottom) }
-        }
-    }
-}
-
-
 struct ContentView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var updateController: UpdateController
     @StateObject private var fullscreen = ComparisonFullscreenController()
     @StateObject var displayCatalog = DisplayCatalog()
     @VisionAccessibility private var accessibility
-    @Environment(\.dynamicTypeSize) var dynamicTypeSize
     @State private var isDropTarget = false
     @State private var showsLogs = false
     @State private var showsCompletedOutputs = true
     @State private var showsFailures = true
     @State private var showsInspector = true
     @State private var showsSettingsSheet = false
-    @State var imageProtectionRequest: ImageProtectionEditorRequest?
+    @State private var imageProtectionRequest: ImageProtectionEditorRequest?
     /// Waits for the compact settings sheet to close; a window shows one
     /// sheet at a time.
     @State private var pendingImageProtectionRequest: ImageProtectionEditorRequest?
@@ -305,7 +276,7 @@ struct ContentView: View {
                             Text(model.showsImageResults ? "选择一条结果查看对比" : "队列为空")
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
-                        WorkspaceQueue(model: model, previewRevision: workspacePreviewRevision,
+                        WorkspaceQueue(model: model, fullscreen: fullscreen, previewRevision: workspacePreviewRevision,
                                        maximumHeight: content.size.height - 168)
                             .frame(height: fullscreen.isComparingFullscreen ? 0 : nil)
                             .clipped()
@@ -545,26 +516,7 @@ struct ContentView: View {
 
     private var progressPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(model.stage)
-                        .font(.headline)
-                        .accessibilityIdentifier("processing.stage")
-                    Text(model.stageDetail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .accessibilityIdentifier("processing.stageDetail")
-                }
-                Spacer()
-                Text(model.progress, format: .percent.precision(.fractionLength(0)))
-                    .font(.title3.monospacedDigit().weight(.semibold))
-            }
-            ProgressView(value: model.progress)
-                .tint(model.failedItems.isEmpty ? VisionDesign.accent : .orange)
-                .accessibilityLabel("任务进度")
-                .accessibilityValue(Text(String(format: "%.0f%%", model.progress * 100)))
-                .accessibilityIdentifier("processing.progress")
+            ProcessingProgressHeader(live: model.live, hasFailures: !model.failedItems.isEmpty)
 
             if let recoveryWarning = model.recoveryWarning {
                 HStack(alignment: .top, spacing: 9) {
@@ -627,78 +579,22 @@ struct ContentView: View {
 
             if !model.completedOutputs.isEmpty {
                 DisclosureGroup("成功输出", isExpanded: $showsCompletedOutputs) {
-                    VStack(spacing: 0) {
-                        ForEach(model.completedOutputs, id: \.self) { output in
-                            HStack(spacing: 9) {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(.green)
-                                    .frame(width: 22)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(output.lastPathComponent).lineLimit(1)
-                                    Text(output.deletingLastPathComponent().path)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                                Button("显示") { model.revealOutput(output) }
-                                    .font(.caption)
-                                    .accessibilityLabel("在 Finder 中显示 \(output.lastPathComponent)")
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            if output != model.completedOutputs.last { Divider().padding(.leading, 40) }
-                        }
-                    }
-                    .background(Color.green.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
-                    .padding(.top, 6)
+                    CompletedOutputsList(completedOutputs: model.completedOutputs, owner: model)
+                        .equatable()
                 }
                 .font(.caption)
             }
 
             if !model.failedItems.isEmpty {
                 DisclosureGroup("失败明细", isExpanded: $showsFailures) {
-                    VStack(spacing: 0) {
-                        ForEach(Array(model.failedItems.enumerated()), id: \.offset) { index, failure in
-                            HStack(alignment: .top, spacing: 9) {
-                                Image(systemName: "exclamationmark.octagon.fill")
-                                    .foregroundStyle(.orange)
-                                    .frame(width: 22)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(failure.input.lastPathComponent)
-                                        .font(.caption.weight(.semibold))
-                                        .accessibilityIdentifier("processing.failure.\(index).filename")
-                                    Text(DiagnosticPrivacy.safeFailureSummary(failure.message))
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                        .accessibilityIdentifier("processing.failure.\(index).message")
-                                    DisclosureGroup("完整技术详情（可能含路径）") {
-                                        Text(failure.message)
-                                            .font(.system(.caption2, design: .monospaced))
-                                            .foregroundStyle(.secondary)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                            .textSelection(.enabled)
-                                            .accessibilityIdentifier("processing.failure.\(index).technicalDetails")
-                                    }
-                                    .font(.caption2)
-                                }
-                                Spacer()
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            if failure.input != model.failedItems.last?.input { Divider().padding(.leading, 40) }
-                        }
-                    }
-                    .background(Color.orange.opacity(0.055), in: RoundedRectangle(cornerRadius: 9))
-                    .padding(.top, 6)
+                    FailedItemsList(failedItems: model.failedItems, owner: model)
+                        .equatable()
                 }
                 .font(.caption)
             }
 
             DisclosureGroup("处理日志", isExpanded: $showsLogs) {
-                ProcessingLogView(lines: model.logLines)
-                    .equatable()
+                LiveProcessingLog(live: model.live)
                     .frame(height: 150)
                     .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 8))
                     .foregroundStyle(.white.opacity(0.88))
@@ -778,24 +674,7 @@ struct ContentView: View {
             Label(model.fileScanDetail, systemImage: "folder.badge.gearshape")
                 .foregroundStyle(VisionDesign.accent)
         } else if model.isProcessing {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Text(model.stage)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                        .accessibilityIdentifier("processing.actionStage")
-                    Text(model.progress, format: .percent.precision(.fractionLength(0)))
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                ProgressView(value: model.progress)
-                    .frame(minWidth: 180, maxWidth: 300)
-                    .tint(model.failedItems.isEmpty ? VisionDesign.accent : .orange)
-                    .accessibilityLabel("\(model.stage)的当前进度")
-                    .accessibilityValue(Text(String(format: "%.0f%%", model.progress * 100)))
-                    .accessibilityHint(model.stageDetail)
-                    .accessibilityIdentifier("processing.actionProgress")
-            }
+            ProcessingActionStatus(live: model.live, hasFailures: !model.failedItems.isEmpty)
         } else if !model.environmentReady {
             Label(
                 model.usesGenerativeImageEngine
@@ -805,8 +684,7 @@ struct ContentView: View {
             )
             .foregroundStyle(.orange)
         } else if model.isGeneratingPreview {
-            Label(model.previewStage, systemImage: "square.split.2x1")
-                .foregroundStyle(VisionDesign.accent)
+            PreviewActionStatus(live: model.live)
         } else if model.selectedFiles.isEmpty, !model.modelInstallStage.isEmpty {
             Text(model.modelInstallStage)
                 .foregroundStyle(model.modelInstallRequiresAttention ? Color.orange : Color.secondary)

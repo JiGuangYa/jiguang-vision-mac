@@ -33,7 +33,7 @@ extension AppModel {
         )) == 0 else { return }
 
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(logLines.joined(separator: "\n"), forType: .string)
+        NSPasteboard.general.setString(live.logLines.joined(separator: "\n"), forType: .string)
         alertMessage = "已按你的选择复制完整日志。"
     }
 
@@ -123,7 +123,7 @@ extension AppModel {
             interruptedRemainingCount: interruptedSession?.remainingInputs.count ?? 0,
             interruptedCompletedCount: interruptedSession?.completedOutputs.count ?? 0,
             recoveryWarningCount: recoveryWarnings,
-            logLineCount: logLines.count
+            logLineCount: live.logLines.count
         )
     }
 
@@ -158,8 +158,8 @@ extension AppModel {
         当前任务：\(mode.title)
         是否处理中：\(isProcessing ? "是" : "否")
         是否扫描文件夹：\(isScanningFiles ? "是（\(fileScanDetail)）" : "否")
-        当前阶段：\(stage)
-        阶段详情：\(stageDetail)
+        当前阶段：\(live.stage)
+        阶段详情：\(live.stageDetail)
         素材建议：\(modelRecommendation.map { "\($0.family.title) / \($0.recommendedModel.title) / \($0.confidenceTitle)" } ?? "未生成")
         待恢复任务：\(interruptedSession.map { "待处理 \($0.remainingInputs.count) 个 / 已完成 \($0.completedOutputs.count) 个" } ?? "无")
         恢复记录警告：\(recoveryWarning ?? "无")
@@ -192,7 +192,7 @@ extension AppModel {
 
         处理日志
         ----------------------------------------
-        \(logLines.isEmpty ? "无" : logLines.joined(separator: "\n"))
+        \(live.logLines.isEmpty ? "无" : live.logLines.joined(separator: "\n"))
         """
     }
 

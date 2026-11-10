@@ -15,6 +15,7 @@ struct UpdateBanner: View {
             Image(systemName: "arrow.down.circle.fill")
                 .font(.title3)
                 .foregroundStyle(Color.accentColor)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text("JiGuang Vision \(update.manifest.version) 已下载")
                     .font(.callout.weight(.semibold))
@@ -22,6 +23,7 @@ struct UpdateBanner: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            .accessibilityElement(children: .combine)
             .help(update.manifest.notes ?? "")
             Spacer(minLength: 0)
             Button(action: restart) {
@@ -32,7 +34,7 @@ struct UpdateBanner: View {
             .accessibilityIdentifier("update.restart")
             Button(action: dismiss) { Image(systemName: "xmark") }
                 .visionIconButtonStyle()
-                .help("忽略")
+                .help("隐藏此提示")
                 .accessibilityLabel("忽略")
                 .accessibilityIdentifier("update.dismiss")
         }
@@ -42,6 +44,7 @@ struct UpdateBanner: View {
         }
         .padding(8)
         .accessibilityElement(children: .contain)
+        .accessibilityLabel("更新已就绪")
         .accessibilityIdentifier("update.banner")
     }
 }
@@ -57,7 +60,7 @@ enum UpdateAlerts {
         if let notes = update.manifest.notes, !notes.isEmpty { message += "\n\n" + notes }
         alert.informativeText = message
         alert.addButton(withTitle: "重新启动以更新")
-        alert.addButton(withTitle: "稍后")
+        alert.addButton(withTitle: "稍后").keyEquivalent = "\u{1b}"
         return alert.runModal() == .alertFirstButtonReturn
     }
 

@@ -15,6 +15,15 @@ struct GenerativeOutputNotice: View {
     var expanded = true
 
     var body: some View {
+        if expanded {
+            notice.accessibilityLabel(GenerativeOutputGuidance.accessibilitySummary)
+        } else {
+            notice.accessibilityLabel(GenerativeOutputGuidance.title)
+                .help(GenerativeOutputGuidance.accessibilitySummary)
+        }
+    }
+
+    private var notice: some View {
         Label {
             VStack(alignment: .leading, spacing: 4) {
                 Text(GenerativeOutputGuidance.title)
@@ -34,7 +43,5 @@ struct GenerativeOutputNotice: View {
         .font(.caption)
         .foregroundStyle(.primary)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(GenerativeOutputGuidance.accessibilitySummary)
-        .help(GenerativeOutputGuidance.accessibilitySummary)
     }
 }

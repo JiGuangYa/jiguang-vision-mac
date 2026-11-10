@@ -9,16 +9,20 @@ struct PreviewImageSurface: View {
 
     init(image: CGImage) {
         self.image = Image(decorative: image, scale: 1)
-        hasAlpha = ![CGImageAlphaInfo.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo)
+        hasAlpha = Self.hasAlpha(image)
     }
 
     init(image: NSImage) {
         self.image = Image(nsImage: image)
         if let bitmap = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-            hasAlpha = ![CGImageAlphaInfo.none, .noneSkipFirst, .noneSkipLast].contains(bitmap.alphaInfo)
+            hasAlpha = Self.hasAlpha(bitmap)
         } else {
             hasAlpha = image.representations.contains { ($0 as? NSBitmapImageRep)?.hasAlpha == true }
         }
+    }
+
+    static func hasAlpha(_ image: CGImage) -> Bool {
+        ![CGImageAlphaInfo.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo)
     }
 
     var body: some View {
@@ -32,12 +36,13 @@ struct PreviewTransparencyGrid: View {
         Canvas { context, size in
             context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color(white: 0.88)))
             let cell: CGFloat = 12
+            var darkCells = Path()
             for row in 0...Int(size.height / cell) {
                 for column in 0...Int(size.width / cell) where (row + column).isMultiple(of: 2) {
-                    context.fill(Path(CGRect(x: CGFloat(column) * cell, y: CGFloat(row) * cell, width: cell, height: cell)),
-                                 with: .color(Color(white: 0.72)))
+                    darkCells.addRect(CGRect(x: CGFloat(column) * cell, y: CGFloat(row) * cell, width: cell, height: cell))
                 }
             }
+            context.fill(darkCells, with: .color(Color(white: 0.72)))
         }.accessibilityHidden(true)
     }
 }

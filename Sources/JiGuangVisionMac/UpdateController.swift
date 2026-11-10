@@ -126,6 +126,11 @@ final class UpdateController: ObservableObject {
             readyUpdate = update
             isBannerDismissed = false
             if userInitiated { offerRestart(for: update) }
+            else {
+                NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                    userInfo: [.announcement: "JiGuang Vision \(update.manifest.version) 已下载",
+                               .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+            }
         } catch {
             if userInitiated { UpdateAlerts.showFailure(error) }
         }

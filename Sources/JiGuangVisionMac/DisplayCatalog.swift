@@ -16,13 +16,14 @@ final class DisplayCatalog: ObservableObject {
     }
 
     func refresh() {
-        targets = NSScreen.screens.compactMap { screen in
+        let newTargets: [DisplayTarget] = NSScreen.screens.compactMap { screen in
             guard let id = Self.displayID(of: screen), let mode = CGDisplayCopyDisplayMode(id) else { return nil }
             var width = mode.pixelWidth, height = mode.pixelHeight
             if (screen.frame.width > screen.frame.height) != (width > height) { swap(&width, &height) }
             let target = DisplayTarget(width: width, height: height, name: screen.localizedName, displayUUID: Self.uuid(of: id))
             return target.isValid ? target : nil
         }
+        if newTargets != targets { targets = newTargets }
     }
 
     func screen(for target: DisplayTarget) -> NSScreen? {

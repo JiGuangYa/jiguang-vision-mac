@@ -187,7 +187,7 @@ extension ContentView {
         if model.isGeneratingPreview {
             HStack(spacing: 7) {
                 ProgressView().controlSize(.small)
-                Text(model.previewStage)
+                PreviewStageText(live: model.live)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

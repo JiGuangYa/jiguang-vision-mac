@@ -52,7 +52,8 @@ struct WallpaperSetter {
 
 struct ResultWallpaperMenu: View {
     let result: ImageResult
-    @ObservedObject var model: AppModel
+    let model: AppModel
+    let fullscreen: ComparisonFullscreenController
     @StateObject private var displays = DisplayCatalog()
 
     var body: some View {
@@ -79,7 +80,9 @@ struct ResultWallpaperMenu: View {
         .accessibilityIdentifier("result.setWallpaper")
     }
 
-    private var currentScreen: NSScreen? { NSApp.keyWindow?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main }
+    private var currentScreen: NSScreen? {
+        fullscreen.window?.screen ?? NSApp.keyWindow?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
+    }
 
     private func set(on screens: [NSScreen]) {
         do {
