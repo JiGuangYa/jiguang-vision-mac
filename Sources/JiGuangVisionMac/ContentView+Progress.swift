@@ -119,7 +119,7 @@ struct CompletedOutputsList: View, Equatable {
     }
 
     var body: some View {
-        LazyVStack(spacing: 0) {
+        VStack(spacing: 0) {
             ForEach(completedOutputs, id: \.self) { output in
                 VStack(spacing: 0) {
                     HStack(spacing: 9) {
@@ -158,7 +158,7 @@ struct FailedItemsList: View, Equatable {
     }
 
     var body: some View {
-        LazyVStack(spacing: 0) {
+        VStack(spacing: 0) {
             ForEach(Array(failedItems.enumerated()), id: \.element.input) { index, failure in
                 VStack(spacing: 0) {
                     HStack(alignment: .top, spacing: 9) {
