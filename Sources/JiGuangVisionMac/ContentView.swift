@@ -24,7 +24,7 @@ struct ContentView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var updateController: UpdateController
     @StateObject private var fullscreen = ComparisonFullscreenController()
-    @StateObject var displayCatalog = DisplayCatalog()
+    @StateObject private var displayCatalog = DisplayCatalog()
     @VisionAccessibility private var accessibility
     @State private var isDropTarget = false
     @State private var showsLogs = false
@@ -55,7 +55,11 @@ struct ContentView: View {
                 pendingImageProtectionRequest = nil
                 imageProtectionRequest = request
             },
-            panel: { inspectorPanel }
+            panel: {
+                InspectorPanel(model: model, displayCatalog: displayCatalog,
+                               openImageProtectionEditor: openImageProtectionEditor)
+                    .equatable()
+            }
         ))
         .background {
             WorkspaceWindowSizeReader { windowSize = $0 }
@@ -187,7 +191,7 @@ struct ContentView: View {
             .id(current?.id)
     }
 
-    func openImageProtectionEditor() {
+    private func openImageProtectionEditor() {
         guard model.canEditPhotoFidelity, let input = model.browsingURL else { return }
         model.closePreview()
         model.isEditingImageProtection = true
@@ -258,7 +262,8 @@ struct ContentView: View {
             } else {
                 GeometryReader { content in
                     VStack(spacing: 0) {
-                        if let result = model.selectedImageResult {
+                        let selectedImageResult = model.selectedImageResult
+                        if let result = selectedImageResult {
                             ResultComparisonView(result: result, model: model, fullscreen: fullscreen)
                                 .id(result.id)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -270,10 +275,11 @@ struct ContentView: View {
                                 model.workspacePreviewDidFinish(url, media: media)
                                 workspacePreviewRevision &+= 1
                             }
+                                .equatable()
                                 .id(url)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
-                        if model.browsingURL == nil && model.selectedImageResult == nil {
+                        if model.browsingURL == nil && selectedImageResult == nil {
                             Text(model.showsImageResults ? "选择一条结果查看对比" : "队列为空")
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
@@ -299,7 +305,7 @@ struct ContentView: View {
           }
           .frame(width: viewport.size.width, height: viewport.size.height)
         }
-        .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isDropTarget) { providers in
+        .onDrop(of: [.fileURL], isTargeted: $isDropTarget) { providers in
             guard !model.isProcessing, !model.isScanningFiles, !model.isTaskConfigurationFrozen else { return false }
             return handleDrop(providers)
         }
@@ -322,23 +328,6 @@ struct ContentView: View {
         .onChange(of: model.completedOutputs.count) { count in
             if count > 0 { showsProcessingDetails = true }
         }
-    }
-
-    /// Native grouped form, so the inspector follows the system's settings
-    /// layout and materials on every supported macOS version.
-    private var inspectorPanel: some View {
-        Form {
-            settingsSections
-            Section {
-                environmentRows
-            } header: {
-                Text("本机环境")
-            } footer: {
-                attribution.frame(maxWidth: .infinity)
-            }
-        }
-        .formStyle(.grouped)
-        .accessibilityIdentifier("workspace.inspector")
     }
 
     private var dropZone: some View {
@@ -396,7 +385,7 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, minHeight: 200)
         .background(isDropTarget ? VisionDesign.accent.opacity(0.08) : .clear,
                     in: RoundedRectangle(cornerRadius: 20))
-        .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isDropTarget) { providers in
+        .onDrop(of: [.fileURL], isTargeted: $isDropTarget) { providers in
             guard !model.isProcessing, !model.isScanningFiles, !model.isTaskConfigurationFrozen else { return false }
             return handleDrop(providers)
         }
@@ -410,6 +399,7 @@ struct ContentView: View {
     private var interruptedSessionPanel: some View {
         Group {
             if let session = model.interruptedSession {
+                let isTaskConfigurationLocked = model.isTaskConfigurationLocked
                 HStack(alignment: .top, spacing: 13) {
                     Image(systemName: "clock.arrow.circlepath")
                         .font(.title2)
@@ -417,7 +407,7 @@ struct ContentView: View {
                         .frame(width: 30)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(model.isTaskConfigurationLocked ? "任务已安全暂停" : "发现上次未正常结束的任务")
+                        Text(isTaskConfigurationLocked ? "任务已安全暂停" : "发现上次未正常结束的任务")
                             .font(.headline)
                         Text("剩余 \(session.remainingInputs.count) 个素材；已完成 \(session.completedOutputs.count) 个结果会保留，不会重复计算。")
                             .font(.caption)
@@ -427,12 +417,12 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button(model.isTaskConfigurationLocked ? "放弃剩余任务" : "忽略", action: model.requestDismissInterruptedSession)
+                    Button(isTaskConfigurationLocked ? "放弃剩余任务" : "忽略", action: model.requestDismissInterruptedSession)
                         .buttonStyle(.bordered)
-                        .accessibilityLabel(model.isTaskConfigurationLocked ? "放弃剩余任务并保留已完成输出" : "忽略上次任务")
+                        .accessibilityLabel(isTaskConfigurationLocked ? "放弃剩余任务并保留已完成输出" : "忽略上次任务")
                         .accessibilityIdentifier("recovery.dismiss")
                         .disabled(model.isCleaningRecoveryArtifacts)
-                    if !model.isTaskConfigurationLocked {
+                    if !isTaskConfigurationLocked {
                         Button("恢复任务", action: model.restoreInterruptedSession)
                             .buttonStyle(.borderedProminent)
                             .tint(.orange)
@@ -447,70 +437,6 @@ struct ContentView: View {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .stroke(Color.orange.opacity(0.3), lineWidth: 1)
                 }
-            }
-        }
-    }
-
-    /// Rows for the recommendation section of the inspector form: the advice
-    /// with its confidence, then the available action and dismissal.
-    @ViewBuilder
-    var modelRecommendationPanel: some View {
-        if model.isAnalyzingRecommendation || model.isLoadingWorkspacePreview {
-            HStack(spacing: 10) {
-                ProgressView().controlSize(.small)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("正在判断素材类型…")
-                    Text("使用 macOS 本地 Vision 抽样分析，不上传文件，也不会自动修改参数。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-        } else if let recommendation = model.modelRecommendation {
-            LabeledContent {
-                Text(recommendation.confidenceTitle)
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(VisionDesign.accent.opacity(0.13), in: Capsule())
-            } label: {
-                Label {
-                    Text("素材建议：\(recommendation.family.title)")
-                } icon: {
-                    Image(systemName: "sparkles").foregroundStyle(VisionDesign.accent)
-                }
-                Text(recommendation.reason)
-            }
-            HStack(spacing: 8) {
-                if model.recommendationWasApplied {
-                    Label("已采用 \(recommendation.recommendedModel.title)", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                    Spacer(minLength: 4)
-                    Button("撤销", action: model.undoModelRecommendation)
-                        .disabled(model.isProcessing)
-                        .accessibilityLabel("撤销模型建议")
-                        .accessibilityIdentifier("recommendation.undo")
-                } else if recommendation.isCompatible(with: model.options.model) {
-                    Label("当前模型类别合适", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                    Spacer(minLength: 4)
-                } else {
-                    Button("采用 \(recommendation.recommendedModel.title)", action: model.applyModelRecommendation)
-                        .visionPrimaryButtonStyle()
-                        .controlSize(.small)
-                        .disabled(model.isProcessing)
-                        .accessibilityIdentifier("recommendation.apply")
-                    Spacer(minLength: 4)
-                }
-                Button(action: model.dismissModelRecommendation) {
-                    Image(systemName: "xmark").foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
-                }
-                .visionIconButtonStyle()
-                .help("关闭本次建议")
-                .accessibilityLabel("关闭素材建议")
-                .accessibilityIdentifier("recommendation.dismiss")
             }
         }
     }
@@ -622,17 +548,19 @@ struct ContentView: View {
     }
 
     private var actionBar: some View {
-        ViewThatFits(in: .horizontal) {
+        let status = actionBarStatus
+        let controls = actionBarControls
+        return ViewThatFits(in: .horizontal) {
             HStack(spacing: 14) {
-                actionBarStatus
+                status
                 Spacer(minLength: 16)
-                actionBarControls
+                controls
             }
             VStack(alignment: .leading, spacing: 8) {
-                actionBarStatus
+                status
                 HStack {
                     Spacer()
-                    actionBarControls
+                    controls
                 }
             }
         }
@@ -751,25 +679,6 @@ struct ContentView: View {
                 + (estimate.isMeasuredOnThisMac ? "（按本机实测速度）" : "（按参考速度粗估）")
         }
         return model.selectedFiles.isEmpty ? "添加素材后即可开始" : "输出文件名将自动生成"
-    }
-
-    private var attribution: some View {
-        VStack(spacing: 4) {
-            Text("JiGuang 开发 · 为 Apple Silicon 打造的本地图片与视频增强工具")
-            Text("技术组件：FFmpeg · Real-ESRGAN · RIFE / ncnn · VOSR · Core ML · Metal")
-            Text(versionDescription)
-                .accessibilityIdentifier("app.version")
-        }
-        .font(.caption2)
-        .foregroundStyle(.secondary)
-        .multilineTextAlignment(.center)
-        .padding(.top, 4)
-    }
-
-    private var versionDescription: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未知"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知"
-        return "版本 \(version)（构建 \(build)）"
     }
 
     private func icon(for mode: TaskMode) -> String {

@@ -60,9 +60,9 @@ struct WorkspaceInspectorModifier<Panel: View>: ViewModifier {
                     panel().inspectorColumnWidth(min: 280, ideal: 320, max: 380)
                 }
                 .onAppear { nativeInspectorPresented = wide && showsInspector }
-                .onChange(of: wide) { nativeInspectorPresented = $0 && showsInspector }
-                .onChange(of: showsInspector) { nativeInspectorPresented = wide && $0 }
-                .onChange(of: nativeInspectorPresented) { presented in
+                .onChange(of: wide) { _, newValue in nativeInspectorPresented = newValue && showsInspector }
+                .onChange(of: showsInspector) { _, newValue in nativeInspectorPresented = wide && newValue }
+                .onChange(of: nativeInspectorPresented) { _, presented in
                     // Cocoa may report an automatic compact-layout dismissal
                     // after the window has already grown. Reconcile actual
                     // presentation without overwriting the user's preference.
@@ -100,7 +100,7 @@ struct WorkspaceInspectorModifier<Panel: View>: ViewModifier {
     }
 }
 
-struct WorkspaceCanvas: View {
+struct WorkspaceCanvas: View, Equatable {
     let url: URL
     var outputSizing: ImageOutputSizing = .scale
     var isProcessing: Bool = false
@@ -112,6 +112,11 @@ struct WorkspaceCanvas: View {
     private var floatsHeader: Bool { accessibility.floatsControlsOnGlass }
     @State private var failure: String?
     @State private var revision = 0
+
+    // Callbacks capture only model, url and ContentView's @State storage, so equal inputs preserve their behavior.
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.url == rhs.url && lhs.outputSizing == rhs.outputSizing && lhs.isProcessing == rhs.isProcessing
+    }
 
     private func showsPlannedCrop(for media: WorkspaceMedia) -> Bool {
         guard !media.isVideo, !isProcessing,

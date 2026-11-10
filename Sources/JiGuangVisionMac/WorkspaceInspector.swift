@@ -1,7 +1,44 @@
 import JiGuangVisionCore
 import SwiftUI
 
-extension ContentView {
+struct InspectorPanel: View, Equatable {
+    let model: AppModel
+    let displayCatalog: DisplayCatalog
+    let openImageProtectionEditor: () -> Void
+
+    // The callback uses ContentView's @State storage, so older copies behave identically.
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.displayCatalog === rhs.displayCatalog
+    }
+
+    var body: some View {
+        InspectorForm(model: model, displayCatalog: displayCatalog,
+                      openImageProtectionEditor: openImageProtectionEditor)
+    }
+}
+
+private struct InspectorForm: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var displayCatalog: DisplayCatalog
+    let openImageProtectionEditor: () -> Void
+
+    /// Native grouped form, so the inspector follows the system's settings
+    /// layout and materials on every supported macOS version.
+    var body: some View {
+        Form {
+            settingsSections
+            Section {
+                environmentRows
+            } header: {
+                Text("本机环境")
+            } footer: {
+                attribution.frame(maxWidth: .infinity)
+            }
+        }
+        .formStyle(.grouped)
+        .accessibilityIdentifier("workspace.inspector")
+    }
+
     /// Processing settings as native grouped-form sections. The whole group,
     /// including Restore Defaults in the header, is disabled while a run, a
     /// model install, a paused task or a protection edit owns the recipe.
@@ -579,6 +616,89 @@ extension ContentView {
         .font(.caption)
         .buttonStyle(.bordered)
         .accessibilityIdentifier("environment.installVOSR")
+    }
+
+    /// Rows for the recommendation section of the inspector form: the advice
+    /// with its confidence, then the available action and dismissal.
+    @ViewBuilder
+    var modelRecommendationPanel: some View {
+        if model.isAnalyzingRecommendation || model.isLoadingWorkspacePreview {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("正在判断素材类型…")
+                    Text("使用 macOS 本地 Vision 抽样分析，不上传文件，也不会自动修改参数。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } else if let recommendation = model.modelRecommendation {
+            LabeledContent {
+                Text(recommendation.confidenceTitle)
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(VisionDesign.accent.opacity(0.13), in: Capsule())
+            } label: {
+                Label {
+                    Text("素材建议：\(recommendation.family.title)")
+                } icon: {
+                    Image(systemName: "sparkles").foregroundStyle(VisionDesign.accent)
+                }
+                Text(recommendation.reason)
+            }
+            HStack(spacing: 8) {
+                if model.recommendationWasApplied {
+                    Label("已采用 \(recommendation.recommendedModel.title)", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Spacer(minLength: 4)
+                    Button("撤销", action: model.undoModelRecommendation)
+                        .disabled(model.isProcessing)
+                        .accessibilityLabel("撤销模型建议")
+                        .accessibilityIdentifier("recommendation.undo")
+                } else if recommendation.isCompatible(with: model.options.model) {
+                    Label("当前模型类别合适", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Spacer(minLength: 4)
+                } else {
+                    Button("采用 \(recommendation.recommendedModel.title)", action: model.applyModelRecommendation)
+                        .visionPrimaryButtonStyle()
+                        .controlSize(.small)
+                        .disabled(model.isProcessing)
+                        .accessibilityIdentifier("recommendation.apply")
+                    Spacer(minLength: 4)
+                }
+                Button(action: model.dismissModelRecommendation) {
+                    Image(systemName: "xmark").foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .visionIconButtonStyle()
+                .help("关闭本次建议")
+                .accessibilityLabel("关闭素材建议")
+                .accessibilityIdentifier("recommendation.dismiss")
+            }
+        }
+    }
+
+    private var attribution: some View {
+        VStack(spacing: 4) {
+            Text("JiGuang 开发 · 为 Apple Silicon 打造的本地图片与视频增强工具")
+            Text("技术组件：FFmpeg · Real-ESRGAN · RIFE / ncnn · VOSR · Core ML · Metal")
+            Text(versionDescription)
+                .accessibilityIdentifier("app.version")
+        }
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+        .multilineTextAlignment(.center)
+        .padding(.top, 4)
+    }
+
+    private var versionDescription: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未知"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知"
+        return "版本 \(version)（构建 \(build)）"
     }
 
 }

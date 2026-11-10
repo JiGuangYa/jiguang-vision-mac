@@ -330,6 +330,7 @@ private struct ComparisonKeyboardSurface: NSViewRepresentable {
             return true
         }
         override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
             removeMonitor()
             guard window != nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .keyDown]) { [weak self] event in

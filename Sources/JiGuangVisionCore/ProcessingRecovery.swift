@@ -30,8 +30,9 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
         remainingInputs inputs: [URL]
     ) -> Bool {
         guard self.mode == mode, self.options == options else { return false }
-        return remainingInputs.map { $0.standardizedFileURL.path }
-            == inputs.map { $0.standardizedFileURL.path }
+        let remaining = remainingInputs
+        guard remaining.count == inputs.count else { return false }
+        return zip(remaining, inputs).allSatisfy { $0.standardizedFileURL.path == $1.standardizedFileURL.path }
     }
 
     public init(

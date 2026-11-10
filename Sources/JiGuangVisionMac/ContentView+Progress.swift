@@ -61,7 +61,7 @@ struct LiveProcessingLog: View {
     @ObservedObject var live: LiveProgress
 
     var body: some View {
-        ProcessingLogView(lines: live.logLines)
+        ProcessingLogView(lines: live.displayedLogLines)
             .equatable()
     }
 }

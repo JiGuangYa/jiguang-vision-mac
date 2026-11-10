@@ -2,6 +2,11 @@ import AppKit
 import JiGuangVisionCore
 import UserNotifications
 
+enum CompletionNotificationPreference {
+    static let key = "notifiesOnCompletion"
+    static let defaultValue = true
+}
+
 @MainActor
 final class CompletionNotifier {
     private var isRunning = false
@@ -15,7 +20,8 @@ final class CompletionNotifier {
             && Bundle.main.bundleIdentifier != nil
     }
     private var isEnabled: Bool {
-        UserDefaults.standard.object(forKey: "notifiesOnCompletion") as? Bool ?? true
+        UserDefaults.standard.object(forKey: CompletionNotificationPreference.key) as? Bool
+            ?? CompletionNotificationPreference.defaultValue
     }
 
     func batchStarted() {
