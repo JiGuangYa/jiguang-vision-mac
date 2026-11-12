@@ -276,25 +276,67 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             PendingProcessingSession.self,
             from: Data(contentsOf: fileURL)
         )
-        guard FileManager.default.fileExists(atPath: journalFileURL.path) else { return session }
+        for entry in try journalEntriesUnlocked() {
+            entry.apply(to: &session)
+        }
+        return session
+    }
+
+    /// Decodes every journal line. Only a syntactically incomplete final line
+    /// (the remainder of an interrupted append) is ignored; any other
+    /// undecodable line throws so corruption stays visible.
+    private func journalEntriesUnlocked() throws -> [ProcessingSessionJournalEntry] {
+        guard FileManager.default.fileExists(atPath: journalFileURL.path) else { return [] }
         let decoder = JSONDecoder()
         let journalData = try Data(contentsOf: journalFileURL, options: [.mappedIfSafe])
         let lines = journalData.split(separator: 0x0A, omittingEmptySubsequences: false)
         let endsWithNewline = journalData.last == 0x0A
+        var entries: [ProcessingSessionJournalEntry] = []
         for index in lines.indices {
             let line = lines[index]
             guard !line.isEmpty else { continue }
             let lineData = Data(line)
             do {
-                let entry = try decoder.decode(ProcessingSessionJournalEntry.self, from: lineData)
-                entry.apply(to: &session)
+                entries.append(try decoder.decode(ProcessingSessionJournalEntry.self, from: lineData))
             } catch {
                 let isUnterminatedTail = !endsWithNewline && index == lines.index(before: lines.endIndex)
                 if isUnterminatedTail && !Self.isSyntacticallyCompleteJSON(lineData) { break }
                 throw error
             }
         }
-        return session
+        return entries
+    }
+
+    /// Journal entries are durable acknowledgements written by workers while
+    /// the app's in-memory session learns about them later, through progress
+    /// events. A full snapshot taken from that view can therefore be older
+    /// than the journal it replaces (and deletes). Fold the acknowledgements
+    /// back in so a snapshot never retracts a committed output or a work
+    /// directory that still needs cleanup.
+    ///
+    /// A completion only applies while its input is still pending in the
+    /// snapshot: a resume takeover intentionally omits outputs that went
+    /// missing and inputs that were dropped, and must not get them back.
+    private static func mergingJournalEntries(
+        _ entries: [ProcessingSessionJournalEntry],
+        into session: PendingProcessingSession
+    ) -> PendingProcessingSession {
+        guard !entries.isEmpty else { return session }
+        var merged = session
+        let pendingPaths = Set(session.remainingInputs.map { $0.standardizedFileURL.path })
+        for entry in entries where entry.sessionIdentifier == session.identifier {
+            switch entry.kind {
+            case .completed:
+                guard let input = entry.input,
+                      let output = entry.output,
+                      pendingPaths.contains(input.standardizedFileURL.path) else { continue }
+                merged.markCompleted(input: input, output: output)
+            case .workDirectory:
+                guard let directory = entry.directory else { continue }
+                merged.registerWorkDirectory(directory)
+            }
+        }
+        return merged
     }
 
     /// Loads recovery state for app launch and distinguishes confirmed JSON
@@ -380,13 +422,22 @@ public final class ProcessingSessionStore: @unchecked Sendable {
 
     public func save(_ session: PendingProcessingSession) throws {
         try withExclusiveAccess {
-            if let actual = try baselineIdentifierUnlocked(), actual != session.identifier {
-                throw ProcessingSessionStoreError.ownershipConflict(
-                    expected: session.identifier,
-                    actual: actual
-                )
+            var snapshot = session
+            if let actual = try baselineIdentifierUnlocked() {
+                guard actual == session.identifier else {
+                    throw ProcessingSessionStoreError.ownershipConflict(
+                        expected: session.identifier,
+                        actual: actual
+                    )
+                }
+                // Best effort: a full snapshot is also the repair path for a
+                // journal that can no longer be appended to, so an unreadable
+                // or corrupt journal must not make the snapshot fail.
+                if let entries = try? journalEntriesUnlocked() {
+                    snapshot = Self.mergingJournalEntries(entries, into: session)
+                }
             }
-            try saveUnlocked(session)
+            try saveUnlocked(snapshot)
         }
     }
 
