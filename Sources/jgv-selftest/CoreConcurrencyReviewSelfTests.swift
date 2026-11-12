@@ -22,6 +22,17 @@ private final class CommitRaceRecorder: @unchecked Sendable {
     }
 }
 
+private final class LockedProgressUpdates: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [ProgressUpdate] = []
+
+    func append(_ update: ProgressUpdate) {
+        lock.withLock { storage.append(update) }
+    }
+
+    var values: [ProgressUpdate] { lock.withLock { storage } }
+}
+
 /// Regression checks for the 2026-11-12 core concurrency and recovery review
 /// (docs/reviews/2026-11-12-core-concurrency-review.md). Each check names the
 /// finding it pins down.
@@ -37,6 +48,44 @@ extension SelfTest {
         await checkMuxKeepsVideoStartOffset(root: root, into: &failures)
         checkChunkPlanRespectsStorageBudget(root: root, into: &failures)
         checkCleanupScope(root: root, into: &failures)
+        checkRIFEProgress(root: root, into: &failures)
+    }
+
+    /// V4: rife-ncnn-vulkan prints no percentages and, without -v, nothing
+    /// per frame, so the interpolation stage never moved the progress bar.
+    /// With -v it prints one "... -> <output> done" line per generated frame
+    /// (lines below are copied from the bundled binary, out of order as it
+    /// writes them).
+    private static func checkRIFEProgress(root: URL, into failures: inout [String]) {
+        let arguments = MediaProcessor.rifeArguments(
+            input: root, output: root, generatedFrameCount: 6, model: root
+        )
+        let updates = LockedProgressUpdates()
+        let forward = MediaProcessor().rifeProgressForwarder(
+            start: 0.2, end: 0.8, stage: "RIFE", generatedFrameCount: 6, progress: updates.append
+        )
+        forward("""
+        in/00000001.png in/00000002.png 0.000000 -> out/00000001.png done
+        in/00000002.png in/00000003.png 0.000000 -> out/00000003.png done
+        in/00000002.png in/00000003.png 1.000000 -> out/00000005.png done
+
+        """)
+        forward("""
+        in/00000002.png in/00000003.png 1.000000 -> out/00000006.png done
+        in/00000002.png in/00000003.png 0.500000 -> out/00000004.png done
+        in/00000001.png in/00000002.png 0.500000 -> out/00000002.png done
+
+        """)
+        let progress = updates.values.filter { $0.kind == .stage }
+        check(
+            arguments.contains("-v")
+                && progress.count >= 3
+                && abs((progress.last?.fraction ?? 0) - 0.8) < 1e-9
+                && progress.last?.detail.contains("6/6") == true
+                && zip(progress, progress.dropFirst()).allSatisfy { $0.fraction <= $1.fraction },
+            "V4 RIFE 补帧按真实生成帧数推进进度：\(progress.map(\.detail))",
+            into: &failures
+        )
     }
 
     /// RC5a/RC5b/RC1: recovery cleanup scope.
