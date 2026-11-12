@@ -35,6 +35,37 @@ extension SelfTest {
         checkSnapshotKeepsJournalFacts(root: root, into: &failures)
         checkCommitWithoutExclusiveRename(root: root, into: &failures)
         await checkMuxKeepsVideoStartOffset(root: root, into: &failures)
+        checkChunkPlanRespectsStorageBudget(root: root, into: &failures)
+    }
+
+    /// V1: 1080p60 with 4x upscale and 4x RIFE needs about 363 MB of
+    /// temporary frames per source frame. A 1 GB chunk limit allows two, so
+    /// the plan uses the guarded 8-frame minimum. A quarter-second floor left
+    /// over from time-based chunking raised that to 15 frames (5.4 GB) after
+    /// the free-space check had already passed.
+    private static func checkChunkPlanRespectsStorageBudget(root: URL, into failures: inout [String]) {
+        let probe = MediaProbe(width: 1920, height: 1080, fps: 60, duration: 10, frameCount: 600, audioStreamCount: 0)
+        var options = ProcessingOptions(scale: 4)
+        options.interpolationFactor = 4
+        options.chunkStorageLimitGB = 1
+        do {
+            let tight = try MediaProcessor().makeChunkPlan(
+                probe: probe, mode: .videoEnhance, options: options, outputDirectory: root
+            )
+            options.chunkStorageLimitGB = 6
+            let roomy = try MediaProcessor().makeChunkPlan(
+                probe: probe, mode: .videoEnhance, options: options, outputDirectory: root
+            )
+            check(
+                tight.framesPerChunk == 8 && tight.chunkCount == 75 && roomy.framesPerChunk == 16,
+                "V1 高帧率视频分段不超出临时空间预算：1 GB 时 \(tight.framesPerChunk) 帧/段，6 GB 时 \(roomy.framesPerChunk) 帧/段",
+                into: &failures
+            )
+        } catch ProcessorError.insufficientSpace {
+            print("跳过分段预算自检：本机剩余空间不足 4 GB")
+        } catch {
+            check(false, "V1 分段预算自检：\(error.localizedDescription)", into: &failures)
+        }
     }
 
     /// V2: the rebuilt video always starts at zero, while FFmpeg keeps the

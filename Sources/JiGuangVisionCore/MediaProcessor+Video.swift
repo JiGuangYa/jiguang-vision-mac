@@ -925,14 +925,14 @@ extension MediaProcessor {
         return arguments
     }
 
-    struct ChunkPlan {
-        let framesPerChunk: Int
-        let chunkCount: Int
-        let sourceFrameEstimate: Double
-        let estimatedChunkGB: Double
+    package struct ChunkPlan {
+        package let framesPerChunk: Int
+        package let chunkCount: Int
+        package let sourceFrameEstimate: Double
+        package let estimatedChunkGB: Double
     }
 
-    func makeChunkPlan(
+    package func makeChunkPlan(
         probe: MediaProbe,
         mode: TaskMode,
         options: ProcessingOptions,
@@ -971,16 +971,19 @@ extension MediaProcessor {
             estimatedBytesPerSourceFrame: bytesPerSourceFrame,
             minimumFrames: minimumFrames
         )
-        // High frame rates keep chunks at least a quarter second long.
-        let chunkFrames = max(framesPerChunk, Int((0.25 * probe.fps).rounded()))
+        // The storage budget alone sets the length. A quarter-second floor,
+        // left over from the earlier time-based chunking, only ever changed
+        // the result when the budget allowed fewer frames than that, and then
+        // raised the chunk past both the budget and the free-space check
+        // above (frame-exact chunks need no minimum duration).
         let sourceFrameEstimate = Self.videoSourceFrameEstimate(for: probe)
         let chunkCount = Self.videoChunkCount(
             sourceFrameEstimate: sourceFrameEstimate,
-            framesPerChunk: chunkFrames
+            framesPerChunk: framesPerChunk
         )
         let estimateGB = bytesPerSourceFrame * Double(framesPerChunk) / 1_000_000_000
         return ChunkPlan(
-            framesPerChunk: chunkFrames,
+            framesPerChunk: framesPerChunk,
             chunkCount: chunkCount,
             sourceFrameEstimate: sourceFrameEstimate,
             estimatedChunkGB: estimateGB
