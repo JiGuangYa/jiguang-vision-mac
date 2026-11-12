@@ -26,17 +26,33 @@ public final class MediaProcessor: @unchecked Sendable {
 
     let runner: ProcessRunner
     let generativeProcessor: GenerativeImageProcessor
+    /// Replaces the memory/CPU-derived limit for faithful inference groups.
+    /// Only `jgv-selftest` sets it, to exercise the two-way path on any Mac.
+    let faithfulInferenceConcurrencyOverride: Int?
     let cancellationLock = NSLock()
     var cancellationRequested = false
     let childProcessorsLock = NSLock()
     var activeChildProcessors: [UUID: MediaProcessor] = [:]
 
-    public init(
+    public convenience init(
         runner: ProcessRunner = ProcessRunner(),
         generativeProcessor: GenerativeImageProcessor = GenerativeImageProcessor()
     ) {
+        self.init(
+            runner: runner,
+            generativeProcessor: generativeProcessor,
+            faithfulInferenceConcurrencyOverride: nil
+        )
+    }
+
+    package init(
+        runner: ProcessRunner,
+        generativeProcessor: GenerativeImageProcessor,
+        faithfulInferenceConcurrencyOverride: Int?
+    ) {
         self.runner = runner
         self.generativeProcessor = generativeProcessor
+        self.faithfulInferenceConcurrencyOverride = faithfulInferenceConcurrencyOverride.map { max(1, $0) }
     }
 
     public func cancel() {

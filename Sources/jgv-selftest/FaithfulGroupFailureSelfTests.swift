@@ -3,7 +3,41 @@ import Foundation
 import ImageIO
 import JiGuangVisionCore
 
-/// Regression check B1 from the 2026-11-12 core review. Both run the
+/// Blocks every completed-output checkpoint until `expected` of them have
+/// arrived (or a timeout passes), then fails them all, so two parallel
+/// faithful groups are guaranteed to fail their journal appends together.
+private final class CheckpointFailureBarrier: @unchecked Sendable {
+    private let condition = NSCondition()
+    private let expected: Int
+    private var arrivals = 0
+
+    init(expected: Int) { self.expected = expected }
+
+    func record(_ change: ProcessingSessionChange) throws {
+        guard case .completed = change else { return }
+        condition.lock()
+        arrivals += 1
+        condition.broadcast()
+        let deadline = Date().addingTimeInterval(30)
+        while arrivals < expected, condition.wait(until: deadline) {}
+        condition.unlock()
+        throw POSIXError(.ENOSPC)
+    }
+}
+
+private final class CompletedFileRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String] = []
+
+    func record(_ update: ProgressUpdate) {
+        guard update.kind == .completedFile else { return }
+        lock.withLock { values.append(URL(fileURLWithPath: update.detail).standardizedFileURL.path) }
+    }
+
+    var outputs: [String] { lock.withLock { values } }
+}
+
+/// Regression checks B1 and R2 from the 2026-11-12 core review. Both run the
 /// real grouped faithful pipeline in a child process against a fake
 /// Real-ESRGAN engine (FFmpeg Lanczos), like the comparison batch fixture.
 extension SelfTest {
@@ -28,6 +62,7 @@ extension SelfTest {
         let executable = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).standardizedFileURL.path
         let scenarios = [
             ("unwritable-folder", "B1 只读输出目录只让该目录组逐文件失败，其他目录组照常完成"),
+            ("parallel-checkpoint", "R2 两路并行目录组同时检查点失败时，每个已发布输出都回报给续跑点"),
         ]
         for (scenario, name) in scenarios {
             var detail = ""
@@ -126,6 +161,37 @@ extension SelfTest {
                 guard completed == [inputs[0], inputs[1], inputs[4], inputs[5]],
                       failed == [inputs[2], inputs[3]] else {
                     throw ProcessorError.invalidMedia("报告不符：完成 \(completed.map(\.lastPathComponent))，失败 \(failed.map(\.lastPathComponent))")
+                }
+            case "parallel-checkpoint":
+                let inputs = try makeFolders(["A", "B"], in: scenarioRoot)
+                let barrier = CheckpointFailureBarrier(expected: 2)
+                let recorder = CompletedFileRecorder()
+                let processor = MediaProcessor(
+                    runner: ProcessRunner(),
+                    generativeProcessor: GenerativeImageProcessor(),
+                    faithfulInferenceConcurrencyOverride: 2
+                )
+                var thrownOutput: String?
+                do {
+                    _ = try await processor.processBatch(
+                        inputs: inputs, mode: .imageUpscale, options: options,
+                        recoveryCheckpointHandler: barrier.record, progress: recorder.record
+                    )
+                } catch ProcessorError.recoveryCheckpointFailed(let change, _) {
+                    if case .completed(_, let output) = change { thrownOutput = output.standardizedFileURL.path }
+                }
+                let published = try ["A", "B"].flatMap { folder -> [String] in
+                    let output = scenarioRoot.appendingPathComponent("\(folder)/JiGuang Vision Output", isDirectory: true)
+                    return try FileManager.default.contentsOfDirectory(atPath: output.path)
+                        .filter { !$0.hasPrefix(".") }
+                        .map { output.appendingPathComponent($0).standardizedFileURL.path }
+                }
+                let accounted = Set(recorder.outputs + [thrownOutput].compactMap { $0 })
+                guard published.count == 2 else {
+                    throw ProcessorError.invalidMedia("夹具没有让两个目录组同时提交：\(published)")
+                }
+                guard thrownOutput != nil, Set(published) == accounted else {
+                    throw ProcessorError.invalidMedia("已发布 \(published.count) 个输出，只回报 \(accounted.count) 个")
                 }
             default:
                 throw ProcessorError.invalidOptions(scenario)

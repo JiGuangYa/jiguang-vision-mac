@@ -120,7 +120,7 @@ extension MediaProcessor {
             outputDirectory: options.outputDirectory,
             scale: max(inferenceScale, options.scale)
         )
-        let taskLimit = Self.faithfulImageInferenceConcurrency(
+        let taskLimit = faithfulInferenceConcurrencyOverride ?? Self.faithfulImageInferenceConcurrency(
             activeProcessorCount: ProcessInfo.processInfo.activeProcessorCount,
             physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory
         )
@@ -159,6 +159,7 @@ extension MediaProcessor {
             ))
 
             try await withThrowingTaskGroup(of: FaithfulImageJobOutcome.self) { group in
+                var waveChildren: [MediaProcessor] = []
                 for (waveIndex, job) in wave.enumerated() {
                     let resultIndex = waveStartIndex + waveIndex
                     let child = MediaProcessor(runner: runner.makeIndependentRunner())
@@ -166,6 +167,7 @@ extension MediaProcessor {
                     guard registerChildProcessor(child, identifier: childIdentifier) else {
                         throw ProcessorError.cancelled
                     }
+                    waveChildren.append(child)
                     group.addTask { [self] in
                         defer { unregisterChildProcessor(identifier: childIdentifier) }
                         let groupInputs = Array(inputs[job.inputRange])
@@ -219,9 +221,29 @@ extension MediaProcessor {
                     }
                 }
 
-                for try await outcome in group {
-                    reports[outcome.index] = outcome.report
+                // `for try await` would rethrow the first error and silently
+                // drop every later one. A sibling that fails its recovery
+                // checkpoint has already published its output, so its change
+                // must still reach the app, or a resume would process that
+                // input again and write a numbered duplicate.
+                var firstFailure: Error?
+                while !group.isEmpty {
+                    do {
+                        guard let outcome = try await group.next() else { break }
+                        reports[outcome.index] = outcome.report
+                    } catch {
+                        if firstFailure == nil {
+                            firstFailure = error
+                            // Task cancellation does not reach the siblings'
+                            // detached CPU work; their own flags do.
+                            group.cancelAll()
+                            waveChildren.forEach { $0.cancel() }
+                        } else if let published = Self.publishedChangeUpdate(from: error) {
+                            progressSink.submit(published)
+                        }
+                    }
                 }
+                if let firstFailure { throw firstFailure }
             }
             jobOffset += wave.count
         }
@@ -230,6 +252,21 @@ extension MediaProcessor {
             completions: reports.compactMap { $0 }.flatMap(\.completions),
             failures: reports.compactMap { $0 }.flatMap(\.failures)
         )
+    }
+
+    /// A recovery-checkpoint failure carries a change that already happened:
+    /// a published output or a recorded work directory. Turned into the
+    /// progress event the app folds into its session, it survives even when
+    /// another error is the one that ends the batch.
+    static func publishedChangeUpdate(from error: Error) -> ProgressUpdate? {
+        guard let processorError = error as? ProcessorError,
+              case .recoveryCheckpointFailed(let change, _) = processorError else { return nil }
+        switch change {
+        case .completed(let input, let output):
+            return ProgressUpdate(fraction: 0, stage: "已完成", detail: output.path, kind: .completedFile, input: input)
+        case .workDirectory(let directory):
+            return ProgressUpdate(fraction: 0, stage: "记录暂存目录", detail: directory.path, kind: .workingDirectory)
+        }
     }
 
     /// ImageIO may internally parallelize decoding, so quality audits use at
