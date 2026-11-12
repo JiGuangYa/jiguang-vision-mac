@@ -31,7 +31,16 @@ extension MediaProcessor {
               let ffmpeg = tools.ffmpeg else {
             throw ProcessorError.missingTools(tools.missingSummary(for: .imageUpscale, options: options))
         }
-        try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        // A folder that cannot be written (locked card, read-only share) is a
+        // per-file failure on the single-image path. Keep it one here too, so
+        // one bad output folder cannot pause the batch and block every later
+        // folder on each resume.
+        do {
+            try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        } catch {
+            try rethrowIfCancelled(error)
+            return failedFaithfulImageBatch(inputs: inputs, error: error, progress: progress)
+        }
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-batch-\(UUID().uuidString)", isDirectory: true)
         let preparedDirectory = workRoot.appendingPathComponent("prepared", isDirectory: true)
         let inferenceDirectory = workRoot.appendingPathComponent("inference", isDirectory: true)
@@ -42,10 +51,16 @@ extension MediaProcessor {
             handler: recoveryCheckpointHandler,
             progress: progress
         )
-        try FileManager.default.createDirectory(at: preparedDirectory, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: inferenceDirectory, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: finalDirectory, withIntermediateDirectories: true)
+        // Registered before any folder exists, so a partial setup is removed.
         defer { try? FileManager.default.removeItem(at: workRoot) }
+        do {
+            try FileManager.default.createDirectory(at: preparedDirectory, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: inferenceDirectory, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: finalDirectory, withIntermediateDirectories: true)
+        } catch {
+            try rethrowIfCancelled(error)
+            return failedFaithfulImageBatch(inputs: inputs, error: error, progress: progress)
+        }
 
         let inferenceScale = options.model.inferenceScale(for: options.scale)
         var items: [FaithfulImageBatchItem] = []
@@ -379,6 +394,29 @@ extension MediaProcessor {
             failuresByIndex[index].map { BatchProcessingFailure(input: input, message: $0) }
         }
         return BatchProcessingReport(completions: completions, failures: failures)
+    }
+
+    /// Reports every input of a directory group as failed with the same
+    /// setup error, in input order, exactly like per-file failures.
+    private func failedFaithfulImageBatch(
+        inputs: [URL],
+        error: Error,
+        progress: @escaping ProgressHandler
+    ) -> BatchProcessingReport {
+        let message = error.localizedDescription
+        for (index, input) in inputs.enumerated() {
+            progress(ProgressUpdate(
+                fraction: Double(index + 1) / Double(inputs.count),
+                stage: "文件处理失败",
+                detail: "\(input.lastPathComponent)：\(message)",
+                kind: .failedFile,
+                input: input
+            ))
+        }
+        return BatchProcessingReport(
+            completions: [],
+            failures: inputs.map { BatchProcessingFailure(input: $0, message: message) }
+        )
     }
 
     func processGenerativeImage(
