@@ -3,7 +3,9 @@ import Foundation
 /// Resolves every existing ancestor before reattaching a not-yet-created
 /// output suffix. Foundation leaves a symlink unresolved when the final path
 /// does not exist, which is the normal first-run state for an output folder.
-private func canonicalFaithfulImageOutputDirectory(_ directory: URL) -> URL {
+/// Recovery cleanup uses the same rule to recognize work directories that
+/// grouped image jobs created under the resolved folder.
+func canonicalDirectoryURL(_ directory: URL) -> URL {
     var ancestor = directory.standardizedFileURL
     var missingComponents: [String] = []
     let manager = FileManager.default
@@ -36,7 +38,7 @@ public struct FaithfulImageSchedulingJob: Sendable, Equatable {
         estimatedOutputPixels: Int64
     ) {
         self.inputRange = inputRange
-        self.outputDirectory = canonicalFaithfulImageOutputDirectory(outputDirectory)
+        self.outputDirectory = canonicalDirectoryURL(outputDirectory)
         self.estimatedOutputPixels = max(1, estimatedOutputPixels)
     }
 }
@@ -480,7 +482,7 @@ extension MediaProcessor {
     /// case-sensitive volume it may serialize two distinct case-only paths,
     /// which costs concurrency but cannot compromise output correctness.
     public static func faithfulImageOutputDirectoryKey(_ directory: URL) -> String {
-        canonicalFaithfulImageOutputDirectory(directory).path
+        canonicalDirectoryURL(directory).path
             .precomposedStringWithCanonicalMapping
             .lowercased()
     }

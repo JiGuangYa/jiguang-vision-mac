@@ -619,22 +619,45 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     /// This prevents a corrupt recovery file from widening deletion scope.
     @discardableResult
     public func cleanupWorkDirectories(for session: PendingProcessingSession) -> [URL] {
-        let explicitOutputParents = [session.options.outputDirectory]
-            .compactMap { $0?.standardizedFileURL.path }
-        let allowedParents = Set(explicitOutputParents + session.remainingInputs.map {
-            (session.options.outputDirectory ?? $0.deletingLastPathComponent()
-                .appendingPathComponent("JiGuang Vision Output", isDirectory: true)).standardizedFileURL.path
-        } + session.completedOutputs.map { $0.deletingLastPathComponent().standardizedFileURL.path })
+        cleanupWorkDirectories(in: [session])
+    }
+
+    /// Cleans the union of several views of the same task: the caller's
+    /// session and the durable record it came from. A restore drops sources
+    /// and outputs that went missing, which also removed their folders from
+    /// the allowed parents, so their work directories (often gigabytes of
+    /// video frames) were skipped silently and orphaned once the record was
+    /// cleared. Parents are compared both as recorded and with symlinks in
+    /// existing ancestors resolved, because grouped image jobs create their
+    /// work directory under the resolved output folder.
+    private func cleanupWorkDirectories(in sessions: [PendingProcessingSession]) -> [URL] {
+        var allowedParents = Set<String>()
+        for session in sessions {
+            let outputParents = [session.options.outputDirectory].compactMap { $0 }
+                + session.remainingInputs.map {
+                    session.options.outputDirectory ?? $0.deletingLastPathComponent()
+                        .appendingPathComponent("JiGuang Vision Output", isDirectory: true)
+                }
+                + session.completedOutputs.map { $0.deletingLastPathComponent() }
+            for parent in outputParents {
+                allowedParents.insert(parent.standardizedFileURL.path)
+                allowedParents.insert(canonicalDirectoryURL(parent).path)
+            }
+        }
 
         let manager = FileManager.default
         var failures: [URL] = []
-        for directory in session.workDirectories {
+        var visited = Set<String>()
+        for directory in sessions.flatMap(\.workDirectories) {
             let normalized = directory.standardizedFileURL
+            guard visited.insert(normalized.path).inserted else { continue }
             let name = normalized.lastPathComponent
             let isKnownKind = name.hasPrefix(".jgv-image-") || name.hasPrefix(".jgv-video-") ||
                 name.hasPrefix(".slv-image-") || name.hasPrefix(".slv-video-")
+            let parent = normalized.deletingLastPathComponent()
             guard isKnownKind,
-                  allowedParents.contains(normalized.deletingLastPathComponent().path) else { continue }
+                  allowedParents.contains(parent.path)
+                    || allowedParents.contains(canonicalDirectoryURL(parent).path) else { continue }
             do {
                 _ = try manager.attributesOfItem(atPath: normalized.path)
             } catch {
@@ -652,6 +675,22 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             }
         }
         return failures
+    }
+
+    /// The caller's session plus the durable record with the same identity
+    /// (already verified by the caller), when it can be read.
+    private func cleanupScopesUnlocked(for session: PendingProcessingSession) -> [PendingProcessingSession] {
+        guard let recorded = (try? loadUnlocked()) ?? nil,
+              recorded.identifier == session.identifier else { return [session] }
+        return [session, recorded]
+    }
+
+    private static func unmountedVolumeRoots(
+        for sessions: [PendingProcessingSession],
+        mountedVolumeURLs: [URL]
+    ) -> [URL] {
+        Array(Set(sessions.flatMap { unmountedVolumeRoots(for: $0, mountedVolumeURLs: mountedVolumeURLs) }))
+            .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
     }
 
     /// FileManager reports a missing path as either Cocoa 4 or Cocoa 260,
@@ -686,18 +725,19 @@ public final class ProcessingSessionStore: @unchecked Sendable {
                     actual: actual
                 )
             }
+            let scopes = cleanupScopesUnlocked(for: session)
             let mountedVolumes = mountedVolumeURLs ?? FileManager.default.mountedVolumeURLs(
                 includingResourceValuesForKeys: nil,
                 options: []
             ) ?? []
             let unavailableVolumes = Self.unmountedVolumeRoots(
-                for: session,
+                for: scopes,
                 mountedVolumeURLs: mountedVolumes
             )
             guard unavailableVolumes.isEmpty else {
                 throw ProcessingSessionStoreError.unmountedVolumes(unavailableVolumes.map(\.path))
             }
-            let failures = cleanupWorkDirectories(for: session)
+            let failures = cleanupWorkDirectories(in: scopes)
             guard failures.isEmpty else { return failures }
             try clearUnlocked()
             return []
@@ -723,18 +763,19 @@ public final class ProcessingSessionStore: @unchecked Sendable {
                     actual: actual
                 )
             }
+            let scopes = cleanupScopesUnlocked(for: session)
             let mountedVolumes = mountedVolumeURLs ?? FileManager.default.mountedVolumeURLs(
                 includingResourceValuesForKeys: nil,
                 options: []
             ) ?? []
             let unavailableVolumes = Self.unmountedVolumeRoots(
-                for: session,
+                for: scopes,
                 mountedVolumeURLs: mountedVolumes
             )
             guard unavailableVolumes.isEmpty else {
                 throw ProcessingSessionStoreError.unmountedVolumes(unavailableVolumes.map(\.path))
             }
-            return cleanupWorkDirectories(for: session)
+            return cleanupWorkDirectories(in: scopes)
         }
     }
 

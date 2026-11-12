@@ -36,6 +36,75 @@ extension SelfTest {
         checkCommitWithoutExclusiveRename(root: root, into: &failures)
         await checkMuxKeepsVideoStartOffset(root: root, into: &failures)
         checkChunkPlanRespectsStorageBudget(root: root, into: &failures)
+        checkCleanupScope(root: root, into: &failures)
+    }
+
+    /// RC5a/RC5b: recovery cleanup scope.
+    private static func checkCleanupScope(root: URL, into failures: inout [String]) {
+        let manager = FileManager.default
+        let directory = root.appendingPathComponent("cleanup-scope", isDirectory: true)
+        try? manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        func makeWorkDirectory(in outputFolder: URL, kind: String) -> URL {
+            let work = outputFolder.appendingPathComponent(".jgv-\(kind)-\(UUID().uuidString)", isDirectory: true)
+            try? manager.createDirectory(at: work, withIntermediateDirectories: true)
+            try? Data(count: 1_024).write(to: work.appendingPathComponent("frame.png"))
+            return work
+        }
+        func session(_ identifier: UUID = UUID(), inputs: [URL], work: [URL], output: URL? = nil) -> PendingProcessingSession {
+            PendingProcessingSession(
+                identifier: identifier, startedAt: Date(timeIntervalSince1970: 3_000), mode: .videoUpscale,
+                options: ProcessingOptions(scale: 2, outputDirectory: output),
+                remainingInputs: inputs, workDirectories: work
+            )
+        }
+
+        // RC5a: restore drops a source that went missing; its frames folder
+        // must still be cleaned when the prepared session is dismissed or
+        // taken over.
+        for (index, path) in ["dismiss", "takeover"].enumerated() {
+            let folderA = directory.appendingPathComponent("\(path)-A", isDirectory: true)
+            let folderB = directory.appendingPathComponent("\(path)-B", isDirectory: true)
+            let missing = folderA.appendingPathComponent("gone.mp4")
+            let kept = folderB.appendingPathComponent("kept.mp4")
+            try? manager.createDirectory(at: folderB, withIntermediateDirectories: true)
+            try? Data("video".utf8).write(to: kept)
+            let orphan = makeWorkDirectory(in: folderA.appendingPathComponent("JiGuang Vision Output"), kind: "video")
+            let store = ProcessingSessionStore(fileURL: directory.appendingPathComponent("\(path).json"))
+            let original = session(inputs: [missing, kept], work: [orphan])
+            try? store.save(original)
+            let prepared = session(original.identifier, inputs: [kept], work: [orphan])
+            let failuresReported: [URL]?
+            if index == 0 {
+                failuresReported = try? store.clearSessionArtifacts(for: prepared, mountedVolumeURLs: [])
+            } else {
+                failuresReported = try? store.prepareSessionForResume(prepared, mountedVolumeURLs: [])
+            }
+            check(
+                failuresReported?.isEmpty == true && !manager.fileExists(atPath: orphan.path),
+                "RC5a 恢复时移除缺失素材后，\(path == "dismiss" ? "放弃" : "接管")仍清理该素材的暂存目录",
+                into: &failures
+            )
+        }
+
+        // RC5b: grouped image jobs record their work folder under the
+        // symlink-resolved output folder.
+        let realFolder = directory.appendingPathComponent("real-photos", isDirectory: true)
+        let linkedFolder = directory.appendingPathComponent("linked-photos", isDirectory: true)
+        try? manager.createDirectory(at: realFolder, withIntermediateDirectories: true)
+        try? manager.createSymbolicLink(at: linkedFolder, withDestinationURL: realFolder)
+        let linkedInput = linkedFolder.appendingPathComponent("photo.png")
+        try? Data("image".utf8).write(to: linkedInput)
+        let resolvedWork = makeWorkDirectory(in: realFolder.appendingPathComponent("JiGuang Vision Output"), kind: "image-batch")
+        let linkStore = ProcessingSessionStore(fileURL: directory.appendingPathComponent("linked.json"))
+        let linked = session(inputs: [linkedInput], work: [resolvedWork])
+        try? linkStore.save(linked)
+        let linkFailures = try? linkStore.clearSessionArtifacts(for: linked, mountedVolumeURLs: [])
+        check(
+            linkFailures?.isEmpty == true && !manager.fileExists(atPath: resolvedWork.path),
+            "RC5b 素材路径含符号链接时清理按真实路径记录的批量暂存目录",
+            into: &failures
+        )
+
     }
 
     /// V1: 1080p60 with 4x upscale and 4x RIFE needs about 363 MB of
