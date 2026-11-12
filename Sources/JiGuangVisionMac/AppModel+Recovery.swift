@@ -161,6 +161,28 @@ extension AppModel {
         let cleanupFailures: [URL]
         do {
             cleanupFailures = try await recoveryStoreWork { try $0.clearSessionArtifacts(for: session) }
+        } catch ProcessingSessionStoreError.unmountedVolumes(let paths) {
+            // Without this escape a disk that never comes back (failed,
+            // reformatted, renamed) blocks every new task: Start stays
+            // disabled while an unprepared record exists.
+            guard confirmDiscardingRecordOnUnmountedVolumes(paths) else {
+                reportRecoveryCleanupFailure(
+                    "无法清除旧恢复记录，因此尚未忽略该任务。记录与恢复卡片均保持不变，可稍后重试",
+                    error: ProcessingSessionStoreError.unmountedVolumes(paths)
+                )
+                return
+            }
+            do {
+                cleanupFailures = try await recoveryStoreWork {
+                    try $0.clearSessionArtifacts(for: session, discardingUnmountedVolumes: true)
+                }
+            } catch {
+                reportRecoveryCleanupFailure(
+                    "无法清除旧恢复记录，因此尚未忽略该任务。记录与恢复卡片均保持不变，可稍后重试",
+                    error: error
+                )
+                return
+            }
         } catch {
             reportRecoveryCleanupFailure(
                 "无法清除旧恢复记录，因此尚未忽略该任务。记录与恢复卡片均保持不变，可稍后重试",
@@ -196,6 +218,22 @@ extension AppModel {
                 : "没有输出文件被删除"
             refreshModelRecommendation()
         }
+    }
+
+    /// Second confirmation, shown only after the user already chose to
+    /// discard the record and the store refused because a disk is missing.
+    private func confirmDiscardingRecordOnUnmountedVolumes(_ paths: [String]) -> Bool {
+        dialogs.choose(AppDialog(
+            style: .warning,
+            message: "外置磁盘未连接，仍要放弃这份恢复记录？",
+            detail: """
+            记录中的以下磁盘当前未挂载：
+            \(paths.joined(separator: "\n"))
+
+            如果磁盘还会重新连接，请先保留记录，连接后再恢复或放弃。仍要放弃时，只清理已连接磁盘上的暂存目录；未连接磁盘上由本应用创建、以 .jgv- 开头的隐藏暂存目录需要在重新连接后手动删除。已完成的输出不会被删除。
+            """,
+            buttons: ["保留记录", "仍然放弃"]
+        )) == 1
     }
 
     func applyInterruptedSessionState(

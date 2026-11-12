@@ -713,10 +713,18 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     /// temporary directories. The recovery record is cleared only after every
     /// recorded work directory is gone; callers can retain the session and
     /// retry when this method returns failures.
+    ///
+    /// A record that names an unmounted `/Volumes/<name>` is normally kept,
+    /// because its work directories there cannot be checked. A disk that is
+    /// gone for good (failed, reformatted, renamed) would then block every
+    /// new task, so after the user confirms a second time the caller may pass
+    /// `discardingUnmountedVolumes`: directories on mounted volumes are still
+    /// removed, those on the missing disk are left for the user.
     @discardableResult
     public func clearSessionArtifacts(
         for session: PendingProcessingSession,
-        mountedVolumeURLs: [URL]? = nil
+        mountedVolumeURLs: [URL]? = nil,
+        discardingUnmountedVolumes: Bool = false
     ) throws -> [URL] {
         try withExclusiveAccess {
             if let actual = try baselineIdentifierUnlocked(), actual != session.identifier {
@@ -726,16 +734,18 @@ public final class ProcessingSessionStore: @unchecked Sendable {
                 )
             }
             let scopes = cleanupScopesUnlocked(for: session)
-            let mountedVolumes = mountedVolumeURLs ?? FileManager.default.mountedVolumeURLs(
-                includingResourceValuesForKeys: nil,
-                options: []
-            ) ?? []
-            let unavailableVolumes = Self.unmountedVolumeRoots(
-                for: scopes,
-                mountedVolumeURLs: mountedVolumes
-            )
-            guard unavailableVolumes.isEmpty else {
-                throw ProcessingSessionStoreError.unmountedVolumes(unavailableVolumes.map(\.path))
+            if !discardingUnmountedVolumes {
+                let mountedVolumes = mountedVolumeURLs ?? FileManager.default.mountedVolumeURLs(
+                    includingResourceValuesForKeys: nil,
+                    options: []
+                ) ?? []
+                let unavailableVolumes = Self.unmountedVolumeRoots(
+                    for: scopes,
+                    mountedVolumeURLs: mountedVolumes
+                )
+                guard unavailableVolumes.isEmpty else {
+                    throw ProcessingSessionStoreError.unmountedVolumes(unavailableVolumes.map(\.path))
+                }
             }
             let failures = cleanupWorkDirectories(in: scopes)
             guard failures.isEmpty else { return failures }

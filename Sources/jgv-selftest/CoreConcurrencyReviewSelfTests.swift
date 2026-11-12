@@ -39,7 +39,7 @@ extension SelfTest {
         checkCleanupScope(root: root, into: &failures)
     }
 
-    /// RC5a/RC5b: recovery cleanup scope.
+    /// RC5a/RC5b/RC1: recovery cleanup scope.
     private static func checkCleanupScope(root: URL, into failures: inout [String]) {
         let manager = FileManager.default
         let directory = root.appendingPathComponent("cleanup-scope", isDirectory: true)
@@ -105,6 +105,30 @@ extension SelfTest {
             into: &failures
         )
 
+        // RC1: a record whose external disk never comes back must still be
+        // discardable after an explicit second confirmation.
+        let offline = URL(fileURLWithPath: "/Volumes/JGV-Review-Offline-\(UUID().uuidString)", isDirectory: true)
+        let localOutput = directory.appendingPathComponent("offline-output", isDirectory: true)
+        let localWork = makeWorkDirectory(in: localOutput, kind: "video")
+        let offlineStore = ProcessingSessionStore(fileURL: directory.appendingPathComponent("offline.json"))
+        let offlineSession = session(inputs: [offline.appendingPathComponent("clip.mp4")], work: [localWork], output: localOutput)
+        try? offlineStore.save(offlineSession)
+        var guarded = false
+        do {
+            _ = try offlineStore.clearSessionArtifacts(for: offlineSession, mountedVolumeURLs: [])
+        } catch ProcessingSessionStoreError.unmountedVolumes {
+            guarded = true
+        } catch {}
+        let discarded = try? offlineStore.clearSessionArtifacts(
+            for: offlineSession, mountedVolumeURLs: [], discardingUnmountedVolumes: true
+        )
+        check(
+            guarded && discarded?.isEmpty == true
+                && offlineStore.loadForLaunch() == .noSession
+                && !manager.fileExists(atPath: localWork.path),
+            "RC1 外置磁盘永久缺失时，确认后仍可放弃恢复记录并清理本地暂存",
+            into: &failures
+        )
     }
 
     /// V1: 1080p60 with 4x upscale and 4x RIFE needs about 363 MB of
