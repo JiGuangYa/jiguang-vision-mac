@@ -1,6 +1,27 @@
 import Foundation
 import JiGuangVisionCore
 
+private final class CommitRaceRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var outputs: [URL] = []
+    private var errors: [String] = []
+
+    func record(_ result: Result<URL, Error>) {
+        lock.lock()
+        defer { lock.unlock() }
+        switch result {
+        case .success(let output): outputs.append(output)
+        case .failure(let error): errors.append(DurableFileSystem.describe(error))
+        }
+    }
+
+    func snapshot() -> (outputs: [URL], errors: [String]) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (outputs, errors)
+    }
+}
+
 /// Regression checks for the 2026-11-12 core concurrency and recovery review
 /// (docs/reviews/2026-11-12-core-concurrency-review.md). Each check names the
 /// finding it pins down.
@@ -12,6 +33,100 @@ extension SelfTest {
         defer { try? FileManager.default.removeItem(at: root) }
 
         checkSnapshotKeepsJournalFacts(root: root, into: &failures)
+        checkCommitWithoutExclusiveRename(root: root, into: &failures)
+    }
+
+    /// Manual check for a real volume, e.g. a mounted exFAT or FAT32 disk
+    /// image: `jgv-selftest --commit-volume-fixture /path/on/volume`. Four
+    /// writers race for one name next to an existing file in every round.
+    static func runCommitVolumeFixture(directory: URL, rounds: Int = 40) -> Int32 {
+        let manager = FileManager.default
+        for round in 0..<rounds {
+            let roundDirectory = directory.appendingPathComponent("jgv-commit-race-\(round)", isDirectory: true)
+            do {
+                try? manager.removeItem(at: roundDirectory)
+                try manager.createDirectory(at: roundDirectory, withIntermediateDirectories: false)
+                let preferred = roundDirectory.appendingPathComponent("result.png")
+                try Data("existing".utf8).write(to: preferred)
+                let payloads = (0..<4).map { Data("payload-\($0)".utf8) }
+                let stages = (0..<4).map { roundDirectory.appendingPathComponent(".stage-\($0).png") }
+                for (stage, payload) in zip(stages, payloads) { try payload.write(to: stage) }
+                let recorder = CommitRaceRecorder()
+                let group = DispatchGroup()
+                let start = DispatchSemaphore(value: 0)
+                for stage in stages {
+                    group.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        start.wait()
+                        recorder.record(Result {
+                            try AtomicOutputCommitter.commit(stagedOutput: stage, preferredDestination: preferred)
+                        })
+                        group.leave()
+                    }
+                }
+                stages.forEach { _ in start.signal() }
+                group.wait()
+                let (outputs, errors) = recorder.snapshot()
+                let committedPayloads = Set(outputs.compactMap { try? Data(contentsOf: $0) })
+                let names = (try? manager.contentsOfDirectory(atPath: roundDirectory.path)) ?? []
+                guard errors.isEmpty,
+                      Set(outputs.map(\.path)).count == 4,
+                      committedPayloads == Set(payloads),
+                      (try? Data(contentsOf: preferred)) == Data("existing".utf8),
+                      names.count == 5 else {
+                    print("第 \(round) 轮失败：errors=\(errors) names=\(names.sorted())")
+                    return 1
+                }
+                try manager.removeItem(at: roundDirectory)
+            } catch {
+                print("第 \(round) 轮异常：\(DurableFileSystem.describe(error))")
+                return 1
+            }
+        }
+        print("\(rounds) 轮 4 路并发同名提交全部编号且未覆盖：\(directory.path)")
+        return 0
+    }
+
+    /// C1: exFAT and FAT32 (camera cards, cross-platform drives) answer
+    /// `renameatx_np(RENAME_EXCL)` with ENOTSUP. The commit must still never
+    /// overwrite an existing file, and must not fail every output.
+    private static func checkCommitWithoutExclusiveRename(root: URL, into failures: inout [String]) {
+        let directory = root.appendingPathComponent("no-rename-excl", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let preferred = directory.appendingPathComponent("photo-AI-2x.png")
+        try? Data("existing".utf8).write(to: preferred)
+        let firstStage = directory.appendingPathComponent(".stage-1.png")
+        let secondStage = directory.appendingPathComponent(".stage-2.png")
+        try? Data("first".utf8).write(to: firstStage)
+        try? Data("second".utf8).write(to: secondStage)
+        let observer = DurableFileSystem.Observer { event in
+            if case .rename(_, _, let flags) = event, flags == UInt32(RENAME_EXCL) { return ENOTSUP }
+            return nil
+        }
+        var committed: [URL] = []
+        var errors: [String] = []
+        DurableFileSystem.$observer.withValue(observer) {
+            for stage in [firstStage, secondStage] {
+                do {
+                    committed.append(try AtomicOutputCommitter.commit(stagedOutput: stage, preferredDestination: preferred))
+                } catch {
+                    errors.append(DurableFileSystem.describe(error))
+                }
+            }
+        }
+        let names = committed.map(\.lastPathComponent)
+        let contents = committed.map { (try? String(contentsOf: $0, encoding: .utf8)) ?? "" }
+        let leftovers = ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
+            .filter { $0.hasPrefix(".") }
+        check(
+            errors.isEmpty
+                && names == ["photo-AI-2x-2.png", "photo-AI-2x-3.png"]
+                && contents == ["first", "second"]
+                && (try? String(contentsOf: preferred, encoding: .utf8)) == "existing"
+                && leftovers.isEmpty,
+            "C1 卷不支持 RENAME_EXCL（exFAT/FAT32）时仍能提交、自动编号且不覆盖既有文件：\(errors)",
+            into: &failures
+        )
     }
 
     /// R1: a full snapshot written from the app's in-memory view must not

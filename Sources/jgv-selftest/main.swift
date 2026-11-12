@@ -65,6 +65,9 @@ struct SelfTest {
             return
         }
 
+        if arguments.count == 3, arguments[1] == "--commit-volume-fixture" {
+            exit(runCommitVolumeFixture(directory: URL(fileURLWithPath: arguments[2], isDirectory: true)))
+        }
         if arguments.count == 4, arguments[1] == "--comparison-batch-fixture" {
             exit(await runComparisonBatchFixture(root: URL(fileURLWithPath: arguments[2]), grouped: arguments[3] == "grouped"))
         }

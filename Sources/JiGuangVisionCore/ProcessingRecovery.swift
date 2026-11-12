@@ -1067,6 +1067,49 @@ public enum AtomicOutputCommitter {
             return true
         } catch let error as POSIXError where error.code == .EEXIST {
             return false
+        } catch let error as POSIXError where error.code == .ENOTSUP || error.code == .EOPNOTSUPP {
+            // exFAT and FAT32 (camera cards, cross-platform drives) and some
+            // network volumes reject RENAME_EXCL for a free name.
+            return try renameIntoReservedName(source, to: destination)
+        }
+    }
+
+    /// Fallback for volumes without `RENAME_EXCL`: an exclusive create
+    /// reserves the name as one kernel step, so another committer (another
+    /// app instance or the CLI) gets EEXIST and numbers its output instead.
+    /// A plain rename then replaces only that empty placeholder. If the
+    /// rename fails, the placeholder is removed only while it is still the
+    /// exact empty file created here. A crash between the two calls can leave
+    /// an empty file under the final name; it is never overwritten later.
+    private static func renameIntoReservedName(_ source: URL, to destination: URL) throws -> Bool {
+        let placeholder: Int32
+        do {
+            placeholder = try DurableFileSystem.openDescriptor(
+                destination.path,
+                O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC,
+                0o644
+            )
+        } catch let error as POSIXError where error.code == .EEXIST {
+            return false
+        }
+        var reserved = stat()
+        let statusError = Darwin.fstat(placeholder, &reserved) == 0 ? 0 : errno
+        _ = Darwin.close(placeholder)
+        do {
+            guard statusError == 0 else { throw DurableFileSystem.posixError(statusError) }
+            try DurableFileSystem.rename(source, to: destination)
+            return true
+        } catch {
+            var current = stat()
+            let isOwnPlaceholder = statusError == 0
+                && Darwin.lstat(destination.path, &current) == 0
+                && current.st_dev == reserved.st_dev
+                && current.st_ino == reserved.st_ino
+                && current.st_size == 0
+            if isOwnPlaceholder || statusError != 0 {
+                _ = destination.path.withCString { Darwin.unlink($0) }
+            }
+            throw error
         }
     }
 }
