@@ -151,6 +151,9 @@ extension MediaProcessor {
         for backend in candidates {
             let candidate = VideoEncoder(backend: backend, quality: quality, usesSpatialAQ: spatialAQ)
             if !candidate.usesHardware, !failedHardwareChecks.isEmpty, let fallbackHandler {
+                // Never ask about a fallback for a run that is already being
+                // cancelled; during quit the modal answer would block exit.
+                try checkCancellation()
                 let request = EncoderFallbackRequest(
                     requestedCodec: requestedCodec,
                     targetSize: targetSize,
@@ -196,9 +199,11 @@ extension MediaProcessor {
                 progress(ProgressUpdate(fraction: 0.018, stage: "编码器检查", detail: "已选择 \(candidate.title)", kind: .log))
                 selections.values[selectionKey] = candidate
                 return candidate
-            } catch ProcessorError.cancelled {
-                throw ProcessorError.cancelled
             } catch {
+                // ProcessRunner reports a task cancelled just before launch
+                // as CancellationError, which must not count as a failed
+                // hardware check.
+                try rethrowIfCancelled(error)
                 lastError = error
                 if candidate.usesHardware {
                     var failedCheck = "\(candidate.title) · \(primarySize.description)"
@@ -218,9 +223,8 @@ extension MediaProcessor {
                                 detail: "\(candidate.title) · \(diagnosticSize.description) 诊断通过，仅目标尺寸不可用",
                                 kind: .log
                             ))
-                        } catch ProcessorError.cancelled {
-                            throw ProcessorError.cancelled
                         } catch {
+                            try rethrowIfCancelled(error)
                             failedCheck += "（\(diagnosticSize.description) 同样不可用）"
                             progress(ProgressUpdate(
                                 fraction: 0.018,
