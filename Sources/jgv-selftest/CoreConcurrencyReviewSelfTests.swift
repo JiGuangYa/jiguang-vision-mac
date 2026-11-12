@@ -34,6 +34,64 @@ extension SelfTest {
 
         checkSnapshotKeepsJournalFacts(root: root, into: &failures)
         checkCommitWithoutExclusiveRename(root: root, into: &failures)
+        await checkMuxKeepsVideoStartOffset(root: root, into: &failures)
+    }
+
+    /// V2: the rebuilt video always starts at zero, while FFmpeg keeps the
+    /// original audio at its offset from the container start. A source whose
+    /// video starts after its audio (MPEG-TS/AVCHD, many MKV files) came out
+    /// with the audio late by exactly that gap; up to 0.25 s passed the audit.
+    private static func checkMuxKeepsVideoStartOffset(root: URL, into failures: inout [String]) async {
+        let tools = ToolLocator.discover()
+        guard let ffmpeg = tools.ffmpeg, tools.ffprobe != nil else {
+            print("跳过音画起点自检：本机未安装 FFmpeg / FFprobe")
+            return
+        }
+        let directory = root.appendingPathComponent("mux-offset", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let source = directory.appendingPathComponent("source.ts")
+        let segment = directory.appendingPathComponent("segment.mp4")
+        let output = directory.appendingPathComponent("muxed.mp4")
+        let runner = ProcessRunner()
+        let quiet = ["-hide_banner", "-loglevel", "error", "-y"]
+        do {
+            _ = try await runner.run(executable: ffmpeg, arguments: quiet + [
+                "-itsoffset", "0.2", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=30:duration=2",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=2.4",
+                "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                source.path,
+            ])
+            _ = try await runner.run(executable: ffmpeg, arguments: quiet + [
+                "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=30:duration=2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", segment.path,
+            ])
+            let processor = MediaProcessor()
+            let sourceProbe = try await processor.probe(source)
+            _ = try await runner.run(executable: ffmpeg, arguments: processor.videoMuxArguments(
+                videoInputArguments: ["-i", segment.path],
+                originalInput: source,
+                outputDuration: 2,
+                videoStartOffset: MediaProcessor.muxVideoStartOffset(for: sourceProbe),
+                audioPlan: MediaProcessor.audioMuxPlan(for: sourceProbe, bitrate: "128k"),
+                preserveMetadata: false,
+                output: output
+            ))
+            let outputProbe = try await processor.probe(output)
+            let sourceOffset = (sourceProbe.audioStreamStartTimes.first ?? 0) - sourceProbe.videoStartTime
+            let outputOffset = (outputProbe.audioStreamStartTimes.first ?? 0) - outputProbe.videoStartTime
+            check(
+                sourceOffset < -0.15
+                    && abs(outputOffset - sourceOffset) <= 1.0 / 30
+                    && outputProbe.frameCount == 60,
+                String(
+                    format: "V2 视频晚于音轨开始的源（TS/MKV）合并后保持音画同步：源偏移 %.3f 秒，输出偏移 %.3f 秒，%d 帧",
+                    sourceOffset, outputOffset, outputProbe.frameCount
+                ),
+                into: &failures
+            )
+        } catch {
+            check(false, "V2 音画起点自检夹具：\(error.localizedDescription)", into: &failures)
+        }
     }
 
     /// Manual check for a real volume, e.g. a mounted exFAT or FAT32 disk

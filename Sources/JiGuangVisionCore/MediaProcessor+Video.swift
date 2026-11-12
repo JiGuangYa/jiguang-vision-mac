@@ -748,6 +748,7 @@ extension MediaProcessor {
         try checkCancellation()
         let outputDuration = Double(totalOutputFrames) / targetFPS
         let needsMux = probe.hasAudio || options.preserveMetadata
+        let videoStartOffset = Self.muxVideoStartOffset(for: probe)
         let finalTemporary = workRoot.appendingPathComponent("final.mp4")
         let audioPlan = Self.audioMuxPlan(for: probe, bitrate: options.videoQuality.audioBitrate)
         let muxStage = probe.hasAudio ? "合并原始音轨" : "保留媒体信息"
@@ -779,6 +780,7 @@ extension MediaProcessor {
                         videoInputArguments: ["-i", onlySegment.path],
                         originalInput: input,
                         outputDuration: outputDuration,
+                        videoStartOffset: videoStartOffset,
                         audioPlan: audioPlan,
                         preserveMetadata: options.preserveMetadata,
                         output: finalTemporary
@@ -788,7 +790,7 @@ extension MediaProcessor {
                         start: 0.965,
                         end: 0.98,
                         stage: muxStage,
-                        expectedDuration: outputDuration,
+                        expectedDuration: outputDuration + videoStartOffset,
                         progress: progress
                     )
                 )
@@ -812,6 +814,7 @@ extension MediaProcessor {
                         videoInputArguments: ["-f", "concat", "-safe", "0", "-i", manifest.path],
                         originalInput: input,
                         outputDuration: outputDuration,
+                        videoStartOffset: videoStartOffset,
                         audioPlan: audioPlan,
                         preserveMetadata: options.preserveMetadata,
                         output: finalTemporary
@@ -822,7 +825,7 @@ extension MediaProcessor {
                         start: 0.93,
                         end: 0.98,
                         stage: combinedStage,
-                        expectedDuration: outputDuration,
+                        expectedDuration: outputDuration + videoStartOffset,
                         progress: progress
                     )
                 )
@@ -874,21 +877,40 @@ extension MediaProcessor {
         return committedOutput
     }
 
-    func videoMuxArguments(
+    /// FFmpeg shifts every input so its container start becomes zero. The
+    /// rebuilt video starts at zero, so a source whose first video frame
+    /// comes after its first audio sample (MPEG-TS/AVCHD, many MKV files)
+    /// must have its video delayed by that gap, or the copied audio plays
+    /// late by exactly that much.
+    public static func muxVideoStartOffset(for probe: MediaProbe) -> Double {
+        guard probe.hasAudio else { return 0 }
+        let offset = probe.videoStartTime - probe.containerStartTime
+        return offset.isFinite && offset > 0.0005 ? offset : 0
+    }
+
+    package func videoMuxArguments(
         videoInputArguments: [String],
         originalInput: URL,
         outputDuration: Double,
+        videoStartOffset: Double = 0,
         audioPlan: [AudioMuxItem],
         preserveMetadata: Bool,
         output: URL
     ) -> [String] {
+        let offset = videoStartOffset.isFinite && videoStartOffset > 0 ? videoStartOffset : 0
         var arguments = [
             "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
-        ] + videoInputArguments + [
+        ]
+        if offset > 0 {
+            arguments += ["-itsoffset", formatDecimal(offset)]
+        }
+        arguments += videoInputArguments + [
             "-i", originalInput.path,
             "-map", "0:v:0", "-map", "1:a?",
             "-c:v", "copy",
-            "-t", formatDecimal(outputDuration), "-movflags", "+faststart",
+            // -t counts from the output start, so the delayed video keeps
+            // every frame.
+            "-t", formatDecimal(offset + outputDuration), "-movflags", "+faststart",
         ]
         for (index, item) in audioPlan.enumerated() {
             arguments += ["-c:a:\(index)", item.copiesSource ? "copy" : item.outputCodec]
