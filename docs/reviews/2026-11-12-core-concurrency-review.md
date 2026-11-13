@@ -4,7 +4,18 @@
 
 方法：五个只读子代理分别审查批量调度、异常恢复、输出安全与子进程、模型安装、视频分段，每条发现都由我本人对照代码复核。能复现的问题先写会失败的 `jgv-selftest` 回归检查，再修复。磁盘格式相关问题用 `hdiutil` 挂载的 exFAT / FAT32 / HFS+ 磁盘映像实测；视频问题用已安装 1.6.x 应用自带的 FFmpeg / RIFE / Real-ESRGAN 端到端实测。
 
-验证：`swift build -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete -Xswiftc -warn-concurrency`（debug）通过；`jgv-selftest` 703/703 通过（基线 691，新增 12 项）。**未运行**：release 构建、逐提交单独构建、`regression-test.sh`、`ci-media-smoke.sh` 和 UI 冒烟测试。
+## 验证（2026-11-13 补全）
+
+| 项目 | 结果 |
+| --- | --- |
+| 严格构建：debug 与 release，`-warnings-as-errors -strict-concurrency=complete -warn-concurrency` | 均通过，0 条警告 |
+| `jgv-selftest` | debug 与 release 均 703/703（基线 691，新增 12 项回归），用时约 16 s，与基线相同 |
+| 逐提交独立构建 | 在临时分离 worktree 中依次检出 `41d233e`…`1385fd1` 共 12 个提交，每个都用上述严格参数完成 debug 构建并跑 selftest，全部通过（693 → 703）。没有改写本分支历史，临时 worktree 已删除 |
+| `scripts/regression-test.sh` | 通过（131 s）。运行前已读脚本：只构建 debug CLI 和 selftest，产物写在 `/tmp`，不签名、不上传、不改版本、不联网。脚本需要 `dist/JiGuang Vision.app`，它被 gitignore，因此临时把主检出里的 v1.6.1 打包产物软链进 worktree，借用其中真实的 Real-ESRGAN、RIFE 和 FFmpeg，被测代码是本分支的 CLI。软链已删除 |
+| `scripts/ci-media-smoke.sh` | 通过（71 s）。该脚本测试的是所给应用包内的 `jgv-cli`。为了不运行会签名的 `build-app.sh`，在 scratch 中搭了一个最小应用目录：放入本分支 release 版 `jgv-cli`，FFmpeg/FFprobe 软链到打包产物。V4 让 RIFE 带上 `-v`，旧桩会忽略它，只打印一行百分比标记，于是更新了桩（提交 `48c83e3`），按真实二进制的格式逐帧输出 “… -> … done”，标记改为普通行。补帧阶段因此出现 16 次逐帧进度更新 |
+| `scripts/ui-smoke-test.sh` | **未运行**。它需要 `build-app.sh` 打出的应用包，会对临时副本做 ad-hoc `codesign`，要求辅助功能授权（`AXIsProcessTrusted`），并会激活和接管窗口。请在空闲时手动运行：`./scripts/build-app.sh && ./scripts/ui-smoke-test.sh`。RC1 新增的二次确认框不在其覆盖范围内 |
+
+上述验证没有发现本分支引入的失败，所以无需与基线 `f4a421c` 对比定位。
 
 ## 已修复
 
@@ -40,6 +51,6 @@
 
 ## 后续建议
 
-1. 运行 release 严格构建、`scripts/regression-test.sh`、`scripts/ci-media-smoke.sh`（V4 改了 RIFE 参数，CI 桩会忽略 `-v`），以及 UI 冒烟测试。
+1. 手动运行 UI 冒烟测试（见上方“验证”一节），并手动点一次 RC1 的二次确认框。
 2. 由产品决定是否处理 B3 / B4（分组上限、逐文件推理回退）。
 3. C1 的影响面较大，建议尽快随补丁版本发布。
