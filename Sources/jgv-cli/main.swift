@@ -8,11 +8,14 @@ struct JiGuangVisionCLI {
         let interruption = CLIInterruption(cancelling: work)
         do {
             try await work.value
-        } catch where interruption.wasRequested {
+        } catch where interruption.wasRequested && !(error is GenerativeModelInstallError) {
             // Cancellation stops the external tool; the pipeline's own cleanup
             // removes its staging directories while the error unwinds. A tool
             // that received the terminal's SIGINT directly may report a plain
-            // failure, so the interruption decides the outcome.
+            // failure, so the interruption decides the outcome. The model
+            // installer ignores cancellation once its commit has begun; its
+            // own errors then describe the real model state (for example a
+            // rollback that did not finish) and are printed as they are.
             FileHandle.standardError.write(Data("已取消：外部工具已停止，未完成的临时文件已清理。\n".utf8))
             exit(130)
         } catch let error as CLIError {

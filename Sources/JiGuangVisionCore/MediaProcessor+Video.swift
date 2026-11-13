@@ -38,6 +38,32 @@ public struct InterpolationChunkFramePlan: Sendable, Equatable {
     }
 }
 
+/// Generated-frame count for one RIFE chunk, merged into 1 % steps.
+private final class RIFEFrameProgress: @unchecked Sendable {
+    private let lock = NSLock()
+    private let expectedFrameCount: Int
+    private var completedFrameCount = 0
+    private var coalescer = PercentProgressCoalescer()
+
+    init(expectedFrameCount: Int) {
+        self.expectedFrameCount = max(1, expectedFrameCount)
+    }
+
+    func frameDone() -> (percent: Double, completed: Int)? {
+        lock.lock()
+        defer { lock.unlock() }
+        completedFrameCount = min(expectedFrameCount, completedFrameCount + 1)
+        let overall = Double(completedFrameCount) / Double(expectedFrameCount) * 100
+        return coalescer.consume(reportedPercent: overall).map { ($0, completedFrameCount) }
+    }
+
+    func reported(percent: Double) -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        return coalescer.consume(reportedPercent: percent)
+    }
+}
+
 struct InterpolationSceneSignature {
     let rgb: [Double]
     let histogram: [Double]
@@ -647,19 +673,18 @@ extension MediaProcessor {
                 }
                 _ = try await runner.run(
                     executable: rife,
-                    arguments: [
-                        "-i", processedFrames.path,
-                        "-o", interpolatedFrames.path,
-                        "-n", String(framePlan.generatedFrameCount),
-                        "-m", rifeModel.path,
-                        "-g", "0",
-                        "-f", "%08d.png",
-                    ],
+                    arguments: Self.rifeArguments(
+                        input: processedFrames,
+                        output: interpolatedFrames,
+                        generatedFrameCount: framePlan.generatedFrameCount,
+                        model: rifeModel
+                    ),
                     maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                    onOutput: percentForwarder(
+                    onOutput: rifeProgressForwarder(
                         start: chunkBase + chunkSpan * (mode.performsUpscale ? 0.6 : 0.22),
                         end: chunkBase + chunkSpan * 0.8,
                         stage: "RIFE 补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                        generatedFrameCount: framePlan.generatedFrameCount,
                         progress: progress
                     )
                 )
@@ -748,6 +773,7 @@ extension MediaProcessor {
         try checkCancellation()
         let outputDuration = Double(totalOutputFrames) / targetFPS
         let needsMux = probe.hasAudio || options.preserveMetadata
+        let videoStartOffset = Self.muxVideoStartOffset(for: probe)
         let finalTemporary = workRoot.appendingPathComponent("final.mp4")
         let audioPlan = Self.audioMuxPlan(for: probe, bitrate: options.videoQuality.audioBitrate)
         let muxStage = probe.hasAudio ? "合并原始音轨" : "保留媒体信息"
@@ -779,6 +805,7 @@ extension MediaProcessor {
                         videoInputArguments: ["-i", onlySegment.path],
                         originalInput: input,
                         outputDuration: outputDuration,
+                        videoStartOffset: videoStartOffset,
                         audioPlan: audioPlan,
                         preserveMetadata: options.preserveMetadata,
                         output: finalTemporary
@@ -788,7 +815,7 @@ extension MediaProcessor {
                         start: 0.965,
                         end: 0.98,
                         stage: muxStage,
-                        expectedDuration: outputDuration,
+                        expectedDuration: outputDuration + videoStartOffset,
                         progress: progress
                     )
                 )
@@ -812,6 +839,7 @@ extension MediaProcessor {
                         videoInputArguments: ["-f", "concat", "-safe", "0", "-i", manifest.path],
                         originalInput: input,
                         outputDuration: outputDuration,
+                        videoStartOffset: videoStartOffset,
                         audioPlan: audioPlan,
                         preserveMetadata: options.preserveMetadata,
                         output: finalTemporary
@@ -822,7 +850,7 @@ extension MediaProcessor {
                         start: 0.93,
                         end: 0.98,
                         stage: combinedStage,
-                        expectedDuration: outputDuration,
+                        expectedDuration: outputDuration + videoStartOffset,
                         progress: progress
                     )
                 )
@@ -874,21 +902,92 @@ extension MediaProcessor {
         return committedOutput
     }
 
-    func videoMuxArguments(
+    /// rife-ncnn-vulkan prints no percentages and, without `-v`, nothing per
+    /// frame. `-v` adds one "<inputs> <t> -> <output> done" line per
+    /// generated frame, the only signal of how far a chunk has come.
+    package static func rifeArguments(
+        input: URL,
+        output: URL,
+        generatedFrameCount: Int,
+        model: URL
+    ) -> [String] {
+        [
+            "-i", input.path,
+            "-o", output.path,
+            "-n", String(generatedFrameCount),
+            "-m", model.path,
+            "-g", "0",
+            "-f", "%08d.png",
+            "-v",
+        ]
+    }
+
+    /// Counts RIFE's per-frame "done" lines against the frames this chunk
+    /// generates. Any other line, including a percentage, is passed on as
+    /// it is, so test engines that print a marker still show it.
+    package func rifeProgressForwarder(
+        start: Double,
+        end: Double,
+        stage: String,
+        generatedFrameCount: Int,
+        progress: @escaping ProgressHandler
+    ) -> @Sendable (String) -> Void {
+        let tracker = RIFEFrameProgress(expectedFrameCount: generatedFrameCount)
+        return { text in
+            for lineSlice in text.split(whereSeparator: { $0.isNewline }) {
+                let line = String(lineSlice)
+                if line.contains("dlopen failed dlopen(libvulkan.1.dylib") { continue }
+                if line.hasSuffix(" done"), line.contains(" -> ") {
+                    guard let (percent, completed) = tracker.frameDone() else { continue }
+                    progress(ProgressUpdate(
+                        fraction: start + (end - start) * percent / 100,
+                        stage: stage,
+                        detail: String(format: "%.0f%% · 已生成 %d/%d 帧", percent, completed, generatedFrameCount)
+                    ))
+                } else if let reported = Self.lastPercent(in: line) {
+                    guard let percent = tracker.reported(percent: reported) else { continue }
+                    progress(ProgressUpdate(fraction: start + (end - start) * percent / 100, stage: stage, detail: line))
+                } else if !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    progress(ProgressUpdate(fraction: start, stage: stage, detail: line, kind: .log))
+                }
+            }
+        }
+    }
+
+    /// FFmpeg shifts every input so its container start becomes zero. The
+    /// rebuilt video starts at zero, so a source whose first video frame
+    /// comes after its first audio sample (MPEG-TS/AVCHD, many MKV files)
+    /// must have its video delayed by that gap, or the copied audio plays
+    /// late by exactly that much.
+    public static func muxVideoStartOffset(for probe: MediaProbe) -> Double {
+        guard probe.hasAudio else { return 0 }
+        let offset = probe.videoStartTime - probe.containerStartTime
+        return offset.isFinite && offset > 0.0005 ? offset : 0
+    }
+
+    package func videoMuxArguments(
         videoInputArguments: [String],
         originalInput: URL,
         outputDuration: Double,
+        videoStartOffset: Double = 0,
         audioPlan: [AudioMuxItem],
         preserveMetadata: Bool,
         output: URL
     ) -> [String] {
+        let offset = videoStartOffset.isFinite && videoStartOffset > 0 ? videoStartOffset : 0
         var arguments = [
             "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
-        ] + videoInputArguments + [
+        ]
+        if offset > 0 {
+            arguments += ["-itsoffset", formatDecimal(offset)]
+        }
+        arguments += videoInputArguments + [
             "-i", originalInput.path,
             "-map", "0:v:0", "-map", "1:a?",
             "-c:v", "copy",
-            "-t", formatDecimal(outputDuration), "-movflags", "+faststart",
+            // -t counts from the output start, so the delayed video keeps
+            // every frame.
+            "-t", formatDecimal(offset + outputDuration), "-movflags", "+faststart",
         ]
         for (index, item) in audioPlan.enumerated() {
             arguments += ["-c:a:\(index)", item.copiesSource ? "copy" : item.outputCodec]
@@ -903,14 +1002,14 @@ extension MediaProcessor {
         return arguments
     }
 
-    struct ChunkPlan {
-        let framesPerChunk: Int
-        let chunkCount: Int
-        let sourceFrameEstimate: Double
-        let estimatedChunkGB: Double
+    package struct ChunkPlan {
+        package let framesPerChunk: Int
+        package let chunkCount: Int
+        package let sourceFrameEstimate: Double
+        package let estimatedChunkGB: Double
     }
 
-    func makeChunkPlan(
+    package func makeChunkPlan(
         probe: MediaProbe,
         mode: TaskMode,
         options: ProcessingOptions,
@@ -949,16 +1048,19 @@ extension MediaProcessor {
             estimatedBytesPerSourceFrame: bytesPerSourceFrame,
             minimumFrames: minimumFrames
         )
-        // High frame rates keep chunks at least a quarter second long.
-        let chunkFrames = max(framesPerChunk, Int((0.25 * probe.fps).rounded()))
+        // The storage budget alone sets the length. A quarter-second floor,
+        // left over from the earlier time-based chunking, only ever changed
+        // the result when the budget allowed fewer frames than that, and then
+        // raised the chunk past both the budget and the free-space check
+        // above (frame-exact chunks need no minimum duration).
         let sourceFrameEstimate = Self.videoSourceFrameEstimate(for: probe)
         let chunkCount = Self.videoChunkCount(
             sourceFrameEstimate: sourceFrameEstimate,
-            framesPerChunk: chunkFrames
+            framesPerChunk: framesPerChunk
         )
         let estimateGB = bytesPerSourceFrame * Double(framesPerChunk) / 1_000_000_000
         return ChunkPlan(
-            framesPerChunk: chunkFrames,
+            framesPerChunk: framesPerChunk,
             chunkCount: chunkCount,
             sourceFrameEstimate: sourceFrameEstimate,
             estimatedChunkGB: estimateGB

@@ -93,11 +93,13 @@ set -euo pipefail
 input=""
 output=""
 count=""
+verbose=0
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
     -i) input="$2"; shift 2 ;;
     -o) output="$2"; shift 2 ;;
     -n) count="$2"; shift 2 ;;
+    -v) verbose=1; shift ;;
     *) shift ;;
   esac
 done
@@ -107,13 +109,18 @@ sources=("$input"/*.png)
 mkdir -p "$output"
 source_count="${#sources[@]}"
 # Upstream numbers outputs from 00000001.png; the chunk boundary trimming
-# and scene-cut replacement address frames by that numbering.
+# and scene-cut replacement address frames by that numbering. Like the
+# real binary, -v adds one "<frame0> <frame1> <t> -> <output> done" line
+# per generated frame on stderr; it never prints percentages.
 for ((index=0; index<count; index++)); do
   source_index=$((index * source_count / count))
   printf -v output_name '%08d.png' "$((index + 1))"
   cp "${sources[$source_index]}" "$output/$output_name"
+  if [[ "$verbose" == "1" ]]; then
+    echo "${sources[$source_index]} ${sources[$source_index]} 0.000000 -> $output/$output_name done" >&2
+  fi
 done
-echo 'CI_RIFE_FIXTURE 100.00%'
+echo 'CI_RIFE_FIXTURE deterministic backend' >&2
 RIFE
 chmod +x "$fixture_resources/tools/rife-ncnn-vulkan"
 

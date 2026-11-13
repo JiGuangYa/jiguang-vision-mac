@@ -276,25 +276,67 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             PendingProcessingSession.self,
             from: Data(contentsOf: fileURL)
         )
-        guard FileManager.default.fileExists(atPath: journalFileURL.path) else { return session }
+        for entry in try journalEntriesUnlocked() {
+            entry.apply(to: &session)
+        }
+        return session
+    }
+
+    /// Decodes every journal line. Only a syntactically incomplete final line
+    /// (the remainder of an interrupted append) is ignored; any other
+    /// undecodable line throws so corruption stays visible.
+    private func journalEntriesUnlocked() throws -> [ProcessingSessionJournalEntry] {
+        guard FileManager.default.fileExists(atPath: journalFileURL.path) else { return [] }
         let decoder = JSONDecoder()
         let journalData = try Data(contentsOf: journalFileURL, options: [.mappedIfSafe])
         let lines = journalData.split(separator: 0x0A, omittingEmptySubsequences: false)
         let endsWithNewline = journalData.last == 0x0A
+        var entries: [ProcessingSessionJournalEntry] = []
         for index in lines.indices {
             let line = lines[index]
             guard !line.isEmpty else { continue }
             let lineData = Data(line)
             do {
-                let entry = try decoder.decode(ProcessingSessionJournalEntry.self, from: lineData)
-                entry.apply(to: &session)
+                entries.append(try decoder.decode(ProcessingSessionJournalEntry.self, from: lineData))
             } catch {
                 let isUnterminatedTail = !endsWithNewline && index == lines.index(before: lines.endIndex)
                 if isUnterminatedTail && !Self.isSyntacticallyCompleteJSON(lineData) { break }
                 throw error
             }
         }
-        return session
+        return entries
+    }
+
+    /// Journal entries are durable acknowledgements written by workers while
+    /// the app's in-memory session learns about them later, through progress
+    /// events. A full snapshot taken from that view can therefore be older
+    /// than the journal it replaces (and deletes). Fold the acknowledgements
+    /// back in so a snapshot never retracts a committed output or a work
+    /// directory that still needs cleanup.
+    ///
+    /// A completion only applies while its input is still pending in the
+    /// snapshot: a resume takeover intentionally omits outputs that went
+    /// missing and inputs that were dropped, and must not get them back.
+    private static func mergingJournalEntries(
+        _ entries: [ProcessingSessionJournalEntry],
+        into session: PendingProcessingSession
+    ) -> PendingProcessingSession {
+        guard !entries.isEmpty else { return session }
+        var merged = session
+        let pendingPaths = Set(session.remainingInputs.map { $0.standardizedFileURL.path })
+        for entry in entries where entry.sessionIdentifier == session.identifier {
+            switch entry.kind {
+            case .completed:
+                guard let input = entry.input,
+                      let output = entry.output,
+                      pendingPaths.contains(input.standardizedFileURL.path) else { continue }
+                merged.markCompleted(input: input, output: output)
+            case .workDirectory:
+                guard let directory = entry.directory else { continue }
+                merged.registerWorkDirectory(directory)
+            }
+        }
+        return merged
     }
 
     /// Loads recovery state for app launch and distinguishes confirmed JSON
@@ -380,13 +422,22 @@ public final class ProcessingSessionStore: @unchecked Sendable {
 
     public func save(_ session: PendingProcessingSession) throws {
         try withExclusiveAccess {
-            if let actual = try baselineIdentifierUnlocked(), actual != session.identifier {
-                throw ProcessingSessionStoreError.ownershipConflict(
-                    expected: session.identifier,
-                    actual: actual
-                )
+            var snapshot = session
+            if let actual = try baselineIdentifierUnlocked() {
+                guard actual == session.identifier else {
+                    throw ProcessingSessionStoreError.ownershipConflict(
+                        expected: session.identifier,
+                        actual: actual
+                    )
+                }
+                // Best effort: a full snapshot is also the repair path for a
+                // journal that can no longer be appended to, so an unreadable
+                // or corrupt journal must not make the snapshot fail.
+                if let entries = try? journalEntriesUnlocked() {
+                    snapshot = Self.mergingJournalEntries(entries, into: session)
+                }
             }
-            try saveUnlocked(session)
+            try saveUnlocked(snapshot)
         }
     }
 
@@ -568,22 +619,45 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     /// This prevents a corrupt recovery file from widening deletion scope.
     @discardableResult
     public func cleanupWorkDirectories(for session: PendingProcessingSession) -> [URL] {
-        let explicitOutputParents = [session.options.outputDirectory]
-            .compactMap { $0?.standardizedFileURL.path }
-        let allowedParents = Set(explicitOutputParents + session.remainingInputs.map {
-            (session.options.outputDirectory ?? $0.deletingLastPathComponent()
-                .appendingPathComponent("JiGuang Vision Output", isDirectory: true)).standardizedFileURL.path
-        } + session.completedOutputs.map { $0.deletingLastPathComponent().standardizedFileURL.path })
+        cleanupWorkDirectories(in: [session])
+    }
+
+    /// Cleans the union of several views of the same task: the caller's
+    /// session and the durable record it came from. A restore drops sources
+    /// and outputs that went missing, which also removed their folders from
+    /// the allowed parents, so their work directories (often gigabytes of
+    /// video frames) were skipped silently and orphaned once the record was
+    /// cleared. Parents are compared both as recorded and with symlinks in
+    /// existing ancestors resolved, because grouped image jobs create their
+    /// work directory under the resolved output folder.
+    private func cleanupWorkDirectories(in sessions: [PendingProcessingSession]) -> [URL] {
+        var allowedParents = Set<String>()
+        for session in sessions {
+            let outputParents = [session.options.outputDirectory].compactMap { $0 }
+                + session.remainingInputs.map {
+                    session.options.outputDirectory ?? $0.deletingLastPathComponent()
+                        .appendingPathComponent("JiGuang Vision Output", isDirectory: true)
+                }
+                + session.completedOutputs.map { $0.deletingLastPathComponent() }
+            for parent in outputParents {
+                allowedParents.insert(parent.standardizedFileURL.path)
+                allowedParents.insert(canonicalDirectoryURL(parent).path)
+            }
+        }
 
         let manager = FileManager.default
         var failures: [URL] = []
-        for directory in session.workDirectories {
+        var visited = Set<String>()
+        for directory in sessions.flatMap(\.workDirectories) {
             let normalized = directory.standardizedFileURL
+            guard visited.insert(normalized.path).inserted else { continue }
             let name = normalized.lastPathComponent
             let isKnownKind = name.hasPrefix(".jgv-image-") || name.hasPrefix(".jgv-video-") ||
                 name.hasPrefix(".slv-image-") || name.hasPrefix(".slv-video-")
+            let parent = normalized.deletingLastPathComponent()
             guard isKnownKind,
-                  allowedParents.contains(normalized.deletingLastPathComponent().path) else { continue }
+                  allowedParents.contains(parent.path)
+                    || allowedParents.contains(canonicalDirectoryURL(parent).path) else { continue }
             do {
                 _ = try manager.attributesOfItem(atPath: normalized.path)
             } catch {
@@ -601,6 +675,22 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             }
         }
         return failures
+    }
+
+    /// The caller's session plus the durable record with the same identity
+    /// (already verified by the caller), when it can be read.
+    private func cleanupScopesUnlocked(for session: PendingProcessingSession) -> [PendingProcessingSession] {
+        guard let recorded = (try? loadUnlocked()) ?? nil,
+              recorded.identifier == session.identifier else { return [session] }
+        return [session, recorded]
+    }
+
+    private static func unmountedVolumeRoots(
+        for sessions: [PendingProcessingSession],
+        mountedVolumeURLs: [URL]
+    ) -> [URL] {
+        Array(Set(sessions.flatMap { unmountedVolumeRoots(for: $0, mountedVolumeURLs: mountedVolumeURLs) }))
+            .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
     }
 
     /// FileManager reports a missing path as either Cocoa 4 or Cocoa 260,
@@ -623,10 +713,18 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     /// temporary directories. The recovery record is cleared only after every
     /// recorded work directory is gone; callers can retain the session and
     /// retry when this method returns failures.
+    ///
+    /// A record that names an unmounted `/Volumes/<name>` is normally kept,
+    /// because its work directories there cannot be checked. A disk that is
+    /// gone for good (failed, reformatted, renamed) would then block every
+    /// new task, so after the user confirms a second time the caller may pass
+    /// `discardingUnmountedVolumes`: directories on mounted volumes are still
+    /// removed, those on the missing disk are left for the user.
     @discardableResult
     public func clearSessionArtifacts(
         for session: PendingProcessingSession,
-        mountedVolumeURLs: [URL]? = nil
+        mountedVolumeURLs: [URL]? = nil,
+        discardingUnmountedVolumes: Bool = false
     ) throws -> [URL] {
         try withExclusiveAccess {
             if let actual = try baselineIdentifierUnlocked(), actual != session.identifier {
@@ -635,18 +733,21 @@ public final class ProcessingSessionStore: @unchecked Sendable {
                     actual: actual
                 )
             }
-            let mountedVolumes = mountedVolumeURLs ?? FileManager.default.mountedVolumeURLs(
-                includingResourceValuesForKeys: nil,
-                options: []
-            ) ?? []
-            let unavailableVolumes = Self.unmountedVolumeRoots(
-                for: session,
-                mountedVolumeURLs: mountedVolumes
-            )
-            guard unavailableVolumes.isEmpty else {
-                throw ProcessingSessionStoreError.unmountedVolumes(unavailableVolumes.map(\.path))
+            let scopes = cleanupScopesUnlocked(for: session)
+            if !discardingUnmountedVolumes {
+                let mountedVolumes = mountedVolumeURLs ?? FileManager.default.mountedVolumeURLs(
+                    includingResourceValuesForKeys: nil,
+                    options: []
+                ) ?? []
+                let unavailableVolumes = Self.unmountedVolumeRoots(
+                    for: scopes,
+                    mountedVolumeURLs: mountedVolumes
+                )
+                guard unavailableVolumes.isEmpty else {
+                    throw ProcessingSessionStoreError.unmountedVolumes(unavailableVolumes.map(\.path))
+                }
             }
-            let failures = cleanupWorkDirectories(for: session)
+            let failures = cleanupWorkDirectories(in: scopes)
             guard failures.isEmpty else { return failures }
             try clearUnlocked()
             return []
@@ -672,18 +773,19 @@ public final class ProcessingSessionStore: @unchecked Sendable {
                     actual: actual
                 )
             }
+            let scopes = cleanupScopesUnlocked(for: session)
             let mountedVolumes = mountedVolumeURLs ?? FileManager.default.mountedVolumeURLs(
                 includingResourceValuesForKeys: nil,
                 options: []
             ) ?? []
             let unavailableVolumes = Self.unmountedVolumeRoots(
-                for: session,
+                for: scopes,
                 mountedVolumeURLs: mountedVolumes
             )
             guard unavailableVolumes.isEmpty else {
                 throw ProcessingSessionStoreError.unmountedVolumes(unavailableVolumes.map(\.path))
             }
-            return cleanupWorkDirectories(for: session)
+            return cleanupWorkDirectories(in: scopes)
         }
     }
 
@@ -1016,6 +1118,49 @@ public enum AtomicOutputCommitter {
             return true
         } catch let error as POSIXError where error.code == .EEXIST {
             return false
+        } catch let error as POSIXError where error.code == .ENOTSUP || error.code == .EOPNOTSUPP {
+            // exFAT and FAT32 (camera cards, cross-platform drives) and some
+            // network volumes reject RENAME_EXCL for a free name.
+            return try renameIntoReservedName(source, to: destination)
+        }
+    }
+
+    /// Fallback for volumes without `RENAME_EXCL`: an exclusive create
+    /// reserves the name as one kernel step, so another committer (another
+    /// app instance or the CLI) gets EEXIST and numbers its output instead.
+    /// A plain rename then replaces only that empty placeholder. If the
+    /// rename fails, the placeholder is removed only while it is still the
+    /// exact empty file created here. A crash between the two calls can leave
+    /// an empty file under the final name; it is never overwritten later.
+    private static func renameIntoReservedName(_ source: URL, to destination: URL) throws -> Bool {
+        let placeholder: Int32
+        do {
+            placeholder = try DurableFileSystem.openDescriptor(
+                destination.path,
+                O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC,
+                0o644
+            )
+        } catch let error as POSIXError where error.code == .EEXIST {
+            return false
+        }
+        var reserved = stat()
+        let statusError = Darwin.fstat(placeholder, &reserved) == 0 ? 0 : errno
+        _ = Darwin.close(placeholder)
+        do {
+            guard statusError == 0 else { throw DurableFileSystem.posixError(statusError) }
+            try DurableFileSystem.rename(source, to: destination)
+            return true
+        } catch {
+            var current = stat()
+            let isOwnPlaceholder = statusError == 0
+                && Darwin.lstat(destination.path, &current) == 0
+                && current.st_dev == reserved.st_dev
+                && current.st_ino == reserved.st_ino
+                && current.st_size == 0
+            if isOwnPlaceholder || statusError != 0 {
+                _ = destination.path.withCString { Darwin.unlink($0) }
+            }
+            throw error
         }
     }
 }

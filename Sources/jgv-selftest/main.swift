@@ -65,6 +65,12 @@ struct SelfTest {
             return
         }
 
+        if arguments.count == 4, arguments[1] == "--faithful-group-fixture" {
+            exit(await runFaithfulGroupFixture(root: URL(fileURLWithPath: arguments[2], isDirectory: true), scenario: arguments[3]))
+        }
+        if arguments.count == 3, arguments[1] == "--commit-volume-fixture" {
+            exit(runCommitVolumeFixture(directory: URL(fileURLWithPath: arguments[2], isDirectory: true)))
+        }
         if arguments.count == 4, arguments[1] == "--comparison-batch-fixture" {
             exit(await runComparisonBatchFixture(root: URL(fileURLWithPath: arguments[2]), grouped: arguments[3] == "grouped"))
         }
@@ -88,6 +94,8 @@ struct SelfTest {
         runSettingsAndMediaTests(into: &failures)
         runRecoveryTests(into: &failures)
         runRecoveryBaselineCacheTests(into: &failures)
+        await runCoreConcurrencyReviewTests(into: &failures)
+        await runFaithfulGroupFailureTests(into: &failures)
         runVideoEstimateTests(into: &failures)
         runUpdateTests(into: &failures)
         await runGenerativeTests(into: &failures)
