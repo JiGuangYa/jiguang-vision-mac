@@ -164,7 +164,12 @@ extension MediaProcessor {
                 var waveChildren: [MediaProcessor] = []
                 for (waveIndex, job) in wave.enumerated() {
                     let resultIndex = waveStartIndex + waveIndex
-                    let child = MediaProcessor(runner: runner.makeIndependentRunner())
+                    let child = MediaProcessor(
+                        runner: runner.makeIndependentRunner(),
+                        generativeProcessor: GenerativeImageProcessor(),
+                        faithfulInferenceConcurrencyOverride: nil,
+                        availableSpaceOverride: availableSpaceOverride
+                    )
                     let childIdentifier = UUID()
                     guard registerChildProcessor(child, identifier: childIdentifier) else {
                         throw ProcessorError.cancelled
@@ -445,17 +450,27 @@ extension MediaProcessor {
                 return scaledPixelCount(width: size.width, height: size.height, scale: scale)
             }
             guard let first = directoryRange.first else { continue }
-            // A child may later hand as much as one complete 96 MP subgroup to
-            // FFmpeg. Budget the worst possible active subgroup, not only the
-            // largest Real-ESRGAN input, so two children cannot each consume a
-            // separate 96 MP allowance at the same time. A single oversized
-            // image keeps its true cost and is scheduled alone.
-            let estimatedPeakPixels = faithfulImageConcurrentPixelCost(pixelCounts: pixelCounts)
-            jobs.append(FaithfulImageSchedulingJob(
-                inputRange: directoryRange,
-                outputDirectory: outputDirectory(for: inputs[first], override: override),
-                estimatedOutputPixels: estimatedPeakPixels
-            ))
+            let directory = outputDirectory(for: inputs[first], override: override)
+            // Each job loads the model once, but every inference output stays
+            // on disk until its group commits. An unbounded group (a whole
+            // batch with an explicit output folder) needed hundreds of GB of
+            // temporary PNGs for large photos, and a crash or cancel late in
+            // it committed nothing. Split each folder into stable groups of at
+            // most 32 images and 96 MP of inference pixels; one oversized
+            // image still forms its own group. Groups for the same folder run
+            // one after another, so input order and single-writer hold.
+            for group in imageSubprocessBatchRanges(pixelCounts: pixelCounts) {
+                let range = (directoryRange.lowerBound + group.lowerBound)..<(directoryRange.lowerBound + group.upperBound)
+                // A child may later hand its whole group to FFmpeg. Budget the
+                // worst possible active group, not only the largest input, so
+                // two children cannot each consume a separate 96 MP allowance
+                // at the same time.
+                jobs.append(FaithfulImageSchedulingJob(
+                    inputRange: range,
+                    outputDirectory: directory,
+                    estimatedOutputPixels: faithfulImageConcurrentPixelCost(pixelCounts: Array(pixelCounts[group]))
+                ))
+            }
         }
         return jobs
     }
@@ -475,6 +490,38 @@ extension MediaProcessor {
         }
         if largest > maximumConcurrentFaithfulImagePixels { return largest }
         return min(total, maximumConcurrentFaithfulImagePixels)
+    }
+
+    /// Free space a faithful directory group must find before it writes
+    /// anything, beyond the files it needs.
+    static let faithfulImageSpaceHeadroomBytes: Int64 = 256 * 1_024 * 1_024
+
+    /// Peak bytes one directory group leaves on its output volume (its work
+    /// folder lives inside the output folder, so temporary files and outputs
+    /// share that volume): a normalized copy of each source, the engine's
+    /// inference-scale PNG, the resized PNG when the requested scale differs,
+    /// and the committed output. Every image is charged 4 bytes per pixel,
+    /// an uncompressed RGBA PNG, which no real output exceeds by much.
+    static func faithfulImageGroupRequiredBytes(
+        sourceSizes: [(width: Int, height: Int)],
+        scale: Int,
+        inferenceScale: Int
+    ) -> Int64 {
+        var total = faithfulImageSpaceHeadroomBytes
+        func add(_ pixels: Int64) {
+            let (bytes, multiplyOverflow) = pixels.multipliedReportingOverflow(by: 4)
+            let (sum, addOverflow) = total.addingReportingOverflow(bytes)
+            total = multiplyOverflow || addOverflow ? Int64.max : sum
+        }
+        for size in sourceSizes {
+            add(scaledPixelCount(width: size.width, height: size.height, scale: 1))
+            add(scaledPixelCount(width: size.width, height: size.height, scale: inferenceScale))
+            if inferenceScale != scale {
+                add(scaledPixelCount(width: size.width, height: size.height, scale: scale))
+            }
+            add(scaledPixelCount(width: size.width, height: size.height, scale: scale))
+        }
+        return total
     }
 
     /// Writer isolation is intentionally conservative: resolving symlinks and

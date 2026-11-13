@@ -41,6 +41,28 @@ extension MediaProcessor {
             try rethrowIfCancelled(error)
             return failedFaithfulImageBatch(inputs: inputs, error: error, progress: progress)
         }
+        let inferenceScale = options.model.inferenceScale(for: options.scale)
+        // Check the whole group's temporary and output bytes before writing
+        // anything, so a nearly full disk fails this group with a readable
+        // message instead of filling up mid-inference.
+        let requiredBytes = Self.faithfulImageGroupRequiredBytes(
+            sourceSizes: inputs.compactMap { input in
+                (try? ImageQualityAuditor.orientedPixelSize(at: input)).map { (width: $0.width, height: $0.height) }
+            },
+            scale: options.scale,
+            inferenceScale: inferenceScale
+        )
+        let availableBytes = availableSpace(at: outputDirectory)
+        guard requiredBytes <= availableBytes else {
+            return failedFaithfulImageBatch(
+                inputs: inputs,
+                error: ProcessorError.insufficientSpace(
+                    requiredGB: Double(requiredBytes) / 1_000_000_000,
+                    availableGB: Double(availableBytes) / 1_000_000_000
+                ),
+                progress: progress
+            )
+        }
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-batch-\(UUID().uuidString)", isDirectory: true)
         let preparedDirectory = workRoot.appendingPathComponent("prepared", isDirectory: true)
         let inferenceDirectory = workRoot.appendingPathComponent("inference", isDirectory: true)
@@ -62,7 +84,6 @@ extension MediaProcessor {
             return failedFaithfulImageBatch(inputs: inputs, error: error, progress: progress)
         }
 
-        let inferenceScale = options.model.inferenceScale(for: options.scale)
         var items: [FaithfulImageBatchItem] = []
         var outputsByIndex = Array<URL?>(repeating: nil, count: inputs.count)
         var failuresByIndex = Array<String?>(repeating: nil, count: inputs.count)

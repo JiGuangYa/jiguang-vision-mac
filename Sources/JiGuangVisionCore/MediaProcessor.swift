@@ -29,6 +29,9 @@ public final class MediaProcessor: @unchecked Sendable {
     /// Replaces the memory/CPU-derived limit for faithful inference groups.
     /// Only `jgv-selftest` sets it, to exercise the two-way path on any Mac.
     let faithfulInferenceConcurrencyOverride: Int?
+    /// Replaces the volume's free-space query. Only `jgv-selftest` sets it,
+    /// to exercise the low-space paths without filling a disk.
+    let availableSpaceOverride: (@Sendable (URL) -> Int64)?
     let cancellationLock = NSLock()
     var cancellationRequested = false
     let childProcessorsLock = NSLock()
@@ -48,11 +51,13 @@ public final class MediaProcessor: @unchecked Sendable {
     package init(
         runner: ProcessRunner,
         generativeProcessor: GenerativeImageProcessor,
-        faithfulInferenceConcurrencyOverride: Int?
+        faithfulInferenceConcurrencyOverride: Int?,
+        availableSpaceOverride: (@Sendable (URL) -> Int64)? = nil
     ) {
         self.runner = runner
         self.generativeProcessor = generativeProcessor
         self.faithfulInferenceConcurrencyOverride = faithfulInferenceConcurrencyOverride.map { max(1, $0) }
+        self.availableSpaceOverride = availableSpaceOverride
     }
 
     public func cancel() {
@@ -382,6 +387,7 @@ public final class MediaProcessor: @unchecked Sendable {
     }
 
     func availableSpace(at directory: URL) -> Int64 {
+        if let availableSpaceOverride { return availableSpaceOverride(directory) }
         if let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
            let capacity = values.volumeAvailableCapacityForImportantUsage {
             return capacity
