@@ -37,7 +37,7 @@ private final class CompletedFileRecorder: @unchecked Sendable {
     var outputs: [String] { lock.withLock { values } }
 }
 
-/// Regression checks B1 and R2 from the 2026-11-12 core review. Both run the
+/// Regression checks B1, R2, B3 and B4 from the 2026-11-12 core review. All run the
 /// real grouped faithful pipeline in a child process against a fake
 /// Real-ESRGAN engine (FFmpeg Lanczos), like the comparison batch fixture.
 extension SelfTest {
@@ -63,6 +63,9 @@ extension SelfTest {
         let scenarios = [
             ("unwritable-folder", "B1 只读输出目录只让该目录组逐文件失败，其他目录组照常完成"),
             ("parallel-checkpoint", "R2 两路并行目录组同时检查点失败时，每个已发布输出都回报给续跑点"),
+            ("group-split", "B3 同一输出目录的忠实图片按最多 32 张 / 96 MP 分组推理"),
+            ("low-space", "B3 分组推理前预检剩余空间，空间不足时只让该组以可读错误失败"),
+            ("engine-crash", "B4 合并推理进程崩溃时逐文件回退，只淘汰坏文件；重试时坏文件单独推理"),
         ]
         for (scenario, name) in scenarios {
             var detail = ""
@@ -91,10 +94,13 @@ extension SelfTest {
             try Data().write(to: models.appendingPathComponent(name))
         }
         let engine = tools.appendingPathComponent("realesrgan-ncnn-vulkan")
+        // Every call is logged to tools/calls ("dir <count> <widths…>" or
+        // "single <width>"). An image exactly 13 px wide makes the engine exit
+        // with status 3, like a decoder crash, in either mode.
         let script = #"""
         #!/bin/zsh
         set -eu
-        tool="${0:A:h}/ffmpeg"
+        tool="${0:A:h}/ffmpeg"; probe="${0:A:h}/ffprobe"; calls="${0:A:h}/calls"
         input=""; output=""; scale=4
         while (( $# )); do
           case "$1" in
@@ -104,12 +110,20 @@ extension SelfTest {
             *) shift ;;
           esac
         done
+        width() { "$probe" -v error -select_streams v:0 -show_entries stream=width -of csv=p=0 "$1" }
         if [[ -d "$input" ]]; then
-          for file in "$input"/*; do
+          files=("$input"/*(N))
+          widths=()
+          for file in $files; do widths+=("$(width "$file")"); done
+          echo "dir ${#files} ${widths[*]}" >> "$calls"
+          for file in $files; do
+            if [[ "$(width "$file")" == 13 ]]; then echo "simulated engine crash" >&2; exit 3; fi
             "$tool" -v error -y -i "$file" -vf "scale=iw*${scale}:ih*${scale}:flags=lanczos" "$output/${file:t:r}.png"
             echo "$file -> $output/${file:t:r}.png done"
           done
         else
+          echo "single $(width "$input")" >> "$calls"
+          if [[ "$(width "$input")" == 13 ]]; then echo "simulated engine crash" >&2; exit 3; fi
           "$tool" -v error -y -i "$input" -vf "scale=iw*${scale}:ih*${scale}:flags=lanczos" "$output"
         fi
         """#
@@ -193,6 +207,82 @@ extension SelfTest {
                 guard thrownOutput != nil, Set(published) == accounted else {
                     throw ProcessorError.invalidMedia("已发布 \(published.count) 个输出，只回报 \(accounted.count) 个")
                 }
+            case "group-split":
+                // 33 small images in one explicit output folder: 32 + 1.
+                let folder = scenarioRoot.appendingPathComponent("photos", isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let inputs = try (1...33).map { index -> URL in
+                    let input = folder.appendingPathComponent(String(format: "p%02d.png", index))
+                    try writeGradientPNG(input, width: 24, height: 20)
+                    return input
+                }
+                options.outputDirectory = scenarioRoot.appendingPathComponent("out", isDirectory: true)
+                try? FileManager.default.removeItem(at: callsLog(root))
+                let report = try await MediaProcessor().processBatch(
+                    inputs: inputs, mode: .imageUpscale, options: options, progress: { _ in }
+                )
+                let calls = engineCalls(root)
+                let directoryCounts = calls.filter { $0.hasPrefix("dir ") }.compactMap { Int($0.split(separator: " ")[1]) }
+                guard report.completions.map(\.input) == inputs, report.failures.isEmpty else {
+                    throw ProcessorError.invalidMedia("完成 \(report.completions.count)，失败 \(report.failures.map(\.message))")
+                }
+                guard directoryCounts.max() == 32, calls.count == 2 else {
+                    throw ProcessorError.invalidMedia("引擎调用不符：\(calls.map { $0.prefix(12) })")
+                }
+            case "low-space":
+                let inputs = try makeFolders(["A", "B"], in: scenarioRoot)
+                let lowFolder = scenarioRoot.appendingPathComponent("B", isDirectory: true).standardizedFileURL.path
+                let processor = MediaProcessor(
+                    runner: ProcessRunner(),
+                    generativeProcessor: GenerativeImageProcessor(),
+                    faithfulInferenceConcurrencyOverride: nil,
+                    availableSpaceOverride: { url in
+                        url.standardizedFileURL.path.hasPrefix(lowFolder) ? 1_000_000 : 1_000_000_000_000
+                    }
+                )
+                let report = try await processor.processBatch(
+                    inputs: inputs, mode: .imageUpscale, options: options, progress: { _ in }
+                )
+                let lowOutput = scenarioRoot.appendingPathComponent("B/JiGuang Vision Output", isDirectory: true)
+                let leftovers = ((try? FileManager.default.contentsOfDirectory(atPath: lowOutput.path)) ?? [])
+                guard report.completions.map(\.input) == [inputs[0], inputs[1]],
+                      report.failures.map(\.input) == [inputs[2], inputs[3]],
+                      report.failures.allSatisfy({ $0.message.contains("空间不足") }),
+                      leftovers.isEmpty else {
+                    throw ProcessorError.invalidMedia(
+                        "完成 \(report.completions.map(\.input.lastPathComponent))，失败 \(report.failures.map(\.message))，残留 \(leftovers)"
+                    )
+                }
+            case "engine-crash":
+                let folder = scenarioRoot.appendingPathComponent("A", isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let good1 = folder.appendingPathComponent("a1.png")
+                let poison = folder.appendingPathComponent("a2.png")
+                let good3 = folder.appendingPathComponent("a3.png")
+                let good4 = folder.appendingPathComponent("a4.png")
+                try writeGradientPNG(good1, width: 40, height: 32)
+                try writeGradientPNG(poison, width: 13, height: 7)
+                try writeGradientPNG(good3, width: 48, height: 32)
+                try writeGradientPNG(good4, width: 56, height: 32)
+                try? FileManager.default.removeItem(at: callsLog(root))
+                let first = try await MediaProcessor().processBatch(
+                    inputs: [good1, poison, good3], mode: .imageUpscale, options: options, progress: { _ in }
+                )
+                guard first.completions.map(\.input) == [good1, good3], first.failures.map(\.input) == [poison] else {
+                    throw ProcessorError.invalidMedia(
+                        "首轮完成 \(first.completions.map(\.input.lastPathComponent))，失败 \(first.failures.map(\.input.lastPathComponent))"
+                    )
+                }
+                try? FileManager.default.removeItem(at: callsLog(root))
+                let retry = try await MediaProcessor().processBatch(
+                    inputs: [poison, good4], mode: .imageUpscale, options: options, progress: { _ in }
+                )
+                let mergedPoison = engineCalls(root).contains { $0.hasPrefix("dir ") && $0.split(separator: " ").dropFirst(2).contains("13") }
+                guard retry.completions.map(\.input) == [good4], retry.failures.map(\.input) == [poison], !mergedPoison else {
+                    throw ProcessorError.invalidMedia(
+                        "重试完成 \(retry.completions.map(\.input.lastPathComponent))，失败 \(retry.failures.map(\.input.lastPathComponent))，调用 \(engineCalls(root))"
+                    )
+                }
             default:
                 throw ProcessorError.invalidOptions(scenario)
             }
@@ -201,6 +291,15 @@ extension SelfTest {
             print(error.localizedDescription)
             return 1
         }
+    }
+
+    private static func callsLog(_ root: URL) -> URL {
+        root.appendingPathComponent("tools/calls")
+    }
+
+    private static func engineCalls(_ root: URL) -> [String] {
+        ((try? String(contentsOf: callsLog(root), encoding: .utf8)) ?? "")
+            .split(separator: "\n").map(String.init)
     }
 
     /// Two images per folder so each folder takes the grouped batch path.

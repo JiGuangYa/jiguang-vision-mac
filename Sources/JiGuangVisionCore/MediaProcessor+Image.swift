@@ -41,8 +41,31 @@ extension MediaProcessor {
             try rethrowIfCancelled(error)
             return failedFaithfulImageBatch(inputs: inputs, error: error, progress: progress)
         }
+        let inferenceScale = options.model.inferenceScale(for: options.scale)
+        // Check the whole group's temporary and output bytes before writing
+        // anything, so a nearly full disk fails this group with a readable
+        // message instead of filling up mid-inference.
+        let requiredBytes = Self.faithfulImageGroupRequiredBytes(
+            sourceSizes: inputs.compactMap { input in
+                (try? ImageQualityAuditor.orientedPixelSize(at: input)).map { (width: $0.width, height: $0.height) }
+            },
+            scale: options.scale,
+            inferenceScale: inferenceScale
+        )
+        let availableBytes = availableSpace(at: outputDirectory)
+        guard requiredBytes <= availableBytes else {
+            return failedFaithfulImageBatch(
+                inputs: inputs,
+                error: ProcessorError.insufficientSpace(
+                    requiredGB: Double(requiredBytes) / 1_000_000_000,
+                    availableGB: Double(availableBytes) / 1_000_000_000
+                ),
+                progress: progress
+            )
+        }
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-batch-\(UUID().uuidString)", isDirectory: true)
         let preparedDirectory = workRoot.appendingPathComponent("prepared", isDirectory: true)
+        let isolatedDirectory = workRoot.appendingPathComponent("isolated", isDirectory: true)
         let inferenceDirectory = workRoot.appendingPathComponent("inference", isDirectory: true)
         let finalDirectory = workRoot.appendingPathComponent("final", isDirectory: true)
         try checkpointWorkingDirectory(
@@ -55,6 +78,7 @@ extension MediaProcessor {
         defer { try? FileManager.default.removeItem(at: workRoot) }
         do {
             try FileManager.default.createDirectory(at: preparedDirectory, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: isolatedDirectory, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: inferenceDirectory, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: finalDirectory, withIntermediateDirectories: true)
         } catch {
@@ -62,7 +86,6 @@ extension MediaProcessor {
             return failedFaithfulImageBatch(inputs: inputs, error: error, progress: progress)
         }
 
-        let inferenceScale = options.model.inferenceScale(for: options.scale)
         var items: [FaithfulImageBatchItem] = []
         var outputsByIndex = Array<URL?>(repeating: nil, count: inputs.count)
         var failuresByIndex = Array<String?>(repeating: nil, count: inputs.count)
@@ -83,6 +106,8 @@ extension MediaProcessor {
                     try PhotoFidelityProcessor.validateScaledSize(width: orientedSize.width, height: orientedSize.height, scale: options.scale)
                 }
                 let identifier = String(format: "%08d", index)
+                let isolated = FaithfulEngineFailureMemory.shared.contains(input)
+                let itemDirectory = isolated ? isolatedDirectory : preparedDirectory
                 let orientation = ImageQualityAuditor.orientation(at: sourceInput)
                 let preparedInput: URL
                 if Self.requiresNormalizedImageInput(sourceInput, orientation: orientation) {
@@ -94,12 +119,12 @@ extension MediaProcessor {
                             : "转换图片格式：\(input.lastPathComponent)",
                         input: input
                     ))
-                    preparedInput = preparedDirectory.appendingPathComponent(identifier).appendingPathExtension("png")
+                    preparedInput = itemDirectory.appendingPathComponent(identifier).appendingPathExtension("png")
                     try await Task.detached(priority: .userInitiated) {
                         try ImageQualityAuditor.writeOrientationNormalizedPNG(from: sourceInput, to: preparedInput)
                     }.value
                 } else {
-                    preparedInput = preparedDirectory.appendingPathComponent(identifier)
+                    preparedInput = itemDirectory.appendingPathComponent(identifier)
                         .appendingPathExtension(input.pathExtension.lowercased())
                     if options.requiresPhotoFidelityProcessing(for: input) {
                         // AI and interpolation must read the same frozen pixels.
@@ -117,6 +142,7 @@ extension MediaProcessor {
                 items.append(FaithfulImageBatchItem(
                     index: index,
                     input: input,
+                    isolated: isolated,
                     preparedInput: preparedInput,
                     inputWidth: orientedSize.width,
                     inputHeight: orientedSize.height,
@@ -137,42 +163,92 @@ extension MediaProcessor {
             }
         }
 
+        func markInferenceFailed(_ item: FaithfulImageBatchItem, _ error: Error) {
+            failuresByIndex[item.index] = error.localizedDescription
+            progress(ProgressUpdate(
+                fraction: 0.8,
+                stage: "文件处理失败",
+                detail: "\(item.input.lastPathComponent)：\(error.localizedDescription)",
+                kind: .failedFile,
+                input: item.input
+            ))
+        }
+
         if !items.isEmpty {
             try checkCancellation()
-            progress(ProgressUpdate(
-                fraction: 0.1,
-                stage: "AI 批量图片超分",
-                detail: "一次加载 \(options.model.title) · \(items.count) 张 · \(options.scale)x"
-            ))
-            do {
-                try await runRealESRGAN(
-                    executable: realESRGAN,
-                    input: preparedDirectory,
-                    output: inferenceDirectory,
-                    outputIsDirectory: true,
-                    models: realESRGANModels,
-                    options: options,
-                    inferenceScale: inferenceScale,
-                    start: 0.1,
-                    end: 0.78,
+            let groupedItems = items.filter { !$0.isolated }
+            var singleItems = items.filter(\.isolated)
+            if !groupedItems.isEmpty {
+                progress(ProgressUpdate(
+                    fraction: 0.1,
                     stage: "AI 批量图片超分",
-                    expectedItemCount: items.count,
-                    progress: progress
-                )
-            } catch {
-                try rethrowIfCancelled(error)
-                for item in items {
-                    failuresByIndex[item.index] = error.localizedDescription
-                    progress(ProgressUpdate(
-                        fraction: 0.8,
-                        stage: "文件处理失败",
-                        detail: "\(item.input.lastPathComponent)：\(error.localizedDescription)",
-                        kind: .failedFile,
-                        input: item.input
-                    ))
+                    detail: "一次加载 \(options.model.title) · \(groupedItems.count) 张 · \(options.scale)x"
+                ))
+                do {
+                    try await runRealESRGAN(
+                        executable: realESRGAN,
+                        input: preparedDirectory,
+                        output: inferenceDirectory,
+                        outputIsDirectory: true,
+                        models: realESRGANModels,
+                        options: options,
+                        inferenceScale: inferenceScale,
+                        start: 0.1,
+                        end: 0.78,
+                        stage: "AI 批量图片超分",
+                        expectedItemCount: groupedItems.count,
+                        progress: progress
+                    )
+                } catch {
+                    try rethrowIfCancelled(error)
+                    try checkCancellation()
+                    if case ProcessorError.processFailed = error {
+                        // One file can make the engine exit for the whole
+                        // folder (a decoder crash, or memory errors after
+                        // every tile size). Infer each file on its own so
+                        // only the file that really fails is reported.
+                        progress(ProgressUpdate(
+                            fraction: 0.1,
+                            stage: "AI 批量图片超分",
+                            detail: "合并推理进程异常退出，正在逐文件定位并隔离问题",
+                            kind: .log
+                        ))
+                        singleItems = (groupedItems + singleItems).sorted { $0.index < $1.index }
+                    } else {
+                        // Model or launch failures affect every file alike.
+                        groupedItems.forEach { markInferenceFailed($0, error) }
+                    }
                 }
-                items.removeAll()
             }
+            if !singleItems.isEmpty {
+                // A failed directory run removes the inference folder.
+                try FileManager.default.createDirectory(at: inferenceDirectory, withIntermediateDirectories: true)
+                for (offset, item) in singleItems.enumerated() {
+                    try checkCancellation()
+                    let stage = "AI 逐张图片超分 · \(offset + 1)/\(singleItems.count)"
+                    do {
+                        try await runRealESRGAN(
+                            executable: realESRGAN,
+                            input: item.preparedInput,
+                            output: item.inferenceOutput,
+                            models: realESRGANModels,
+                            options: options,
+                            inferenceScale: inferenceScale,
+                            start: 0.1 + 0.68 * Double(offset) / Double(singleItems.count),
+                            end: 0.1 + 0.68 * Double(offset + 1) / Double(singleItems.count),
+                            stage: stage,
+                            progress: progress
+                        )
+                    } catch {
+                        try rethrowIfCancelled(error)
+                        if case ProcessorError.processFailed = error {
+                            FaithfulEngineFailureMemory.shared.record(item.input)
+                        }
+                        markInferenceFailed(item, error)
+                    }
+                }
+            }
+            items.removeAll { failuresByIndex[$0.index] != nil }
         }
 
         var inferenceReadyItems: [FaithfulImageBatchItem] = []
