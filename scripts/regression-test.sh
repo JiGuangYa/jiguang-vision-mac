@@ -293,7 +293,8 @@ assert_equal "$(find "$test_dir/batch-decode-fallback-output" -type f -name '*-A
 [[ -f "$test_dir/batch-decode-fallback-output/batch-c-AI-2x.png" ]] || fail "正常暂存输出没有在解码回退后交付"
 rg -q "合并验收失败，正在逐文件定位并隔离损坏输出" "$test_dir/batch-decode-fallback.log" || fail "损坏暂存输出没有触发逐文件解码隔离"
 
-# 超过单组上限时必须稳定分组，进度不能因进入下一组而倒退。
+# 超过单组上限时必须稳定分组，进度不能因进入下一组而倒退。推理本身按
+# “最多 32 张且不超过 96 MP”分组（32 + 1），因此组内缩放与解码各只需一批。
 mkdir -p "$test_dir/batch-chunk-input" "$test_dir/batch-chunk-output"
 for index in $(seq -w 0 32); do
   ln "$test_dir/batch-a.png" "$test_dir/batch-chunk-input/image-$index.png"
@@ -302,13 +303,17 @@ done
   --scale 2 --model realesrgan-x4plus --output "$test_dir/batch-chunk-output" \
   >"$test_dir/batch-chunk.log" 2>&1
 assert_equal "$(find "$test_dir/batch-chunk-output" -type f -name '*-AI-2x.png' | wc -l | tr -d ' ')" "33" "批量图片跨组输出数"
-assert_equal "$(rg -c '批量生成目标倍率 第 .*合并处理' "$test_dir/batch-chunk.log")" "2" "目标倍率缩放按上限分为两组"
-assert_equal "$(rg -c '批量解码验收 第 .*一次完整解码' "$test_dir/batch-chunk.log")" "2" "完整解码按上限分为两组"
+assert_equal "$(rg -c '批量图片分组 [12]/2 同一输出目录复用一次模型' "$test_dir/batch-chunk.log")" "2" "同一输出目录按 32 张上限分为两个推理组"
+rg -q '批量图片分组 1/2 同一输出目录复用一次模型 · 32 张' "$test_dir/batch-chunk.log" \
+  || fail "第一个推理组应包含 32 张"
+assert_equal "$(rg -c '批量生成目标倍率 第 .*合并处理' "$test_dir/batch-chunk.log")" "1" "32 张推理组内目标倍率缩放一批完成"
+assert_equal "$(rg -c '批量解码验收 第 .*一次完整解码' "$test_dir/batch-chunk.log")" "1" "32 张推理组内完整解码一批完成"
 rg -o '^\[[0-9]+%' "$test_dir/batch-chunk.log" | tr -d '[%' \
   | awk 'NR > 1 && $1 < previous { exit 1 } { previous = $1 }' \
   || fail "批量图片跨组进度发生倒退"
 
-# 小于 32 张的超大图也必须按解码像素预算拆组，避免一次加载全部输出。
+# 小于 32 张的大图也必须按 96 MP 推理像素预算拆组（每张 16 MP：6 + 1），
+# 避免一次推理并暂存全部输出。剩下的单张走单图路径，假引擎因此也要支持单文件模式。
 pixel_resources="$test_dir/pixel-budget-resources"
 mkdir -p "$pixel_resources/tools" "$pixel_resources/models" \
   "$test_dir/pixel-budget-input" "$test_dir/pixel-budget-output"
@@ -334,6 +339,11 @@ printf '%s\n' \
   '    *) shift ;;' \
   '  esac' \
   'done' \
+  'if [[ ! -d "$input_dir" ]]; then' \
+  "  ln '$test_dir/pixel-budget-template.png' \"\$output_dir\"" \
+  '  echo "100.00%"' \
+  '  exit 0' \
+  'fi' \
   'for input in "$input_dir"/*; do' \
   '  name="$(basename "${input%.*}")"' \
   "  ln '$test_dir/pixel-budget-template.png' \"\$output_dir/\$name.png\"" \
@@ -346,8 +356,11 @@ JGV_RESOURCES_DIR="$pixel_resources" "$cli" batch-image \
   --scale 4 --model realesrgan-x4plus --output "$test_dir/pixel-budget-output" \
   >"$test_dir/pixel-budget.log" 2>&1
 assert_equal "$(find "$test_dir/pixel-budget-output" -type f -name '*-AI-4x.png' | wc -l | tr -d ' ')" "7" "像素预算批量输出数"
-assert_equal "$(rg -c '批量解码验收 第 .*一次完整解码' "$test_dir/pixel-budget.log")" "2" "96 MP 解码预算自动拆组"
-rg -q "并行结构质量闸门.*最多 4 路 / 96 MP · 2 波 · 共 7 张 · 保持原顺序提交" "$test_dir/pixel-budget.log" \
+rg -q '批量图片分组 1/2 同一输出目录复用一次模型 · 6 张' "$test_dir/pixel-budget.log" \
+  && rg -q '批量图片分组 2/2 同一输出目录复用一次模型 · 1 张' "$test_dir/pixel-budget.log" \
+  || fail "96 MP 推理预算没有把 7 张 16 MP 图片拆为 6 + 1"
+assert_equal "$(rg -c '批量解码验收 第 .*一次完整解码' "$test_dir/pixel-budget.log")" "1" "96 MP 推理组内完整解码一批完成"
+rg -q "并行结构质量闸门.*最多 4 路 / 96 MP · 2 波 · 共 6 张 · 保持原顺序提交" "$test_dir/pixel-budget.log" \
   || fail "批量图片没有启用有界并行结构审计"
 
 # 并行审计中的质量失败必须只淘汰对应文件，并按原输入顺序提交正常项。
