@@ -37,7 +37,7 @@ private final class CompletedFileRecorder: @unchecked Sendable {
     var outputs: [String] { lock.withLock { values } }
 }
 
-/// Regression checks B1, R2 and B3 from the 2026-11-12 core review. All run the
+/// Regression checks B1, R2, B3 and B4 from the 2026-11-12 core review. All run the
 /// real grouped faithful pipeline in a child process against a fake
 /// Real-ESRGAN engine (FFmpeg Lanczos), like the comparison batch fixture.
 extension SelfTest {
@@ -65,6 +65,7 @@ extension SelfTest {
             ("parallel-checkpoint", "R2 两路并行目录组同时检查点失败时，每个已发布输出都回报给续跑点"),
             ("group-split", "B3 同一输出目录的忠实图片按最多 32 张 / 96 MP 分组推理"),
             ("low-space", "B3 分组推理前预检剩余空间，空间不足时只让该组以可读错误失败"),
+            ("engine-crash", "B4 合并推理进程崩溃时逐文件回退，只淘汰坏文件；重试时坏文件单独推理"),
         ]
         for (scenario, name) in scenarios {
             var detail = ""
@@ -250,6 +251,36 @@ extension SelfTest {
                       leftovers.isEmpty else {
                     throw ProcessorError.invalidMedia(
                         "完成 \(report.completions.map(\.input.lastPathComponent))，失败 \(report.failures.map(\.message))，残留 \(leftovers)"
+                    )
+                }
+            case "engine-crash":
+                let folder = scenarioRoot.appendingPathComponent("A", isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let good1 = folder.appendingPathComponent("a1.png")
+                let poison = folder.appendingPathComponent("a2.png")
+                let good3 = folder.appendingPathComponent("a3.png")
+                let good4 = folder.appendingPathComponent("a4.png")
+                try writeGradientPNG(good1, width: 40, height: 32)
+                try writeGradientPNG(poison, width: 13, height: 7)
+                try writeGradientPNG(good3, width: 48, height: 32)
+                try writeGradientPNG(good4, width: 56, height: 32)
+                try? FileManager.default.removeItem(at: callsLog(root))
+                let first = try await MediaProcessor().processBatch(
+                    inputs: [good1, poison, good3], mode: .imageUpscale, options: options, progress: { _ in }
+                )
+                guard first.completions.map(\.input) == [good1, good3], first.failures.map(\.input) == [poison] else {
+                    throw ProcessorError.invalidMedia(
+                        "首轮完成 \(first.completions.map(\.input.lastPathComponent))，失败 \(first.failures.map(\.input.lastPathComponent))"
+                    )
+                }
+                try? FileManager.default.removeItem(at: callsLog(root))
+                let retry = try await MediaProcessor().processBatch(
+                    inputs: [poison, good4], mode: .imageUpscale, options: options, progress: { _ in }
+                )
+                let mergedPoison = engineCalls(root).contains { $0.hasPrefix("dir ") && $0.split(separator: " ").dropFirst(2).contains("13") }
+                guard retry.completions.map(\.input) == [good4], retry.failures.map(\.input) == [poison], !mergedPoison else {
+                    throw ProcessorError.invalidMedia(
+                        "重试完成 \(retry.completions.map(\.input.lastPathComponent))，失败 \(retry.failures.map(\.input.lastPathComponent))，调用 \(engineCalls(root))"
                     )
                 }
             default:

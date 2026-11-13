@@ -43,6 +43,38 @@ public struct FaithfulImageSchedulingJob: Sendable, Equatable {
     }
 }
 
+/// Inputs whose single-file inference made Real-ESRGAN exit with an error
+/// in this process. A retry infers them on their own, so one file that crashes
+/// the engine cannot fail its whole directory group again. Keyed by path, size
+/// and modification date, so an edited file gets another grouped attempt.
+final class FaithfulEngineFailureMemory: @unchecked Sendable {
+    static let shared = FaithfulEngineFailureMemory()
+
+    private let lock = NSLock()
+    private var keys = Set<String>()
+
+    func record(_ input: URL) {
+        guard let key = Self.key(for: input) else { return }
+        lock.lock()
+        keys.insert(key)
+        lock.unlock()
+    }
+
+    func contains(_ input: URL) -> Bool {
+        guard let key = Self.key(for: input) else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return keys.contains(key)
+    }
+
+    private static func key(for input: URL) -> String? {
+        guard let values = try? input.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let size = values.fileSize,
+              let modified = values.contentModificationDate else { return nil }
+        return "\(input.standardizedFileURL.path)\u{0}\(size)\u{0}\(modified.timeIntervalSinceReferenceDate)"
+    }
+}
+
 struct FaithfulImageJobOutcome: Sendable {
     let index: Int
     let report: BatchProcessingReport
@@ -51,6 +83,9 @@ struct FaithfulImageJobOutcome: Sendable {
 struct FaithfulImageBatchItem: Sendable {
     let index: Int
     let input: URL
+    /// Known to make the engine fail; inferred on its own, never in the
+    /// directory run.
+    let isolated: Bool
     let preparedInput: URL
     let inputWidth: Int
     let inputHeight: Int
