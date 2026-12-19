@@ -15,6 +15,12 @@ public struct MediaQueueState: Sendable {
         keeping(files.filter { SupportedMedia.accepts($0, for: mode) })
     }
 
+    package func browsingURLAfterRetry(reconciled: URL?) -> URL? {
+        // A pause narrows the visible queue to the retry inputs. Its cursor
+        // is only a fallback when the plan has no selection to restore.
+        browsingURL ?? reconciled
+    }
+
     fileprivate func keeping(_ files: [URL]) -> Self {
         let paths = Set(files.map { $0.standardizedFileURL.path })
         return Self(

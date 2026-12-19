@@ -35,6 +35,18 @@ extension SelfTest {
         let success = appended?.remainingQueue(after: [])
         check(success?.files == [c] && success?.folderDiscoveredInputPaths == [c.path],
               "重试：成功后保留追加素材和扫描来源", into: &failures)
+        let retryA = FailedRetryPlan(queue: MediaQueueState(files: [a, b, c], browsingURL: c),
+                                     failures: [failed[0]], mode: .imageUpscale)
+        let remaining = retryA?.remainingQueue(after: [])
+        // Pausing leaves only A. Replacing [A] with [B, C] moves the cursor to B by index.
+        check(retryA?.inputs == [a] && remaining?.files == [b, c]
+              && remaining?.browsingURLAfterRetry(reconciled: b) == c,
+              "重试：追加 B、C 后浏览 C，仅重试 A 并暂停，继续完成后仍浏览 C", into: &failures)
+        let retryB = FailedRetryPlan(queue: MediaQueueState(files: [a, b, c], browsingURL: b),
+                                     failures: [failed[1]], mode: .imageUpscale)
+        let removed = retryB?.remainingQueue(after: [])
+        check(removed?.files == [a, c] && removed?.browsingURLAfterRetry(reconciled: c) == a,
+              "重试：正在浏览的 B 已完成，按计划回退到剩余队列首项 A", into: &failures)
         check(appended?.remainingQueue(after: [failed[1]]).files == [b, c],
               "重试：再次失败后保留失败项与追加素材", into: &failures)
         let edited = plan([c, b, d, a])

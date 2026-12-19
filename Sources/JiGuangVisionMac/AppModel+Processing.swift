@@ -36,6 +36,7 @@ extension AppModel {
             let remaining = activeRetryPlan.remainingQueue(after: failures)
             self.activeRetryPlan = nil
             selectedFiles = remaining.files
+            browsingURL = remaining.browsingURLAfterRetry(reconciled: browsingURL)
             folderDiscoveredInputPaths = remaining.folderDiscoveredInputPaths
         } else {
             selectedFiles = failures.map(\.input)
