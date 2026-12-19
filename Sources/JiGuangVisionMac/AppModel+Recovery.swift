@@ -5,11 +5,39 @@ import UniformTypeIdentifiers
 
 // Interrupted-run recovery: restoring, dismissing, saving checkpoints and cleaning up.
 extension AppModel {
+    var recoveryCardAction: RecoveryCardAction? {
+        RecoveryCardAction.available(isPrepared: isTaskConfigurationLocked, preflightFailed: takeoverPreflightFailed)
+    }
+
+    func reportTakeoverPreflightFailure(_ reason: String, path: URL, error: Error? = nil) {
+        takeoverPreflightFailed = true
+        let detail = error.map { "\n\($0.localizedDescription)" } ?? ""
+        alertMessage = "\(reason)，任务尚未开始，原恢复记录仍保留。请点击“重新读取恢复记录”刷新队列和结果：\n\(path.path)\(detail)"
+    }
+
     func restoreInterruptedSession() {
-        guard !isProcessing, !isCleaningRecoveryArtifacts, let session = interruptedSession else { return }
-        restoredSessionPendingTakeover = nil
-        preservesRecoveredOutputsOnNextStart = false
-        continuationSavePending = false
+        guard !isProcessing, !isCleaningRecoveryArtifacts, let session = interruptedSession,
+              let action = recoveryCardAction else { return }
+        switch action {
+        case .restore:
+            prepareInterruptedSession(session, action: action)
+        case .reload:
+            performRecoveryAction {
+                do {
+                    let stored = try await self.recoveryStoreWork { try $0.load() }
+                    guard let refreshed = session.refreshed(from: stored) else {
+                        self.alertMessage = "原恢复记录已不存在或任务设置已改变，已保留当前队列和结果。"
+                        return
+                    }
+                    self.prepareInterruptedSession(refreshed, action: action)
+                } catch {
+                    self.alertMessage = "暂时无法重新读取恢复记录，已保留当前队列和结果。请稍后重试。\n\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func prepareInterruptedSession(_ session: PendingProcessingSession, action: RecoveryCardAction) {
         let mountedVolumes = FileManager.default.mountedVolumeURLs(
             includingResourceValuesForKeys: nil,
             options: []
@@ -85,10 +113,17 @@ extension AppModel {
         recoveryRecordCleanupWarning = nil
         recoveryWorkDirectoryWarning = nil
         closePreview()
-        mode = session.mode
-        options = session.options
+        // Reload keeps the prepared configuration locked. Reassigning even
+        // identical options would trigger the settings-store observers.
+        if action == .restore {
+            restoredSessionPendingTakeover = nil
+            mode = session.mode
+            options = session.options
+            folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
+        }
         selectedFiles = remaining
-        folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
+        retainFolderDiscoveryMarkersForCurrentQueue()
+        continuationSavePending = false
         completedOutputs = outputs
         completedOutputPaths = Set(outputs.map { $0.standardizedFileURL.path })
         interruptedSession = preparedSession
@@ -199,6 +234,7 @@ extension AppModel {
         }
         interruptedSession = nil
         restoredSessionPendingTakeover = nil
+        takeoverPreflightFailed = false
         preservesRecoveredOutputsOnNextStart = false
         continuationSavePending = false
         if activeProcessingSession?.identifier == session.identifier {
@@ -209,8 +245,7 @@ extension AppModel {
         recoveryRecordCleanupWarning = nil
         recoveryWorkDirectoryWarning = nil
         if discardingPreparedContinuation {
-            selectedFiles.removeAll()
-            folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
+            finishProcessingQueue()
             live.progress = retainedOutputCount > 0 ? 1 : 0
             live.stage = "剩余任务已放弃"
             live.stageDetail = retainedOutputCount > 0
@@ -241,8 +276,7 @@ extension AppModel {
         failureDetail: String? = nil
     ) async {
         guard let session = activeProcessingSession else {
-            selectedFiles.removeAll()
-            folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
+            finishProcessingQueue()
             preservesRecoveredOutputsOnNextStart = false
             continuationSavePending = false
             live.stage = terminalStage
@@ -267,8 +301,7 @@ extension AppModel {
         let remaining = session.remainingInputs
         let completedCount = completedOutputs.count
         if remaining.isEmpty {
-            selectedFiles.removeAll()
-            folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
+            finishProcessingQueue()
             preservesRecoveredOutputsOnNextStart = false
             continuationSavePending = false
             live.progress = 1
