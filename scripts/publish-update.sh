@@ -8,8 +8,10 @@ app_path="$project_dir/dist/$app_name"
 zip_path="$project_dir/dist/JiGuang-Vision.zip"
 notes_file="${1:-}"
 ssh_target="${UPDATE_SSH_TARGET:-root@64.81.112.34}"
-remote_dir="${UPDATE_REMOTE_DIR-/var/www/updates/vision}"
-feed_url="${UPDATE_FEED_URL-https://apps.jiguang.fun/updates/vision/update.json}"
+production_dir=/var/www/updates/vision
+production_feed=https://apps.jiguang.fun/updates/vision/update.json
+remote_dir="${UPDATE_REMOTE_DIR-$production_dir}"
+feed_url="${UPDATE_FEED_URL-$production_feed}"
 config_source="$project_dir/Sources/JiGuangVisionCore/UpdateInstaller.swift"
 
 fail() {
@@ -24,6 +26,10 @@ remote_dir="${remote_dir%/}"
 [[ "$remote_dir" =~ ^/[a-zA-Z0-9_./-]+$ ]] || fail "远程目录必须是只含字母、数字、点、下划线、连字符和斜杠的绝对路径"
 [[ "$feed_url" =~ ^https?://[^/?#[:space:]]+/[^?#[:space:]]+/update\.json$ ]] \
   || fail "UPDATE_FEED_URL 必须指向更新目录下的 update.json"
+if [[ "$remote_dir" == "$production_dir" || "$feed_url" == "$production_feed" ]]; then
+  [[ "$remote_dir" == "$production_dir" && "$feed_url" == "$production_feed" ]] \
+    || fail "正式发布目录和正式更新清单必须配对使用"
+fi
 feed_dir="${feed_url%/update.json}"
 directory_name="${remote_dir##*/}"
 [[ -n "$directory_name" && "$directory_name" != . && "$directory_name" != .. && "$directory_name" == "${feed_dir##*/}" ]] \

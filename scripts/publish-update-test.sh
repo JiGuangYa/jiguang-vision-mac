@@ -157,6 +157,10 @@ feed=https://updates.example.invalid/vision-test/update.json
 reject_before_signing "只设 UPDATE_FEED_URL" UPDATE_FEED_URL="$feed"
 reject_before_signing "只设 UPDATE_REMOTE_DIR" UPDATE_REMOTE_DIR="$remote"
 reject_before_signing "源目录名不一致" UPDATE_FEED_URL="$feed" UPDATE_REMOTE_DIR=/var/www/updates/other
+reject_before_signing "正式目录拒绝同名测试清单" UPDATE_REMOTE_DIR=/var/www/updates/vision \
+  UPDATE_FEED_URL=https://apps.jiguang.fun/updates/test/vision/update.json
+reject_before_signing "正式清单拒绝同名测试目录" UPDATE_REMOTE_DIR=/var/www/updates/test/vision \
+  UPDATE_FEED_URL=https://apps.jiguang.fun/updates/vision/update.json
 reject_before_signing "显式空值不回落正式源" UPDATE_FEED_URL= UPDATE_REMOTE_DIR=
 reject_before_signing "清单路径必须指向 update.json" UPDATE_FEED_URL="${feed%/*}/other.json" UPDATE_REMOTE_DIR="$remote"
 check_publish "正式源首次发布，未跟踪文件不阻断" 404 root@64.81.112.34 \
