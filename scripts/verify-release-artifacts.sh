@@ -187,7 +187,7 @@ verify_app() {
 
   env PATH="/usr/bin:/bin" "$app/Contents/Resources/tools/ffmpeg" -version >/dev/null
   env PATH="/usr/bin:/bin" "$app/Contents/Resources/tools/ffprobe" -version >/dev/null
-  env PATH="/usr/bin:/bin" "$app/Contents/Resources/jgv-cli" check >/dev/null
+  env -u JGV_GENERATIVE_MODELS_DIR PATH="/usr/bin:/bin" JGV_ISOLATED_TOOL_DISCOVERY=1 "$app/Contents/Resources/jgv-cli" check >/dev/null
 
   if [[ "$require_notarization" == "1" ]]; then
     xcrun stapler validate "$app"

@@ -1,6 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 
+export JGV_ISOLATED_TOOL_DISCOVERY=1
+unset JGV_GENERATIVE_MODELS_DIR
+
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 project_dir="$(cd "$script_dir/.." && pwd)"
 test_dir="$(mktemp -d /tmp/jgv-regression.XXXXXX)"
@@ -54,6 +57,9 @@ build_product jgv-cli
 build_product jgv-selftest
 "$selftest" >/dev/null
 packaged_app="$project_dir/dist/JiGuang Vision.app"
+# Isolated discovery skips dist. Keep the packaged tools ahead of vendor for non-fixture runs.
+packaged_resources="$packaged_app/Contents/Resources"
+export JGV_RESOURCES_DIR="${JGV_RESOURCES_DIR:-$packaged_resources}"
 packaged_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$packaged_app/Contents/Info.plist")"
 assert_equal "$("$packaged_app/Contents/Resources/jgv-cli" version)" "JiGuang Vision $packaged_version" "包内 CLI 版本与应用一致"
 assert_equal "$("$cli" version)" "JiGuang Vision 开发版" "裸 CLI 使用开发版标识"
@@ -503,7 +509,6 @@ assert_equal "$(jq -r '[.streams[] | select(.codec_type == "audio") | .tags.lang
 assert_equal "$(jq -r '.format.tags.title' <<<"$video_json")" "JGV Regression Source" "媒体标题保留"
 
 # 正常路径只做目标尺寸硬件预检；若目标失败，才补做 720p 诊断并回退 CPU。
-packaged_resources="$project_dir/dist/JiGuang Vision.app/Contents/Resources"
 encoder_failure_resources="$test_dir/encoder-failure-resources"
 encoder_failure_output="$test_dir/encoder-failure-output"
 mkdir -p "$encoder_failure_resources/tools" "$encoder_failure_output"

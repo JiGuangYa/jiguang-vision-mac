@@ -308,7 +308,7 @@ for nested_code in \
 done
 env PATH="/usr/bin:/bin" "$verify_dir/$app_name/Contents/Resources/tools/ffmpeg" -version >/dev/null
 env PATH="/usr/bin:/bin" "$verify_dir/$app_name/Contents/Resources/tools/ffprobe" -version >/dev/null
-env PATH="/usr/bin:/bin" "$verify_dir/$app_name/Contents/Resources/jgv-cli" check
+env -u JGV_GENERATIVE_MODELS_DIR PATH="/usr/bin:/bin" JGV_ISOLATED_TOOL_DISCOVERY=1 "$verify_dir/$app_name/Contents/Resources/jgv-cli" check
 "$script_dir/verify-app-runtime.sh" "$verify_dir/$app_name"
 rm -rf "$verify_dir"
 
