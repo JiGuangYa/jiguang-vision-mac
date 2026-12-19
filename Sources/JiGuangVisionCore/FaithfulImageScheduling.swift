@@ -531,16 +531,26 @@ extension MediaProcessor {
     /// anything, beyond the files it needs.
     static let faithfulImageSpaceHeadroomBytes: Int64 = 256 * 1_024 * 1_024
 
-    /// Peak bytes one directory group leaves on its output volume (its work
-    /// folder lives inside the output folder, so temporary files and outputs
-    /// share that volume): a normalized copy of each source, the engine's
-    /// inference-scale PNG, the resized PNG when the requested scale differs,
-    /// and the committed output. Every image is charged 4 bytes per pixel,
-    /// an uncompressed RGBA PNG, which no real output exceeds by much.
-    static func faithfulImageGroupRequiredBytes(
-        sourceSizes: [(width: Int, height: Int)],
-        scale: Int,
-        inferenceScale: Int
+    /// Work files and committed outputs share the output volume. Check it
+    /// before registering or creating a work directory, even for a single file.
+    func preflightFaithfulImageSpace(
+        inputs: [URL], options: ProcessingOptions, outputDirectory: URL
+    ) throws {
+        let requiredBytes = Self.faithfulImageGroupRequiredBytes(inputs: inputs, options: options)
+        let availableBytes = availableSpace(at: outputDirectory)
+        guard requiredBytes <= availableBytes else {
+            throw ProcessorError.insufficientSpace(
+                requiredGB: Double(requiredBytes) / 1_000_000_000,
+                availableGB: Double(availableBytes) / 1_000_000_000
+            )
+        }
+    }
+
+    /// Charge 4 bytes per pixel for each staged image and the committed
+    /// output, with headroom once per group. Use the same crop, model tier
+    /// and final dimensions as the single-image pipeline.
+    private static func faithfulImageGroupRequiredBytes(
+        inputs: [URL], options: ProcessingOptions
     ) -> Int64 {
         var total = faithfulImageSpaceHeadroomBytes
         func add(_ pixels: Int64) {
@@ -548,13 +558,30 @@ extension MediaProcessor {
             let (sum, addOverflow) = total.addingReportingOverflow(bytes)
             total = multiplyOverflow || addOverflow ? Int64.max : sum
         }
-        for size in sourceSizes {
-            add(scaledPixelCount(width: size.width, height: size.height, scale: 1))
-            add(scaledPixelCount(width: size.width, height: size.height, scale: inferenceScale))
-            if inferenceScale != scale {
-                add(scaledPixelCount(width: size.width, height: size.height, scale: scale))
+        for input in inputs {
+            // Preparation reports unreadable metadata per file, as before.
+            guard let size = try? ImageQualityAuditor.orientedPixelSize(at: input),
+                  size.width > 0, size.height > 0 else { continue }
+            // Both the requested and native scales are at most 4×.
+            guard size.width <= Int.max / 4, size.height <= Int.max / 4 else { return Int64.max }
+            let plan = ImageTargetPlan.plan(sourceWidth: size.width, sourceHeight: size.height,
+                                            sizing: options.imageOutputSizing, scale: options.scale)
+            let width = plan.sourceCrop?.width ?? size.width
+            let height = plan.sourceCrop?.height ?? size.height
+            if plan.sourceCrop != nil, requiresNormalizedImageInput(input, orientation: ImageQualityAuditor.orientation(at: input)) {
+                // Normalization leaves a full-size PNG alongside the crop.
+                add(scaledPixelCount(width: size.width, height: size.height, scale: 1))
             }
-            add(scaledPixelCount(width: size.width, height: size.height, scale: scale))
+            add(scaledPixelCount(width: width, height: height, scale: 1))
+            let finalPixels = scaledPixelCount(width: plan.finalWidth, height: plan.finalHeight, scale: 1)
+            var needsResize = true
+            if let requestedScale = plan.requestedScale {
+                let inferenceScale = options.model.inferenceScale(for: requestedScale)
+                add(scaledPixelCount(width: width, height: height, scale: inferenceScale))
+                needsResize = width * inferenceScale != plan.finalWidth || height * inferenceScale != plan.finalHeight
+            }
+            if needsResize { add(finalPixels) }
+            add(finalPixels)
         }
         return total
     }
