@@ -7,6 +7,7 @@ struct SelfTest {
     static var checkCount = 0
 
     static func main() async {
+        guard setenv("JGV_ISOLATED_TOOL_DISCOVERY", "1", 1) == 0 else { exit(1) }
         let arguments = ProcessInfo.processInfo.arguments
         if arguments.count == 5, arguments[1] == "--process-fidelity-fixture" {
             do {
@@ -77,6 +78,7 @@ struct SelfTest {
 
         var failures: [String] = []
 
+        runTestIsolationTests(into: &failures)
         await runProcessRunnerTests(into: &failures)
         runMediaTests(into: &failures)
         runCompletionNotifierTests(into: &failures)

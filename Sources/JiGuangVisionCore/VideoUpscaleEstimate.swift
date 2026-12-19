@@ -180,13 +180,17 @@ public enum VideoUpscaleEstimate {
 public final class AIUpscaleCalibrationStore: @unchecked Sendable {
     private static let defaultsKey = "JiGuangVisionMac.aiUpscaleSecondsPerMegapixel.v1"
 
-    private let defaults: UserDefaults?
+    private let defaults: (any SettingsBackend)?
     private let lock = NSLock()
     private var values: [String: Double]
 
-    public init(defaults: UserDefaults?) {
-        self.defaults = defaults
-        values = (defaults?.dictionary(forKey: Self.defaultsKey) as? [String: Double]) ?? [:]
+    public convenience init(defaults: UserDefaults?) {
+        self.init(backend: defaults.map(UserDefaultsBackend.init))
+    }
+
+    package init(backend: (any SettingsBackend)?) {
+        self.defaults = backend
+        values = backend?.doubles(forKey: Self.defaultsKey) ?? [:]
     }
 
     public func secondsPerInputMegapixel(for key: AIUpscaleCostKey) -> Double? {

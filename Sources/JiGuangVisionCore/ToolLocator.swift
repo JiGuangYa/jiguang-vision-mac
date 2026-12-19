@@ -8,48 +8,75 @@ public enum ToolLocator {
         "VOSRLightDecoderExport",
     ]
 
+    private static var userApplicationSupport: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    }
+
     public static func discover() -> ToolchainStatus {
-        let toolsRoot = locateToolsRoot()
-        let modelRoot = locateModelRoot()
+        discover(environment: ProcessInfo.processInfo.environment, applicationSupport: userApplicationSupport)
+    }
+
+    package static func discover(
+        environment: [String: String],
+        applicationSupport: @autoclosure () -> URL?
+    ) -> ToolchainStatus {
+        // Do not even resolve the user's Library in a fixture or UI test.
+        let smokeRoot = environment["JGV_UI_SMOKE_TEST_ROOT"] ?? ""
+        let isolated = environment["JGV_ISOLATED_TOOL_DISCOVERY"] == "1" || !smokeRoot.isEmpty
+        let roots = resourceRoots(environment: environment, isolated: isolated)
+        func firstRoot(_ name: String) -> URL? {
+            roots.lazy.map { $0.appendingPathComponent(name, isDirectory: true) }
+                .first { FileManager.default.fileExists(atPath: $0.path) }
+        }
+        let toolsRoot = firstRoot("tools")
+        let modelRoot = firstRoot("models")
+        var paths = environment["PATH"]?.split(separator: ":").map(String.init) ?? []
+        if !isolated { paths += ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] }
+
+        var candidates: [URL] = []
+        if let override = environment["JGV_GENERATIVE_MODELS_DIR"], !override.isEmpty {
+            candidates.append(URL(fileURLWithPath: override, isDirectory: true))
+        }
+        if isolated {
+            if !smokeRoot.isEmpty {
+                let support = URL(fileURLWithPath: smokeRoot, isDirectory: true)
+                    .appendingPathComponent("Library/Application Support", isDirectory: true)
+                candidates.append(modelDirectories(in: support).current)
+            }
+            candidates += roots.map { $0.appendingPathComponent("models/vosr-coreml", isDirectory: true) }
+        } else {
+            if let resourceURL = Bundle.main.resourceURL {
+                candidates.append(resourceURL.appendingPathComponent("models/vosr-coreml", isDirectory: true))
+            }
+            if let support = applicationSupport() {
+                let (current, legacy) = modelDirectories(in: support)
+                candidates += [current, legacy]
+            }
+            let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+            candidates.append(cwd.appendingPathComponent("vendor/models/vosr-coreml", isDirectory: true))
+        }
 
         return ToolchainStatus(
-            ffmpeg: executable(at: toolsRoot?.appendingPathComponent("ffmpeg")) ?? findExecutable(named: "ffmpeg"),
-            ffprobe: executable(at: toolsRoot?.appendingPathComponent("ffprobe")) ?? findExecutable(named: "ffprobe"),
+            ffmpeg: executable(at: toolsRoot?.appendingPathComponent("ffmpeg")) ?? findExecutable(named: "ffmpeg", in: paths),
+            ffprobe: executable(at: toolsRoot?.appendingPathComponent("ffprobe")) ?? findExecutable(named: "ffprobe", in: paths),
             realESRGAN: executable(at: toolsRoot?.appendingPathComponent("realesrgan-ncnn-vulkan")),
             realESRGANModels: directory(at: modelRoot?.appendingPathComponent("realesrgan")),
             rife: executable(at: toolsRoot?.appendingPathComponent("rife-ncnn-vulkan")),
             rifeModel: directory(at: modelRoot?.appendingPathComponent("rife-v4.6")),
-            generativeModels: locateGenerativeModels()
+            generativeModels: candidates.first(where: generativeModelsAreComplete)
         )
     }
 
-    private static func locateGenerativeModels() -> URL? {
-        var candidates: [URL] = []
-        if let override = ProcessInfo.processInfo.environment["JGV_GENERATIVE_MODELS_DIR"], !override.isEmpty {
-            candidates.append(URL(fileURLWithPath: override, isDirectory: true))
-        }
-        if let resourceURL = Bundle.main.resourceURL {
-            candidates.append(resourceURL.appendingPathComponent("models/vosr-coreml", isDirectory: true))
-        }
-        if let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            let current = applicationSupport
-                .appendingPathComponent("JiGuang Vision Mac", isDirectory: true)
-                .appendingPathComponent("models/vosr-coreml", isDirectory: true)
-            let legacy = applicationSupport
-                .appendingPathComponent("SnowLeopard Vision Mac", isDirectory: true)
-                .appendingPathComponent("models/vosr-coreml", isDirectory: true)
-            migrateLegacyGenerativeModelsIfNeeded(from: legacy, to: current)
-            candidates.append(current)
-            // If migration could not complete, preserve access without changing data.
-            candidates.append(legacy)
-        }
-        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
-        candidates.append(cwd.appendingPathComponent("vendor/models/vosr-coreml", isDirectory: true))
-
-        return candidates.first(where: generativeModelsAreComplete)
+    private static func modelDirectories(in support: URL) -> (current: URL, legacy: URL) {
+        (
+            support.appendingPathComponent("JiGuang Vision Mac/models/vosr-coreml", isDirectory: true),
+            support.appendingPathComponent("SnowLeopard Vision Mac/models/vosr-coreml", isDirectory: true)
+        )
     }
 
-    private static func migrateLegacyGenerativeModelsIfNeeded(from legacy: URL, to current: URL) {
+    package static func migrateLegacyGenerativeModelsIfNeeded(in applicationSupport: URL? = nil) {
+        guard let support = applicationSupport ?? userApplicationSupport else { return }
+        let (current, legacy) = modelDirectories(in: support)
         guard !FileManager.default.fileExists(atPath: current.path),
               generativeModelsAreComplete(at: legacy) else { return }
         do {
@@ -59,7 +86,7 @@ public enum ToolLocator {
             )
             try FileManager.default.moveItem(at: legacy, to: current)
         } catch {
-            // The legacy candidate remains available below if a file provider,
+            // The legacy candidate remains discoverable if a file provider,
             // permissions issue, or concurrent launch prevents the migration.
         }
     }
@@ -75,44 +102,32 @@ public enum ToolLocator {
             }
     }
 
-    private static func locateToolsRoot() -> URL? {
-        candidateRoots(relativePath: "tools").first { FileManager.default.fileExists(atPath: $0.path) }
-    }
-
-    private static func locateModelRoot() -> URL? {
-        candidateRoots(relativePath: "models").first { FileManager.default.fileExists(atPath: $0.path) }
-    }
-
-    private static func candidateRoots(relativePath: String) -> [URL] {
+    private static func resourceRoots(environment: [String: String], isolated: Bool) -> [URL] {
         var roots: [URL] = []
         if let resourceURL = Bundle.main.resourceURL {
-            roots.append(resourceURL.appendingPathComponent(relativePath, isDirectory: true))
+            roots.append(resourceURL)
         }
-        if let override = ProcessInfo.processInfo.environment["JGV_RESOURCES_DIR"], !override.isEmpty {
-            roots.append(URL(fileURLWithPath: override).appendingPathComponent(relativePath, isDirectory: true))
+        if let override = environment["JGV_RESOURCES_DIR"], !override.isEmpty {
+            roots.append(URL(fileURLWithPath: override, isDirectory: true))
         }
         if let executable = ProcessInfo.processInfo.arguments.first, !executable.isEmpty {
-            let executableDirectory = URL(fileURLWithPath: executable).standardizedFileURL.deletingLastPathComponent()
-            roots.append(executableDirectory.appendingPathComponent(relativePath, isDirectory: true))
+            roots.append(URL(fileURLWithPath: executable).standardizedFileURL.deletingLastPathComponent())
         }
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
         // Prefer the last verified self-contained app when a developer runs a
         // SwiftPM CLI from an iCloud-backed checkout. File Provider may leave
         // vendor weights as dataless placeholders, while build-app materializes
         // and verifies every packaged tool and model.
-        roots.append(cwd.appendingPathComponent(
-            "dist/JiGuang Vision.app/Contents/Resources/\(relativePath)",
-            isDirectory: true
-        ))
-        roots.append(cwd.appendingPathComponent("vendor/\(relativePath)", isDirectory: true))
-        roots.append(cwd.appendingPathComponent(relativePath, isDirectory: true))
+        if !isolated {
+            roots.append(cwd.appendingPathComponent("dist/JiGuang Vision.app/Contents/Resources", isDirectory: true))
+        }
+        roots.append(cwd.appendingPathComponent("vendor", isDirectory: true))
+        if !isolated { roots.append(cwd) }
         return roots
     }
 
-    private static func findExecutable(named name: String) -> URL? {
-        let environmentPaths = ProcessInfo.processInfo.environment["PATH"]?.split(separator: ":").map(String.init) ?? []
-        let commonPaths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
-        for directory in environmentPaths + commonPaths {
+    private static func findExecutable(named name: String, in paths: [String]) -> URL? {
+        for directory in paths {
             let url = URL(fileURLWithPath: directory).appendingPathComponent(name)
             if let executable = executable(at: url) { return executable }
         }
