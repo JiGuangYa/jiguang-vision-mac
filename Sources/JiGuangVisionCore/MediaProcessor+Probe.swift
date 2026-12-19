@@ -9,7 +9,7 @@ extension MediaProcessor {
     package static let videoFrameRateRange = 0.000_001...1_000_000.0
     package static let videoFrameCountRange = 1...Int(Int32.max)
     // Matroska DURATION tags carry nanosecond precision.
-    private static let maximumDuration = Double(Int64.max / 1_000_000_000)
+    static let maximumDuration = Double(Int64.max / 1_000_000_000)
 
     static func estimatedFrameCount(duration: Double, fps: Double) -> Int? {
         guard duration.isFinite, duration > 0, videoFrameRateRange.contains(fps) else { return nil }
@@ -93,7 +93,7 @@ extension MediaProcessor {
         let audioStreamCount = audioStreams.count
         let videoStartTime = numberDouble(video["start_time"]) ?? 0
         let containerStartTime = numberDouble(format?["start_time"]) ?? 0
-        let audioDurations = try audioStreams.map { try streamDuration($0) ?? formatDuration ?? duration }
+        let reportedAudioDurations = try audioStreams.map(streamDuration)
         let audioStartTimes = audioStreams.map { numberDouble($0["start_time"]) ?? videoStartTime }
         guard videoStartTime.isFinite, containerStartTime.isFinite, audioStartTimes.allSatisfy(\.isFinite) else {
             throw Self.invalidVideoNumbers("音视频起点必须为有限数值")
@@ -138,9 +138,10 @@ extension MediaProcessor {
             frameCountIsReported: reportedFrames > 0,
             videoStartTime: videoStartTime,
             containerStartTime: containerStartTime,
-            audioStreamDurations: audioDurations,
+            audioStreamDurations: reportedAudioDurations.map { $0 ?? formatDuration ?? duration },
             audioStreamStartTimes: audioStartTimes,
-            audioStreamCodecs: audioCodecs
+            audioStreamCodecs: audioCodecs,
+            estimatedAudioDurationIndices: Set(reportedAudioDurations.indices.filter { reportedAudioDurations[$0] == nil })
         )
     }
 
