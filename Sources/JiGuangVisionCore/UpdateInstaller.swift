@@ -15,12 +15,23 @@ public enum UpdateConfiguration {
 public struct StagedUpdate: Sendable, Equatable {
     public let manifest: UpdateManifest
     public let bundleURL: URL
+    fileprivate let bundleIdentifier: String
+
+    /// A failed swap can consume the staged copy even though installation failed.
+    package var readyAfterInstallFailure: StagedUpdate? {
+        FileManager.default.fileExists(atPath: bundleURL.path) ? self : nil
+    }
 }
 
 public enum UpdateInstaller {
     public enum UpdateError: LocalizedError {
         case invalidSignature
         case invalidArchive
+        case targetMissing
+        case invalidTarget
+        case targetIdentifierMismatch
+        case targetAlreadyInstalled
+        case targetNewer
         case installFailed(String)
 
         public var errorDescription: String? {
@@ -29,6 +40,16 @@ public enum UpdateInstaller {
                 return "更新包的签名与 JiGuang Vision 的密钥不符，已拒绝安装。"
             case .invalidArchive:
                 return "更新包已损坏，或不是更新版本的 JiGuang Vision。"
+            case .targetMissing:
+                return "找不到要更新的应用，请确认应用仍在原来的位置。"
+            case .invalidTarget:
+                return "无法读取目标应用的版本信息，已取消安装。"
+            case .targetIdentifierMismatch:
+                return "原位置的应用标识不符，已取消安装。"
+            case .targetAlreadyInstalled:
+                return "已安装相同版本，无需更新。"
+            case .targetNewer:
+                return "已安装更新的版本，无需更新。"
             case .installFailed(let message):
                 return "无法替换应用：\(message)"
             }
@@ -79,7 +100,7 @@ public enum UpdateInstaller {
             throw UpdateError.invalidArchive
         }
         accepted = true
-        return StagedUpdate(manifest: manifest, bundleURL: bundleURL)
+        return StagedUpdate(manifest: manifest, bundleURL: bundleURL, bundleIdentifier: bundleIdentifier)
     }
 
     /// Whether the app can be replaced without an administrator password. Copies installed from the
@@ -102,8 +123,26 @@ public enum UpdateInstaller {
         appURL.deletingLastPathComponent().appendingPathComponent(".\(appURL.lastPathComponent).update")
     }
 
+    private static func validateTarget(_ appURL: URL, for update: StagedUpdate) throws {
+        // Bundle may cache the running copy's metadata after an external replacement.
+        guard FileManager.default.fileExists(atPath: appURL.path) else { throw UpdateError.targetMissing }
+        let plist = appURL.appendingPathComponent("Contents/Info.plist")
+        guard let data = try? Data(contentsOf: plist),
+              let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let identifier = info["CFBundleIdentifier"] as? String else {
+            throw UpdateError.invalidTarget
+        }
+        guard identifier == update.bundleIdentifier else { throw UpdateError.targetIdentifierMismatch }
+        guard let build = (info["CFBundleVersion"] as? String).flatMap(Int.init), build > 0 else {
+            throw UpdateError.invalidTarget
+        }
+        guard build != update.manifest.build else { throw UpdateError.targetAlreadyInstalled }
+        guard build < update.manifest.build else { throw UpdateError.targetNewer }
+    }
+
     /// Swaps the staged bundle in with one atomic rename, so the app is never missing or half-written.
     public static func install(_ update: StagedUpdate, replacing appURL: URL) throws {
+        try validateTarget(appURL, for: update)
         let fileManager = FileManager.default
         let swapURL = swapURL(for: appURL)
         try? fileManager.removeItem(at: swapURL)
@@ -124,6 +163,7 @@ public enum UpdateInstaller {
     /// user as owner, so later updates need no password.
     @MainActor
     public static func installWithAdministratorPrivileges(_ update: StagedUpdate, replacing appURL: URL) throws {
+        try validateTarget(appURL, for: update)
         let app = shellQuoted(appURL.path)
         let old = shellQuoted(swapURL(for: appURL).path)
         let new = shellQuoted(update.bundleURL.path)

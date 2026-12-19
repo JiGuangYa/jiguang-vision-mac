@@ -18,6 +18,11 @@ for command_name in git swift swiftc plutil awk sips iconutil; do
 done
 [[ -x /usr/libexec/PlistBuddy ]] || fail "缺少 /usr/libexec/PlistBuddy"
 
+# Check each script before executing any of them. bash -n only parses one file.
+find "$script_dir" -type f -name '*.sh' -print0 | while IFS= read -r -d '' script; do
+  bash -n "$script" || fail "Shell 语法错误：${script#"$project_dir/"}"
+done
+
 info_plist="$project_dir/packaging/Info.plist"
 changelog="$project_dir/CHANGELOG.md"
 update_source="$project_dir/Sources/JiGuangVisionCore/UpdateInstaller.swift"
@@ -83,7 +88,7 @@ icon_alpha="$(sips -g hasAlpha "$app_icon" | awk '/hasAlpha:/{print $2}')"
 feed_url="$(sed -n 's/.*static let feedURL = URL(string: "\([^"]*\)".*/\1/p' "$update_source")"
 [[ "$feed_url" == "https://apps.jiguang.fun/updates/vision/update.json" ]] || fail "更新源必须是正式地址"
 swiftc -typecheck "$script_dir/update-signing.swift" || fail "更新签名脚本无法通过 typecheck"
-bash -n "$script_dir/publish-update.sh" "$script_dir/release-version.sh" || fail "更新发布与版本脚本语法错误"
+bash "$script_dir/publish-update-test.sh" || fail "离线更新发布测试失败"
 
 public_update_key="$(sed -n 's/.*static let publicKey = "\([^"]*\)".*/\1/p' "$update_source")"
 if ! swift -e '
@@ -191,8 +196,6 @@ for model_script in "$install_models_script" "$package_models_script"; do
     || fail "$model_script_name 校验的文件与模型清单或安装器的 requiredNotices 不一致"
 done
 
-find "$project_dir/scripts" -type f -name '*.sh' -exec bash -n {} +
-
 # The GPL build of FFmpeg ships with its component manifest, license texts and
 # a source archive on every Release; keep the notice and the release flow in step.
 notices="$project_dir/Resources/THIRD_PARTY_NOTICES.md"
@@ -268,4 +271,4 @@ fi
   fi
 )
 
-echo "项目验证通过：自动版本与更新配置有效、签名脚本可编译、清单与安装器 16 项哈希一致、模型脚本按清单校验、Shell 语法正确、第三方源代码说明与 CI 一致、GUI 驱动可编译、预览合成、素材缓存与推荐回归通过、Swift 包可解析"
+echo "项目验证通过：自动版本与更新配置有效、签名脚本可编译、离线更新发布测试通过、清单与安装器 16 项哈希一致、模型脚本按清单校验、Shell 语法正确、第三方源代码说明与 CI 一致、GUI 驱动可编译、预览合成、素材缓存与推荐回归通过、Swift 包可解析"

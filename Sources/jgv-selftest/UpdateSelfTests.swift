@@ -102,16 +102,17 @@ extension SelfTest {
                 _ = try fixture.stage(emptyZIP, fixture.metadata(for: emptyZIP, build: 113))
             }
             let multiple = root.appendingPathComponent("multiple")
-            try fixture.makeApp(at: multiple.appendingPathComponent("First.app"), build: 113)
-            try fixture.makeApp(at: multiple.appendingPathComponent("Second.app"), build: 113)
+            try fixture.makeApp(at: multiple.appendingPathComponent("First.app"), build: "113")
+            try fixture.makeApp(at: multiple.appendingPathComponent("Second.app"), build: "113")
             let multipleZIP = root.appendingPathComponent("multiple.zip")
             try UpdateFixture.run("/usr/bin/ditto", ["-c", "-k", multiple.path, multipleZIP.path])
             rejects("更新暂存拒绝多个顶层应用") {
                 _ = try fixture.stage(multipleZIP, fixture.metadata(for: multipleZIP, build: 113))
             }
 
+            try checkInstallTargets(fixture, archive: archive, manifest: manifest, into: &failures)
             let installed = root.appendingPathComponent("Applications/JiGuang Vision.app")
-            try fixture.makeApp(at: installed, build: 112)
+            try fixture.makeApp(at: installed, build: "112")
             try UpdateInstaller.install(staged, replacing: installed)
             let info = try PropertyListSerialization.propertyList(
                 from: Data(contentsOf: installed.appendingPathComponent("Contents/Info.plist")), format: nil
@@ -128,6 +129,58 @@ extension SelfTest {
         } catch {
             check(false, "自动更新自检夹具失败：\(error.localizedDescription)", into: &failures)
         }
+    }
+
+    private static func checkInstallTargets(
+        _ fixture: UpdateFixture, archive: URL, manifest: UpdateManifest, into failures: inout [String]
+    ) throws {
+        let manager = FileManager.default
+        let identifier = UpdateFixture.bundleIdentifier
+        for (name, build, targetID, reason) in [
+            ("更高构建", "114", identifier, "已安装更新的版本，无需更新"),
+            ("相同构建", "113", identifier, "已安装相同版本，无需更新"),
+            ("其他应用", "112", "com.example.Other", "应用标识不符"),
+            ("构建号格式不同的其他应用", "1.2.3", "com.example.Other", "应用标识不符"),
+            ("目标不存在", nil, identifier, "找不到要更新的应用"),
+            ("构建号无效", "1.2.3", identifier, "无法读取目标应用的版本信息"),
+        ] {
+            let directory = fixture.root.appendingPathComponent(UUID().uuidString)
+            let target = directory.appendingPathComponent("JiGuang Vision.app")
+            try fixture.makeApp(at: target, build: "112")
+            // Keep the original bundle loaded as in a running instance.
+            let original = Bundle(url: target)
+            _ = original?.infoDictionary
+            let update = try fixture.stage(archive, manifest)
+            try manager.removeItem(at: target)
+            let targetCopy = directory.appendingPathComponent("target-copy")
+            if let build {
+                try fixture.makeApp(at: target, build: build, identifier: targetID)
+                try manager.copyItem(at: target, to: targetCopy)
+            }
+            let stagedCopy = directory.appendingPathComponent("staged-copy")
+            try manager.copyItem(at: update.bundleURL, to: stagedCopy)
+            let result = withExtendedLifetime(original) {
+                Result { try UpdateInstaller.install(update, replacing: target) }
+            }
+            let rejected: Bool
+            if case .failure(let error as UpdateInstaller.UpdateError) = result {
+                rejected = error.localizedDescription.contains(reason)
+            } else {
+                rejected = false
+            }
+            let unchanged = build == nil ? !manager.fileExists(atPath: target.path)
+                : manager.contentsEqual(atPath: target.path, andPath: targetCopy.path)
+            check(rejected && unchanged && manager.contentsEqual(atPath: update.bundleURL.path, andPath: stagedCopy.path),
+                  "安装拒绝\(name)，说明原因并保留目标和暂存包", into: &failures)
+        }
+
+        let retry = try fixture.stage(archive, manifest)
+        let swap = UpdateInstaller.swapURL(for: fixture.root.appendingPathComponent("Retry.app"))
+        let retained = retry.readyAfterInstallFailure
+        try manager.moveItem(at: retry.bundleURL, to: swap)
+        try manager.removeItem(at: swap)
+        check(retained == retry && retry.readyAfterInstallFailure == nil,
+              "安装失败仅在暂存包已消耗时撤销就绪，允许重下同一构建", into: &failures)
     }
 
     private static func runUpdateDownloadPolicyTests(into failures: inout [String]) {
@@ -193,7 +246,7 @@ private struct UpdateFixture {
 
     func makeUpdate(build: Int, manifestBuild: Int? = nil, identifier: String = Self.bundleIdentifier, signed: Bool = true) throws -> (URL, UpdateManifest) {
         let source = root.appendingPathComponent("build-\(UUID().uuidString)/JiGuang Vision.app")
-        try makeApp(at: source, build: build, identifier: identifier, signed: signed)
+        try makeApp(at: source, build: String(build), identifier: identifier, signed: signed)
         let archive = root.appendingPathComponent("JiGuang-Vision-\(UUID().uuidString).zip")
         try Self.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", source.path, archive.path])
         return (archive, try metadata(for: archive, build: manifestBuild ?? build))
@@ -206,14 +259,14 @@ private struct UpdateFixture {
                               signature: try key.signature(for: data).base64EncodedString())
     }
 
-    func makeApp(at url: URL, build: Int, identifier: String = Self.bundleIdentifier, signed: Bool = true) throws {
+    func makeApp(at url: URL, build: String, identifier: String = Self.bundleIdentifier, signed: Bool = true) throws {
         let macOS = url.appendingPathComponent("Contents/MacOS")
         try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
         let executable = macOS.appendingPathComponent("JiGuangVisionMac")
         try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: executable.path)
         let info: [String: Any] = [
             "CFBundleExecutable": "JiGuangVisionMac", "CFBundleIdentifier": identifier,
-            "CFBundlePackageType": "APPL", "CFBundleVersion": String(build), "CFBundleShortVersionString": "1.6.0"
+            "CFBundlePackageType": "APPL", "CFBundleVersion": build, "CFBundleShortVersionString": "1.6.0"
         ]
         try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
             .write(to: url.appendingPathComponent("Contents/Info.plist"))

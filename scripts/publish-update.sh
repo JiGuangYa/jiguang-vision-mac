@@ -8,8 +8,8 @@ app_path="$project_dir/dist/$app_name"
 zip_path="$project_dir/dist/JiGuang-Vision.zip"
 notes_file="${1:-}"
 ssh_target="${UPDATE_SSH_TARGET:-root@64.81.112.34}"
-remote_dir="${UPDATE_REMOTE_DIR:-/var/www/updates/vision}"
-feed_url="${UPDATE_FEED_URL:-https://apps.jiguang.fun/updates/vision/update.json}"
+remote_dir="${UPDATE_REMOTE_DIR-/var/www/updates/vision}"
+feed_url="${UPDATE_FEED_URL-https://apps.jiguang.fun/updates/vision/update.json}"
 config_source="$project_dir/Sources/JiGuangVisionCore/UpdateInstaller.swift"
 
 fail() {
@@ -18,9 +18,18 @@ fail() {
 }
 trap 'fail "命令执行失败（第 $LINENO 行）"' ERR
 [[ "$#" -le 1 ]] || fail "用法：scripts/publish-update.sh [release-notes.txt]"
+[[ "${UPDATE_REMOTE_DIR+x}" == "${UPDATE_FEED_URL+x}" ]] \
+  || fail "UPDATE_REMOTE_DIR 和 UPDATE_FEED_URL 必须同时设置或同时省略"
+remote_dir="${remote_dir%/}"
+[[ "$remote_dir" =~ ^/[a-zA-Z0-9_./-]+$ ]] || fail "远程目录必须是只含字母、数字、点、下划线、连字符和斜杠的绝对路径"
+[[ "$feed_url" =~ ^https?://[^/?#[:space:]]+/[^?#[:space:]]+/update\.json$ ]] \
+  || fail "UPDATE_FEED_URL 必须指向更新目录下的 update.json"
+feed_dir="${feed_url%/update.json}"
+directory_name="${remote_dir##*/}"
+[[ -n "$directory_name" && "$directory_name" != . && "$directory_name" != .. && "$directory_name" == "${feed_dir##*/}" ]] \
+  || fail "UPDATE_REMOTE_DIR 的目录名必须与 UPDATE_FEED_URL 中 update.json 的上一级目录名一致"
 [[ -d "$app_path" && -f "$zip_path" ]] || fail "请先运行 scripts/build-app.sh"
 [[ -z "$notes_file" || -f "$notes_file" ]] || fail "找不到更新说明：$notes_file"
-[[ "$remote_dir" =~ ^/[a-zA-Z0-9_./-]+$ ]] || fail "远程目录必须是只含字母、数字、点、下划线、连字符和斜杠的绝对路径"
 
 work_dir="$(mktemp -d /tmp/jgv-publish-update.XXXXXX)"
 trap 'rm -rf "$work_dir"' EXIT
@@ -39,8 +48,12 @@ ditto -x -k "$zip_path" "$work_dir/unpacked"
    && "$(info_value "$work_dir/unpacked/$app_name" CFBundleShortVersionString)" == "$version" ]] \
   || fail "ZIP 与 dist 应用的版本或构建号不一致，请重新打包"
 codesign --verify --deep --strict "$work_dir/unpacked/$app_name"
-git -C "$project_dir" rev-parse -q --verify "refs/tags/v$version" >/dev/null \
+tag_commit="$(git -C "$project_dir" rev-parse -q --verify "refs/tags/v${version}^{commit}")" \
   || fail "缺少 v$version 标签，请先为发行版打标签"
+[[ "$tag_commit" == "$(git -C "$project_dir" rev-parse --verify HEAD)" ]] \
+  || fail "v$version 标签未指向 HEAD"
+git -C "$project_dir" diff --quiet && git -C "$project_dir" diff --cached --quiet \
+  || fail "已跟踪文件有未提交的修改，请先提交或还原"
 embedded_key="$(sed -n 's/.*static let publicKey = "\([^"]*\)".*/\1/p' "$config_source")"
 signing_key="$(swift "$script_dir/update-signing.swift" public-key)"
 [[ -n "$embedded_key" && "$embedded_key" == "$signing_key" ]] \
@@ -56,6 +69,14 @@ case "$status" in
 esac
 [[ "$published_build" =~ ^(0|[1-9][0-9]*)$ ]] || fail "服务器上的构建号无效"
 (( build > published_build )) || fail "构建 $build 必须大于已发布构建 $published_build"
+
+if [[ "$status" == 200 ]]; then
+  backup_dir="$project_dir/dist/update-backups"
+  mkdir -p "$backup_dir"
+  backup="$backup_dir/update-$published_build-$(date -u +%Y%m%dT%H%M%SZ).json"
+  ( set -C; cat "$work_dir/published.json" > "$backup" ) || fail "无法备份旧清单：$backup"
+  echo "已备份旧清单：$backup"
+fi
 
 signature="$(swift "$script_dir/update-signing.swift" sign "$zip_path")"
 manifest="$work_dir/update.json"
