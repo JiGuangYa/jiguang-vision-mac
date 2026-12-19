@@ -95,6 +95,7 @@ struct SelfTest {
         await runArchiveHardeningTests(into: &failures)
         runDurabilityTests(into: &failures)
         runSettingsAndMediaTests(into: &failures)
+        await runVideoTimelineTests(into: &failures)
         runRecoveryTests(into: &failures)
         runRecoveryBaselineCacheTests(into: &failures)
         await runCoreConcurrencyReviewTests(into: &failures)
