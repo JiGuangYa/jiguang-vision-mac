@@ -1490,7 +1490,7 @@ sed -n '/^## 6[. 、]/,/^## 7/p' docs/windows-v1/PLAN.md
 sed -n '87,91p' README.md
 rg -n '保留|内存|tmp|多路|兼容' BENCHMARKS.md MODEL_EVALUATION.md | head -20
 
-cat /Users/jiguang/Projects/jiguang-vision-mac/docs/swiftui-audit/README.md
+cat <repo>/docs/swiftui-audit/README.md
 ```
 
 最后一条只从当前 worktree 读取用户指定的审计文档，没有进入主检出执行命令。
