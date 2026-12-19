@@ -1,7 +1,7 @@
 # 第 1 轮评审（2026-12-19）
 
 - 基线：`78df611`，分支 `claude/windows-v1-plan`，即 `main` 的 `071dcae`（v1.6.2 / build 152）加 Windows v1 规划文档。
-- 集成分支：`claude/round-1`。
+- 集成分支：`claude/round-1`。合并为 #54（`13f3148`），随 v1.6.3 / build 178 发布。
 - 分工：Claude 统筹和审查，Codex 实施。Codex 先做了一次全项目只读审查，原始报告见 [2026-12-19-round-1-codex-audit.md](2026-12-19-round-1-codex-audit.md)，会话 `01a28d85-b26a-7502-94c8-ee389ef81d71`。
 - 本文记录核实结论、批次安排、修复提交、验证结果、发布前复审、行为变化和需要手工核对的项目。
 
