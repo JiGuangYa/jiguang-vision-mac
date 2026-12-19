@@ -211,26 +211,29 @@ models/rife-v4.6/flownet.param, .bin
 
 ## 6. 从 Mac 版搬过来的行为
 
-**规格以 Mac 仓库的源码为准**，文件都在 `Sources/JiGuangVisionCore/` 下。Codex 实现每一项时先读对应文件，按其中的数值和边界条件实现；单元测试的期望值也从 Mac 的 `Sources/jgv-selftest/` 里取。
+**规格以 Mac 仓库的源码为准**。下表默认引用 `Sources/JiGuangVisionCore/`，其他文件以 `Sources/` 为起点标出目录。Codex 实现每一项时先读对应文件，按其中的数值和边界条件实现；单元测试的期望值也从 Mac 的 `Sources/jgv-selftest/` 里取。
 
 | 行为 | 要点 | Mac 参考 |
 |---|---|---|
-| 处理前预检 | 拒绝 HDR（smpte2084 / arib-std-b67 / hlg / pq）、BT.2020、高于 8 bit、带字幕轨、可变帧率。可变帧率的判断：平均帧率与标称帧率相差超过 1%，或时间戳窗口内间隔偏差超过 8%。拒绝时给出导出兼容副本的建议 | `MediaProcessor+Probe.swift` |
-| 分段计划 | 每段最多 600 个源帧，最少 8 帧；预算取“用户上限”与“可用空间 × 0.65”中较小的一个；每源帧字节按“像素 × 3 × 0.72 × 各阶段倍数”估算；8 帧都放不下（超过可用空间 × 0.8）时直接报空间不足 | `MediaProcessor+Video.swift`：`makeChunkPlan`、`videoChunkFrameCount`、`videoChunkCount` |
-| 按帧精确切段 | 用 `-copyts` 加 `trim`，在半帧边界处切开，相邻两段既不重复也不漏帧 | 同上：`videoChunkExtractionArguments` |
-| 中间帧 | FFmpeg 写 PNG 用 `-compression_level 1`；每段编码成功后立即删除该段的全部临时帧 | 同上 |
-| Real-ESRGAN | 分块大小自动；只有遇到显存不足的报错才按 0 → 128 → 64 → 32 重试（报错关键词列表照搬）；模型原生倍率与目标倍率不同时，推理后用 Lanczos 缩放 | `MediaProcessor+RealESRGAN.swift` |
-| RIFE 跨段连续 | 下一段以前一段最后一帧作为上下文；非最终段丢掉末尾 `倍率` 帧填充，拼接结果与整段一次运行逐帧相同 | `MediaProcessor+Video.swift`：`interpolationChunkFramePlan` |
-| RIFE 切镜保护 | 硬切时不生成模糊的过渡帧，改用前一张源帧填充；判定阈值照搬 | 同上：`isInterpolationSceneCut`、`replaceInterpolationFramesAtSceneCuts` |
-| 帧数核对 | 每个阶段结束后核对帧数，缺帧不进入下一阶段 | 同上 |
-| 编码质量三档 | CPU：x264 CRF 23 / 18 / 14，x265 CRF 28 / 22 / 17。NVENC 先用 `-rc vbr -cq` 加同样数值作为起点，第 2 阶段用测试素材校准，使码率接近 CPU 档位 | `MediaProcessor+Encoding.swift` |
-| 封装 | aac / alac / ac3 / eac3 / mp3 音轨直接复制，其他转 AAC；保留语言、标题和章节；视频晚于音频开始时用 `-itsoffset` 补偏移；单分段直接复用，多分段在一次 FFmpeg 中完成合并和封装 | `MediaProcessor+Video.swift`：`videoMuxArguments`、`muxVideoStartOffset`；`MediaProcessor+VideoAudit.swift`：`audioMuxPlan` |
-| 成品验收 | 检查尺寸、帧率、帧数；时长误差不超过 max(0.35 秒, 1%)；音轨数量和编码；前 16 帧是否全黑；5 个时间窗口的冻结检测（`freezedetect n=-50dB d=1`）。这些在一次 FFmpeg 中完成，只有可疑时才回头对照原片 | `MediaProcessor+VideoAudit.swift` |
-| 进度 | FFmpeg 使用 `-progress pipe:1 -nostats` 并解析；两个引擎按输出帧计数；显示更新约每 1 个百分点合并一次 | `FFmpegProgressParser.swift`、`MediaProcessor+ToolOutput.swift` |
-| 剩余时间 | 先用参考速度（秒/百万像素），处理过后改用本机实测值 | `VideoUpscaleEstimate.swift` |
-| 输出命名 | 与 Mac 版一致，例如 `名称-AI-2x.mp4`、`名称-RIFE-2xFPS.mp4` | `Models.swift` |
-| 批量 | 单个文件失败不影响后续文件；部分失败后只保留失败项，按钮变为“仅重试失败 N 项” | `MediaProcessor.swift` |
-| 续跑 | 原子写入的基线 JSON 加逐行追加的 JSONL 日志。第一版只做到文件级：已完成的文件不重做，未完成的文件从头开始 | `ProcessingRecovery.swift` |
+| 处理前预检 | 拒绝 HDR（smpte2084 / arib-std-b67 / hlg / pq）、BT.2020、高于 8 bit、带字幕轨或检测到的可变帧率，提示制作兼容副本。平均与标称帧率都有效且为正时，`abs(avg - nominal) / max(avg, nominal) > 1%` 判为 VFR | `MediaProcessor+Probe.swift` 的 `videoInputCompatibilityIssue`、`isVariableFrameRate` |
+| 时间戳抽检 | 元数据未判为 VFR、预计至少 4 帧且时长为正时，分窗抽检。窗长取 `min(时长, max(3, 4.25 / fps))` 秒（帧率无效时最多 3 秒），首尾及中间三个等距起点相距不足 0.25 秒时去重。若所有窗口都不足 4 个时间戳，拒绝处理。每窗至少有 4 个有限时间戳才按原顺序检查，相邻间隔 ≤ 1 微秒即异常。标称间隔取 `1 / fps`（`probe` 优先用正的平均帧率，否则用标称帧率）。参考间隔优先取有效标称间隔，否则取间隔中位数（排序后取下标 `数量 / 2` 的值，从零计）。中位数与有效标称间隔之差、任一间隔与中位数之差，绝对值超过 `max(1 毫秒, 参考间隔 × 8%)` 即判为 VFR | `MediaProcessor+Probe.swift` 的 `probe`、`sampledVideoHasVariableFrameRate`、`hasVariableFrameTimestamps` |
+| 分段计划 | Mac 分段预算默认 6 GB（1 GB = 10⁹ 字节），CLI `--chunk-gb` 和 Core 接受 1–64 GB，GUI 为 2–16 GB。每张 PNG 按对应尺寸的像素数 × 3 × 0.72 字节估算。每源帧计入原帧、超分时的推理帧、补帧前另做缩放时的目标帧，以及补帧时的目标帧 × 补帧倍率。8 帧估算超过可用空间的 80% 就报错。按 `min(用户上限, 可用空间 × 65%)` 除以每源帧字节数向下取整，计划段长限制在 8–600 源帧。8 帧保底可能超过用户上限。源帧数优先取报告值，否则用时长 × 帧率。段数为 `max(1, ceil((源帧数 - 0.5) / 计划段长))`。尾段开放，读到流末，可能不足 8 帧，低估时也可能超过 600 帧或预算 | `MediaProcessor+Video.swift` 的 `makeChunkPlan`、`videoChunkFrameCount`、`videoSourceFrameEstimate`、`videoChunkCount`、`videoChunkFrameRange`，`Models.swift` 的 `validationIssue`，`jgv-cli/main.swift` 的 `parseOptions`，`JiGuangVisionMac/WorkspaceInspector.swift` 的 `videoSection` |
+| 按帧精确切段 | 用 `-copyts` 保留时间戳，`trim` 的切点为 `视频起点 + (从零计的帧号 - 0.5) / fps`。首段不限起点，尾段不限终点 | `MediaProcessor+Video.swift` 的 `videoChunkBoundaryTime`、`videoChunkExtractionArguments` |
+| 中间帧 | FFmpeg 写 PNG 用 `-compression_level 1`。每段编码成功后立即尝试删除该段临时帧，清理失败时记录警告，任务结束时再尝试清理 | `MediaProcessor.swift` 的 `intermediatePNGCompressionLevel`、`MediaProcessor+Video.swift` 的 `processVideo` |
+| Real-ESRGAN | 自动分块按 0 → 128 → 64 → 32 尝试，物理内存 ≤ 8 GiB 时从 128 开始。仅在进程失败且检测到内存分配错误时重试（关键词照搬，命中时即使退出码为 0 也按失败处理），重试前清理暂存输出，手动分块只试指定值。推理与目标倍率不同时用 Lanczos 缩放，有补帧则在 RIFE 前另写 PNG，否则在编码时缩放 | `MediaProcessor+RealESRGAN.swift` 的 `realESRGANTileSizes`、`isRealESRGANMemoryFailure`、`runRealESRGAN`，`MediaProcessor+Video.swift` 的 `processVideo`，`MediaProcessor+Encoding.swift` 的 `resizesVideoFramesBeforeEncoding`、`videoEncodeFilter`，`FaithfulImageScheduling.swift` 的 `resizeFilter` |
+| RIFE 跨段连续 | 下一段前置上一段最后一张处理帧作为上下文，按含上下文的帧数 × 倍率生成。非最终段丢掉末尾 `倍率` 帧填充，总帧数为源帧数 × 倍率 | `MediaProcessor+Video.swift` 的 `interpolationChunkFramePlan`、`processVideo` |
+| RIFE 切镜保护 | 先在原始提取帧上检测硬切，含跨段帧对。32×32 样本中，像素 RGB 平均绝对差 ≥ 0.20 算变化。全图平均差 ≥ 0.34 且变化比例 ≥ 70%，或平均差 ≥ 0.18、变化比例 ≥ 65% 且直方图距离 ≥ 0.20 时判为硬切。RIFE 推理并核对生成帧数后，用切点前一张 RIFE 输入帧替换跨镜的 `倍率 - 1` 张中间帧，保留两端源帧，再裁掉非最终段的尾部填充 | `MediaProcessor+Video.swift` 的 `interpolationSceneSignature`、`interpolationSceneCutPairPositions`、`isInterpolationSceneCut`、`processVideo`、`replaceInterpolationFramesAtSceneCuts` |
+| 帧数核对 | 提取帧数必须为正，非尾段须等于计划值，尾段只在源片明确报告帧数时核对累计总数。超分、独立缩放、RIFE 生成与裁尾后逐次核对 PNG 数。每段按送入编码的帧数累加成品期望值，不逐段探测编码后的帧数 | `MediaProcessor+Video.swift` 的 `videoChunkExtractionIssue`、`countFrames`、`processVideo` |
+| 编码质量三档 | CPU：x264 CRF 23 / 18 / 14，x265 CRF 28 / 22 / 17。NVENC 先用 `-rc vbr -cq` 加同样数值作为起点，第 2 阶段用测试素材校准，使码率接近 CPU 档位 | `MediaProcessor+Encoding.swift` 的 `VideoEncoder.arguments` |
+| 封装 | 逐轨复制 aac / alac / ac3 / eac3 / mp3，其他转 AAC。仅当有音轨且 `视频起点 - 容器起点 > 0.0005 秒` 时，用 `-itsoffset` 延后视频，`-t` 取 `偏移 + 总输出帧数 / 目标帧率`。仅开启“保留媒体元数据与章节”时显式映射来源元数据和章节。有音轨或开启该选项就需封装。单段跳过合并，按需封装。多段在一次 FFmpeg 中合并并按需封装 | `MediaProcessor+Video.swift` 的 `processVideo`、`videoMuxArguments`、`muxVideoStartOffset`，`MediaProcessor+VideoAudit.swift` 的 `audioMuxPlan` |
+| 成品验收 | 独立用 FFprobe 检查。目标宽高各向下取偶数（至少 2），帧率容差 `max(0.01, 目标 fps × 0.1%)`，视频相对原片的时长容差 `max(0.5, 2 / max(1, 目标 fps))` 秒。仅成品明确报告帧数时比较总数，允许 ±1 帧。文件大小与帧数都须为正 | `MediaProcessor+VideoAudit.swift` 的 `validateVideoOutput` |
+| 音轨验收 | 核对数量和逐轨编码。音轨相对视频的起点偏移前后最多相差 0.25 秒。输入、输出音轨时长都为正才比较时长。以成品容器起点为零，`cutoff = 成品视频偏移 + 成品视频时长`，`start = max(0, 成品音轨起点 - 成品容器起点)`。期望为 `min(输入音轨时长, max(0, cutoff - start))`。仅当输入音轨时长由容器或视频时长估算时，也接受 `min(输入音轨时长, 成品视频时长)`。任一适用期望满足 `误差 ≤ max(0.35 秒, 该期望 × 1%)` 即可 | `MediaProcessor+VideoAudit.swift` 的 `audioCodecIssue`、`audioTimelineIssue`，`MediaProcessor+Probe.swift` 的 `probe` |
+| 交替黑帧与冻结 | 首窗取前 16 帧的亮度，至少有 6 个样本才检查交替黑帧。按奇偶分组，一组至少 80% 的帧亮度 ≤ 18.5，另一组至少 80% 的帧亮度 ≥ 24 即拦截。按原片与成品较短时长取最多 3 秒的窗口，≤ 3 秒取一窗，超过 3 秒至 12 秒取首尾，更长在可用起点范围内按四等分取五窗，起点相差 ≤ 0.01 秒去重。通常一次 FFmpeg 扫成品（`freezedetect n=-50dB d=1`），多窗冻结事件缺少窗口标识时（如 FFmpeg 7）回退逐窗检测。仅成品窗内最长冻结 ≥ 1.25 秒才对照原片同窗，`成品最长冻结 - 原片最长冻结 > 0.75 秒` 才拦截 | `MediaProcessor+VideoAudit.swift` 的 `hasAlternatingBlackPattern`、`temporalSampleStarts`、`analyzeTemporalWindows`、`freezeEventsNeedPerWindowAnalysis`、`validateTemporalContinuity` |
+| 进度 | FFmpeg 用 `-progress pipe:1 -nostats`，按帧数或已处理时长计算。Real-ESRGAN 按已保存张数加当前图片百分比折算，每次保存完成都转发。RIFE 统计每段的 `done` 行数，除以裁尾前的计划生成帧数，也接受工具输出的百分比。普通进度约每 1 个百分点合并一次，结束可提前更新 | `FFmpegProgressParser.swift` 的 `progressFraction`，`MediaProcessor+ToolOutput.swift` 的 `RealESRGANProgressTracker`、`RealESRGANProgressReporter`，`MediaProcessor+Video.swift` 的 `rifeProgressForwarder` |
+| 剩余时间 | Mac 界面只在处理前估算视频 AI 超分耗时，最多看队列前 500 个文件。按模型、推理倍率与 TTA 优先用本机实测秒数 / 输入百万像素，无记录时用参考值。跳过数值异常的视频，无法安全汇总时不显示估时。元数据按 URL 缓存，同路径替换文件后估时可能沿用旧值。各阶段实时剩余时间需在 Windows 版另行实现 | `JiGuangVisionMac/AppModel+VideoEstimate.swift` 的 `refreshVideoUpscaleEstimate`，`VideoUpscaleEstimate.swift` 的 `workload`、`summary` |
+| 输出命名 | 例如 `名称-AI-2x.mp4`、`名称-RIFE-2xFPS.mp4`、`名称-AI-2x-RIFE-2xFPS.mp4`。同名在扩展名前加 `-2`、`-3` 等，提交时再处理占名冲突 | `MediaProcessor+Video.swift` 的 `processVideo`，`MediaProcessor.swift` 的 `uniqueOutputURL`，`ProcessingRecovery.swift` 的 `AtomicOutputCommitter.commit` |
+| 批量 | 单文件错误记为失败后继续。全局参数或工具预检失败、取消、拒绝 CPU 回退、恢复检查点写入失败会中止整批。正常结束从队列移除成功项。当前队列全是可重试失败项且未锁定续跑时，主按钮显示“仅重试失败 N 项”。单独重试只取仍在队列中的失败项，未参与和再次失败的素材按原顺序保留 | `MediaProcessor.swift` 的 `processBatch`、`processBatchIndividually`，`Models.swift` 的 `requiresBatchAbort`，`QueueStatePlanning.swift` 的 `FailedRetryPlan`，`JiGuangVisionMac/AppModel+Processing.swift` 的 `retryPlan`、`finishProcessingQueue`，`JiGuangVisionMac/AppModel.swift` 的 `isRetryingFailedQueue`、`startActionTitle` |
+| 续跑 | 原子写入基线 JSON，逐行追加 JSONL 日志。第一版只做到文件级，已记录完成的文件跳过，未完成的从头开始。成品改名和登记完成分两步，中间强退可能重做并产生编号副本 | `ProcessingRecovery.swift` 的 `ProcessingSessionStore`、`AtomicOutputCommitter.commit`，`MediaProcessor.swift` 的 `commitValidatedOutput` |
 
 ## 7. 阶段划分
 
