@@ -284,13 +284,13 @@ backup_timestamp() {
   fi
 }
 
-# Keeps one vosr-coreml.previous.* backup (about 713 MB each): the one named
-# by $1, or else the newest. Only real directories are considered, and a
-# failed removal only costs space until the next run.
+# After verification keep the new backup (or the newest by timestamp), plus
+# any backup containing the selected path, its real target or the bundle.
 prune_backups() {
   local preserved="$1" candidate name timestamp index removed=0
   local kept="" kept_timestamp=-1 kept_name=""
-  local -a backups=() timestamps=()
+  local selected="$source_path" resolved ancestor link seen
+  local -a backups=() timestamps=() protected=() pending=()
   for candidate in "$model_parent/$backup_prefix"*; do
     [[ -d "$candidate" && ! -L "$candidate" ]] || continue
     name="${candidate##*/}"
@@ -299,6 +299,26 @@ prune_backups() {
     timestamps+=("$timestamp")
   done
   (( ${#backups[@]} > 1 )) || return 0
+  [[ "$selected" == /* ]] || selected="$PWD/$selected"
+  resolved="$(realpath "$selected" 2>/dev/null)" || return 0
+  # An intermediate link may itself be stored in another backup.
+  pending=("$selected" "$resolved" "$bundle_root")
+  for (( index = 0; index < ${#pending[@]}; index++ )); do
+    ancestor="${pending[$index]}"
+    while [[ -n "$ancestor" && "$ancestor" != / ]]; do
+      for (( seen = 0; seen < ${#protected[@]}; seen++ )); do
+        [[ "${protected[$seen]}" == "$ancestor" ]] && break 2
+      done
+      [[ -e "$ancestor" ]] || return 0
+      protected+=("$ancestor")
+      if [[ -L "$ancestor" ]]; then
+        link="$(readlink "$ancestor")" || return 0
+        [[ "$link" == /* ]] || link="${ancestor%/*}/$link"
+        pending+=("$link")
+      fi
+      ancestor="${ancestor%/*}"
+    done
+  done
   for index in "${!backups[@]}"; do
     name="${backups[$index]##*/}"
     if [[ "${backups[$index]}" == "$preserved" ]]; then
@@ -314,6 +334,9 @@ prune_backups() {
   done
   for candidate in "${backups[@]}"; do
     [[ "$candidate" != "$kept" ]] || continue
+    for ancestor in "${protected[@]}"; do
+      [[ "$candidate" -ef "$ancestor" ]] && continue 2
+    done
     if rm -rf -- "$candidate" 2>/dev/null; then
       echo "已清理旧模型备份：$candidate"
       removed=1
@@ -384,7 +407,6 @@ model_parent="${HOME}/Library/Application Support/JiGuang Vision Mac/models"
 target="$model_parent/vosr-coreml"
 mkdir -p "$model_parent"
 lock_destination
-prune_backups ""
 
 if [[ -f "$source_path" ]]; then
   case "$source_path" in
@@ -422,6 +444,7 @@ done
 verify_models "$bundle_root" || fail "模型校验失败，未安装：$verification_failure"
 
 if [[ -d "$target" ]] && verify_bundle "$target"; then
+  prune_backups ""
   echo "VOSR Core ML 模型已完整安装，无需替换：$target"
   report_tool_status
   exit 0
@@ -462,7 +485,7 @@ fi
 staging_dir=""
 flush_file_system
 verify_bundle "$target" || fail "安装后校验失败（$verification_failure）：$target"
-[[ -z "$backup" ]] || prune_backups "$backup"
+prune_backups "$backup"
 
 echo "VOSR Core ML 模型已安装：$target"
 du -sh "$target"
