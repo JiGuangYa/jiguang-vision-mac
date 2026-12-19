@@ -4,13 +4,43 @@ import ImageIO
 
 // Reading media metadata with ffprobe and rejecting inputs the pipeline cannot process safely.
 extension MediaProcessor {
+    // The pipeline formats FFmpeg timestamps to microseconds and reports
+    // frame counts with signed 32-bit counters in its diagnostics.
+    package static let videoFrameRateRange = 0.000_001...1_000_000.0
+    package static let videoFrameCountRange = 1...Int(Int32.max)
+    // Matroska DURATION tags carry nanosecond precision.
+    private static let maximumDuration = Double(Int64.max / 1_000_000_000)
+
+    static func estimatedFrameCount(duration: Double, fps: Double) -> Int? {
+        guard duration.isFinite, duration > 0, videoFrameRateRange.contains(fps) else { return nil }
+        return roundedFrameCount(duration * fps)
+    }
+
+    private static func roundedFrameCount(_ estimate: Double) -> Int? {
+        guard let frames = Int(exactly: estimate.rounded()),
+              frames <= videoFrameCountRange.upperBound else { return nil }
+        return max(1, frames)
+    }
+
+    private static func invalidVideoNumbers(_ reason: String) -> ProcessorError {
+        // DiagnosticPrivacy uses this phrase to suggest converting the video.
+        .invalidMedia("视频的分辨率、帧率或时长无效：\(reason)")
+    }
+
+    private static func checkedDuration(_ seconds: Double) throws -> Double {
+        guard seconds.isFinite, seconds <= maximumDuration else {
+            throw invalidVideoNumbers("时长超出可处理范围")
+        }
+        return seconds
+    }
+
     public func probe(_ input: URL) async throws -> MediaProbe {
         let tools = ToolLocator.discover()
         guard let ffprobe = tools.ffprobe else { throw ProcessorError.missingTools("缺少 FFprobe") }
         return try await probe(input, ffprobe: ffprobe)
     }
 
-    func probe(_ input: URL, ffprobe: URL) async throws -> MediaProbe {
+    package func probe(_ input: URL, ffprobe: URL) async throws -> MediaProbe {
         let output = try await runner.run(
             executable: ffprobe,
             arguments: ["-v", "error", "-show_streams", "-show_format", "-of", "json", input.path],
@@ -27,29 +57,47 @@ extension MediaProcessor {
         let height = numberInt(video["height"])
         let averageFrameRate = (video["avg_frame_rate"] as? String) ?? "0/1"
         let realFrameRate = (video["r_frame_rate"] as? String) ?? averageFrameRate
-        let fps = Self.parseRate(averageFrameRate) > 0
-            ? Self.parseRate(averageFrameRate)
-            : Self.parseRate(realFrameRate)
+        let averageFPS = Self.parseRate(averageFrameRate)
+        let realFPS = Self.parseRate(realFrameRate)
+        // Keep finite nonpositive metadata for probe callers. Processing
+        // checks usability separately, before multiplying dimensions by up to 4.
+        guard !width.multipliedReportingOverflow(by: 4).overflow,
+              !height.multipliedReportingOverflow(by: 4).overflow else {
+            throw Self.invalidVideoNumbers("放大后的尺寸超出可处理范围")
+        }
+        guard averageFPS.isFinite, realFPS.isFinite else {
+            throw Self.invalidVideoNumbers("帧率必须为有限数值")
+        }
+        let fps = averageFPS > 0 ? averageFPS : realFPS
         // Matroska/WebM keep per-stream durations only in tags. The container
         // duration also covers a longer audio track, which overstated the
         // frame estimate and planned video chunks past the last frame.
-        let streamDuration: ([String: Any]) -> Double? = { stream in
-            if let duration = self.numberDouble(stream["duration"]) { return duration }
+        func streamDuration(_ stream: [String: Any]) throws -> Double? {
+            if let duration = numberDouble(stream["duration"]) { return try Self.checkedDuration(duration) }
             guard let tags = stream["tags"] as? [String: Any],
                   let taggedDuration = tags["DURATION"] as? String else { return nil }
-            return Self.parseClockDuration(taggedDuration)
+            return try Self.checkedClockDuration(taggedDuration)
         }
-        let duration = streamDuration(video) ?? numberDouble(format?["duration"]) ?? 0
+        let formatDuration = try numberDouble(format?["duration"]).map(Self.checkedDuration)
+        let duration = try streamDuration(video) ?? formatDuration ?? 0
         let reportedFrames = numberInt(video["nb_frames"])
-        let estimatedFrames = max(1, Int((duration * fps).rounded()))
-        let frameCount = reportedFrames > 0 ? reportedFrames : estimatedFrames
+        let frameCount: Int
+        if reportedFrames > 0 {
+            frameCount = reportedFrames
+        } else if let estimate = Self.roundedFrameCount(duration * fps) {
+            frameCount = estimate
+        } else {
+            throw Self.invalidVideoNumbers("估算帧数超出可处理范围")
+        }
         let audioStreams = streams.filter { ($0["codec_type"] as? String) == "audio" }
         let audioStreamCount = audioStreams.count
-        let formatDuration = numberDouble(format?["duration"]) ?? duration
         let videoStartTime = numberDouble(video["start_time"]) ?? 0
         let containerStartTime = numberDouble(format?["start_time"]) ?? 0
-        let audioDurations = audioStreams.map { streamDuration($0) ?? formatDuration }
+        let audioDurations = try audioStreams.map { try streamDuration($0) ?? formatDuration ?? duration }
         let audioStartTimes = audioStreams.map { numberDouble($0["start_time"]) ?? videoStartTime }
+        guard videoStartTime.isFinite, containerStartTime.isFinite, audioStartTimes.allSatisfy(\.isFinite) else {
+            throw Self.invalidVideoNumbers("音视频起点必须为有限数值")
+        }
         let audioCodecs = audioStreams.map { ($0["codec_name"] as? String) ?? "" }
         let subtitleStreamCount = streams.filter { ($0["codec_type"] as? String) == "subtitle" }.count
         let metadataReportsVFR = Self.isVariableFrameRate(
@@ -246,15 +294,22 @@ extension MediaProcessor {
     }
 
     public static func parseClockDuration(_ value: String) -> Double? {
+        try? checkedClockDuration(value)
+    }
+
+    private static func checkedClockDuration(_ value: String) throws -> Double? {
         let parts = value.split(separator: ":", omittingEmptySubsequences: false)
         guard parts.count == 3,
               let hours = Double(parts[0]),
               let minutes = Double(parts[1]),
-              let seconds = Double(parts[2]),
-              hours >= 0, minutes >= 0, minutes < 60, seconds >= 0, seconds < 60 else {
+              let seconds = Double(parts[2]) else { return nil }
+        guard hours.isFinite, minutes.isFinite, seconds.isFinite, hours <= maximumDuration / 3_600 else {
+            throw invalidVideoNumbers("时长标签超出可处理范围")
+        }
+        guard hours >= 0, minutes >= 0, minutes < 60, seconds >= 0, seconds < 60 else {
             return nil
         }
-        return hours * 3_600 + minutes * 60 + seconds
+        return try checkedDuration(hours * 3_600 + minutes * 60 + seconds)
     }
 
     func numberInt(_ value: Any?) -> Int {
