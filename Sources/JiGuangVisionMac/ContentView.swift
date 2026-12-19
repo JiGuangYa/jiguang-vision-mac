@@ -422,11 +422,11 @@ struct ContentView: View {
                         .accessibilityLabel(isTaskConfigurationLocked ? "放弃剩余任务并保留已完成输出" : "忽略上次任务")
                         .accessibilityIdentifier("recovery.dismiss")
                         .disabled(model.isCleaningRecoveryArtifacts)
-                    if !isTaskConfigurationLocked {
-                        Button("恢复任务", action: model.restoreInterruptedSession)
+                    if let action = model.recoveryCardAction {
+                        Button(action == .reload ? "重新读取恢复记录" : "恢复任务", action: model.restoreInterruptedSession)
                             .buttonStyle(.borderedProminent)
                             .tint(.orange)
-                            .accessibilityLabel("恢复上次未完成任务")
+                            .accessibilityLabel(action == .reload ? "重新读取恢复记录" : "恢复上次未完成任务")
                             .accessibilityIdentifier("recovery.restore")
                             .disabled(model.isCleaningRecoveryArtifacts)
                     }
@@ -671,7 +671,7 @@ struct ContentView: View {
         if model.isTaskConfigurationLocked {
             return "续跑点已保存，只会处理剩余素材"
         }
-        if !model.failedItems.isEmpty {
+        if model.isRetryingFailedQueue {
             return "已完成结果会保留，只重试失败项"
         }
         if let estimate = model.videoUpscaleEstimate {

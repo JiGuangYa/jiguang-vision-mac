@@ -297,12 +297,13 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
 
     public func validationIssue(
         for mode: TaskMode,
+        inputs: [URL]? = nil,
         availableImageFormats: [ImageOutputFormat] = ImageOutputFormat.available
     ) -> String? {
         if mode == .imageUpscale, case .display(let target, _) = imageOutputSizing {
             guard target.isValid else { return "目标显示器尺寸必须在 1–32768 像素之间" }
             guard imageEngine == .faithful else { return "适配显示器目前仅支持忠实超分" }
-            if imageAIStrength != 1 || protectImageText || imageProtectionSelections.contains(where: { !$0.rectangles.isEmpty }) {
+            if hasDisplaySizingConflict(for: inputs) {
                 return "适配显示器暂不能与低 AI 感预设或文字保护同时使用"
             }
         }
@@ -478,6 +479,8 @@ public struct MediaProbe: Sendable, Equatable {
     /// before the first video frame moves it below `videoStartTime`.
     public let containerStartTime: Double
     public let audioStreamDurations: [Double]
+    /// Zero-based tracks whose duration came from the container or video.
+    public let estimatedAudioDurationIndices: Set<Int>
     public let audioStreamStartTimes: [Double]
     public let audioStreamCodecs: [String]
 
@@ -495,7 +498,8 @@ public struct MediaProbe: Sendable, Equatable {
         containerStartTime: Double = 0,
         audioStreamDurations: [Double] = [],
         audioStreamStartTimes: [Double] = [],
-        audioStreamCodecs: [String] = []
+        audioStreamCodecs: [String] = [],
+        estimatedAudioDurationIndices: Set<Int> = []
     ) {
         self.width = width
         self.height = height
@@ -507,6 +511,7 @@ public struct MediaProbe: Sendable, Equatable {
         self.videoStartTime = videoStartTime
         self.containerStartTime = containerStartTime
         self.audioStreamDurations = audioStreamDurations
+        self.estimatedAudioDurationIndices = estimatedAudioDurationIndices
         self.audioStreamStartTimes = audioStreamStartTimes
         self.audioStreamCodecs = audioStreamCodecs
     }

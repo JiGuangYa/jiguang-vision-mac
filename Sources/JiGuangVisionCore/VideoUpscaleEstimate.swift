@@ -99,21 +99,31 @@ public enum VideoUpscaleEstimate {
     ) -> VideoUpscaleEstimateSummary? {
         let usable = workloads.filter { $0.frameMegapixels > 0 }
         guard !usable.isEmpty else { return nil }
+        var frameCount = 0
+        for workload in usable {
+            let (total, overflow) = frameCount.addingReportingOverflow(workload.frameCount)
+            guard !overflow else { return nil }
+            frameCount = total
+        }
         let key = AIUpscaleCostKey(model: options.model, requestedScale: options.scale, usesTTA: options.useTTA)
         let measuredCost = measured(key)
         let cost = measuredCost ?? referenceSecondsPerInputMegapixel(for: key)
+        let estimatedSeconds = seconds(for: usable, secondsPerInputMegapixel: cost)
+        guard roundedMinutes(estimatedSeconds) != nil else { return nil }
         var fastSeconds: Double?
         if options.model != .anime {
             let fastKey = AIUpscaleCostKey(model: .anime, requestedScale: options.scale, usesTTA: options.useTTA)
             let fastCost = measured(fastKey) ?? referenceSecondsPerInputMegapixel(for: fastKey)
-            fastSeconds = seconds(for: usable, secondsPerInputMegapixel: fastCost)
+            let comparison = seconds(for: usable, secondsPerInputMegapixel: fastCost)
+            guard roundedMinutes(comparison) != nil else { return nil }
+            fastSeconds = comparison
         }
         return VideoUpscaleEstimateSummary(
-            seconds: seconds(for: usable, secondsPerInputMegapixel: cost),
+            seconds: estimatedSeconds,
             isMeasuredOnThisMac: measuredCost != nil,
             fastModelSeconds: fastSeconds,
             videoCount: usable.count,
-            frameCount: usable.reduce(0) { $0 + $1.frameCount }
+            frameCount: frameCount
         )
     }
 
@@ -142,20 +152,32 @@ public enum VideoUpscaleEstimate {
             if let value = value as? String { return Double(value) }
             return nil
         }
-        let width = Int(number(stream["width"]) ?? 0), height = Int(number(stream["height"]) ?? 0)
-        let reportedFrames = Int(number(stream["nb_frames"]) ?? 0)
+        // FFprobe reports dimensions as signed 32-bit integers. Missing or
+        // "N/A" frame counts may fall back to duration, unsafe numbers may not.
+        guard let width = Int32(exactly: number(stream["width"]) ?? 0), width > 0,
+              let height = Int32(exactly: number(stream["height"]) ?? 0), height > 0,
+              let reportedFrames = Int(exactly: number(stream["nb_frames"]) ?? 0), reportedFrames >= 0 else { return nil }
         let averageRate = MediaProcessor.parseRate(stream["avg_frame_rate"] as? String ?? "")
-        let fps = averageRate > 0 ? averageRate : MediaProcessor.parseRate(stream["r_frame_rate"] as? String ?? "")
-        let duration = number(stream["duration"]) ?? number((json["format"] as? [String: Any])?["duration"]) ?? 0
-        let frames = reportedFrames > 0 ? reportedFrames : Int((duration * fps).rounded())
-        guard width > 0, height > 0, frames > 0 else { return nil }
-        return VideoWorkload(frameCount: frames, width: width, height: height)
+        let realRate = MediaProcessor.parseRate(stream["r_frame_rate"] as? String ?? "")
+        let streamDuration = number(stream["duration"])
+        let formatDuration = number((json["format"] as? [String: Any])?["duration"])
+        guard [averageRate, realRate].allSatisfy({ $0 == 0 || MediaProcessor.videoFrameRateRange.contains($0) }),
+              [streamDuration, formatDuration].compactMap({ $0 }).allSatisfy({ (0...MediaProcessor.maximumDuration).contains($0) })
+        else { return nil }
+        let fps = averageRate > 0 ? averageRate : realRate
+        let duration = streamDuration ?? formatDuration ?? 0
+        let frames = reportedFrames > 0 ? reportedFrames : Int(exactly: (duration * fps).rounded())
+        guard let frames, MediaProcessor.videoFrameCountRange.contains(frames) else { return nil }
+        return VideoWorkload(frameCount: frames, width: Int(width), height: Int(height))
+    }
+
+    private static func roundedMinutes(_ seconds: Double) -> Int? {
+        Int(exactly: (seconds / 60).rounded())
     }
 
     /// "不到 1 分钟", "约 12 分钟", "约 4 小时 30 分", "约 2 天 3 小时".
     public static func durationDescription(seconds: Double) -> String {
-        guard seconds.isFinite, seconds >= 60 else { return "不到 1 分钟" }
-        let minutes = Int((seconds / 60).rounded())
+        guard seconds >= 60, let minutes = roundedMinutes(seconds) else { return "不到 1 分钟" }
         if minutes < 60 { return "约 \(minutes) 分钟" }
         let hours = minutes / 60, remainingMinutes = minutes % 60
         if hours < 24 {
@@ -180,13 +202,17 @@ public enum VideoUpscaleEstimate {
 public final class AIUpscaleCalibrationStore: @unchecked Sendable {
     private static let defaultsKey = "JiGuangVisionMac.aiUpscaleSecondsPerMegapixel.v1"
 
-    private let defaults: UserDefaults?
+    private let defaults: (any SettingsBackend)?
     private let lock = NSLock()
     private var values: [String: Double]
 
-    public init(defaults: UserDefaults?) {
-        self.defaults = defaults
-        values = (defaults?.dictionary(forKey: Self.defaultsKey) as? [String: Double]) ?? [:]
+    public convenience init(defaults: UserDefaults?) {
+        self.init(backend: defaults.map(UserDefaultsBackend.init))
+    }
+
+    package init(backend: (any SettingsBackend)?) {
+        self.defaults = backend
+        values = backend?.doubles(forKey: Self.defaultsKey) ?? [:]
     }
 
     public func secondsPerInputMegapixel(for key: AIUpscaleCostKey) -> Double? {

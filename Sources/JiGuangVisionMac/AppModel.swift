@@ -71,7 +71,7 @@ final class AppModel: ObservableObject {
             saveSettings()
         }
     }
-    @Published var toolStatus = ToolLocator.discover()
+    @Published var toolStatus: ToolchainStatus
     @Published var isProcessing = false {
         didSet {
             // A finished run may have recorded this Mac's speed.
@@ -111,6 +111,7 @@ final class AppModel: ObservableObject {
     @Published var modelInstallStage = ""
     @Published var modelInstallDetail = ""
     @Published var interruptedSession: PendingProcessingSession?
+    @Published var takeoverPreflightFailed = false
     @Published var recoveryPersistenceWarning: String?
     @Published var recoveryRecordCleanupWarning: String?
     @Published var recoveryWorkDirectoryWarning: String?
@@ -157,8 +158,8 @@ final class AppModel: ObservableObject {
     var activeProgressMailbox: ProgressUpdateMailbox?
     var isRevertingFrozenConfiguration = false
     var folderDiscoveredInputPaths = Set<String>()
-    var parkedImageQueue = ParkedMediaQueue()
-    var parkedVideoQueue = ParkedMediaQueue()
+    var parkedQueues = ParkedMediaQueues()
+    var activeRetryPlan: FailedRetryPlan?
     var terminalDiagnosticFailure: String?
     var lastAttemptedDiagnosticInputs: DiagnosticInputSummary?
 
@@ -169,6 +170,7 @@ final class AppModel: ObservableObject {
     ) {
         self.dialogs = dialogs
         let processInstanceLease = JiGuangInstanceLease.shared
+        self.toolStatus = ToolLocator.discover()
         let uiSmokeTestRoot = ProcessInfo.processInfo.environment["JGV_UI_SMOKE_TEST_ROOT"]
             .map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL }
         // Native UI tests must never install into the user's real model store.
@@ -259,12 +261,16 @@ final class AppModel: ObservableObject {
     }
 
     var canStart: Bool {
+        isReadyForProcessing && options.validationIssue(for: mode, inputs: selectedFiles) == nil
+    }
+
+    // A retry validates only its actual inputs. The other start gates are shared.
+    var isReadyForProcessing: Bool {
         let interruptedSessionIsPrepared = interruptedSession == nil || isTaskConfigurationLocked
         return processInstanceLease.isHeld &&
             !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isInstallingGenerativeModels && !isScanningFiles &&
             interruptedSessionIsPrepared && !recoveryCleanupPending && !continuationSavePending && !isCleaningRecoveryArtifacts &&
-            !selectedFiles.isEmpty && toolStatus.isReady(for: mode, options: options) &&
-            options.validationIssue(for: mode) == nil
+            !selectedFiles.isEmpty && toolStatus.isReady(for: mode, options: options)
     }
 
     var isTaskConfigurationLocked: Bool {
@@ -294,7 +300,7 @@ final class AppModel: ObservableObject {
             return "继续处理剩余 \(selectedFiles.count) 项"
         }
         if isRetryingFailedQueue {
-            return "仅重试失败 \(failedItems.count) 项"
+            return "仅重试失败 \(selectedFiles.count) 项"
         }
         return "应用设置后开始"
     }
@@ -325,8 +331,7 @@ final class AppModel: ObservableObject {
     var canRetryRecoveryCleanup: Bool { !isProcessing && !isCleaningRecoveryArtifacts && recoveryCleanupPending }
 
     var isRetryingFailedQueue: Bool {
-        guard !failedItems.isEmpty, failedItems.count == selectedFiles.count else { return false }
-        return zip(failedItems, selectedFiles).allSatisfy { $0.input.standardizedFileURL.path == $1.standardizedFileURL.path }
+        retryPlan?.coversQueue == true
     }
 
     var showsModelRecommendation: Bool {
@@ -378,10 +383,4 @@ final class AppModel: ObservableObject {
     func saveSettings() {
         settingsStore?.save(SavedAppSettings(mode: mode, options: options))
     }
-}
-
-struct ParkedMediaQueue {
-    var files: [URL] = []
-    var folderDiscoveredInputPaths = Set<String>()
-    var browsingURL: URL?
 }

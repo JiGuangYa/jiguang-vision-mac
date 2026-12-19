@@ -40,9 +40,29 @@ extension SelfTest {
         }
         check(cancellationWasImmediate, "启动窗口取消不会继续运行子进程", into: &failures)
 
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("jgv-process-runner-\(UUID())", isDirectory: true)
+        do {
+            try manager.createDirectory(at: directory, withIntermediateDirectories: false)
+        } catch {
+            failures.append("创建进程自检目录：\(error.localizedDescription)")
+            return
+        }
+        defer {
+            do { try manager.removeItem(at: directory) }
+            catch { failures.append("清理进程自检目录：\(error.localizedDescription)") }
+        }
+
+        let stubbornReady = directory.appendingPathComponent("jgv-stubborn-ready-\(UUID())")
+        let shutdownPIDFile = directory.appendingPathComponent("jgv-shutdown-pid-\(UUID())")
+        let firstProcessReady = directory.appendingPathComponent("jgv-reuse-ready-\(UUID())")
+        let liveOutputRelease = directory.appendingPathComponent("jgv-live-output-\(UUID())")
+        let markers = [stubbornReady, shutdownPIDFile, firstProcessReady, liveOutputRelease]
+        check(directory.deletingLastPathComponent() == manager.temporaryDirectory
+              && markers.allSatisfy { $0.deletingLastPathComponent() == directory },
+              "进程自检的四类标记文件都在临时目录的子目录内", into: &failures)
+
         let stubbornRunner = ProcessRunner(cancellationEscalationDelay: 0.1)
-        let stubbornReady = FileManager.default.temporaryDirectory
-            .appendingPathComponent("jgv-stubborn-ready-\(UUID().uuidString)")
         let stubbornTask = Task {
             try await stubbornRunner.run(
                 executable: URL(fileURLWithPath: "/bin/sh"),
@@ -73,11 +93,8 @@ extension SelfTest {
             "忽略温和信号的外部进程会在宽限期后强制取消",
             into: &failures
         )
-        try? FileManager.default.removeItem(at: stubbornReady)
 
         let shutdownRunner = ProcessRunner(cancellationEscalationDelay: 0.1)
-        let shutdownPIDFile = FileManager.default.temporaryDirectory
-            .appendingPathComponent("jgv-shutdown-pid-\(UUID().uuidString)")
         let shutdownTask = Task {
             try await shutdownRunner.run(
                 executable: URL(fileURLWithPath: "/bin/sh"),
@@ -118,11 +135,8 @@ extension SelfTest {
             "可等待取消在返回前确认忽略 SIGTERM 的子进程已经退出",
             into: &failures
         )
-        try? FileManager.default.removeItem(at: shutdownPIDFile)
 
         let reuseRunner = ProcessRunner(cancellationEscalationDelay: 0.15)
-        let firstProcessReady = FileManager.default.temporaryDirectory
-            .appendingPathComponent("jgv-reuse-ready-\(UUID().uuidString)")
         let firstProcessTask = Task {
             try await reuseRunner.run(
                 executable: URL(fileURLWithPath: "/bin/sh"),
@@ -154,12 +168,9 @@ extension SelfTest {
             "上一进程的延迟强制终止不会误伤下一任务",
             into: &failures
         )
-        try? FileManager.default.removeItem(at: firstProcessReady)
 
         // The child waits for the parent to react to its first line. If output
         // were held until a 64 KiB read completed, the reply could never come.
-        let liveOutputRelease = FileManager.default.temporaryDirectory
-            .appendingPathComponent("jgv-live-output-\(UUID().uuidString)")
         let liveOutput = try? await ProcessRunner().run(
             executable: URL(fileURLWithPath: "/bin/sh"),
             arguments: [
@@ -180,7 +191,6 @@ extension SelfTest {
             "外部进程输出逐行实时送达，不会等满 64 KiB 或进程退出",
             into: &failures
         )
-        try? FileManager.default.removeItem(at: liveOutputRelease)
 
         let splitOutput = OutputChunkRecorder()
         _ = try? await ProcessRunner().run(

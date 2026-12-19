@@ -1,6 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 
+export JGV_ISOLATED_TOOL_DISCOVERY=1
+unset JGV_GENERATIVE_MODELS_DIR
+
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 project_dir="$(cd "$script_dir/.." && pwd)"
 app_path="${1:-$project_dir/dist/JiGuang Vision.app}"

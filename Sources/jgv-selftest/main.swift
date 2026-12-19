@@ -7,6 +7,8 @@ struct SelfTest {
     static var checkCount = 0
 
     static func main() async {
+        guard setenv("JGV_ISOLATED_TOOL_DISCOVERY", "1", 1) == 0,
+              unsetenv("JGV_GENERATIVE_MODELS_DIR") == 0 else { exit(1) }
         let arguments = ProcessInfo.processInfo.arguments
         if arguments.count == 5, arguments[1] == "--process-fidelity-fixture" {
             do {
@@ -77,8 +79,12 @@ struct SelfTest {
 
         var failures: [String] = []
 
+        check(ProcessInfo.processInfo.environment["JGV_GENERATIVE_MODELS_DIR"] == nil,
+              "自检入口清除继承的生成式模型目录", into: &failures)
+        runTestIsolationTests(into: &failures)
         await runProcessRunnerTests(into: &failures)
         runMediaTests(into: &failures)
+        runQueueStateTests(into: &failures)
         runCompletionNotifierTests(into: &failures)
         runFastPhotoModelTests(into: &failures)
         await runRealESRGANRetryTests(into: &failures)
@@ -92,6 +98,7 @@ struct SelfTest {
         await runArchiveHardeningTests(into: &failures)
         runDurabilityTests(into: &failures)
         runSettingsAndMediaTests(into: &failures)
+        await runVideoTimelineTests(into: &failures)
         runRecoveryTests(into: &failures)
         runRecoveryBaselineCacheTests(into: &failures)
         await runCoreConcurrencyReviewTests(into: &failures)

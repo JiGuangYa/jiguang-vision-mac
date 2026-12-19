@@ -531,30 +531,73 @@ extension MediaProcessor {
     /// anything, beyond the files it needs.
     static let faithfulImageSpaceHeadroomBytes: Int64 = 256 * 1_024 * 1_024
 
-    /// Peak bytes one directory group leaves on its output volume (its work
-    /// folder lives inside the output folder, so temporary files and outputs
-    /// share that volume): a normalized copy of each source, the engine's
-    /// inference-scale PNG, the resized PNG when the requested scale differs,
-    /// and the committed output. Every image is charged 4 bytes per pixel,
-    /// an uncompressed RGBA PNG, which no real output exceeds by much.
-    static func faithfulImageGroupRequiredBytes(
-        sourceSizes: [(width: Int, height: Int)],
-        scale: Int,
-        inferenceScale: Int
+    /// Work files and committed outputs share the output volume. Check it
+    /// before registering or creating a work directory, even for a single file.
+    func preflightFaithfulImageSpace(
+        inputs: [URL], options: ProcessingOptions, outputDirectory: URL
+    ) throws {
+        let requiredBytes = Self.faithfulImageGroupRequiredBytes(inputs: inputs, options: options)
+        let availableBytes = availableSpace(at: outputDirectory)
+        guard requiredBytes <= availableBytes else {
+            throw ProcessorError.insufficientSpace(
+                requiredGB: Double(requiredBytes) / 1_000_000_000,
+                availableGB: Double(availableBytes) / 1_000_000_000
+            )
+        }
+    }
+
+    /// Charge source copies at file size and generated images at 4 bytes
+    /// per pixel, with headroom once per group. Use the same crop, model
+    /// tier and final dimensions as the single-image pipeline.
+    private static func faithfulImageGroupRequiredBytes(
+        inputs: [URL], options: ProcessingOptions
     ) -> Int64 {
         var total = faithfulImageSpaceHeadroomBytes
-        func add(_ pixels: Int64) {
-            let (bytes, multiplyOverflow) = pixels.multipliedReportingOverflow(by: 4)
+        func addBytes(_ bytes: Int64) {
             let (sum, addOverflow) = total.addingReportingOverflow(bytes)
-            total = multiplyOverflow || addOverflow ? Int64.max : sum
+            total = addOverflow ? Int64.max : sum
         }
-        for size in sourceSizes {
-            add(scaledPixelCount(width: size.width, height: size.height, scale: 1))
-            add(scaledPixelCount(width: size.width, height: size.height, scale: inferenceScale))
-            if inferenceScale != scale {
-                add(scaledPixelCount(width: size.width, height: size.height, scale: scale))
+        func imageBytes(width: Int, height: Int, scale: Int = 1) -> Int64 {
+            let pixels = scaledPixelCount(width: width, height: height, scale: scale)
+            let (bytes, overflow) = pixels.multipliedReportingOverflow(by: 4)
+            return overflow ? Int64.max : bytes
+        }
+        for input in inputs {
+            // Preparation reports unreadable metadata per file, as before.
+            guard let size = try? ImageQualityAuditor.orientedPixelSize(at: input),
+                  size.width > 0, size.height > 0 else { continue }
+            // Both the requested and native scales are at most 4×.
+            guard size.width <= Int.max / 4, size.height <= Int.max / 4 else { return Int64.max }
+            let plan = ImageTargetPlan.plan(sourceWidth: size.width, sourceHeight: size.height,
+                                            sizing: options.imageOutputSizing, scale: options.scale)
+            let width = plan.sourceCrop?.width ?? size.width
+            let height = plan.sourceCrop?.height ?? size.height
+            let fidelity = options.requiresPhotoFidelityProcessing(for: input)
+            let normalizes = (fidelity || plan.sourceCrop != nil)
+                && requiresNormalizedImageInput(input, orientation: ImageQualityAuditor.orientation(at: input))
+            if fidelity {
+                // Fidelity always freezes the source, then either normalizes
+                // it to PNG or prepares a second byte-for-byte copy.
+                let pngBytes = imageBytes(width: size.width, height: size.height)
+                let fileSize = try? input.resourceValues(forKeys: [.fileSizeKey]).fileSize
+                let frozenBytes = fileSize.map(Int64.init) ?? pngBytes
+                addBytes(frozenBytes)
+                addBytes(normalizes ? pngBytes : frozenBytes)
+            } else {
+                // Normalization leaves a full-size PNG alongside the crop.
+                if normalizes { addBytes(imageBytes(width: size.width, height: size.height)) }
+                addBytes(imageBytes(width: width, height: height))
             }
-            add(scaledPixelCount(width: size.width, height: size.height, scale: scale))
+            let finalBytes = imageBytes(width: plan.finalWidth, height: plan.finalHeight)
+            var needsSeparateStagedOutput = true
+            if options.imageAIStrength > 0, let requestedScale = plan.requestedScale {
+                let inferenceScale = options.model.inferenceScale(for: requestedScale)
+                addBytes(imageBytes(width: width, height: height, scale: inferenceScale))
+                needsSeparateStagedOutput = width * inferenceScale != plan.finalWidth || height * inferenceScale != plan.finalHeight
+            }
+            if needsSeparateStagedOutput { addBytes(finalBytes) } // Resized or interpolated PNG.
+            if fidelity && options.imageAIStrength > 0 { addBytes(finalBytes) } // Fusion before replacement.
+            addBytes(finalBytes) // Committed output.
         }
         return total
     }

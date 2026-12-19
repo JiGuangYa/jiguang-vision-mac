@@ -42,19 +42,18 @@ extension SelfTest {
             from: JSONEncoder().encode(advancedOptions)
         )
         check(roundTrip == advancedOptions, "高级设置可持久化", into: &failures)
-        let settingsSuite = "JiGuangVisionMac.SelfTest.\(UUID().uuidString)"
-        if let settingsDefaults = UserDefaults(suiteName: settingsSuite) {
-            let store = AppSettingsStore(defaults: settingsDefaults, key: "settings")
-            let saved = SavedAppSettings(mode: .videoEnhance, options: advancedOptions)
-            store.save(saved)
-            check(store.load() == saved, "设置存储可跨启动恢复", into: &failures)
-            store.reset()
-            check(store.load() == nil, "设置可以恢复默认", into: &failures)
-            settingsDefaults.removePersistentDomain(forName: settingsSuite)
-        } else {
-            failures.append("创建隔离设置存储")
-            failures.append("设置可以恢复默认")
+        let backend = InMemorySettingsBackend()
+        func settingsStore() -> AppSettingsStore {
+            AppSettingsStore(backend: backend, key: "settings", legacyKey: "legacy")
         }
+        let saved = SavedAppSettings(mode: .videoEnhance, options: advancedOptions)
+        settingsStore().save(saved)
+        check(settingsStore().load() == saved, "设置存储可跨启动恢复", into: &failures)
+        settingsStore().reset()
+        check(settingsStore().load() == nil, "设置可以恢复默认", into: &failures)
+        AppSettingsStore(backend: backend, key: "legacy", legacyKey: nil).save(saved)
+        check(settingsStore().load() == saved && backend.data(forKey: "legacy") == nil && settingsStore().load() == saved,
+              "旧设置读取后移入新键，下次启动仍可恢复", into: &failures)
         check(
             MediaProcessor.hasAlternatingBlackPattern([16, 80, 16, 82, 16, 79, 16, 81]),
             "识别交替黑帧",

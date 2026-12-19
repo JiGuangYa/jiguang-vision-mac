@@ -3,6 +3,8 @@ import JiGuangVisionCore
 
 @main
 struct JiGuangVisionCLI {
+    private static let imageMetadataError = CLIError("图片任务暂不支持 --strip-metadata，该选项仅用于视频")
+
     static func main() async {
         let work = Task { try await run() }
         let interruption = CLIInterruption(cancelling: work)
@@ -111,6 +113,7 @@ struct JiGuangVisionCLI {
                 .appendingPathComponent("JiGuang Vision Preview", isDirectory: true)
             if !arguments.isEmpty {
                 guard arguments.count == 2, arguments[0] == "--output" else {
+                    if arguments.contains("--strip-metadata") { throw imageMetadataError }
                     throw CLIError("compare 只接受可选参数 --output 目录")
                 }
                 outputParent = URL(fileURLWithPath: arguments[1], isDirectory: true)
@@ -148,6 +151,7 @@ struct JiGuangVisionCLI {
             var colorAlignment = GenerativeColorAlignment.adaptive
             var index = 0
             while index < arguments.count {
+                if arguments[index] == "--strip-metadata" { throw imageMetadataError }
                 guard index + 1 < arguments.count else { throw CLIError("\(arguments[index]) 缺少值") }
                 let value = arguments[index + 1]
                 switch arguments[index] {
@@ -155,7 +159,7 @@ struct JiGuangVisionCLI {
                 case "--model":
                     guard let model = UpscaleModel(rawValue: value) else { throw CLIError("未知模型：\(value)") }
                     faithfulModel = model
-                case "--seed": seed = Int(value) ?? -1
+                case "--seed": seed = try integer(value, for: "--seed", in: 0...999_999)
                 case "--color-alignment":
                     guard let alignment = GenerativeColorAlignment(rawValue: value) else { throw CLIError("未知生成式校色：\(value)") }
                     colorAlignment = alignment
@@ -163,7 +167,6 @@ struct JiGuangVisionCLI {
                 }
                 index += 2
             }
-            guard (0...999_999).contains(seed) else { throw CLIError("--seed 必须在 0...999999") }
             let comparison = try await EnginePreviewComparisonGenerator.generate(
                 input: input,
                 faithfulModel: faithfulModel,
@@ -189,16 +192,17 @@ struct JiGuangVisionCLI {
             var index = 0
             while index < arguments.count {
                 guard index + 1 < arguments.count else { throw CLIError("\(arguments[index]) 缺少值") }
-                switch arguments[index] {
-                case "--scale": expectedScale = Int(arguments[index + 1]) ?? 0
-                case "--expected-fps": expectedFPS = Double(arguments[index + 1])
-                case "--expected-frames": expectedFrames = Int(arguments[index + 1])
-                default: throw CLIError("audit-video 未知选项：\(arguments[index])")
+                let flag = arguments[index]
+                let value = arguments[index + 1]
+                switch flag {
+                case "--scale": expectedScale = try integer(value, for: flag, in: 1...4)
+                case "--expected-fps": expectedFPS = try decimal(value, for: flag, in: MediaProcessor.videoFrameRateRange)
+                case "--expected-frames": expectedFrames = try integer(value, for: flag, in: MediaProcessor.videoFrameCountRange)
+                default: throw CLIError("audit-video 未知选项：\(flag)")
                 }
                 index += 2
             }
-            guard (1...4).contains(expectedScale) else { throw CLIError("audit-video 的 --scale 必须为 1...4") }
-            guard let expectedFPS, expectedFPS > 0 else { throw CLIError("audit-video 需要 --expected-fps") }
+            guard let expectedFPS else { throw CLIError("audit-video 需要 --expected-fps") }
             try await MediaProcessor().auditVideoOutput(
                 input: input,
                 output: output,
@@ -212,13 +216,14 @@ struct JiGuangVisionCLI {
             guard arguments.count >= 2 else { throw CLIError("audit-image 需要原图和输出图片") }
             let input = URL(fileURLWithPath: arguments.removeFirst())
             let output = URL(fileURLWithPath: arguments.removeFirst())
-            var expectedScale = 0
+            var expectedScale: Int?
             var profile = ImageQualityProfile.faithful
             var index = 0
             while index < arguments.count {
+                if arguments[index] == "--strip-metadata" { throw imageMetadataError }
                 guard index + 1 < arguments.count else { throw CLIError("\(arguments[index]) 缺少值") }
                 switch arguments[index] {
-                case "--scale": expectedScale = Int(arguments[index + 1]) ?? 0
+                case "--scale": expectedScale = try integer(arguments[index + 1], for: "--scale", in: 1...4)
                 case "--engine":
                     guard let parsed = ImageQualityProfile(rawValue: arguments[index + 1]) else {
                         throw CLIError("audit-image 的 --engine 必须为 faithful 或 generative")
@@ -228,7 +233,7 @@ struct JiGuangVisionCLI {
                 }
                 index += 2
             }
-            guard (1...4).contains(expectedScale) else { throw CLIError("audit-image 需要 --scale 1...4") }
+            guard let expectedScale else { throw CLIError("audit-image 需要 --scale 1...4") }
             let inputSize = try ImageQualityAuditor.orientedPixelSize(at: input)
             let outputSize = try ImageQualityAuditor.orientedPixelSize(at: output)
             let expectedSize = (width: inputSize.width * expectedScale, height: inputSize.height * expectedScale)
@@ -300,6 +305,20 @@ struct JiGuangVisionCLI {
         }
     }
 
+    private static func integer(_ text: String, for flag: String, in range: ClosedRange<Int>) throws -> Int {
+        guard let value = Int(text), range.contains(value) else {
+            throw CLIError("\(flag) 必须是 \(range.lowerBound)–\(range.upperBound) 之间的整数")
+        }
+        return value
+    }
+
+    private static func decimal(_ text: String, for flag: String, in range: ClosedRange<Double>) throws -> Double {
+        guard let value = Double(text), value.isFinite, range.contains(value) else {
+            throw CLIError("\(flag) 必须是 \(range.lowerBound)–\(range.upperBound) 之间的有限数值")
+        }
+        return value
+    }
+
     private static func parseOptions(_ arguments: [String], mode: TaskMode) throws -> ProcessingOptions {
         var options = ProcessingOptions()
         var displayTarget: DisplayTarget?
@@ -325,6 +344,7 @@ struct JiGuangVisionCLI {
                 continue
             }
             if flag == "--strip-metadata" {
+                guard !mode.expectsImages else { throw imageMetadataError }
                 options.preserveMetadata = false
                 index += 1
                 continue
@@ -342,7 +362,7 @@ struct JiGuangVisionCLI {
                         throw CLIError("--fit-display 需要 WxH 或 4k|5k|6k")
                     }
                     let target = DisplayTarget(width: width, height: height, name: "自定尺寸")
-                    guard target.isValid else { throw CLIError("目标显示器尺寸必须在 1–32768 像素之间") }
+                    guard target.isValid else { throw CLIError("--fit-display 的目标显示器尺寸必须在 1–32768 像素之间") }
                     displayTarget = target
                 }
             case "--display-fit":
@@ -360,32 +380,39 @@ struct JiGuangVisionCLI {
                 options.imageOutputQuality = quality
             case "--ai-strength":
                 usedPhotoFidelityOption = flag
-                options.imageAIStrength = Double(value) ?? -1
+                options.imageAIStrength = try decimal(value, for: flag, in: 0...1)
                 usedFaithfulOnlyOption = usedFaithfulOnlyOption ?? flag
             case "--scale":
-                let scale = Int(value) ?? 0
+                let scale = try integer(value, for: flag, in: mode.performsUpscale ? 2...4 : 1...4)
                 options.scale = scale
                 explicitScale = scale
             case "--engine":
                 guard let engine = ImageProcessingEngine(rawValue: value) else { throw CLIError("未知图片引擎：\(value)") }
                 options.imageEngine = engine
             case "--seed":
-                options.generativeSeed = Int(value) ?? -1
+                options.generativeSeed = try integer(value, for: flag, in: 0...999_999)
                 usedGenerativeOnlyOption = usedGenerativeOnlyOption ?? flag
             case "--color-alignment":
                 guard let alignment = GenerativeColorAlignment(rawValue: value) else { throw CLIError("未知生成式校色：\(value)") }
                 options.generativeColorAlignment = alignment
                 usedGenerativeOnlyOption = usedGenerativeOnlyOption ?? flag
-            case "--fps-factor": options.interpolationFactor = Int(value) ?? 2
+            case "--fps-factor":
+                guard let factor = Int(value), factor == 2 || factor == 4 else {
+                    throw CLIError("--fps-factor 必须是 2 或 4")
+                }
+                options.interpolationFactor = factor
             case "--model":
                 guard let model = UpscaleModel(rawValue: value) else { throw CLIError("未知模型：\(value)") }
                 options.model = model
                 usedFaithfulOnlyOption = usedFaithfulOnlyOption ?? flag
             case "--tile":
-                options.tileSize = Int(value) ?? -1
+                guard let tile = Int(value), tile == 0 || (32...32_768).contains(tile) else {
+                    throw CLIError("--tile 必须是 0（自动）或 32–32768 之间的整数")
+                }
+                options.tileSize = tile
                 usedFaithfulOnlyOption = usedFaithfulOnlyOption ?? flag
             case "--output": options.outputDirectory = URL(fileURLWithPath: value, isDirectory: true)
-            case "--chunk-gb": options.chunkStorageLimitGB = Double(value) ?? 6
+            case "--chunk-gb": options.chunkStorageLimitGB = try decimal(value, for: flag, in: 1...64)
             case "--codec":
                 guard let codec = VideoCodec(rawValue: value) else { throw CLIError("未知视频编码：\(value)") }
                 options.videoCodec = codec
@@ -453,14 +480,14 @@ struct JiGuangVisionCLI {
         其他选项：
           --ai-strength 0...1（忠实图片：原图插值与 AI 输出的融合比例）
           --protect-text（忠实图片：自动检测文字区域，仅保留原图插值）
-          --tile 0|32|64|128|256|512（0 为自动，仅显存不足时递减重试）
+          --tile 0 或 32...32768（0 为自动，仅显存不足时递减重试）
           --seed 0...999999
           --color-alignment adaptive|none
-          --chunk-gb 2...16
+          --chunk-gb 1...64
           --tta
           --codec automatic|hevc|h264
           --video-quality compact|balanced|high
-          --strip-metadata
+          --strip-metadata（仅用于视频，图片任务暂不支持）
         """)
     }
 

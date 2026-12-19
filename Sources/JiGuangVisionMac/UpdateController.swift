@@ -76,9 +76,9 @@ final class UpdateController: ObservableObject {
             readyUpdate = nil
             try UpdateInstaller.relaunch(appURL)
             NSApp.terminate(nil)
-        } catch is CancellationError {
-            return
         } catch {
+            if readyUpdate == update { readyUpdate = update.readyAfterInstallFailure }
+            if error is CancellationError { return }
             UpdateAlerts.showFailure(error)
         }
     }

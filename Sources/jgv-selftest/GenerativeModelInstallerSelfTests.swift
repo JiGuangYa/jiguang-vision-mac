@@ -76,7 +76,27 @@ extension SelfTest {
             "模型安装进入不可中断交换后完整提交并返回成功",
             into: &failures
         )
-        let installerActiveGate = await generativeInstallerActiveGateAndTaskCancellationWork()
+        let outer = FileManager.default.temporaryDirectory.appendingPathComponent("jgv-gate-\(UUID())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: outer) }
+        let sentinels = [
+            ".vosr-coreml-stage-\(UUID())",
+            "vosr-coreml.previous.1700000000-\(UUID())",
+            "vosr-coreml.previous.1750000000-\(UUID())",
+        ]
+        for name in sentinels {
+            let directory = outer.appendingPathComponent(name, isDirectory: true)
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try? Data(name.utf8).write(to: directory.appendingPathComponent("payload"))
+        }
+        let installerActiveGate = await generativeInstallerActiveGateAndTaskCancellationWork(in: outer)
+        check(
+            (try? FileManager.default.contentsOfDirectory(atPath: outer.path).sorted()) == sentinels.sorted()
+                && sentinels.allSatisfy { name in
+                    (try? Data(contentsOf: outer.appendingPathComponent("\(name)/payload"))) == Data(name.utf8)
+                },
+            "模型安装并发自检不在外层临时目录留锁或改动同名暂存和备份哨兵",
+            into: &failures
+        )
         check(
             installerActiveGate.concurrentInstallWasRejected,
             "模型安装器确定性拒绝同实例并发安装",
@@ -175,7 +195,7 @@ extension SelfTest {
         )
         check(
             generativeInstallerBackupDurabilityFailureRestoresOldModel(),
-            "备份目录持久化失败时原子恢复旧模型并报告失败",
+            "备份目录持久化失败时原子恢复旧模型，说明新模型已校验并报告保留路径",
             into: &failures
         )
         check(
@@ -185,7 +205,7 @@ extension SelfTest {
         )
     }
 
-    private static func generativeInstallerActiveGateAndTaskCancellationWork() async -> (
+    private static func generativeInstallerActiveGateAndTaskCancellationWork(in temporaryDirectory: URL) async -> (
         concurrentInstallWasRejected: Bool,
         taskCancellationPropagated: Bool
     ) {
@@ -206,10 +226,10 @@ extension SelfTest {
             return (false, false)
         }
 
-        let missingSource = FileManager.default.temporaryDirectory
-            .appendingPathComponent("jgv-installer-gate-missing-\(UUID().uuidString)")
-        let unusedDestination = FileManager.default.temporaryDirectory
-            .appendingPathComponent("jgv-installer-gate-destination-\(UUID().uuidString)", isDirectory: true)
+        let root = temporaryDirectory.appendingPathComponent("installer-\(UUID())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let missingSource = root.appendingPathComponent("missing-source")
+        let unusedDestination = root.appendingPathComponent("models/vosr-coreml", isDirectory: true)
         let concurrentInstallWasRejected: Bool
         do {
             _ = try await installer.install(
@@ -570,18 +590,17 @@ extension SelfTest {
             return false
         }
 
-        let failureWasReported: Bool
+        let failureDescription: String
         do {
             _ = try GenerativeModelInstaller.installPreparedBundleWithBackupDurabilityFailureForTest(
                 from: source,
                 to: destination
             )
-            failureWasReported = false
+            return false
         } catch let error as GenerativeModelInstallError {
-            failureWasReported = error.localizedDescription.contains("备份目录持久化失败")
-                && error.localizedDescription.contains("已原子恢复旧模型")
+            failureDescription = error.localizedDescription
         } catch {
-            failureWasReported = false
+            return false
         }
 
         let parentEntries = ((try? manager.contentsOfDirectory(
@@ -589,14 +608,18 @@ extension SelfTest {
             includingPropertiesForKeys: nil,
             options: [.skipsSubdirectoryDescendants]
         )) ?? [])
-        let failedNewResidue = parentEntries.first {
+        let retainedNewModel = parentEntries.first {
             $0.lastPathComponent.hasPrefix("vosr-coreml.previous.")
         }
-        return failureWasReported
+        return failureDescription.contains("备份目录持久化失败")
+            && failureDescription.contains("已原子恢复旧模型")
+            && failureDescription.contains("新模型内容已通过校验")
+            && !failureDescription.contains("失效")
             && (try? Data(contentsOf: destination.appendingPathComponent("old-model.bin"))) == oldPayload
             && !manager.fileExists(atPath: destination.appendingPathComponent("new-model.bin").path)
-            && failedNewResidue.map {
-                (try? Data(contentsOf: $0.appendingPathComponent("new-model.bin"))) == newPayload
+            && retainedNewModel.map {
+                failureDescription.contains(root.appendingPathComponent($0.lastPathComponent).path)
+                    && (try? Data(contentsOf: $0.appendingPathComponent("new-model.bin"))) == newPayload
             } == true
             && !parentEntries.contains(where: { $0.lastPathComponent.hasPrefix(".vosr-coreml-stage-") })
     }
@@ -728,8 +751,10 @@ extension SelfTest {
         beforeCompletionWasCancelled: Bool,
         afterCompletionReturnedSuccess: Bool
     ) {
-        let destination = FileManager.default.temporaryDirectory
-            .appendingPathComponent("jgv-already-installed-\(UUID().uuidString)", isDirectory: true)
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jgv-already-installed-\(UUID())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let destination = root.appendingPathComponent("models/vosr-coreml", isDirectory: true)
         let beforeCompletionWasCancelled: Bool
         do {
             _ = try GenerativeModelInstaller.completeAlreadyInstalledForCancellationTest(

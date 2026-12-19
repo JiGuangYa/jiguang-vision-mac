@@ -3,7 +3,17 @@ import JiGuangVisionCore
 import SwiftUI
 
 enum JiGuangInstanceLease {
-    static let shared = ProcessLifetimeLease(fileURL: leaseURL())
+    // The delegate and AppModel can initialize in either order. Migrate once,
+    // before the first model lookup, only in the process owning the lease.
+    static let shared: ProcessLifetimeLease = {
+        let lease = ProcessLifetimeLease(fileURL: leaseURL())
+        let environment = ProcessInfo.processInfo.environment
+        if lease.isHeld, (environment["JGV_UI_SMOKE_TEST_ROOT"] ?? "").isEmpty,
+           environment["JGV_ISOLATED_TOOL_DISCOVERY"] != "1" {
+            ToolLocator.migrateLegacyGenerativeModelsIfNeeded()
+        }
+        return lease
+    }()
 
     private static func leaseURL() -> URL {
         if let smokeRoot = ProcessInfo.processInfo.environment["JGV_UI_SMOKE_TEST_ROOT"],
@@ -206,6 +216,20 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
+enum JiGuangVisionMain {
+    @MainActor
+    static func main() {
+        // dyld has loaded the executable. Exercise Core without constructing
+        // the SwiftUI app, its delegate, or the process lease.
+        if CommandLine.arguments.dropFirst().contains("--jgv-release-launch-probe") {
+            _ = MediaProcessor()
+            print("JGV_RELEASE_LAUNCH_PROBE_OK")
+            return
+        }
+        JiGuangVisionMacApp.main()
+    }
+}
+
 struct JiGuangVisionMacApp: App {
     @NSApplicationDelegateAdaptor(JiGuangApplicationDelegate.self) private var appDelegate
     @StateObject private var model = AppModel()

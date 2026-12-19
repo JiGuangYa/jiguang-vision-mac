@@ -13,12 +13,25 @@ extension MediaProcessor {
         expectedFPS: Double,
         expectedFrameCount: Int? = nil
     ) async throws {
+        guard (1...4).contains(expectedScale) else {
+            throw ProcessorError.invalidOptions("视频验收倍率必须在 1–4 之间")
+        }
+        guard expectedFPS.isFinite, Self.videoFrameRateRange.contains(expectedFPS) else {
+            throw ProcessorError.invalidOptions("视频验收帧率超出有效范围")
+        }
+        if let expectedFrameCount, !Self.videoFrameCountRange.contains(expectedFrameCount) {
+            throw ProcessorError.invalidOptions("视频验收帧数必须在 1–\(Self.videoFrameCountRange.upperBound) 之间")
+        }
         let tools = ToolLocator.discover()
         guard let ffmpeg = tools.ffmpeg, let ffprobe = tools.ffprobe else {
             throw ProcessorError.missingTools("缺少 FFmpeg/FFprobe")
         }
         let inputProbe = try await probe(input, ffprobe: ffprobe)
-        let expectedFrames = expectedFrameCount ?? max(1, Int((inputProbe.duration * expectedFPS).rounded()))
+        guard let expectedFrames = expectedFrameCount ?? Self.estimatedFrameCount(
+            duration: inputProbe.duration, fps: expectedFPS
+        ) else {
+            throw ProcessorError.invalidOptions("视频时长与预期帧率算出的帧数超出有效范围")
+        }
         try await validateVideoOutput(
             output,
             input: input,
@@ -132,22 +145,10 @@ extension MediaProcessor {
         guard input.audioStreamCount == output.audioStreamCount else {
             return "输入含 \(input.audioStreamCount) 条音轨，输出只有 \(output.audioStreamCount) 条"
         }
+        // Like the muxer's -t, the cutoff is relative to the container start.
+        // The video stream duration alone excludes any leading audio.
+        let cutoff = muxVideoStartOffset(for: output) + output.duration
         for index in 0..<input.audioStreamCount {
-            let inputDuration = input.audioStreamDurations.indices.contains(index)
-                ? input.audioStreamDurations[index] : 0
-            let outputDuration = output.audioStreamDurations.indices.contains(index)
-                ? output.audioStreamDurations[index] : 0
-            if inputDuration > 0, outputDuration > 0 {
-                let expectedDuration = min(inputDuration, output.duration)
-                let tolerance = max(0.35, expectedDuration * 0.01)
-                if abs(outputDuration - expectedDuration) > tolerance {
-                    return String(
-                        format: "第 %d 条音轨时长漂移：应约 %.3f 秒，实际 %.3f 秒",
-                        index + 1, expectedDuration, outputDuration
-                    )
-                }
-            }
-
             let inputStart = input.audioStreamStartTimes.indices.contains(index)
                 ? input.audioStreamStartTimes[index] : input.videoStartTime
             let outputStart = output.audioStreamStartTimes.indices.contains(index)
@@ -159,6 +160,29 @@ extension MediaProcessor {
                     format: "第 %d 条音轨起点漂移：输入偏移 %.3f 秒，输出偏移 %.3f 秒",
                     index + 1, inputOffset, outputOffset
                 )
+            }
+
+            let inputDuration = input.audioStreamDurations.indices.contains(index)
+                ? input.audioStreamDurations[index] : 0
+            let outputDuration = output.audioStreamDurations.indices.contains(index)
+                ? output.audioStreamDurations[index] : 0
+            if inputDuration > 0, outputDuration > 0 {
+                let start = max(0, outputStart - output.containerStartTime)
+                let expectedDuration = min(inputDuration, max(0, cutoff - start))
+                func matches(_ expected: Double) -> Bool {
+                    abs(outputDuration - expected) <= max(0.35, expected * 0.01)
+                }
+                // A container duration cannot tell us whether leading audio
+                // reached the mux cutoff. Also accept the old video-only cap
+                // for that track, with each expectation's own tolerance.
+                let matchesEstimate = input.estimatedAudioDurationIndices.contains(index)
+                    && matches(min(inputDuration, output.duration))
+                if !matches(expectedDuration) && !matchesEstimate {
+                    return String(
+                        format: "第 %d 条音轨时长漂移：应约 %.3f 秒，实际 %.3f 秒",
+                        index + 1, expectedDuration, outputDuration
+                    )
+                }
             }
         }
         return nil

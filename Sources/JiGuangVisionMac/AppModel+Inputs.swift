@@ -253,24 +253,23 @@ extension AppModel {
         fileScanDetail = resetStatus ? "" : "文件夹扫描已取消"
     }
 
+    var currentQueue: MediaQueueState {
+        MediaQueueState(files: selectedFiles, folderDiscoveredInputPaths: folderDiscoveredInputPaths, browsingURL: browsingURL)
+    }
+
     func applyChangedOutputDirectoryBoundary() {
         let interruptedScan = fileScanTask != nil || isScanningFiles
         if interruptedScan { cancelFileScan(resetStatus: true) }
 
         var removedCount = 0
         if let outputDirectory = options.outputDirectory?.standardizedFileURL {
-            let filtered = MediaFileDiscovery.excludingDiscoveredInputs(
-                selectedFiles,
-                discoveredPaths: folderDiscoveredInputPaths,
-                excludedSubtrees: [outputDirectory]
-            )
-            selectedFiles = filtered.kept
-            removedCount = filtered.removed.count
-            folderDiscoveredInputPaths.subtract(
-                filtered.removed.map { $0.standardizedFileURL.path }
-            )
+            let filtered = parkedQueues.applyOutputBoundary(outputDirectory, current: currentQueue)
+            removedCount = filtered.removedCount
+            if filtered.queue.files.count != selectedFiles.count {
+                selectedFiles = filtered.queue.files
+                folderDiscoveredInputPaths = filtered.queue.folderDiscoveredInputPaths
+            }
         }
-        retainFolderDiscoveryMarkersForCurrentQueue()
 
         guard interruptedScan || removedCount > 0 else { return }
         closePreview()
@@ -298,27 +297,12 @@ extension AppModel {
             return
         }
 
-        let outgoing = ParkedMediaQueue(
-            files: selectedFiles,
-            folderDiscoveredInputPaths: folderDiscoveredInputPaths,
-            browsingURL: browsingURL
-        )
-        let incoming: ParkedMediaQueue
-        if oldMode.expectsImages {
-            parkedImageQueue = outgoing
-            incoming = parkedVideoQueue
-        } else {
-            parkedVideoQueue = outgoing
-            incoming = parkedImageQueue
-        }
-
-        selectedFiles = incoming.files.filter { SupportedMedia.accepts($0, for: newMode) }
         // Each media family has its own browsing cursor. An index in the
         // outgoing queue does not identify the user's choice in this queue.
-        browsingURL = incoming.browsingURL.flatMap { selectedFiles.contains($0) ? $0 : nil }
-            ?? selectedFiles.first
-        let selectedPaths = Set(selectedFiles.map { $0.standardizedFileURL.path })
-        folderDiscoveredInputPaths = incoming.folderDiscoveredInputPaths.intersection(selectedPaths)
+        let incoming = parkedQueues.swap(outgoing: currentQueue, from: oldMode).supported(in: newMode)
+        selectedFiles = incoming.files
+        browsingURL = incoming.browsingURL
+        folderDiscoveredInputPaths = incoming.folderDiscoveredInputPaths
     }
 
     func selectBrowsingFile(_ url: URL) {
