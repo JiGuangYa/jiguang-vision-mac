@@ -37,32 +37,12 @@ extension MediaProcessor {
         // folder on each resume.
         do {
             try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+            try preflightFaithfulImageSpace(inputs: inputs, options: options, outputDirectory: outputDirectory)
         } catch {
             try rethrowIfCancelled(error)
             return failedFaithfulImageBatch(inputs: inputs, error: error, progress: progress)
         }
         let inferenceScale = options.model.inferenceScale(for: options.scale)
-        // Check the whole group's temporary and output bytes before writing
-        // anything, so a nearly full disk fails this group with a readable
-        // message instead of filling up mid-inference.
-        let requiredBytes = Self.faithfulImageGroupRequiredBytes(
-            sourceSizes: inputs.compactMap { input in
-                (try? ImageQualityAuditor.orientedPixelSize(at: input)).map { (width: $0.width, height: $0.height) }
-            },
-            scale: options.scale,
-            inferenceScale: inferenceScale
-        )
-        let availableBytes = availableSpace(at: outputDirectory)
-        guard requiredBytes <= availableBytes else {
-            return failedFaithfulImageBatch(
-                inputs: inputs,
-                error: ProcessorError.insufficientSpace(
-                    requiredGB: Double(requiredBytes) / 1_000_000_000,
-                    availableGB: Double(availableBytes) / 1_000_000_000
-                ),
-                progress: progress
-            )
-        }
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-batch-\(UUID().uuidString)", isDirectory: true)
         let preparedDirectory = workRoot.appendingPathComponent("prepared", isDirectory: true)
         let isolatedDirectory = workRoot.appendingPathComponent("isolated", isDirectory: true)
@@ -174,6 +154,13 @@ extension MediaProcessor {
             ))
         }
 
+        func rethrowIfBatchAbort(_ error: Error) throws {
+            if error is CancellationError || (error as? ProcessorError)?.requiresBatchAbort == true {
+                throw error
+            }
+            try checkCancellation()
+        }
+
         if !items.isEmpty {
             try checkCancellation()
             let groupedItems = items.filter { !$0.isolated }
@@ -200,8 +187,7 @@ extension MediaProcessor {
                         progress: progress
                     )
                 } catch {
-                    try rethrowIfCancelled(error)
-                    try checkCancellation()
+                    try rethrowIfBatchAbort(error)
                     if case ProcessorError.processFailed = error {
                         // One file can make the engine exit for the whole
                         // folder (a decoder crash, or memory errors after
@@ -221,8 +207,15 @@ extension MediaProcessor {
                 }
             }
             if !singleItems.isEmpty {
-                // A failed directory run removes the inference folder.
-                try FileManager.default.createDirectory(at: inferenceDirectory, withIntermediateDirectories: true)
+                // A failed directory run removes the inference folder. Only
+                // pending single-file attempts depend on recreating it.
+                do {
+                    try FileManager.default.createDirectory(at: inferenceDirectory, withIntermediateDirectories: true)
+                } catch {
+                    try rethrowIfBatchAbort(error)
+                    singleItems.forEach { markInferenceFailed($0, error) }
+                    singleItems.removeAll()
+                }
                 for (offset, item) in singleItems.enumerated() {
                     try checkCancellation()
                     let stage = "AI 逐张图片超分 · \(offset + 1)/\(singleItems.count)"
@@ -240,7 +233,7 @@ extension MediaProcessor {
                             progress: progress
                         )
                     } catch {
-                        try rethrowIfCancelled(error)
+                        try rethrowIfBatchAbort(error)
                         if case ProcessorError.processFailed = error {
                             FaithfulEngineFailureMemory.shared.record(item.input)
                         }
@@ -584,6 +577,9 @@ extension MediaProcessor {
             throw ProcessorError.missingTools(tools.missingSummary(for: .imageUpscale, options: options))
         }
         let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory)
+        if !options.requiresPhotoFidelityProcessing(for: input) {
+            try preflightFaithfulImageSpace(inputs: [input], options: options, outputDirectory: outputDirectory)
+        }
         let output = outputDirectory.appendingPathComponent("\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.imageOutputSizing.fileSuffix(scale: options.scale))")
             .appendingPathExtension(options.imageOutputFormat.fileExtension)
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-\(UUID().uuidString)", isDirectory: true)
