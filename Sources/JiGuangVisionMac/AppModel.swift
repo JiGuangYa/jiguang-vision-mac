@@ -71,7 +71,7 @@ final class AppModel: ObservableObject {
             saveSettings()
         }
     }
-    @Published var toolStatus = ToolLocator.discover()
+    @Published var toolStatus: ToolchainStatus
     @Published var isProcessing = false {
         didSet {
             // A finished run may have recorded this Mac's speed.
@@ -169,6 +169,7 @@ final class AppModel: ObservableObject {
     ) {
         self.dialogs = dialogs
         let processInstanceLease = JiGuangInstanceLease.shared
+        self.toolStatus = ToolLocator.discover()
         let uiSmokeTestRoot = ProcessInfo.processInfo.environment["JGV_UI_SMOKE_TEST_ROOT"]
             .map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL }
         // Native UI tests must never install into the user's real model store.

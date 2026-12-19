@@ -65,14 +65,9 @@ extension SelfTest {
             into: &failures
         )
 
-        let suiteName = "jgv-selftest-calibration-\(UUID().uuidString)"
-        if let suite = UserDefaults(suiteName: suiteName) {
-            AIUpscaleCalibrationStore(defaults: suite).record(AIUpscaleCostSample(key: animeX4, secondsPerInputMegapixel: 1.2))
-            let reloaded = AIUpscaleCalibrationStore(defaults: suite).secondsPerInputMegapixel(for: animeX4)
-            suite.removePersistentDomain(forName: suiteName)
-            check(reloaded == 1.2, "本机实测速度写入偏好设置后，下次启动仍可读取", into: &failures)
-        } else {
-            check(false, "本机实测速度写入偏好设置后，下次启动仍可读取", into: &failures)
-        }
+        let backend = InMemorySettingsBackend()
+        AIUpscaleCalibrationStore(backend: backend).record(AIUpscaleCostSample(key: animeX4, secondsPerInputMegapixel: 1.2))
+        let reloaded = AIUpscaleCalibrationStore(backend: backend).secondsPerInputMegapixel(for: animeX4)
+        check(reloaded == 1.2, "本机实测速度跨存储实例恢复", into: &failures)
     }
 }
