@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import JiGuangVisionCore
@@ -199,7 +200,11 @@ private enum DeflateBomb {
 extension SelfTest {
     static func runArchiveHardeningTests(into failures: inout [String]) async {
         let manager = FileManager.default
-        let root = manager.temporaryDirectory
+        // Foundation may ignore a test runner's private TMPDIR on macOS.
+        let temporary = ProcessInfo.processInfo.environment["TMPDIR"].flatMap {
+            $0.hasPrefix("/") ? URL(fileURLWithPath: $0, isDirectory: true) : nil
+        } ?? manager.temporaryDirectory
+        let root = temporary
             .appendingPathComponent("jgv-archive-hardening-\(UUID().uuidString)", isDirectory: true)
         try? manager.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? manager.removeItem(at: root) }
@@ -558,8 +563,17 @@ extension SelfTest {
     private static func runBackupPruningTests(root: URL, into failures: inout [String]) async {
         do {
             try checkShellBackupSource(in: root, into: &failures)
+            try checkShellLinkedBackups(in: root, into: &failures)
         } catch {
             failures.append("Shell 安装源夹具：\(error.localizedDescription)")
+        }
+        for scenario in LinkedDestinationCase.allCases {
+            do {
+                let passed = try await installWithLinkedDestination(scenario, in: root)
+                check(passed, scenario.rawValue, into: &failures)
+            } catch {
+                failures.append("\(scenario.rawValue)：\(error.localizedDescription)")
+            }
         }
         for scenario in BackupInstallCase.allCases {
             do {
@@ -648,6 +662,70 @@ extension SelfTest {
         (try? Data(contentsOf: backup.appendingPathComponent("payload"))) == Data(backup.lastPathComponent.utf8)
     }
 
+    private static func writeModelFixture(at bundle: URL) throws {
+        for path in GenerativeModelInstaller.productionBundleRelativePathsForTest {
+            let file = bundle.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(path.utf8).write(to: file)
+        }
+    }
+
+    private nonisolated static func matchesModelFixture(_ directory: URL) -> Bool {
+        GenerativeModelInstaller.productionBundleRelativePathsForTest.allSatisfy {
+            (try? Data(contentsOf: directory.appendingPathComponent($0))) == Data($0.utf8)
+        }
+    }
+
+    private enum LinkedDestinationCase: String, CaseIterable {
+        case direct = "正式目录链接到有效旧备份时保留该备份并清理无关备份"
+        case chain = "正式目录经另一份备份内的中间链接访问模型时保留整条路径"
+        case replace = "原子替换无效正式链接后新目录完整，归档的旧链接仍可访问"
+        case lostTarget = "复核时旧链接目标消失，跳过本次备份清理"
+    }
+
+    private static func installWithLinkedDestination(_ scenario: LinkedDestinationCase, in root: URL) async throws -> Bool {
+        let manager = FileManager.default
+        let parent = root.appendingPathComponent(scenario.rawValue, isDirectory: true)
+        let history = try makeBackupHistory(in: parent)
+        let source = parent.appendingPathComponent("external", isDirectory: true)
+        let destination = parent.appendingPathComponent("vosr-coreml", isDirectory: true)
+        try writeModelFixture(at: source)
+        if scenario == .direct || scenario == .chain { try writeModelFixture(at: history[0]) }
+        var link = history[0].lastPathComponent
+        if scenario == .chain {
+            try manager.createSymbolicLink(at: history[1].appendingPathComponent("bridge"), withDestinationURL: history[0])
+            link = history[1].lastPathComponent + "/bridge"
+        }
+        try manager.createSymbolicLink(atPath: destination.path, withDestinationPath: link)
+        let result = try await GenerativeModelInstaller().installForTest(
+            from: source, destination: destination, extractionParent: root, availableCapacity: { _ in .max }
+        ) { directory in
+            guard matchesModelFixture(directory) else { throw GenerativeModelInstallError.checksumMismatch("fixture") }
+            if scenario == .lostTarget && directory == destination {
+                // The old target disappears between the swap and pruning.
+                try FileManager.default.removeItem(at: history[0])
+            }
+        }
+        guard matchesModelFixture(destination), matchesModelFixture(source), backupIntact(history[2]) else { return false }
+        if scenario == .replace || scenario == .lostTarget {
+            guard !result.wasAlreadyInstalled, let backup = result.backupURL,
+                  (try? manager.destinationOfSymbolicLink(atPath: destination.path)) == nil,
+                  try manager.destinationOfSymbolicLink(atPath: backup.path) == link else { return false }
+            if scenario == .lostTarget { return !manager.fileExists(atPath: backup.path) && backupIntact(history[1]) }
+            return backupIntact(history[0]) && !manager.fileExists(atPath: history[1].path)
+                && (try? Data(contentsOf: backup.appendingPathComponent("payload"))) == Data(link.utf8)
+        }
+        return result.wasAlreadyInstalled && result.backupURL == nil
+            && (try? manager.destinationOfSymbolicLink(atPath: destination.path)) == link
+            && backupIntact(history[0])
+            && (scenario == .chain ? backupIntact(history[1]) : !manager.fileExists(atPath: history[1].path))
+    }
+
+    private static var shellInstaller: URL {
+        URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("scripts/install-generative-models.sh")
+    }
+
     private static func checkShellBackupSource(in root: URL, into failures: inout [String]) throws {
         let home = root.appendingPathComponent("shell-home", isDirectory: true)
         let parent = home.appendingPathComponent("Library/Application Support/JiGuang Vision Mac/models", isDirectory: true)
@@ -655,14 +733,94 @@ extension SelfTest {
         try FileManager.default.createDirectory(
             at: backups[0].appendingPathComponent("VOSRSD2Encoder.mlmodelc"), withIntermediateDirectories: false
         )
-        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("scripts/install-generative-models.sh")
+        let (status, message) = try runShellInstaller(shellInstaller, source: backups[0], home: home)
+        check(
+            status == 1 && message.contains("模型校验失败") && backups.allSatisfy(backupIntact),
+            "Shell 安装器在临时 HOME 校验失败时保留最老的安装源及其他备份",
+            into: &failures
+        )
+    }
+
+    private enum ShellLinkCase: String, CaseIterable {
+        case target = "Shell 保留正式目录链接经过的旧备份"
+        case package = "Shell 保留外层模型包入口经过的旧备份"
+        case replace = "Shell 替换正式链接后新目录完整，归档的旧链接仍可访问"
+        case dangling = "Shell 归档的旧链接无法解析时跳过本次备份清理"
+    }
+
+    private static func checkShellLinkedBackups(in root: URL, into failures: inout [String]) throws {
+        let manager = FileManager.default
+        // Run the installer with a tiny manifest and keep its optional CLI lookup inside the fixture.
+        let project = root.appendingPathComponent("shell-project", isDirectory: true)
+        let script = project.appendingPathComponent("scripts/install-generative-models.sh")
+        let manifest = project.appendingPathComponent("Resources/VOSR-COREML-MANIFEST.json")
+        try manager.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try manager.createDirectory(at: manifest.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try String(contentsOf: shellInstaller, encoding: .utf8)
+            .replacingOccurrences(of: "/Applications/", with: "$HOME/Applications/")
+            .write(to: script, atomically: true, encoding: .utf8)
+        let artifacts = GenerativeModelInstaller.productionBundleRelativePathsForTest
+            .filter { $0.contains(".mlmodelc/") }
+            .map { path -> [String: Any] in
+                let hash = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
+                return ["path": path, "bytes": path.utf8.count, "sha256": hash]
+            }
+        try JSONSerialization.data(withJSONObject: ["artifacts": artifacts]).write(to: manifest)
+        let external = project.appendingPathComponent("external", isDirectory: true)
+        try writeModelFixture(at: external)
+        for scenario in ShellLinkCase.allCases {
+            let home = project.appendingPathComponent(scenario.rawValue, isDirectory: true)
+            let parent = home.appendingPathComponent("Library/Application Support/JiGuang Vision Mac/models", isDirectory: true)
+            let history = try makeBackupHistory(in: parent)
+            let target = parent.appendingPathComponent("vosr-coreml", isDirectory: true)
+            let source = home.appendingPathComponent("source", isDirectory: true)
+            let entry = scenario == .package ? source.appendingPathComponent("models/vosr-coreml", isDirectory: true) : target
+            if scenario == .package {
+                try writeModelFixture(at: target)
+                try manager.createDirectory(at: entry.deletingLastPathComponent(), withIntermediateDirectories: true)
+            } else {
+                try writeModelFixture(at: source)
+            }
+            if scenario == .dangling {
+                try manager.createSymbolicLink(at: target, withDestinationURL: home.appendingPathComponent("missing"))
+            } else if scenario == .replace {
+                try manager.createSymbolicLink(at: target, withDestinationURL: history[0])
+            } else {
+                let bridge = history[0].appendingPathComponent("bridge")
+                try manager.createSymbolicLink(at: bridge, withDestinationURL: external)
+                try manager.createSymbolicLink(at: entry, withDestinationURL: bridge)
+            }
+            let (status, message) = try runShellInstaller(script, source: source, home: home)
+            let expectedResult: Bool
+            if scenario == .dangling {
+                expectedResult = message.contains("旧模型已备份到") && backupIntact(history[1])
+            } else if scenario == .replace {
+                let entries = try manager.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
+                expectedResult = message.contains("旧模型已备份到") && entries.contains {
+                    $0.lastPathComponent.hasPrefix("vosr-coreml.previous.")
+                        && (try? manager.destinationOfSymbolicLink(atPath: $0.path)) == history[0].path
+                        && manager.fileExists(atPath: $0.appendingPathComponent("payload").path)
+                }
+            } else {
+                expectedResult = message.contains("无需替换") && matchesModelFixture(entry)
+            }
+            check(
+                status == 0 && expectedResult && matchesModelFixture(target)
+                    && backupIntact(history[0]) && backupIntact(history[2])
+                    && (scenario == .dangling || !manager.fileExists(atPath: history[1].path)),
+                scenario.rawValue,
+                into: &failures
+            )
+        }
+    }
+
+    private static func runShellInstaller(_ script: URL, source: URL, home: URL) throws -> (Int32, String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = [script.path, backups[0].path]
+        process.arguments = [script.path, source.path]
         process.environment = [
             "HOME": home.path, "CFFIXED_USER_HOME": home.path, "TMPDIR": home.path,
-            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "JGV_ISOLATED_TOOL_DISCOVERY": "1",
         ]
         let output = Pipe()
         process.standardOutput = output
@@ -670,11 +828,7 @@ extension SelfTest {
         try process.run()
         let message = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         process.waitUntilExit()
-        check(
-            process.terminationStatus == 1 && message.contains("模型校验失败") && backups.allSatisfy(backupIntact),
-            "Shell 安装器在临时 HOME 校验失败时保留最老的安装源及其他备份",
-            into: &failures
-        )
+        return (process.terminationStatus, message)
     }
 
     private enum BackupInstallCase: String, CaseIterable, Sendable {
@@ -699,14 +853,7 @@ extension SelfTest {
         let bundle = scenario == .nested || scenario == .aliasInBackup
             ? history[0].appendingPathComponent("nested", isDirectory: true) : history[0]
         let paths = GenerativeModelInstaller.productionBundleRelativePathsForTest
-        for path in paths {
-            let file = bundle.appendingPathComponent(path)
-            try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data(path.utf8).write(to: file)
-        }
-        @Sendable func matches(_ directory: URL) -> Bool {
-            paths.allSatisfy { (try? Data(contentsOf: directory.appendingPathComponent($0))) == Data($0.utf8) }
-        }
+        try writeModelFixture(at: bundle)
         let source: URL
         let archive = history[0].appendingPathComponent("source.zip")
         var originalZIP: Data?
@@ -747,7 +894,7 @@ extension SelfTest {
             result = try await installer.installForTest(
                 from: source, destination: destination, extractionParent: root, availableCapacity: { _ in .max }
             ) { directory in
-                guard matches(directory), !(scenario == .postCheck && directory == destination) else {
+                guard matchesModelFixture(directory), !(scenario == .postCheck && directory == destination) else {
                     throw GenerativeModelInstallError.checksumMismatch("fixture")
                 }
             }
@@ -761,16 +908,16 @@ extension SelfTest {
         }
         if let originalZIP {
             guard try Data(contentsOf: source) == originalZIP else { return false }
-        } else if !matches(source) {
+        } else if !matchesModelFixture(source) {
             return false
         }
-        guard matches(bundle), backupIntact(history[0]) else { return false }
+        guard matchesModelFixture(bundle), backupIntact(history[0]) else { return false }
         let remaining = try manager.contentsOfDirectory(atPath: parent.path).filter { $0.hasPrefix("vosr-coreml.previous.") }
         guard let result else {
             return remaining.count == 3 && history.allSatisfy(backupIntact)
                 && (try? Data(contentsOf: destination.appendingPathComponent("old"))) == old
         }
-        guard scenario != .postCheck, matches(destination),
+        guard scenario != .postCheck, matchesModelFixture(destination),
               result.wasAlreadyInstalled == (scenario == .installed) else { return false }
         if scenario == .first || scenario == .installed {
             return result.backupURL == nil && remaining.count == 2 && backupIntact(history[2])

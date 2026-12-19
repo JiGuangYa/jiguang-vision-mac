@@ -562,6 +562,14 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
             throw GenerativeModelInstallError.bundleNotFound
         }
         let protectedSources = [source, resolvedSource, bundleRoot, bundleRoot.resolvingSymlinksInPath()]
+        func pruneBackups(after result: GenerativeModelInstallResult) {
+            // Resolve the live destination after verification. A swap moves the old
+            // link itself to the backup name, so follow that chain there as well.
+            var paths = protectedSources + [destination, destination.resolvingSymlinksInPath()]
+            if let backup = result.backupURL { paths.append(backup) }
+            Self.pruneSupersededBackups(in: destinationParent, keeping: result.backupURL, protecting: paths)
+        }
+
         progress(.init(fraction: 0.28, stage: "校验模型", detail: "核对 16 个 Core ML 文件的大小与 SHA-256"))
         try await Task.detached(priority: .userInitiated) {
             try cancellation.checkCancellation()
@@ -585,7 +593,7 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
                 at: destination,
                 cancellation: cancellation
             )
-            Self.pruneSupersededBackups(in: destinationParent, keeping: nil, protecting: protectedSources)
+            pruneBackups(after: result)
             progress(.init(fraction: 1, stage: "模型已安装", detail: "现有模型与所选模型包完全一致"))
             return result
         }
@@ -620,7 +628,7 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
                 try operations.validateBundle(installedURL, {})
             }
         }.value
-        Self.pruneSupersededBackups(in: destinationParent, keeping: result.backupURL, protecting: protectedSources)
+        pruneBackups(after: result)
         if let warning = result.warning {
             progress(.init(fraction: 1, stage: "模型安装完成（有警告）", detail: warning))
         } else {
@@ -1217,11 +1225,11 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         }
     }
 
-    /// A selected link, intermediate links, and their target can all be in
+    /// Source and destination links, intermediate links and their targets can be in
     /// different backups. Walk their parents by file identity, including
     /// relative link targets. If a path has disappeared, skip this cleanup.
-    private static func sourceDirectories(for sources: [URL]) -> [(dev_t, ino_t)]? {
-        var pending = sources.map(\.path)
+    private static func protectedDirectories(for paths: [URL]) -> [(dev_t, ino_t)]? {
+        var pending = paths.map(\.path)
         var visited = Set<String>()
         var directories: [(dev_t, ino_t)] = []
         while var path = pending.popLast() {
@@ -1230,7 +1238,8 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
                 var status = stat()
                 guard Darwin.lstat(path, &status) == 0 else { return nil }
                 if status.st_mode & S_IFMT == S_IFLNK {
-                    guard let link = try? FileManager.default.destinationOfSymbolicLink(atPath: path) else { return nil }
+                    guard FileManager.default.fileExists(atPath: path),
+                          let link = try? FileManager.default.destinationOfSymbolicLink(atPath: path) else { return nil }
                     pending.append(link.hasPrefix("/") ? link : parent + "/" + link)
                 } else if status.st_mode & S_IFMT == S_IFDIR {
                     directories.append((status.st_dev, status.st_ino))
@@ -1242,14 +1251,14 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
     }
 
     /// After successful verification, under the destination lock, retain the
-    /// just-created backup (or the newest by timestamp) and any source trees.
+    /// just-created backup (or the newest by timestamp) and all required paths.
     /// Unknown names, links and failed removals are left alone.
     @discardableResult
     private static func pruneSupersededBackups(
-        in parent: URL, keeping preserved: URL?, protecting sources: [URL] = []
+        in parent: URL, keeping preserved: URL?, protecting paths: [URL] = []
     ) -> [URL] {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: parent.path),
-              let ancestors = sourceDirectories(for: sources) else { return [] }
+              let ancestors = protectedDirectories(for: paths) else { return [] }
         let backups: [(url: URL, timestamp: TimeInterval, protected: Bool)] = names.compactMap { name in
             guard let timestamp = backupTimestamp(fromName: name) else { return nil }
             let url = parent.appendingPathComponent(name, isDirectory: true)
@@ -1347,19 +1356,17 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         let parent = destination.deletingLastPathComponent()
         guard manager.fileExists(atPath: parent.path) else { return [] }
 
-        let destinationEntries: [URL]
+        let destinationEntries: [String]
         if manager.fileExists(atPath: destination.path) {
-            destinationEntries = try manager.contentsOfDirectory(
-                at: destination,
-                includingPropertiesForKeys: nil,
-                options: [.skipsSubdirectoryDescendants]
-            )
+            // The URL enumerator can reject a directory symlink with ENOTDIR.
+            // Follow the root as bundle validation does, keeping the original path for the swap.
+            destinationEntries = try manager.contentsOfDirectory(atPath: destination.path)
         } else {
             destinationEntries = []
         }
-        let markers = destinationEntries.compactMap { marker -> (URL, String)? in
-            guard let identifier = transactionID(fromMarkerName: marker.lastPathComponent) else { return nil }
-            return (marker, identifier)
+        let markers = destinationEntries.compactMap { name -> (URL, String)? in
+            guard let identifier = transactionID(fromMarkerName: name) else { return nil }
+            return (destination.appendingPathComponent(name), identifier)
         }
         var recoveredBackups: [URL] = []
         for (marker, identifier) in markers {

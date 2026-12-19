@@ -285,11 +285,11 @@ backup_timestamp() {
 }
 
 # After verification keep the new backup (or the newest by timestamp), plus
-# any backup containing the selected path, its real target or the bundle.
+# backups needed by the selected source, bundle entry or installed model.
 prune_backups() {
   local preserved="$1" candidate name timestamp index removed=0
   local kept="" kept_timestamp=-1 kept_name=""
-  local selected="$source_path" resolved ancestor link seen
+  local selected="$source_path" resolved resolved_target ancestor link seen
   local -a backups=() timestamps=() protected=() pending=()
   for candidate in "$model_parent/$backup_prefix"*; do
     [[ -d "$candidate" && ! -L "$candidate" ]] || continue
@@ -301,8 +301,11 @@ prune_backups() {
   (( ${#backups[@]} > 1 )) || return 0
   [[ "$selected" == /* ]] || selected="$PWD/$selected"
   resolved="$(realpath "$selected" 2>/dev/null)" || return 0
+  resolved_target="$(realpath "$target" 2>/dev/null)" || return 0
   # An intermediate link may itself be stored in another backup.
-  pending=("$selected" "$resolved" "$bundle_root")
+  pending=("$selected" "$resolved" "$bundle_entry" "$bundle_root" "$target" "$resolved_target")
+  # Replacing a symlink moves the link itself to the backup name.
+  if [[ -n "$preserved" ]]; then pending+=("$preserved"); fi
   for (( index = 0; index < ${#pending[@]}; index++ )); do
     ancestor="${pending[$index]}"
     while [[ -n "$ancestor" && "$ancestor" != / ]]; do
@@ -428,6 +431,7 @@ else
   fail "只支持 ZIP 或已解压模型目录：$source_path"
 fi
 
+bundle_entry=""
 bundle_root=""
 for candidate in \
   "$source_root" \
@@ -435,6 +439,7 @@ for candidate in \
   "$source_root/JiGuang-VOSR-CoreML/models/vosr-coreml" \
   "$source_root/SnowLeopard-VOSR-CoreML/models/vosr-coreml"; do
   if [[ -d "$candidate/VOSRSD2Encoder.mlmodelc" ]]; then
+    bundle_entry="$candidate"
     bundle_root="$(cd -P -- "$candidate" && pwd -P)"
     break
   fi
