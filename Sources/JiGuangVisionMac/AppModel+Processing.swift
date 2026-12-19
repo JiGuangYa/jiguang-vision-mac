@@ -10,39 +10,47 @@ extension AppModel {
             retryFailed()
             return
         }
-        let preserveRecoveredOutputs = preservesRecoveredOutputsOnNextStart
-        let inputs = selectedFiles
         Task { @MainActor in
-            if await self.beginProcessing(inputs: inputs, preservingCompletedOutputs: preserveRecoveredOutputs) {
+            if await self.beginProcessing(preservingCompletedOutputs: self.preservesRecoveredOutputsOnNextStart) {
                 self.preservesRecoveredOutputsOnNextStart = false
             }
         }
     }
 
-    var canRetryFailed: Bool {
-        !isProcessing && !isScanningFiles && BatchProcessingFailure.retryableInputs(failedItems, for: mode) != nil
+    var retryPlan: FailedRetryPlan? {
+        guard !isProcessing, !isScanningFiles else { return nil }
+        return FailedRetryPlan(queue: currentQueue, failures: failedItems, mode: mode)
     }
 
+    var canRetryFailed: Bool { retryPlan != nil }
+
     func retryFailed() {
-        guard !isProcessing, !isScanningFiles, !failedItems.isEmpty else { return }
-        guard let retryInputs = BatchProcessingFailure.retryableInputs(failedItems, for: mode) else {
-            alertMessage = "失败项与当前任务类型不符。请切换回原来的\(mode.expectsImages ? "视频" : "图片")任务后再重试。"
-            return
+        Task { @MainActor in
+            guard let plan = self.retryPlan else { return }
+            await self.beginProcessing(retry: plan, preservingCompletedOutputs: true)
         }
-        selectedFiles = retryInputs
-        retainFolderDiscoveryMarkersForCurrentQueue()
-        closePreview()
-        refreshModelRecommendation()
-        Task { @MainActor in await self.beginProcessing(inputs: retryInputs, preservingCompletedOutputs: true) }
+    }
+
+    func finishProcessingQueue(failures: [BatchProcessingFailure] = []) {
+        if let activeRetryPlan {
+            let remaining = activeRetryPlan.remainingQueue(after: failures)
+            self.activeRetryPlan = nil
+            selectedFiles = remaining.files
+            folderDiscoveredInputPaths = remaining.folderDiscoveredInputPaths
+        } else {
+            selectedFiles = failures.map(\.input)
+            retainFolderDiscoveryMarkersForCurrentQueue()
+        }
     }
 
     @discardableResult
-    func beginProcessing(inputs: [URL], preservingCompletedOutputs: Bool) async -> Bool {
-        if let issue = options.validationIssue(for: mode) {
+    func beginProcessing(retry: FailedRetryPlan? = nil, preservingCompletedOutputs: Bool) async -> Bool {
+        let inputs = retry?.inputs ?? selectedFiles
+        if let issue = options.validationIssue(for: mode, inputs: inputs) {
             alertMessage = "处理参数无效：\(issue)"
             return false
         }
-        guard canStart, !inputs.isEmpty else { return false }
+        guard isReadyForProcessing, !inputs.isEmpty else { return false }
         let resumedSession = restoredSessionPendingTakeover.flatMap { restored in
             interruptedSession?.identifier == restored.identifier ? restored : nil
         }
@@ -50,22 +58,22 @@ extension AppModel {
             for input in inputs {
                 do {
                     guard try ProcessingSessionStore.readableRegularFileExists(at: input) else {
-                        alertMessage = "待恢复素材已不存在，任务尚未开始，原恢复记录仍保留。请重新点击“恢复任务”刷新队列：\n\(input.path)"
+                        reportTakeoverPreflightFailure("待恢复素材已不存在", path: input)
                         return false
                     }
                 } catch {
-                    alertMessage = "待恢复素材暂时不可读，任务尚未开始，原恢复记录仍保留：\n\(input.path)\n\(error.localizedDescription)"
+                    reportTakeoverPreflightFailure("待恢复素材暂时不可读", path: input, error: error)
                     return false
                 }
             }
             for output in completedOutputs {
                 do {
                     guard try ProcessingSessionStore.readableRegularFileExists(at: output) else {
-                        alertMessage = "已完成输出在接管前已不存在，任务尚未开始，原恢复记录仍保留。请重新点击“恢复任务”刷新结果：\n\(output.path)"
+                        reportTakeoverPreflightFailure("已完成输出在接管前已不存在", path: output)
                         return false
                     }
                 } catch {
-                    alertMessage = "已完成输出在接管前暂时不可读，任务尚未开始，原恢复记录仍保留：\n\(output.path)\n\(error.localizedDescription)"
+                    reportTakeoverPreflightFailure("已完成输出在接管前暂时不可读", path: output, error: error)
                     return false
                 }
             }
@@ -93,12 +101,12 @@ extension AppModel {
             ? (preservingCompletedOutputs ? completedOutputs : [])
             : completedOutputs
         let selectedMode = mode
-        let selectedOptions = options
+        let executionOptions = options.processingOptions(for: inputs)
         activeProcessingSession = PendingProcessingSession(
             identifier: resumedSession?.identifier ?? UUID(),
             startedAt: resumedSession?.startedAt ?? Date(),
             mode: selectedMode,
-            options: selectedOptions,
+            options: options,
             remainingInputs: inputs,
             completedOutputs: existingOutputs
         )
@@ -122,6 +130,10 @@ extension AppModel {
         if resumedSession != nil {
             interruptedSession = nil
             restoredSessionPendingTakeover = nil
+            takeoverPreflightFailed = false
+        } else {
+            activeRetryPlan = retry
+            if retry != nil { closePreview() }
         }
         continuationSavePending = false
         preservesSessionForTermination = false
@@ -159,7 +171,7 @@ extension AppModel {
                 let report = try await processor.processBatch(
                     inputs: inputs,
                     mode: selectedMode,
-                    options: selectedOptions,
+                    options: executionOptions,
                     encoderFallbackHandler: { [weak self] request in
                         guard let self else { return false }
                         return await self.confirmSoftwareEncoderFallback(request)
@@ -193,30 +205,34 @@ extension AppModel {
                     $0.path.localizedStandardCompare($1.path) == .orderedAscending
                 }
                 self.completedOutputPaths = Set(self.completedOutputs.map { $0.standardizedFileURL.path })
+                let hasDeferredInputs = self.activeRetryPlan?.coversQueue == false
                 if selectedMode.expectsImages {
                     let results = await Task.detached {
                         report.completions.map { completion in
                             let source = inputs.firstIndex(of: completion.input).flatMap { sourceSizes[$0] }
                             let region = source.map {
                                 ImageTargetPlan.plan(sourceWidth: $0.width, sourceHeight: $0.height,
-                                    sizing: selectedOptions.imageOutputSizing, scale: selectedOptions.scale).normalizedSourceRegion
+                                    sizing: executionOptions.imageOutputSizing, scale: executionOptions.scale).normalizedSourceRegion
                             } ?? CGRect(x: 0, y: 0, width: 1, height: 1)
                             return ImageResult(input: completion.input, output: completion.output,
-                                sizing: selectedOptions.imageOutputSizing, sourceRegion: region, completedAt: Date(),
+                                sizing: executionOptions.imageOutputSizing, sourceRegion: region, completedAt: Date(),
                                 sourceSize: source, outputSize: ComparisonImagePipeline.pixelSize(at: completion.output))
                         }
                     }.value
                     self.imageResults.append(contentsOf: results)
                     if self.selectedImageResultID == nil { self.selectedImageResultID = results.first?.id }
-                    if report.failures.isEmpty, !results.isEmpty { self.showsImageResults = true }
+                    if report.failures.isEmpty, !results.isEmpty, !hasDeferredInputs {
+                        self.showsImageResults = true
+                    }
                 }
                 self.failedItems = report.failures
-                self.selectedFiles = report.failures.map(\.input)
-                self.retainFolderDiscoveryMarkersForCurrentQueue()
+                self.finishProcessingQueue(failures: report.failures)
                 self.live.progress = 1
                 if report.failures.isEmpty {
-                    self.live.stage = "全部完成"
-                    self.live.stageDetail = "累计完成 \(self.completedOutputs.count) 个文件"
+                    self.live.stage = hasDeferredInputs ? "重试完成" : "全部完成"
+                    self.live.stageDetail = hasDeferredInputs
+                        ? "还有 \(self.selectedFiles.count) 个素材未参与本次重试，已留在队列中"
+                        : "累计完成 \(self.completedOutputs.count) 个文件"
                 } else if report.outputs.isEmpty {
                     self.live.stage = "本批文件均未完成"
                     self.live.stageDetail = "\(report.failedCount) 个失败；可展开原因后只重试失败项"

@@ -297,12 +297,13 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
 
     public func validationIssue(
         for mode: TaskMode,
+        inputs: [URL]? = nil,
         availableImageFormats: [ImageOutputFormat] = ImageOutputFormat.available
     ) -> String? {
         if mode == .imageUpscale, case .display(let target, _) = imageOutputSizing {
             guard target.isValid else { return "目标显示器尺寸必须在 1–32768 像素之间" }
             guard imageEngine == .faithful else { return "适配显示器目前仅支持忠实超分" }
-            if imageAIStrength != 1 || protectImageText || imageProtectionSelections.contains(where: { !$0.rectangles.isEmpty }) {
+            if hasDisplaySizingConflict(for: inputs) {
                 return "适配显示器暂不能与低 AI 感预设或文字保护同时使用"
             }
         }

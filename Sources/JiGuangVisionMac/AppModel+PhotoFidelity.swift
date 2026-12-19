@@ -31,7 +31,7 @@ extension AppModel {
         var updated = options
         updated.imageProtectionSelections.removeAll { $0.input == selection.input }
         if !selection.rectangles.isEmpty { updated.imageProtectionSelections.append(selection) }
-        if let issue = updated.validationIssue(for: mode) { alertMessage = issue; return false }
+        if let issue = updated.validationIssue(for: mode, inputs: selectedFiles) { alertMessage = issue; return false }
         options = updated
         return true
     }

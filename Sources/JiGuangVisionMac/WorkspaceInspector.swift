@@ -333,8 +333,7 @@ private struct InspectorForm: View {
 
     @ViewBuilder
     private var displaySizingRows: some View {
-        let hasFidelity = model.options.imageAIStrength != 1 || model.options.protectImageText
-            || model.options.imageProtectionSelections.contains { !$0.rectangles.isEmpty }
+        let hasFidelity = model.options.hasDisplaySizingConflict(for: model.selectedFiles)
         Picker("输出尺寸", selection: Binding(
             get: { model.options.imageOutputSizing != .scale },
             set: { model.options.imageOutputSizing = $0 ? .display(selectedDisplayTarget, .fill) : .scale }
@@ -343,8 +342,10 @@ private struct InspectorForm: View {
             Text("适配显示器").tag(true).disabled(hasFidelity)
         }
         .accessibilityIdentifier("settings.imageOutputSizing")
-        if hasFidelity && model.options.imageOutputSizing == .scale {
-            Text("使用适配显示器前，请将 AI 强度恢复为 100%，关闭文字保护并清除手动保护框。")
+        if hasFidelity {
+            Text(model.options.imageOutputSizing == .scale
+                 ? "使用适配显示器前，请将 AI 强度恢复为 100%，关闭文字保护并清除当前队列中的手动保护框。"
+                 : "当前队列的照片保真设置与适配显示器冲突，请切换到“按倍率”后调整。")
                 .font(.caption).foregroundStyle(.secondary)
         }
         if case .display(let target, _) = model.options.imageOutputSizing {
