@@ -3,11 +3,12 @@ import JiGuangVisionCore
 
 extension SelfTest {
     static func runVideoTimelineTests(into failures: inout [String]) async {
-        func probe(video: Double, container: Double = 0, starts: [Double], durations: [Double]) -> MediaProbe {
+        func probe(video: Double, container: Double = 0, starts: [Double], durations: [Double],
+                   estimated: Set<Int> = []) -> MediaProbe {
             MediaProbe(
                 width: 64, height: 48, fps: 24, duration: 10, frameCount: 240, audioStreamCount: starts.count,
                 videoStartTime: video, containerStartTime: container,
-                audioStreamDurations: durations, audioStreamStartTimes: starts
+                audioStreamDurations: durations, audioStreamStartTimes: starts, estimatedAudioDurationIndices: estimated
             )
         }
 
@@ -17,6 +18,19 @@ extension SelfTest {
               "视频 1 秒起、音轨 0 秒起，完整 11 秒音轨通过验收", into: &failures)
         check(MediaProcessor.audioTimelineIssue(input: early, output: clipped)?.contains("时长漂移") == true,
               "视频延后 1 秒时识别被误截到 10 秒的音轨", into: &failures)
+        let estimated = probe(video: 1, starts: [0], durations: [11], estimated: [0])
+        check(MediaProcessor.audioTimelineIssue(input: estimated, output: clipped) == nil
+              && MediaProcessor.audioTimelineIssue(input: estimated, output: early) == nil,
+              "R2-02 画面晚 1 秒，容器兜底 11 秒时接受 10 秒或 11 秒音轨", into: &failures)
+        let between = probe(video: 1, starts: [0], durations: [10.5])
+        let moved = probe(video: 1, starts: [0.3], durations: [10])
+        check(MediaProcessor.audioTimelineIssue(input: estimated, output: between)?.contains("时长漂移") == true
+              && MediaProcessor.audioTimelineIssue(input: estimated, output: moved)?.contains("起点漂移") == true,
+              "R2-02 拒绝同时超出两种时长容差的结果，起点漂移仍单独检查", into: &failures)
+        let mixed = probe(video: 1, starts: [0, 0], durations: [11, 11], estimated: [0])
+        let bothTen = probe(video: 1, starts: [0, 0], durations: [10, 10])
+        check(MediaProcessor.audioTimelineIssue(input: mixed, output: bothTen)?.contains("第 2 条音轨时长漂移") == true,
+              "R2-02 第一轨兜底不放宽第二轨明确的 11 秒时长", into: &failures)
         let overrun = probe(video: 1, starts: [0], durations: [13])
         check(MediaProcessor.audioTimelineIssue(input: overrun, output: early) == nil,
               "提前开始的长音轨按视频尾部裁切", into: &failures)
@@ -65,28 +79,47 @@ extension SelfTest {
                 }
                 check(rejected, "核心验收在读文件前拒绝\(name)", into: &failures)
             }
-            try await checkProbeNumbers(in: directory, into: &failures)
+            let ffprobe = directory.appendingPathComponent("stub-ffprobe")
+            try "#!/bin/sh\nexec /bin/cat \"$0.json\"\n".write(to: ffprobe, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: ffprobe.path)
+            try await checkProbeNumbers(ffprobe: ffprobe, into: &failures)
+            try await checkVideoEstimateWorkloads(ffprobe: ffprobe, into: &failures)
             try await checkVideoCLI(in: directory, into: &failures)
         } catch {
             check(false, "视频验收自检夹具：\(error.localizedDescription)", into: &failures)
         }
     }
 
-    private static func checkProbeNumbers(in directory: URL, into failures: inout [String]) async throws {
-        let ffprobe = directory.appendingPathComponent("ffprobe")
-        try "#!/bin/sh\nexec /bin/cat \"$0.json\"\n".write(to: ffprobe, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: ffprobe.path)
+    private static func checkProbeNumbers(ffprobe: URL, into failures: inout [String]) async throws {
         let processor = MediaProcessor()
+        let input = ffprobe.deletingLastPathComponent().appendingPathComponent("stub.mp4")
         func read(_ video: [String: Any], audio: [String: Any] = [:], format: [String: Any] = [:]) async throws -> MediaProbe {
             var streams = [video.merging(["codec_type": "video"]) { _, new in new }]
             if !audio.isEmpty { streams.append(audio.merging(["codec_type": "audio"]) { _, new in new }) }
             let json = try JSONSerialization.data(withJSONObject: ["streams": streams, "format": format])
             try json.write(to: ffprobe.appendingPathExtension("json"))
-            return try await processor.probe(directory.appendingPathComponent("stub.mp4"), ffprobe: ffprobe)
+            return try await processor.probe(input, ffprobe: ffprobe)
         }
 
         // Keep the fixtures under four frames so no timestamp sample is needed.
         let base: [String: Any] = ["width": 64, "height": 48, "avg_frame_rate": "24", "duration": "0.125"]
+        let delayedVideo: [String: Any] = ["duration": "10", "start_time": "1", "nb_frames": "3"]
+        let container = ["duration": "11"]
+        let estimated = try await read(delayedVideo, audio: ["start_time": "0"], format: container)
+        let tagged = try await read(delayedVideo, audio: ["start_time": "0", "tags": ["DURATION": "00:00:11.000"]])
+        let ten = try await read(delayedVideo, audio: ["start_time": "0", "duration": "10"])
+        let eleven = try await read(delayedVideo, audio: ["start_time": "0", "duration": "11"])
+        check(estimated.audioStreamDurations == [11]
+              && MediaProcessor.audioTimelineIssue(input: estimated, output: ten) == nil
+              && MediaProcessor.audioTimelineIssue(input: eleven, output: ten)?.contains("时长漂移") == true
+              && MediaProcessor.audioTimelineIssue(input: tagged, output: ten)?.contains("时长漂移") == true,
+              "R2-02 探针区分容器兜底与 duration、DURATION 标签明确报告的 11 秒时长", into: &failures)
+        let late = try await read(["duration": "10", "nb_frames": "3"], audio: ["start_time": "2"])
+        let trimmed = try await read(["duration": "10", "nb_frames": "3"], audio: ["start_time": "2", "duration": "8"])
+        check(MediaProcessor.audioTimelineIssue(input: late, output: late) == nil
+              && MediaProcessor.audioTimelineIssue(input: late, output: trimmed) == nil,
+              "R2-02 晚起音轨用视频时长兜底时兼容两种截止点", into: &failures)
+
         let finite: [(String, [String: Any], Int, Bool)] = [
             ("零时长", ["duration": "0"], 1, false),
             ("零帧率", ["avg_frame_rate": "0/1"], 1, false),
@@ -151,10 +184,14 @@ extension SelfTest {
             print("跳过 CLI 参数和视频验收自检：同目录未构建 jgv-cli")
             return
         }
+        var environment = ProcessInfo.processInfo.environment
+        environment["PATH"] = "/usr/bin:/bin"
+        environment["JGV_RESOURCES_DIR"] = directory.path
         func run(_ arguments: [String], expectingError: String? = nil) throws {
             let child = Process()
             child.executableURL = cli
             child.currentDirectoryURL = directory
+            child.environment = environment
             child.arguments = arguments
             let pipe = Pipe()
             child.standardError = pipe
@@ -191,7 +228,13 @@ extension SelfTest {
         let output = directory.appendingPathComponent("muxed.mp4")
         let audit = ["audit-video", source.lastPathComponent, output.lastPathComponent, "--expected-fps"]
         let tools = ToolLocator.discover()
-        if let ffmpeg = tools.ffmpeg, tools.ffprobe != nil {
+        if let ffmpeg = tools.ffmpeg, let ffprobe = tools.ffprobe {
+            // The two parent tools may come from different directories.
+            // Present that exact pair as an isolated resource root for the CLI.
+            let bin = directory.appendingPathComponent("tools", isDirectory: true)
+            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: false)
+            try FileManager.default.createSymbolicLink(at: bin.appendingPathComponent("ffmpeg"), withDestinationURL: ffmpeg)
+            try FileManager.default.createSymbolicLink(at: bin.appendingPathComponent("ffprobe"), withDestinationURL: ffprobe)
             try await makeAuditFixture(ffmpeg: ffmpeg, source: source, output: output, into: &failures)
             try run(audit + ["24"])
         } else {

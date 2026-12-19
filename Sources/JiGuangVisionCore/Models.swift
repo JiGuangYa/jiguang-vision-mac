@@ -479,6 +479,8 @@ public struct MediaProbe: Sendable, Equatable {
     /// before the first video frame moves it below `videoStartTime`.
     public let containerStartTime: Double
     public let audioStreamDurations: [Double]
+    /// Zero-based tracks whose duration came from the container or video.
+    public let estimatedAudioDurationIndices: Set<Int>
     public let audioStreamStartTimes: [Double]
     public let audioStreamCodecs: [String]
 
@@ -496,7 +498,8 @@ public struct MediaProbe: Sendable, Equatable {
         containerStartTime: Double = 0,
         audioStreamDurations: [Double] = [],
         audioStreamStartTimes: [Double] = [],
-        audioStreamCodecs: [String] = []
+        audioStreamCodecs: [String] = [],
+        estimatedAudioDurationIndices: Set<Int> = []
     ) {
         self.width = width
         self.height = height
@@ -508,6 +511,7 @@ public struct MediaProbe: Sendable, Equatable {
         self.videoStartTime = videoStartTime
         self.containerStartTime = containerStartTime
         self.audioStreamDurations = audioStreamDurations
+        self.estimatedAudioDurationIndices = estimatedAudioDurationIndices
         self.audioStreamStartTimes = audioStreamStartTimes
         self.audioStreamCodecs = audioStreamCodecs
     }

@@ -77,6 +77,10 @@ extension SelfTest {
             ("group-split", "B3 同一输出目录的忠实图片按最多 32 张 / 96 MP 分组推理"),
             ("low-space", "B3 分组推理前预检剩余空间，空间不足时只让该组以可读错误失败"),
             ("single-low-space", "R1-07 单张按倍率输出只剩 1 字节时，创建工作目录和调用引擎前即报空间不足"),
+            ("strength-low-space", "R2-03 AI 强度 25% 时预检冻结副本、原生推理和融合图，空间不足只跳过首图"),
+            ("text-low-space", "R2-03 文字保护在登记工作目录前检查空间，后图正常完成"),
+            ("manual-low-space", "R2-03 手动保护框在登记工作目录前检查空间，未框选的后图沿用默认预算"),
+            ("interpolation-low-space", "R2-03 AI 强度 0% 逐图预检，不计入推理和融合图"),
             ("oversized-low-space", "R1-07 两张超出 96 MP 的单图独占运行，空间不足只影响第一个目录"),
             ("tail-low-space", "R1-07 前 32 张正常提交，空间不足时第 33 张不启动推理"),
             ("display-low-space", "R1-07 适配显示器按裁切后尺寸、实际推理倍率和最终尺寸预检空间"),
@@ -319,6 +323,51 @@ extension SelfTest {
                 guard retry.completions.map(\.input) == [input], retry.failures.isEmpty,
                       engineCalls(root) == expectedCalls else {
                     throw ProcessorError.invalidMedia("空间刚好时失败 \(retry.failures.map(\.message))，调用 \(engineCalls(root))")
+                }
+            case "strength-low-space", "text-low-space", "manual-low-space", "interpolation-low-space":
+                // Separate output folders force singleton jobs even with grouping enabled.
+                let inputs = ["A", "B"].map { scenarioRoot.appendingPathComponent("\($0)/source.png") }
+                for input in inputs {
+                    try FileManager.default.createDirectory(at: input.deletingLastPathComponent(), withIntermediateDirectories: true)
+                }
+                try writeGradientPNG(inputs[0], width: 128, height: 96)
+                try FileManager.default.copyItem(at: inputs[0], to: inputs[1])
+                switch scenario {
+                case "strength-low-space": options.imageAIStrength = 0.25
+                case "text-low-space": options.protectImageText = true
+                case "manual-low-space":
+                    options.imageProtectionSelections = [ImageProtectionSelection(
+                        input: inputs[0], sourceSHA256: try PhotoFidelityProcessor.sourceSHA256(inputs[0]),
+                        rectangles: [ImageProtectionRectangle(x: 0, y: 0, width: 0.5, height: 0.5)]
+                    )]
+                default: options.imageAIStrength = 0
+                }
+                let sourceBytes = Int64(try Data(contentsOf: inputs[0]).count)
+                let headroom: Int64 = 256 * 1_024 * 1_024
+                let pixels: Int64 = 128 * 96
+                let nativeBytes = 4 * pixels * 16
+                let finalBytes = 4 * pixels * 4
+                // Two exact source copies, staged 2× PNG and committed output.
+                // Only nonzero strength also writes a native 4× PNG and a fused 2× PNG.
+                let usesAI = options.imageAIStrength > 0
+                let required = headroom + 2 * sourceBytes + 2 * finalBytes + (usesAI ? nativeBytes + finalBytes : 0)
+                let second = scenario == "manual-low-space" ? headroom + 4 * pixels + nativeBytes + 2 * finalBytes : required
+                let processor = spaceLimitedProcessor { url in
+                    url.deletingLastPathComponent().lastPathComponent == "A" ? required - 1 : second
+                }
+                let recorder = FaithfulProgressRecorder()
+                let report = try await processor.processBatch(
+                    inputs: inputs, mode: .imageUpscale, options: options, progress: recorder.record
+                )
+                let lowOutput = scenarioRoot.appendingPathComponent("A/JiGuang Vision Output", isDirectory: true)
+                let leftovers = try FileManager.default.contentsOfDirectory(atPath: lowOutput.path)
+                guard report.failures.map(\.input) == [inputs[0]], recorder.failures == [inputs[0]],
+                      report.failures.first?.message.contains("临时空间不足") == true,
+                      report.completions.map(\.input) == [inputs[1]], leftovers.isEmpty,
+                      recorder.directories.count == 1,
+                      recorder.directories.first?.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == "B",
+                      engineCalls(root) == (usesAI ? ["single 128"] : []) else {
+                    throw ProcessorError.invalidMedia("完成 \(report.completions.count)，失败 \(report.failures.map(\.message))，登记目录 \(recorder.directories.count)，调用 \(engineCalls(root))，残留 \(leftovers)")
                 }
             case "oversized-low-space":
                 // 3000×2001 at 4× exceeds the 96 MP scheduling limit.

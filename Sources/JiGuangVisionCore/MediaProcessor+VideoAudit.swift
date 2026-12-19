@@ -169,8 +169,15 @@ extension MediaProcessor {
             if inputDuration > 0, outputDuration > 0 {
                 let start = max(0, outputStart - output.containerStartTime)
                 let expectedDuration = min(inputDuration, max(0, cutoff - start))
-                let tolerance = max(0.35, expectedDuration * 0.01)
-                if abs(outputDuration - expectedDuration) > tolerance {
+                func matches(_ expected: Double) -> Bool {
+                    abs(outputDuration - expected) <= max(0.35, expected * 0.01)
+                }
+                // A container duration cannot tell us whether leading audio
+                // reached the mux cutoff. Also accept the old video-only cap
+                // for that track, with each expectation's own tolerance.
+                let matchesEstimate = input.estimatedAudioDurationIndices.contains(index)
+                    && matches(min(inputDuration, output.duration))
+                if !matches(expectedDuration) && !matchesEstimate {
                     return String(
                         format: "第 %d 条音轨时长漂移：应约 %.3f 秒，实际 %.3f 秒",
                         index + 1, expectedDuration, outputDuration

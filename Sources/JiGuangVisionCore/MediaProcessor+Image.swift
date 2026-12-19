@@ -577,9 +577,7 @@ extension MediaProcessor {
             throw ProcessorError.missingTools(tools.missingSummary(for: .imageUpscale, options: options))
         }
         let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory)
-        if !options.requiresPhotoFidelityProcessing(for: input) {
-            try preflightFaithfulImageSpace(inputs: [input], options: options, outputDirectory: outputDirectory)
-        }
+        try preflightFaithfulImageSpace(inputs: [input], options: options, outputDirectory: outputDirectory)
         let output = outputDirectory.appendingPathComponent("\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.imageOutputSizing.fileSuffix(scale: options.scale))")
             .appendingPathExtension(options.imageOutputFormat.fileExtension)
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-\(UUID().uuidString)", isDirectory: true)

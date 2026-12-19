@@ -546,17 +546,21 @@ extension MediaProcessor {
         }
     }
 
-    /// Charge 4 bytes per pixel for each staged image and the committed
-    /// output, with headroom once per group. Use the same crop, model tier
-    /// and final dimensions as the single-image pipeline.
+    /// Charge source copies at file size and generated images at 4 bytes
+    /// per pixel, with headroom once per group. Use the same crop, model
+    /// tier and final dimensions as the single-image pipeline.
     private static func faithfulImageGroupRequiredBytes(
         inputs: [URL], options: ProcessingOptions
     ) -> Int64 {
         var total = faithfulImageSpaceHeadroomBytes
-        func add(_ pixels: Int64) {
-            let (bytes, multiplyOverflow) = pixels.multipliedReportingOverflow(by: 4)
+        func addBytes(_ bytes: Int64) {
             let (sum, addOverflow) = total.addingReportingOverflow(bytes)
-            total = multiplyOverflow || addOverflow ? Int64.max : sum
+            total = addOverflow ? Int64.max : sum
+        }
+        func imageBytes(width: Int, height: Int, scale: Int = 1) -> Int64 {
+            let pixels = scaledPixelCount(width: width, height: height, scale: scale)
+            let (bytes, overflow) = pixels.multipliedReportingOverflow(by: 4)
+            return overflow ? Int64.max : bytes
         }
         for input in inputs {
             // Preparation reports unreadable metadata per file, as before.
@@ -568,20 +572,32 @@ extension MediaProcessor {
                                             sizing: options.imageOutputSizing, scale: options.scale)
             let width = plan.sourceCrop?.width ?? size.width
             let height = plan.sourceCrop?.height ?? size.height
-            if plan.sourceCrop != nil, requiresNormalizedImageInput(input, orientation: ImageQualityAuditor.orientation(at: input)) {
+            let fidelity = options.requiresPhotoFidelityProcessing(for: input)
+            let normalizes = (fidelity || plan.sourceCrop != nil)
+                && requiresNormalizedImageInput(input, orientation: ImageQualityAuditor.orientation(at: input))
+            if fidelity {
+                // Fidelity always freezes the source, then either normalizes
+                // it to PNG or prepares a second byte-for-byte copy.
+                let pngBytes = imageBytes(width: size.width, height: size.height)
+                let fileSize = try? input.resourceValues(forKeys: [.fileSizeKey]).fileSize
+                let frozenBytes = fileSize.map(Int64.init) ?? pngBytes
+                addBytes(frozenBytes)
+                addBytes(normalizes ? pngBytes : frozenBytes)
+            } else {
                 // Normalization leaves a full-size PNG alongside the crop.
-                add(scaledPixelCount(width: size.width, height: size.height, scale: 1))
+                if normalizes { addBytes(imageBytes(width: size.width, height: size.height)) }
+                addBytes(imageBytes(width: width, height: height))
             }
-            add(scaledPixelCount(width: width, height: height, scale: 1))
-            let finalPixels = scaledPixelCount(width: plan.finalWidth, height: plan.finalHeight, scale: 1)
-            var needsResize = true
-            if let requestedScale = plan.requestedScale {
+            let finalBytes = imageBytes(width: plan.finalWidth, height: plan.finalHeight)
+            var needsSeparateStagedOutput = true
+            if options.imageAIStrength > 0, let requestedScale = plan.requestedScale {
                 let inferenceScale = options.model.inferenceScale(for: requestedScale)
-                add(scaledPixelCount(width: width, height: height, scale: inferenceScale))
-                needsResize = width * inferenceScale != plan.finalWidth || height * inferenceScale != plan.finalHeight
+                addBytes(imageBytes(width: width, height: height, scale: inferenceScale))
+                needsSeparateStagedOutput = width * inferenceScale != plan.finalWidth || height * inferenceScale != plan.finalHeight
             }
-            if needsResize { add(finalPixels) }
-            add(finalPixels)
+            if needsSeparateStagedOutput { addBytes(finalBytes) } // Resized or interpolated PNG.
+            if fidelity && options.imageAIStrength > 0 { addBytes(finalBytes) } // Fusion before replacement.
+            addBytes(finalBytes) // Committed output.
         }
         return total
     }
