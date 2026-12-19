@@ -556,6 +556,19 @@ extension SelfTest {
     }
 
     private static func runBackupPruningTests(root: URL, into failures: inout [String]) async {
+        do {
+            try checkShellBackupSource(in: root, into: &failures)
+        } catch {
+            failures.append("Shell 安装源夹具：\(error.localizedDescription)")
+        }
+        for scenario in BackupInstallCase.allCases {
+            do {
+                let passed = try await installFromOldestBackup(scenario, in: root)
+                check(passed, "旧备份安装源内容不变且按结果修剪（\(scenario.rawValue)）", into: &failures)
+            } catch {
+                failures.append("旧备份安装源（\(scenario.rawValue)）：\(error.localizedDescription)")
+            }
+        }
         let manager = FileManager.default
         let parent = root.appendingPathComponent("backups/models", isDirectory: true)
         let destination = parent.appendingPathComponent("vosr-coreml", isDirectory: true)
@@ -578,20 +591,30 @@ extension SelfTest {
         let link = parent.appendingPathComponent("vosr-coreml.previous.1650000000-\(UUID().uuidString)")
         try? manager.createSymbolicLink(at: link, withDestinationURL: linkTarget)
 
-        // Entry-time pruning through the production locked path. The missing
-        // source makes the install fail right after recovery and pruning.
+        let exists = { (url: URL) in manager.fileExists(atPath: url.path) }
         do {
             _ = try await GenerativeModelInstaller().install(
                 from: root.appendingPathComponent("missing-source.zip"),
                 destination: destination,
                 progress: { _ in }
             )
-        } catch {}
-        let exists = { (url: URL) in manager.fileExists(atPath: url.path) }
+            failures.append("模型安装源不存在却返回成功")
+        } catch {
+            check([oldest, middle, scriptBackup].allSatisfy(exists), "安装源不存在时不清理历史备份", into: &failures)
+        }
+
+        // A validated, already installed source is a successful locked pass.
+        try? manager.createDirectory(
+            at: destination.appendingPathComponent("VOSRSD2Encoder.mlmodelc"), withIntermediateDirectories: true
+        )
+        let result = try? await GenerativeModelInstaller().installForTest(
+            from: destination, destination: destination, extractionParent: root,
+            validateFixture: { _ in }
+        )
         var linkStatus = stat()
         let linkSurvived = lstat(link.path, &linkStatus) == 0 && linkStatus.st_mode & S_IFMT == S_IFLNK
         check(
-            !exists(oldest) && !exists(middle) && exists(scriptBackup)
+            result?.wasAlreadyInstalled == true && !exists(oldest) && !exists(middle) && exists(scriptBackup)
                 && exists(unrecognized) && exists(notADirectory) && linkSurvived
                 && exists(linkTarget.appendingPathComponent("payload.bin"))
                 && exists(destination),
@@ -610,6 +633,155 @@ extension SelfTest {
             "安装提交后保留本次新建的备份并清理其余旧备份",
             into: &failures
         )
+    }
+
+    private static func makeBackupHistory(in parent: URL) throws -> [URL] {
+        try [1_600_000_000, 1_700_000_000, 1_750_000_000].map { timestamp in
+            let backup = parent.appendingPathComponent("vosr-coreml.previous.\(timestamp)-\(UUID())", isDirectory: true)
+            try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
+            try Data(backup.lastPathComponent.utf8).write(to: backup.appendingPathComponent("payload"))
+            return backup
+        }
+    }
+
+    private static func backupIntact(_ backup: URL) -> Bool {
+        (try? Data(contentsOf: backup.appendingPathComponent("payload"))) == Data(backup.lastPathComponent.utf8)
+    }
+
+    private static func checkShellBackupSource(in root: URL, into failures: inout [String]) throws {
+        let home = root.appendingPathComponent("shell-home", isDirectory: true)
+        let parent = home.appendingPathComponent("Library/Application Support/JiGuang Vision Mac/models", isDirectory: true)
+        let backups = try makeBackupHistory(in: parent)
+        try FileManager.default.createDirectory(
+            at: backups[0].appendingPathComponent("VOSRSD2Encoder.mlmodelc"), withIntermediateDirectories: false
+        )
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("scripts/install-generative-models.sh")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = [script.path, backups[0].path]
+        process.environment = [
+            "HOME": home.path, "CFFIXED_USER_HOME": home.path, "TMPDIR": home.path,
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        ]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        let message = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        check(
+            process.terminationStatus == 1 && message.contains("模型校验失败") && backups.allSatisfy(backupIntact),
+            "Shell 安装器在临时 HOME 校验失败时保留最老的安装源及其他备份",
+            into: &failures
+        )
+    }
+
+    private enum BackupInstallCase: String, CaseIterable, Sendable {
+        case replace = "成功替换"
+        case invalid = "校验失败"
+        case cancel = "取消"
+        case alias = "符号链接别名"
+        case nested = "备份子目录"
+        case aliasInBackup = "别名和真实源分别位于两份备份内"
+        case chain = "中间符号链接位于另一份备份内"
+        case archive = "指向备份内 ZIP 的别名"
+        case first = "首次安装"
+        case installed = "已安装"
+        case postCheck = "安装后复核失败"
+    }
+
+    private static func installFromOldestBackup(_ scenario: BackupInstallCase, in root: URL) async throws -> Bool {
+        let manager = FileManager.default
+        let parent = root.appendingPathComponent("\(scenario.rawValue)/models", isDirectory: true)
+        let destination = parent.appendingPathComponent("vosr-coreml", isDirectory: true)
+        let history = try makeBackupHistory(in: parent)
+        let bundle = scenario == .nested || scenario == .aliasInBackup
+            ? history[0].appendingPathComponent("nested", isDirectory: true) : history[0]
+        let paths = GenerativeModelInstaller.productionBundleRelativePathsForTest
+        for path in paths {
+            let file = bundle.appendingPathComponent(path)
+            try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(path.utf8).write(to: file)
+        }
+        @Sendable func matches(_ directory: URL) -> Bool {
+            paths.allSatisfy { (try? Data(contentsOf: directory.appendingPathComponent($0))) == Data($0.utf8) }
+        }
+        let source: URL
+        let archive = history[0].appendingPathComponent("source.zip")
+        var originalZIP: Data?
+        if scenario == .archive {
+            try ZipFixture.write(paths.map { .stored($0, Data($0.utf8)) }, to: archive)
+            originalZIP = try Data(contentsOf: archive)
+            source = parent.appendingPathComponent("alias.zip")
+            try manager.createSymbolicLink(at: source, withDestinationURL: archive)
+        } else if scenario == .alias || scenario == .aliasInBackup || scenario == .chain {
+            let alias = (scenario == .alias ? parent : history[1]).appendingPathComponent("alias", isDirectory: true)
+            try manager.createSymbolicLink(at: alias, withDestinationURL: bundle)
+            if scenario == .chain {
+                source = parent.appendingPathComponent("selected", isDirectory: true)
+                try manager.createSymbolicLink(atPath: source.path, withDestinationPath: "\(history[1].lastPathComponent)/alias")
+            } else {
+                source = alias
+            }
+        } else {
+            source = bundle
+        }
+        let old = Data("old".utf8)
+        if scenario == .installed {
+            try manager.copyItem(at: bundle, to: destination)
+        } else if scenario != .first {
+            try manager.createDirectory(at: destination, withIntermediateDirectories: true)
+            try old.write(to: destination.appendingPathComponent("old"))
+        }
+        let installer = GenerativeModelInstaller()
+        let result: GenerativeModelInstallResult?
+        do {
+            if scenario == .invalid || scenario == .cancel {
+                // Real size checks reject these files. Cancel after opening the source.
+                _ = try await installer.install(from: source, destination: destination) { _ in
+                    if scenario == .cancel { installer.cancel() }
+                }
+                return false
+            }
+            result = try await installer.installForTest(
+                from: source, destination: destination, extractionParent: root, availableCapacity: { _ in .max }
+            ) { directory in
+                guard matches(directory), !(scenario == .postCheck && directory == destination) else {
+                    throw GenerativeModelInstallError.checksumMismatch("fixture")
+                }
+            }
+        } catch is CancellationError where scenario == .cancel {
+            result = nil
+        } catch GenerativeModelInstallError.incompleteBundle where scenario == .invalid {
+            result = nil
+        } catch GenerativeModelInstallError.installationFailed(let detail)
+            where scenario == .postCheck && detail.contains("安装后复核失败") {
+            result = nil
+        }
+        if let originalZIP {
+            guard try Data(contentsOf: source) == originalZIP else { return false }
+        } else if !matches(source) {
+            return false
+        }
+        guard matches(bundle), backupIntact(history[0]) else { return false }
+        let remaining = try manager.contentsOfDirectory(atPath: parent.path).filter { $0.hasPrefix("vosr-coreml.previous.") }
+        guard let result else {
+            return remaining.count == 3 && history.allSatisfy(backupIntact)
+                && (try? Data(contentsOf: destination.appendingPathComponent("old"))) == old
+        }
+        guard scenario != .postCheck, matches(destination),
+              result.wasAlreadyInstalled == (scenario == .installed) else { return false }
+        if scenario == .first || scenario == .installed {
+            return result.backupURL == nil && remaining.count == 2 && backupIntact(history[2])
+        }
+        guard let backup = result.backupURL, (try? Data(contentsOf: backup.appendingPathComponent("old"))) == old else {
+            return false
+        }
+        if scenario == .aliasInBackup || scenario == .chain {
+            return remaining.count == 3 && backupIntact(history[1])
+        }
+        return remaining.count == 2
     }
 
     private static func runTool(_ executable: String, _ arguments: [String]) -> Int32 {

@@ -190,6 +190,7 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         let atomicSwap: @Sendable (URL, URL) throws -> Void
         let exclusiveRename: @Sendable (URL, URL) throws -> Void
         let synchronizeDirectory: @Sendable (URL) throws -> Void
+        var validateBundle: BundleValidator = { try GenerativeModelInstaller.validateBundle(at: $0, cancellationCheck: $1) }
 
         static let system = InstallationFileOperations(
             atomicSwap: { try GenerativeModelInstaller.atomicSwap($0, $1) },
@@ -528,11 +529,10 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
             at: destination,
             operations: operations
         )
-        // Still under the destination lock and after recovery has archived
-        // any interrupted exchange, so the newest backup is the one kept.
-        Self.pruneSupersededBackups(in: destinationParent, keeping: nil)
         try Self.checkCancellation(cancellation)
-        let fileValues = try source.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
+        // Follow the selected entry point. Links inside the bundle are still rejected.
+        let resolvedSource = source.resolvingSymlinksInPath()
+        let fileValues = try resolvedSource.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
         var temporaryRoot: URL?
         defer {
             if let temporaryRoot { try? FileManager.default.removeItem(at: temporaryRoot) }
@@ -541,11 +541,11 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         let searchRoot: URL
         if fileValues.isDirectory == true {
             progress(.init(fraction: 0.04, stage: "读取模型目录", detail: source.lastPathComponent))
-            searchRoot = source
+            searchRoot = resolvedSource
         } else if fileValues.isRegularFile == true, source.pathExtension.lowercased() == "zip" {
             progress(.init(fraction: 0.02, stage: "检查模型 ZIP", detail: "验证压缩包路径安全性"))
             let expanded = try await extractArchive(
-                source,
+                resolvedSource,
                 destinationParent: destinationParent,
                 policy: archivePolicy,
                 cancellation: cancellation,
@@ -561,30 +561,19 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         guard let bundleRoot = Self.resolveBundleRoot(in: searchRoot) else {
             throw GenerativeModelInstallError.bundleNotFound
         }
+        let protectedSources = [source, resolvedSource, bundleRoot, bundleRoot.resolvingSymlinksInPath()]
         progress(.init(fraction: 0.28, stage: "校验模型", detail: "核对 16 个 Core ML 文件的大小与 SHA-256"))
         try await Task.detached(priority: .userInitiated) {
             try cancellation.checkCancellation()
-            try Self.validateBundle(
-                at: bundleRoot,
-                cancellationCheck: { try cancellation.checkCancellation() }
-            )
+            try operations.validateBundle(bundleRoot) { try cancellation.checkCancellation() }
         }.value
         try Self.checkCancellation(cancellation)
 
-        if bundleRoot.standardizedFileURL == destination.standardizedFileURL {
-            return try Self.completeAlreadyInstalled(
-                at: destination,
-                cancellation: cancellation,
-                progress: progress
-            )
-        }
         let destinationIsValid = await Task.detached(priority: .userInitiated) {
+            if bundleRoot.standardizedFileURL == destination.standardizedFileURL { return true }
             do {
                 try cancellation.checkCancellation()
-                try Self.validateBundle(
-                    at: destination,
-                    cancellationCheck: { try cancellation.checkCancellation() }
-                )
+                try operations.validateBundle(destination) { try cancellation.checkCancellation() }
                 return true
             } catch {
                 return false
@@ -592,11 +581,13 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         }.value
         try Self.checkCancellation(cancellation)
         if destinationIsValid {
-            return try Self.completeAlreadyInstalled(
+            let result = try Self.completeAlreadyInstalled(
                 at: destination,
-                cancellation: cancellation,
-                progress: progress
+                cancellation: cancellation
             )
+            Self.pruneSupersededBackups(in: destinationParent, keeping: nil, protecting: protectedSources)
+            progress(.init(fraction: 1, stage: "模型已安装", detail: "现有模型与所选模型包完全一致"))
+            return result
         }
 
         progress(.init(fraction: 0.55, stage: "检查安装空间", detail: "为原子替换保留安全余量"))
@@ -615,9 +606,7 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
                 to: destination,
                 layout: .production,
                 cancellation: cancellation,
-                validator: { root, cancellationCheck in
-                    try Self.validateBundle(at: root, cancellationCheck: cancellationCheck)
-                },
+                validator: operations.validateBundle,
                 hooks: .none,
                 operations: operations
             )
@@ -628,12 +617,10 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         // while the atomic exchange was in flight.
         try await Task.detached(priority: .userInitiated) {
             try Self.validateCommittedInstallation(result: result) { installedURL in
-                try Self.validateBundle(at: installedURL, cancellationCheck: {})
+                try operations.validateBundle(installedURL, {})
             }
         }.value
-        if let backup = result.backupURL {
-            Self.pruneSupersededBackups(in: destinationParent, keeping: backup)
-        }
+        Self.pruneSupersededBackups(in: destinationParent, keeping: result.backupURL, protecting: protectedSources)
         if let warning = result.warning {
             progress(.init(fraction: 1, stage: "模型安装完成（有警告）", detail: warning))
         } else {
@@ -873,11 +860,9 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
 
     private static func completeAlreadyInstalled(
         at destination: URL,
-        cancellation: InstallationCancellationState,
-        progress: ProgressHandler
+        cancellation: InstallationCancellationState
     ) throws -> GenerativeModelInstallResult {
         try completeWithoutCommit(cancellation)
-        progress(.init(fraction: 1, stage: "模型已安装", detail: "现有模型与所选模型包完全一致"))
         return GenerativeModelInstallResult(
             installedURL: destination,
             backupURL: nil,
@@ -1232,23 +1217,45 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         }
     }
 
-    /// Keeps only the newest `vosr-coreml.previous.*` backup next to the
-    /// destination; each one is a full ~713 MB model. Callers hold the
-    /// destination lock. `keeping` names a backup that must survive (the one
-    /// this install just made); otherwise the newest by its name's timestamp
-    /// is kept. Names neither this installer nor
-    /// `install-generative-models.sh` produce are never touched. Removal
-    /// failures are ignored: an extra backup only costs space, and the next
-    /// locked pass retries.
+    /// A selected link, intermediate links, and their target can all be in
+    /// different backups. Walk their parents by file identity, including
+    /// relative link targets. If a path has disappeared, skip this cleanup.
+    private static func sourceDirectories(for sources: [URL]) -> [(dev_t, ino_t)]? {
+        var pending = sources.map(\.path)
+        var visited = Set<String>()
+        var directories: [(dev_t, ino_t)] = []
+        while var path = pending.popLast() {
+            while let slash = path.lastIndex(of: "/"), visited.insert(path).inserted {
+                let parent = String(path[..<slash])
+                var status = stat()
+                guard Darwin.lstat(path, &status) == 0 else { return nil }
+                if status.st_mode & S_IFMT == S_IFLNK {
+                    guard let link = try? FileManager.default.destinationOfSymbolicLink(atPath: path) else { return nil }
+                    pending.append(link.hasPrefix("/") ? link : parent + "/" + link)
+                } else if status.st_mode & S_IFMT == S_IFDIR {
+                    directories.append((status.st_dev, status.st_ino))
+                }
+                path = parent
+            }
+        }
+        return directories
+    }
+
+    /// After successful verification, under the destination lock, retain the
+    /// just-created backup (or the newest by timestamp) and any source trees.
+    /// Unknown names, links and failed removals are left alone.
     @discardableResult
-    private static func pruneSupersededBackups(in parent: URL, keeping preserved: URL?) -> [URL] {
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: parent.path) else { return [] }
-        let backups: [(url: URL, timestamp: TimeInterval)] = names.compactMap { name in
+    private static func pruneSupersededBackups(
+        in parent: URL, keeping preserved: URL?, protecting sources: [URL] = []
+    ) -> [URL] {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: parent.path),
+              let ancestors = sourceDirectories(for: sources) else { return [] }
+        let backups: [(url: URL, timestamp: TimeInterval, protected: Bool)] = names.compactMap { name in
             guard let timestamp = backupTimestamp(fromName: name) else { return nil }
             let url = parent.appendingPathComponent(name, isDirectory: true)
             var status = stat()
             guard Darwin.lstat(url.path, &status) == 0, status.st_mode & S_IFMT == S_IFDIR else { return nil }
-            return (url, timestamp)
+            return (url, timestamp, ancestors.contains { $0 == (status.st_dev, status.st_ino) })
         }
         let preservedPath = preserved?.standardizedFileURL.path
         let kept: String?
@@ -1260,7 +1267,7 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
             }?.url.standardizedFileURL.path
         }
         var removed: [URL] = []
-        for backup in backups where backup.url.standardizedFileURL.path != kept {
+        for backup in backups where !backup.protected && backup.url.standardizedFileURL.path != kept {
             do {
                 try FileManager.default.removeItem(at: backup.url)
                 removed.append(backup.url)
@@ -1542,8 +1549,8 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
                                 rollbackSyncDetail = "；恢复后目录持久化仍失败：\(error.localizedDescription)"
                             }
                             throw GenerativeModelInstallError.installationFailed(
-                                "备份目录持久化失败，已原子恢复旧模型；"
-                                    + "失效新模型保留在 \(backupURL.path)："
+                                "新模型内容已通过校验，但备份目录持久化失败，已原子恢复旧模型。"
+                                    + "新模型保留在 \(backupURL.path)："
                                     + durabilityError.localizedDescription + rollbackSyncDetail
                             )
                         }
@@ -1875,8 +1882,7 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         }
         let result = try completeAlreadyInstalled(
             at: destination,
-            cancellation: cancellation,
-            progress: { _ in }
+            cancellation: cancellation
         )
         return CancellationTestOutcome(
             result: result,
@@ -1946,12 +1952,13 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
     /// Runs the complete production `install` path, including the destination
     /// lock, ZIP inspection, quota-enforced extraction, validation, and
     /// pruning, but expands archives under `extractionParent` and optionally
-    /// reports injected free space so crafted ZIPs can be tested safely.
+    /// substitutes free space or validation for tiny model fixtures.
     package func installForTest(
         from source: URL,
         destination: URL,
         extractionParent: URL,
-        availableCapacity: (@Sendable (URL) throws -> Int64)? = nil
+        availableCapacity: (@Sendable (URL) throws -> Int64)? = nil,
+        validateFixture: (@Sendable (URL) throws -> Void)? = nil
     ) async throws -> GenerativeModelInstallResult {
         let policy = ArchiveExtractionPolicy(
             extractionParent: extractionParent,
@@ -1961,11 +1968,19 @@ public final class GenerativeModelInstaller: @unchecked Sendable {
         return try await withExclusiveInstallation { [self] cancellation in
             let destinationLock = try Self.acquireDestinationLock(for: destination)
             defer { destinationLock.release() }
+            var operations = InstallationFileOperations.system
+            if let validateFixture {
+                operations.validateBundle = { root, check in
+                    try check()
+                    try validateFixture(root)
+                }
+            }
             return try await performInstall(
                 from: source,
                 destination: destination,
                 cancellation: cancellation,
                 progress: { _ in },
+                operations: operations,
                 archivePolicy: policy
             )
         }
