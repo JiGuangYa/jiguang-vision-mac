@@ -9,7 +9,8 @@ project="$root/project"
 app="$project/dist/JiGuang Vision.app"
 backups="$project/dist/update-backups"
 mkdir -p "$root/bin" "$root/home" "$project/scripts" "$project/Sources/JiGuangVisionCore" "$app/Contents/MacOS"
-cp "$script_dir/publish-update.sh" "$project/scripts/"
+cp "$script_dir/publish-update.sh" "$script_dir/make-dmg.sh" "$project/scripts/"
+cp -R "$script_dir/../packaging" "$project/"
 echo 'static let publicKey = "fixture-public-key"' > "$project/Sources/JiGuangVisionCore/UpdateInstaller.swift"
 cd "$project"
 
@@ -28,28 +29,39 @@ case "${0##*/}" in
     esac ;;
   ssh)
     echo "ssh $*" >> "$ROOT/calls"
-    if [[ "$2" == *"mv -f"* && "$STATUS" == 200 ]]; then
+    if [[ "$2" == *"mv -f .update.json.tmp"* && "$STATUS" == 200 ]]; then
       cmp "$ROOT/old.json" "$ROOT"/project/dist/update-backups/update-41-*.json
+    fi
+    if [[ "$2" == sha256sum* ]]; then
+      if [[ "$2" == *.tmp* && "${BAD_DMG:-}" == 1 ]]; then
+        echo bad-digest
+      else
+        shasum -a 256 "$ROOT/served.dmg"
+      fi
     fi ;;
   scp)
     echo "scp $3" >> "$ROOT/calls"
     case "$3" in
       */.update.json.tmp) cp "$2" "$ROOT/served.json" ;;
+      */.JiGuang-Vision.dmg.tmp) cp "$2" "$ROOT/served.dmg" ;;
       *.zip) cp "$2" "$ROOT/served.zip" ;;
       *) exit 2 ;;
     esac ;;
   curl)
-    output="" status_request=false
+    output="" status_request=false head_request=false
     while (( $# )); do
       case "$1" in
         -o) output="$2"; shift ;;
         -w) status_request=true; shift ;;
+        -*I*) head_request=true ;;
         http://*|https://*) url="$1" ;;
       esac
       shift
     done
     echo "curl $url" >> "$ROOT/calls"
-    if [[ "$status_request" == true ]]; then
+    if [[ "$head_request" == true ]]; then
+      printf 'HTTP/1.1 200 OK\r\nContent-Length: %s\r\n\r\n' "$(stat -f %z "$ROOT/served.dmg")"
+    elif [[ "$status_request" == true ]]; then
       if [[ "$STATUS" == 200 ]]; then cp "$ROOT/old.json" "$output"; fi
       echo "$STATUS"
     elif [[ "$url" == *.zip ]]; then
@@ -93,6 +105,7 @@ plutil -insert CFBundleShortVersionString -string 1.2.3 "$plist"
 plutil -insert LSMinimumSystemVersion -string 13.0 "$plist"
 codesign --force -s - "$app"
 ditto -c -k --keepParent "$app" "$project/dist/JiGuang-Vision.zip"
+"$project/scripts/make-dmg.sh" "$app" "$project/dist/JiGuang-Vision.dmg" >/dev/null
 printf '{ "build" : 41,\n  "notes": "保留原始排版" }\n' > "$root/old.json"
 
 failures=0
@@ -134,10 +147,14 @@ curl $feed
 swift sign
 ssh $target mkdir -p '$directory'
 scp $target:$directory/$archive
+scp $target:$directory/.JiGuang-Vision.dmg.tmp
+ssh $target sha256sum '$directory/.JiGuang-Vision.dmg.tmp'
 scp $target:$directory/.update.json.tmp
-ssh $target cd '$directory' && chmod 644 '$archive' .update.json.tmp && mv -f .update.json.tmp update.json
+ssh $target cd '$directory' && chmod 644 '$archive' '.JiGuang-Vision.dmg.tmp' .update.json.tmp && mv -f '.JiGuang-Vision.dmg.tmp' 'JiGuang-Vision.dmg' && mv -f .update.json.tmp update.json
 curl $feed
 curl ${feed%/*}/$archive
+ssh $target sha256sum '$directory/JiGuang-Vision.dmg'
+curl ${feed%/*}/JiGuang-Vision.dmg
 EOF
   if [[ "$result" != 0 ]] || ! diff -u "$root/expected" "$root/calls"; then
     report "$name" 1
@@ -163,6 +180,21 @@ reject_before_signing "正式清单拒绝同名测试目录" UPDATE_REMOTE_DIR=/
   UPDATE_FEED_URL=https://apps.jiguang.fun/updates/vision/update.json
 reject_before_signing "显式空值不回落正式源" UPDATE_FEED_URL= UPDATE_REMOTE_DIR=
 reject_before_signing "清单路径必须指向 update.json" UPDATE_FEED_URL="${feed%/*}/other.json" UPDATE_REMOTE_DIR="$remote"
+mv "$project/dist/JiGuang-Vision.dmg" "$root/saved.dmg"
+reject_before_signing "缺少磁盘映像"
+other="$root/other/JiGuang Vision.app"
+mkdir -p "$root/other"
+ditto "$app" "$other"
+plutil -replace CFBundleVersion -string 43 "$other/Contents/Info.plist"
+codesign --force -s - "$other"
+"$project/scripts/make-dmg.sh" "$other" "$project/dist/JiGuang-Vision.dmg" >/dev/null
+reject_before_signing "磁盘映像里是另一个构建"
+plutil -replace CFBundleVersion -string 42 "$other/Contents/Info.plist"
+plutil -insert CFBundleDisplayName -string Changed "$other/Contents/Info.plist"
+codesign --force -s - "$other"
+"$project/scripts/make-dmg.sh" "$other" "$project/dist/JiGuang-Vision.dmg" >/dev/null
+reject_before_signing "同构建号的磁盘映像内容与 ZIP 不同"
+mv -f "$root/saved.dmg" "$project/dist/JiGuang-Vision.dmg"
 check_publish "正式源首次发布，未跟踪文件不阻断" 404 root@64.81.112.34 \
   /var/www/updates/vision https://apps.jiguang.fun/updates/vision/update.json
 
@@ -176,6 +208,12 @@ reject_before_signing "已跟踪文件有已暂存修改"
 fixture_git restore --staged --worktree Sources
 
 test_config=(UPDATE_SSH_TARGET=fixture@example.invalid UPDATE_REMOTE_DIR="$remote" UPDATE_FEED_URL="$feed")
+publish 404 "${test_config[@]}" BAD_DMG=1
+if [[ "$result" != 0 ]] && grep -q 'SHA-256 mismatch' "$root/output" && ! grep -q 'mv -f' "$root/calls"; then
+  report "磁盘映像上传校验失败时不替换安装包和清单" 0
+else
+  report "磁盘映像上传校验失败时不替换安装包和清单" 1
+fi
 publish 500 "${test_config[@]}"
 if [[ "$result" != 0 && ! -e "$backups" ]] && grep -q 'HTTP 500' "$root/output" \
    && ! grep -Eq '^(ssh|scp|swift sign)' "$root/calls"; then
