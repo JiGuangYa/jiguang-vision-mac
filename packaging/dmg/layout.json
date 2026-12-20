@@ -1,0 +1,29 @@
+{
+  "comment": "Installer window in points. scripts/dmg-background.swift draws for these positions and scripts/dmg-ds-store.py writes them into packaging/dmg/DS_Store; run scripts/dmg-layout.sh after changing them. The window is 36 pt taller than the content so the guide's label still shows when Finder adds a tab bar.",
+  "content": [
+    640,
+    460
+  ],
+  "window": [
+    640,
+    496
+  ],
+  "iconSize": 96,
+  "textSize": 13,
+  "app": [
+    170,
+    180
+  ],
+  "applications": [
+    470,
+    180
+  ],
+  "guide": [
+    170,
+    350
+  ],
+  "hidden": [
+    900,
+    700
+  ]
+}

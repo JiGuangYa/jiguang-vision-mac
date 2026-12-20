@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<title>{{APP_NAME}} 安装说明</title>
+<style>
+body { font-family: "PingFang SC", "Helvetica Neue"; font-size: 14px; line-height: 1.5; }
+h1 { font-size: 22px; }
+h2 { font-size: 16px; margin-top: 18px; }
+</style>
+</head>
+<body>
+<h1>{{APP_NAME}} 安装说明</h1>
+<p>版本 {{VERSION}}（build {{BUILD}}），需要 macOS {{MIN_MACOS}} 或更新版本。</p>
+
+<h2>安装</h2>
+<ol>
+<li>把窗口左边的 {{APP_NAME}} 拖到右边的 Applications 文件夹（就是“应用程序”文件夹）。</li>
+<li>复制完成后，在访达侧边栏里推出“{{APP_NAME}}”这个磁盘，下载的 .dmg 文件可以删掉。</li>
+</ol>
+<p>请从“应用程序”文件夹打开它，不要直接在这个磁盘里运行：在磁盘里运行的副本无法自动更新。</p>
+
+<h2>第一次打开</h2>
+<p>安装包使用本地临时签名，还没有经过 Apple 公证，所以 macOS 第一次会拦下它：</p>
+<ol>
+<li>在“应用程序”文件夹里双击 {{APP_NAME}}。系统提示无法打开时，点“完成”。</li>
+<li>打开“系统设置 → 隐私与安全性”，往下找到“安全性”部分，点 {{APP_NAME}} 旁边的“仍要打开”。</li>
+<li>再次确认“仍要打开”，输入登录密码或使用触控 ID。</li>
+</ol>
+<p>之后它就会像其他应用一样正常打开。</p>
+
+<h2>更新</h2>
+<p>应用会自己检查新版本，下载并验证后在退出时自动安装，不需要再下载这个安装包。</p>
+
+<h2>卸载</h2>
+<p>把“应用程序”文件夹里的 {{APP_NAME}} 移到废纸篓。</p>
+
+<h2>更多信息</h2>
+<p>产品页：{{PAGE_URL}}</p>
+<p>源代码与历史版本：{{REPO_URL}}</p>
+
+<h2>English</h2>
+<ol>
+<li>Drag {{APP_NAME}} onto the Applications folder, then eject this disk. Open the app from Applications, not from this disk, or it can’t update itself.</li>
+<li>The app is signed locally and not notarized by Apple, so macOS blocks it the first time. Click Done, open System Settings → Privacy &amp; Security, and click Open Anyway next to {{APP_NAME}}.</li>
+<li>After that it opens normally and installs its own updates when you quit it.</li>
+</ol>
+<p>Version {{VERSION}} (build {{BUILD}}), requires macOS {{MIN_MACOS}} or later. {{PAGE_URL}}</p>
+</body>
+</html>
