@@ -365,8 +365,8 @@ public final class MediaProcessor: @unchecked Sendable {
             base = "\(input.deletingPathExtension().lastPathComponent)-GenAI-4x"
         case .imageUpscale: base = "\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.imageOutputSizing.fileSuffix(scale: options.scale))"
         case .videoUpscale: base = "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x"
-        case .videoInterpolate: base = "\(input.deletingPathExtension().lastPathComponent)-RIFE-\(options.interpolationFactor)xFPS"
-        case .videoEnhance: base = "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x-RIFE-\(options.interpolationFactor)xFPS"
+        case .videoInterpolate: base = "\(input.deletingPathExtension().lastPathComponent)-\(options.interpolationOutputSuffix)"
+        case .videoEnhance: base = "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x-\(options.interpolationOutputSuffix)"
         }
         return directory.appendingPathComponent(base).appendingPathExtension(mode.expectsImages ? options.imageOutputFormat.fileExtension : "mp4")
     }

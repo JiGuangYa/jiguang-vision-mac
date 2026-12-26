@@ -67,12 +67,57 @@ private struct InspectorForm: View {
             if model.mode.expectsImages { imageOutputSection }
             if model.mode.performsInterpolation {
                 Section("帧率") {
-                    Picker("目标帧率", selection: $model.options.interpolationFactor) {
-                        Text("2x").tag(2)
-                        Text("4x").tag(4)
+                    Picker("补帧引擎", selection: $model.options.interpolationSettings.engine) {
+                        ForEach(InterpolationEngine.allCases) { engine in
+                            Text(engine.title).tag(engine)
+                                .disabled(engine == .system && !SystemInterpolationEngineAvailability.isSupported)
+                        }
+                    }
+                    .accessibilityIdentifier("settings.interpolationEngine")
+                    if model.options.interpolationSettings.engine == .system && !SystemInterpolationEngineAvailability.isSupported {
+                        Text(SystemInterpolationEngineAvailability.unavailableReason)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Picker("目标帧率", selection: $model.options.interpolationSettings.target) {
+                        Text("按倍率").tag(InterpolationTargetRate.factor)
+                        Text("到 60 fps").tag(InterpolationTargetRate.fps60)
+                        Text("到 120 fps").tag(InterpolationTargetRate.fps120)
                     }
                     .pickerStyle(.segmented)
-                    .accessibilityIdentifier("settings.interpolationFactor")
+                    .disabled(model.options.interpolationSettings.isSlowMotion)
+                    .accessibilityIdentifier("settings.interpolationTarget")
+                    if model.options.interpolationSettings.target == .factor, !model.options.interpolationSettings.isSlowMotion {
+                        Picker("倍率", selection: $model.options.interpolationFactor) {
+                            Text("2x").tag(2)
+                            Text("4x").tag(4)
+                        }
+                        .pickerStyle(.segmented)
+                        .accessibilityIdentifier("settings.interpolationFactor")
+                    }
+                    Picker("慢动作", selection: $model.options.interpolationSettings.slowMotionFactor) {
+                        Text("关闭").tag(1)
+                        Text("2x").tag(2)
+                        Text("4x").tag(4)
+                        if model.options.interpolationSettings.engine == .system || model.options.interpolationSettings.slowMotionFactor == 8 {
+                            Text("8x").tag(8)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("settings.slowMotion")
+                    if model.options.interpolationSettings.isSlowMotion {
+                        Text("慢动作保持原片帧率，成品不含原声。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .onChange(of: model.options.interpolationSettings.engine) { engine in
+                    guard engine == .rife else { return }
+                    model.options.interpolationSettings.target = .factor
+                    if model.options.interpolationSettings.slowMotionFactor == 8 {
+                        model.options.interpolationSettings.slowMotionFactor = 4
+                    }
+                }
+                .onChange(of: model.options.interpolationSettings.slowMotionFactor) { factor in
+                    if factor > 1 { model.options.interpolationSettings.target = .factor }
                 }
             }
             if !model.mode.expectsImages { videoSection }
