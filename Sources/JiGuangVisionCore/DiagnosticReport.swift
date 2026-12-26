@@ -64,6 +64,9 @@ public struct DiagnosticProcessingSummary: Sendable, Equatable {
     public let imageOutputSizing: String
     public let scale: Int
     public let interpolationFactor: Int
+    public let interpolationEngine: InterpolationEngine
+    public let interpolationTarget: InterpolationTargetRate
+    public let slowMotionFactor: Int
     public let model: UpscaleModel
     public let tileSize: Int
     public let usesCustomOutputDirectory: Bool
@@ -82,6 +85,9 @@ public struct DiagnosticProcessingSummary: Sendable, Equatable {
         imageEngine = options.imageEngine
         scale = options.scale
         interpolationFactor = options.interpolationFactor
+        interpolationEngine = options.interpolationSettings.engine
+        interpolationTarget = options.interpolationSettings.target
+        slowMotionFactor = options.interpolationSettings.slowMotionFactor
         model = options.model
         tileSize = options.tileSize
         usesCustomOutputDirectory = options.outputDirectory != nil
@@ -285,6 +291,9 @@ public enum DiagnosticPrivacy {
         图片输出质量：\(options.imageOutputQuality.title)
         超分倍率：\(options.scale)x
         补帧倍率：\(options.interpolationFactor)x
+        补帧引擎：\(options.interpolationEngine.title)
+        目标帧率：\(options.interpolationTarget.title)
+        慢动作：\(options.slowMotionFactor > 1 ? "\(options.slowMotionFactor)x" : "关闭")
         超分模型：\(options.model.title)
         显存分块：\(tile)
         输出位置：\(outputLocation)

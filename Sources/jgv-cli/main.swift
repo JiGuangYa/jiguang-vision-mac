@@ -68,6 +68,7 @@ struct JiGuangVisionCLI {
             print("Real-ESRGAN 模型: \(status.realESRGANModels?.path ?? "缺少")")
             print("RIFE: \(status.rife?.path ?? "缺少")")
             print("RIFE 模型: \(status.rifeModel?.path ?? "缺少")")
+            print("系统补帧引擎: \(SystemInterpolationEngineAvailability.isSupported ? "可用" : SystemInterpolationEngineAvailability.unavailableReason)")
             print("VOSR Core ML（可选）: \(status.generativeModels?.path ?? "缺少")")
             if !status.imageReady || !status.interpolationReady { throw ProcessorError.missingTools(status.missingSummary) }
 
@@ -327,6 +328,10 @@ struct JiGuangVisionCLI {
         var usedFaithfulOnlyOption: String?
         var usedGenerativeOnlyOption: String?
         var usedPhotoFidelityOption: String?
+        var explicitInterpolationEngine: InterpolationEngine?
+        var sawTargetFPS = false
+        var sawSlowMotion = false
+        var sawFPSFactor = false
         var index = 0
         while index < arguments.count {
             let flag = arguments[index]
@@ -401,6 +406,26 @@ struct JiGuangVisionCLI {
                     throw CLIError("--fps-factor 必须是 2 或 4")
                 }
                 options.interpolationFactor = factor
+                options.interpolationSettings.target = .factor
+                sawFPSFactor = true
+            case "--target-fps":
+                guard mode.performsInterpolation, value == "60" || value == "120" else {
+                    throw CLIError("--target-fps 仅支持 60 或 120，且只用于视频补帧")
+                }
+                options.interpolationSettings.target = value == "60" ? .fps60 : .fps120
+                sawTargetFPS = true
+            case "--interpolation-engine":
+                guard mode.performsInterpolation, let engine = InterpolationEngine(rawValue: value) else {
+                    throw CLIError("未知补帧引擎：\(value)，可用 rife|system")
+                }
+                options.interpolationSettings.engine = engine
+                explicitInterpolationEngine = engine
+            case "--slow-motion":
+                guard mode.performsInterpolation, let factor = Int(value), [2, 4, 8].contains(factor) else {
+                    throw CLIError("--slow-motion 必须是 2、4 或 8")
+                }
+                options.interpolationSettings.slowMotionFactor = factor
+                sawSlowMotion = true
             case "--model":
                 guard let model = UpscaleModel(rawValue: value) else { throw CLIError("未知模型：\(value)") }
                 options.model = model
@@ -429,6 +454,11 @@ struct JiGuangVisionCLI {
         } else if displayFit != nil {
             throw CLIError("--display-fit 需要 --fit-display")
         }
+        if sawTargetFPS && sawFPSFactor { throw CLIError("--target-fps 不能与 --fps-factor 同时使用") }
+        if sawTargetFPS && sawSlowMotion { throw CLIError("--target-fps 不能与 --slow-motion 同时使用") }
+        // RIFE stays usable for exact 2x/4x targets; processing checks the ratio
+        // once the source frame rate is known.
+        if sawTargetFPS, explicitInterpolationEngine == nil { options.interpolationSettings.engine = .system }
         if let issue = options.validationIssue(for: mode), displayTarget != nil { throw CLIError(issue) }
         if mode != .imageUpscale && (options.imageEngine == .generative || usedGenerativeOnlyOption != nil) {
             throw CLIError("生成式引擎和参数仅支持 image 图片任务")
@@ -469,8 +499,8 @@ struct JiGuangVisionCLI {
           jgv-cli image <图片> [--engine faithful|generative] [--scale 2|3|4] [--model 模型] [--output 目录]
           图片尺寸：--fit-display WxH|4k|5k|6k [--display-fit fill|fit]（与 --scale 互斥）
           jgv-cli video-upscale <视频> [选项]
-          jgv-cli interpolate <视频> [--fps-factor 2|4] [选项]
-          jgv-cli enhance <视频> [--scale 2|3|4] [--fps-factor 2|4] [选项]
+          jgv-cli interpolate <视频> [--fps-factor 2|4 | --target-fps 60|120] [--interpolation-engine rife|system] [--slow-motion 2|4|8] [选项]
+          jgv-cli enhance <视频> [--scale 2|3|4] [--fps-factor 2|4 | --target-fps 60|120] [--interpolation-engine rife|system] [--slow-motion 2|4|8] [选项]
 
         模型：realesrgan-x4plus | realesrnet-x4plus | photo-fast | realesr-animevideov3 | realesrgan-x4plus-anime
         图片输出（image / batch-image）：

@@ -238,6 +238,9 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     public var imageOutputQuality: ImageOutputQuality
     public var scale: Int
     public var interpolationFactor: Int
+    /// Interpolation backend, target-rate, and slow-motion settings. Kept in
+    /// one Codable value so adding options does not alter old records.
+    public var interpolationSettings: InterpolationSettings
     public var model: UpscaleModel
     public var tileSize: Int
     public var outputDirectory: URL?
@@ -260,6 +263,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         imageOutputQuality: ImageOutputQuality = .high,
         scale: Int = 2,
         interpolationFactor: Int = 2,
+        interpolationSettings: InterpolationSettings = InterpolationSettings(),
         model: UpscaleModel = .general,
         tileSize: Int = 0,
         outputDirectory: URL? = nil,
@@ -280,6 +284,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.imageOutputQuality = imageOutputQuality
         self.scale = scale
         self.interpolationFactor = interpolationFactor
+        self.interpolationSettings = interpolationSettings
         self.model = model
         self.tileSize = tileSize
         self.outputDirectory = outputDirectory
@@ -337,6 +342,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         if mode.performsInterpolation && ![2, 4].contains(interpolationFactor) {
             return "补帧倍率必须是 2x 或 4x"
         }
+        if let issue = interpolationSettings.validationIssue(for: mode) { return issue }
         if tileSize != 0 && tileSize < 32 {
             return "显存分块必须为自动或至少 32"
         }
@@ -352,7 +358,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case imageOutputSizing, imageOutputFormat, imageOutputQuality
-        case imageEngine, scale, interpolationFactor, model, tileSize, outputDirectory
+        case imageEngine, scale, interpolationFactor, interpolationSettings, model, tileSize, outputDirectory
         case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata
         case generativeSeed, generativeColorAlignment
         case imageAIStrength, protectImageText, imageProtectionSelections
@@ -366,6 +372,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         imageEngine = try values.decodeIfPresent(ImageProcessingEngine.self, forKey: .imageEngine) ?? .faithful
         scale = try values.decodeIfPresent(Int.self, forKey: .scale) ?? 2
         interpolationFactor = try values.decodeIfPresent(Int.self, forKey: .interpolationFactor) ?? 2
+        interpolationSettings = try values.decodeIfPresent(InterpolationSettings.self, forKey: .interpolationSettings) ?? InterpolationSettings()
         model = try values.decodeIfPresent(UpscaleModel.self, forKey: .model) ?? .general
         tileSize = try values.decodeIfPresent(Int.self, forKey: .tileSize) ?? 0
         outputDirectory = try values.decodeIfPresent(URL.self, forKey: .outputDirectory)
@@ -430,7 +437,18 @@ public struct ToolchainStatus: Sendable {
     }
 
     public func isReady(for mode: TaskMode, options: ProcessingOptions) -> Bool {
-        options.usesGenerativeImageEngine(for: mode) ? generativeImageReady : isReady(for: mode)
+        if options.usesGenerativeImageEngine(for: mode) { return generativeImageReady }
+        if mode == .videoInterpolate {
+            if options.interpolationSettings.engine == .system { return ffmpeg != nil && ffprobe != nil && SystemInterpolationEngineAvailability.isSupported }
+            return ffmpeg != nil && ffprobe != nil && rife != nil && rifeModel != nil
+        }
+        if mode == .videoEnhance {
+            let base = ffmpeg != nil && ffprobe != nil && realESRGAN != nil && realESRGANModels != nil
+            if !base { return false }
+            if options.interpolationSettings.engine == .system { return SystemInterpolationEngineAvailability.isSupported }
+            return rife != nil && rifeModel != nil
+        }
+        return isReady(for: mode)
     }
 
     public func missingSummary(for mode: TaskMode, options: ProcessingOptions) -> String {
@@ -447,11 +465,15 @@ public struct ToolchainStatus: Sendable {
             if realESRGAN == nil || realESRGANModels == nil { names.append("Real-ESRGAN") }
         case .videoInterpolate:
             if ffprobe == nil { names.append("FFprobe") }
-            if rife == nil || rifeModel == nil { names.append("RIFE") }
+            if options.interpolationSettings.engine == .system {
+                if !SystemInterpolationEngineAvailability.isSupported { names.append(SystemInterpolationEngineAvailability.unavailableReason) }
+            } else if rife == nil || rifeModel == nil { names.append("RIFE") }
         case .videoEnhance:
             if ffprobe == nil { names.append("FFprobe") }
             if realESRGAN == nil || realESRGANModels == nil { names.append("Real-ESRGAN") }
-            if rife == nil || rifeModel == nil { names.append("RIFE") }
+            if options.interpolationSettings.engine == .system {
+                if !SystemInterpolationEngineAvailability.isSupported { names.append(SystemInterpolationEngineAvailability.unavailableReason) }
+            } else if rife == nil || rifeModel == nil { names.append("RIFE") }
         }
         return names.isEmpty ? "环境已准备完成" : "缺少：" + names.joined(separator: "、")
     }
