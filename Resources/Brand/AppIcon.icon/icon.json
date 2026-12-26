@@ -1,0 +1,103 @@
+{
+  "fill-specializations": [
+    {
+      "value": {
+        "automatic-gradient": "srgb:0.07059,0.30588,0.35294,1.00000"
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "automatic-gradient": "srgb:0.05490,0.12549,0.15686,1.00000"
+      }
+    }
+  ],
+  "groups": [
+    {
+      "name": "Master HD Frame",
+      "lighting": "combined",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.54
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0.0
+      },
+      "specular": true,
+      "layers": [
+        {
+          "name": "Master Ridge Light",
+          "image-name": "07-master-ridge-light.svg",
+          "glass": false
+        },
+        {
+          "name": "Master Ridge Secondary",
+          "image-name": "06-master-ridge-secondary.svg",
+          "glass": false
+        },
+        {
+          "name": "Master Ridge Shadow",
+          "image-name": "05-master-ridge-shadow.svg",
+          "glass": false
+        },
+        {
+          "name": "Master Sky",
+          "image-name": "04-master-sky.svg",
+          "glass": false
+        },
+        {
+          "name": "Master Bezel",
+          "image-name": "03-master-bezel.svg",
+          "glass": false
+        }
+      ]
+    },
+    {
+      "name": "Interpolated Frame",
+      "lighting": "individual",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.36
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.42
+      },
+      "specular": true,
+      "layers": [
+        {
+          "name": "Interpolated Frame",
+          "image-name": "02-interpolated-frame.svg",
+          "glass": true
+        }
+      ]
+    },
+    {
+      "name": "Source Frame",
+      "lighting": "individual",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.22
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.28
+      },
+      "specular": false,
+      "layers": [
+        {
+          "name": "Source Frame",
+          "image-name": "01-source-frame.svg",
+          "glass": true,
+          "opacity": 0.86
+        }
+      ]
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [1.6.4] - 2026-12-26
+
+图标与发布工程更新。安装包继续兼容 macOS 13，同时为 macOS 26/27 提供 Icon Composer 外观。
+
+- 重做 JiGuang Vision 应用图标，以阶跃超清画帧表达图片超分、视频超分、细节恢复和补帧过渡。图标采用极光深青岩、光学白和深石墨的克制配色，移除霓虹渐变、玻璃球和装饰光带。
+- 新增 Adobe Illustrator 矢量源文件、分层 SVG、Apple Icon Composer `.icon` 文件及六种系统外观验证图，保留 1024 px PNG 与完整 ICNS 兼容资源。
+- 打包流程在生成 ICNS 的同时编译 `Assets.car`，应用清单增加 `CFBundleIconName`，让较新的 macOS 使用原生 Icon Composer 外观，旧系统继续使用 ICNS 回退。
+- 修复 release 打包脚本版本输出行中的异常字符，避免版本号输出触发 Shell 未定义变量错误。
+
 ## [1.6.3] - 2026-12-19
 
 修复更新，已安装的 1.6.0、1.6.1 和 1.6.2 会通过应用内更新收到。安装包仍为 ad-hoc 签名，没有经过 Developer ID 公证。

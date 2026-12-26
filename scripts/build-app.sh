@@ -208,6 +208,26 @@ install -m 644 "$project_dir/packaging/Info.plist" "$stage_app/Contents/Info.pli
   "$project_dir/Resources/Brand/AppIcon.png" \
   "$stage_app/Contents/Resources/AppIcon.icns"
 install -m 644 "$project_dir/Resources/Brand/AppIcon.png" "$stage_app/Contents/Resources/AppIcon.png"
+if [[ -d "$project_dir/Resources/Brand/AppIcon.icon" ]] && xcrun --find actool >/dev/null 2>&1; then
+  icon_compile_dir="$stage_dir/icon-compile"
+  mkdir -p "$icon_compile_dir"
+  xcrun actool "$project_dir/Resources/Brand/AppIcon.icon" \
+    --compile "$icon_compile_dir" \
+    --output-format human-readable-text \
+    --notices --warnings --errors \
+    --output-partial-info-plist "$icon_compile_dir/partial.plist" \
+    --app-icon AppIcon \
+    --include-all-app-icons \
+    --enable-on-demand-resources NO \
+    --development-region zh-Hans \
+    --target-device mac \
+    --minimum-deployment-target 13.0 \
+    --platform macosx >/dev/null
+  if [[ -f "$icon_compile_dir/Assets.car" ]]; then
+    install -m 644 "$icon_compile_dir/Assets.car" "$stage_app/Contents/Resources/Assets.car"
+  fi
+  rm -rf "$icon_compile_dir"
+fi
 install -m 644 "$project_dir/Resources/THIRD_PARTY_NOTICES.md" "$stage_app/Contents/Resources/THIRD_PARTY_NOTICES.md"
 install -m 644 "$project_dir/LICENSE" "$stage_app/Contents/Resources/licenses/JIGUANG-VISION-LICENSE"
 install -m 644 "$project_dir/Resources/REAL-ESRGAN-BSD-3-CLAUSE.txt" "$stage_app/Contents/Resources/licenses/REAL-ESRGAN-BSD-3-CLAUSE.txt"
@@ -350,7 +370,7 @@ if [[ -d "$previous_app_bundle" ]]; then
 fi
 
 echo "构建完成：$app_bundle"
-echo "版本：$declared_version（构建 $declared_build）"
+echo "版本 $declared_version 构建 $declared_build"
 echo "可分发压缩包：$zip_bundle"
 echo "ZIP 已在隔离 PATH 下通过签名与包内工具验证，松散应用也已通过无扩展属性副本复核。"
 echo "提示：若项目位于 iCloud/文稿，文件提供器稍后可能给松散 app 添加 FinderInfo；分发请使用 ZIP，安装脚本会清理后重新签名。"
