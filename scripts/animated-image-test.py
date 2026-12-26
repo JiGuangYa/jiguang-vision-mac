@@ -249,7 +249,7 @@ def _():
 def _():
     for loop in (None, 1, 3, 65535):
         s = ROOT / f"loop-{loop}.gif"; full_gif(s, 3, loop=loop); o, _ = job(f"loop-gif-{loop}", s); same_timing(s, o)
-    for loop in (1, 3):
+    for loop in (1, 3, 65535):
         for kind, options in (("png", {}), ("webp", {"lossless": True})):
             s = ROOT / f"loop-{loop}.{kind}"; save_pillow(s, [soft(i) for i in range(3)], 80, loop, **options)
             o, _ = job(f"loop-{kind}-{loop}", s); same_timing(s, o)
@@ -464,6 +464,14 @@ def _():
         s = ROOT / f"part-{name}.{extension}"; save_pillow(s, frames, 80, 0, **options); o, _ = job(f"part-{name}", s); same_timing(s, o)
         # Pillow computes the parts for "previous" wrongly, so its file shows something else than intended; FFmpeg agrees with this reading.
         compare(o, decode(s) if name == "previous" else frames)
+
+
+@case("pixel-art")
+def _():
+    """Lossy WebP smears small colored pixels; that is no reason to refuse the file."""
+    y, x = np.mgrid[0:16, 0:16]; frames = [Image.fromarray(np.dstack([((x + i) % 3 == n) * 255 for n in range(3)]).astype(np.uint8)) for i in range(3)]
+    s = ROOT / "pixels.webp"; frames[0].save(s, save_all=True, append_images=frames[1:], duration=80, loop=0, lossless=True)
+    o, _ = job("pixel-art", s, options=("--quality", "standard", "--ai-strength", "0")) if not args.self_check else job("pixel-art", s); same_timing(s, o)
 
 
 @case("default-image")

@@ -46,6 +46,8 @@ public struct AnimatedImage: Equatable, Sendable {
     public let hasCoverPicture: Bool
     /// Where the file stores each delay.
     let delayOffsets: [Int]
+    /// Where an APNG stores the number of plays.
+    var playsOffset: Int?
 
     public var frameCount: Int { delays.count }
 }
@@ -121,14 +123,14 @@ extension AnimatedImage {
     }
 
     private static func readPNG(_ bytes: Bytes) throws -> AnimatedImage? {
-        var at = 8, width = 0, height = 0, declared: Int?, plays = 0
+        var at = 8, width = 0, height = 0, declared: Int?, plays = 0, playsOffset: Int?
         var delays: [Delay] = [], offsets: [Int] = [], sawPicture = false, hasCoverPicture = false
         while at + 12 <= bytes.count {
             let size = try bytes.big(at, 4), kind = try bytes.text(at + 4, 4)
             guard at + 12 + size <= bytes.count else { break }
             switch kind {
             case "IHDR": (width, height) = (try bytes.big(at + 8, 4), try bytes.big(at + 12, 4))
-            case "acTL": (declared, plays) = (try bytes.big(at + 8, 4), try bytes.big(at + 12, 4))
+            case "acTL": (declared, plays, playsOffset) = (try bytes.big(at + 8, 4), try bytes.big(at + 12, 4), at + 12)
             case "IDAT":
                 // The animation header must come first, so this is a still.
                 guard declared != nil else { return nil }
@@ -145,7 +147,7 @@ extension AnimatedImage {
         guard let declared, declared > 1 else { return nil }
         guard delays.count == declared, at == bytes.count else { throw Truncated() }
         return AnimatedImage(format: .apng, width: width, height: height, delays: delays, plays: plays,
-                             hasCoverPicture: hasCoverPicture, delayOffsets: offsets)
+                             hasCoverPicture: hasCoverPicture, delayOffsets: offsets, playsOffset: playsOffset)
     }
 
     private static func readWebP(_ bytes: Bytes) throws -> AnimatedImage? {
@@ -214,10 +216,20 @@ extension AnimatedImage {
         }
     }
 
+    /// The most plays a file can ask for. A GIF counts from the second run.
+    static func maximumPlays(_ format: Format) -> Int {
+        switch format {
+        case .gif: 65_536
+        case .apng: Int(Int32.max)
+        case .webp: 65_535
+        }
+    }
+
     /// Puts exact delays into a finished file; FFmpeg rounds them to a clock.
+    /// It also writes no more than 65535 plays, where an APNG can hold more.
     /// With `clearsFrames` every GIF frame is removed before the next one,
     /// which transparent frames need: FFmpeg would leave them standing.
-    package static func store(_ delays: [Delay], in url: URL, clearsFrames: Bool) throws {
+    package static func store(_ delays: [Delay], plays: Int, in url: URL, clearsFrames: Bool) throws {
         var data = try Data(contentsOf: url)
         guard let file = try read(data), file.frameCount == delays.count else {
             throw ProcessorError.outputValidationFailed("动图帧数不符")
@@ -234,6 +246,10 @@ extension AnimatedImage {
                 // The checksum covers the chunk's name and its 26 bytes.
                 data.replace(at + 6, with: checksum(data[(at - 24)..<(at + 6)]))
             }
+        }
+        if let at = file.playsOffset {
+            data.replace(at, with: plays.bigEndianBytes(4))
+            data.replace(at + 4, with: checksum(data[(at - 8)..<(at + 4)]))
         }
         try data.write(to: url)
     }

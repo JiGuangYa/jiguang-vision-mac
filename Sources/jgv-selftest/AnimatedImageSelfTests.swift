@@ -73,10 +73,10 @@ extension SelfTest {
         ] {
             let url = root.appendingPathComponent("delays-\(name)")
             try data.write(to: url)
-            try AnimatedImage.store(delays, in: url, clearsFrames: true)
+            try AnimatedImage.store(delays, plays: 100_000, in: url, clearsFrames: true)
             let written = try Data(contentsOf: url)
             check(try AnimatedImage.read(written)?.delays == delays && written.count == data.count, "\(name) 写回准确延迟，文件其余部分不移位", into: &failures)
-            if name == "APNG" { check(chunksHaveValidChecksums(written), "APNG 写回延迟后校验码正确", into: &failures) }
+            if name == "APNG" { check(try chunksHaveValidChecksums(written) && AnimatedImage.read(written)?.plays == 100_000, "APNG 写回延迟和超过 65535 的播放次数，校验码正确", into: &failures) }
             if name == "GIF" { check(written[41] == 2 << 2 | 1, "GIF 透明帧写成“显示后清除”，保留透明标志", into: &failures) }
         }
     }
@@ -122,8 +122,13 @@ extension SelfTest {
         }
         let clear = picture { _ in }
         let trail = picture { $0.setFillColor(CGColor(srgbRed: 1, green: 0.5, blue: 0, alpha: 1)); $0.fill(CGRect(x: 32, y: 32, width: 16, height: 16)) }
-        check(try MediaProcessor.largestAreaDifference(clear, clear) == 0 && MediaProcessor.largestAreaDifference(clear, trail) > 100,
+        check(try MediaProcessor.largestAreaDifference(clear, clear, skipsHalfTransparent: false) == 0
+              && MediaProcessor.largestAreaDifference(clear, trail, skipsHalfTransparent: true) > 100,
               "成品里残留的上一帧小块会被自检发现", into: &failures)
+        func veil(_ red: Double) -> CGImage { picture { $0.setFillColor(CGColor(srgbRed: red, green: 0, blue: 0, alpha: 0.5)); $0.fill(CGRect(x: 0, y: 0, width: 128, height: 128)) } }
+        check(try MediaProcessor.largestAreaDifference(veil(0), veil(1), skipsHalfTransparent: false) > 25
+              && MediaProcessor.largestAreaDifference(veil(0), veil(1), skipsHalfTransparent: true) == 0,
+              "半透明画面的颜色也参与自检，只有存不下半透明的 GIF 例外", into: &failures)
     }
 
     private static func checkJPEGXL(in root: URL, into failures: inout [String]) async throws {
