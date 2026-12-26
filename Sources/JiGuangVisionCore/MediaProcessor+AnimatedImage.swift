@@ -203,6 +203,7 @@ extension MediaProcessor {
         progress: @escaping ProgressHandler
     ) async throws {
         var files = frames.files, delays = animation.delays(for: format)
+        let plays = min(animation.plays, AnimatedImage.maximumPlays(format))
         if format == .webp {
             // The encoder joins equal neighbours, so their times are added up.
             var joined: [(file: URL, delay: AnimatedImage.Delay)] = []
@@ -239,13 +240,10 @@ extension MediaProcessor {
             try await encode(source, ["-vf", "format=rgba", "-c:v", "png", "-f", "nut"], to: uniform)
             source = ["-i", uniform.path]
         }
-        try await encode(source, Self.animationEncodingArguments(format, plays: animation.plays, hasAlpha: frames.haveAlpha, quality: quality), to: output)
-        try AnimatedImage.store(delays, in: output, clearsFrames: format == .gif && frames.haveAlpha)
-        try auditAnimation(output, files: files, delays: delays, plays: animation.plays, format: format)
+        try await encode(source, Self.animationEncodingArguments(format, plays: plays, hasAlpha: frames.haveAlpha, quality: quality), to: output)
+        try AnimatedImage.store(delays, plays: plays, in: output, clearsFrames: format == .gif && frames.haveAlpha)
+        try auditAnimation(output, files: files, delays: delays, plays: plays, format: format, quality: quality)
     }
-
-    /// All three store 16 bits, and a GIF counts from the second run.
-    private static func maximumPlays(_ format: AnimatedImage.Format) -> Int { format == .gif ? 65_536 : 65_535 }
 
     private static func animationEncodingArguments(_ format: AnimatedImage.Format, plays: Int, hasAlpha: Bool, quality: ImageOutputQuality) -> [String] {
         switch format {
@@ -254,25 +252,33 @@ extension MediaProcessor {
             // because each is cleared before the next.
             let palette = "[0:v]format=rgba,split[a][b];[a]palettegen=stats_mode=single:reserve_transparent=\(hasAlpha ? 1 : 0)[p];[b][p]paletteuse=new=1:dither=sierra2_4a:alpha_threshold=128"
             // The file counts repeats after the first run; -1 leaves the field out.
-            let repeats = plays == 0 ? 0 : plays == 1 ? -1 : min(plays, maximumPlays(.gif)) - 1
+            let repeats = plays == 0 ? 0 : plays == 1 ? -1 : plays - 1
             return ["-filter_complex", palette, "-c:v", "gif", "-gifflags", hasAlpha ? "0" : "+offsetting+transdiff", "-loop", String(repeats), "-f", "gif"]
         case .apng:
-            return ["-vf", hasAlpha ? "format=rgba" : "format=rgb24", "-c:v", "apng", "-plays", String(min(plays, maximumPlays(.apng))), "-f", "apng"]
+            return ["-vf", hasAlpha ? "format=rgba" : "format=rgb24", "-c:v", "apng", "-plays", String(min(plays, 65_535)), "-f", "apng"]
         case .webp:
             return quality == .maximum
-                ? ["-vf", "format=bgra", "-c:v", "libwebp_anim", "-lossless", "1", "-loop", String(min(plays, maximumPlays(.webp))), "-f", "webp"]
+                ? ["-vf", "format=bgra", "-c:v", "libwebp_anim", "-lossless", "1", "-loop", String(plays), "-f", "webp"]
                 : ["-vf", hasAlpha ? "format=yuva420p" : "format=yuv420p", "-c:v", "libwebp_anim", "-lossless", "0",
-                   "-quality", String(Int((quality.compressionQuality * 100).rounded())), "-loop", String(min(plays, maximumPlays(.webp))), "-f", "webp"]
+                   "-quality", String(Int((quality.compressionQuality * 100).rounded())), "-loop", String(plays), "-f", "webp"]
         }
     }
 
     /// Reads the finished file back: its fields, and at the start, middle and
     /// end the picture itself, where a frame left standing would show.
-    private func auditAnimation(_ output: URL, files: [URL], delays: [AnimatedImage.Delay], plays: Int, format: AnimatedImage.Format) throws {
+    private func auditAnimation(_ output: URL, files: [URL], delays: [AnimatedImage.Delay], plays: Int, format: AnimatedImage.Format, quality: ImageOutputQuality) throws {
         guard let written = try AnimatedImage.read(output), written.format == format else { throw ProcessorError.outputValidationFailed("成品不是\(format.title)动图") }
         guard written.delays == delays else { throw ProcessorError.outputValidationFailed("动图的帧数或帧延迟不符") }
-        guard written.plays == min(plays, Self.maximumPlays(format)) else { throw ProcessorError.outputValidationFailed("动图循环次数应为 \(plays)，实际为 \(written.plays)") }
+        guard written.plays == plays else { throw ProcessorError.outputValidationFailed("动图循环次数应为 \(plays)，实际为 \(written.plays)") }
         let source = try animationSource(output, animation: written)
+        // Measured on noise and colored pixel patterns: nothing for the
+        // lossless formats, up to 8 for a GIF, up to 50 for a small lossy WebP,
+        // which stores color at half the resolution.
+        let limit: Double = switch format {
+        case .gif: 20
+        case .apng: 3
+        case .webp: quality == .maximum ? 3 : 64
+        }
         for index in Set([0, files.count / 2, files.count - 1]) {
             try checkCancellation()
             try autoreleasepool {
@@ -282,15 +288,18 @@ extension MediaProcessor {
                       actual.width == expected.width, actual.height == expected.height else {
                     throw ProcessorError.outputValidationFailed("动图第 \(index + 1) 帧无法读取或尺寸不符")
                 }
-                let difference = try Self.largestAreaDifference(sRGBImage(expected, width: 128, height: 128), sRGBImage(actual, width: 128, height: 128))
-                guard difference <= 40 else { throw ProcessorError.outputValidationFailed("动图第 \(index + 1) 帧与放大结果不符") }
+                let difference = try Self.largestAreaDifference(
+                    sRGBImage(expected, width: 128, height: 128), sRGBImage(actual, width: 128, height: 128),
+                    skipsHalfTransparent: format == .gif
+                )
+                guard difference <= limit else { throw ProcessorError.outputValidationFailed("动图第 \(index + 1) 帧与放大结果不符") }
             }
         }
     }
 
-    /// The mean difference of the worst of 8 × 8 areas. Half-transparent
-    /// pixels are left out: GIF cannot keep them.
-    package static func largestAreaDifference(_ expected: CGImage, _ actual: CGImage) throws -> Double {
+    /// The mean difference of the worst of 8 × 8 areas. A GIF cannot keep
+    /// half-transparent pixels, so they are left out for one.
+    package static func largestAreaDifference(_ expected: CGImage, _ actual: CGImage, skipsHalfTransparent: Bool) throws -> Double {
         guard let a = expected.dataProvider?.data as Data?, let b = actual.dataProvider?.data as Data?, a.count == b.count else {
             throw ProcessorError.outputValidationFailed("无法比较动图的帧")
         }
@@ -299,7 +308,7 @@ extension MediaProcessor {
         for y in 0..<height {
             for x in 0..<width {
                 let at = (y * width + x) * 4, area = y * 8 / height * 8 + x * 8 / width
-                guard a[at + 3] < 8 || a[at + 3] > 247 else { continue }
+                if skipsHalfTransparent, (8...247).contains(a[at + 3]) { continue }
                 for channel in 0..<4 { sums[area] += abs(Int(a[at + channel]) - Int(b[at + channel])) }
                 counts[area] += 4
             }
