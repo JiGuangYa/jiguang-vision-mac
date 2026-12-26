@@ -412,19 +412,48 @@ extension MediaProcessor {
             throw ProcessorError.invalidMedia("分辨率、帧率或时长无效")
         }
 
-        let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory)
-        let suffix: String
-        switch mode {
-        case .videoUpscale: suffix = "AI-\(options.scale)x"
-        case .videoInterpolate: suffix = "RIFE-\(options.interpolationFactor)xFPS"
-        case .videoEnhance: suffix = "AI-\(options.scale)x-RIFE-\(options.interpolationFactor)xFPS"
-        case .imageUpscale: suffix = "AI"
+        let slowMotion = mode.performsInterpolation && options.interpolationSettings.isSlowMotion
+        let interpolationEnabled = mode.performsInterpolation
+        let requestedInterpolationFPS = slowMotion ? nil : options.interpolationSettings.requestedTargetFPS
+        let generationFPS = slowMotion
+            ? probe.fps * Double(options.interpolationSettings.slowMotionFactor)
+            : options.interpolationSettings.effectiveTargetFPS(sourceFPS: probe.fps, interpolationFactor: options.interpolationFactor)
+        let generationRatio = generationFPS / probe.fps
+        let rifeGenerationFactor = Int(generationRatio.rounded())
+        if requestedInterpolationFPS != nil {
+            let effectiveRequested = generationFPS
+            guard probe.fps < effectiveRequested else {
+                throw ProcessorError.invalidOptions(String(format: "来源帧率 %.3f FPS 已不低于目标 %.3f FPS，无需补帧", probe.fps, effectiveRequested))
+            }
+            if options.interpolationSettings.engine == .rife,
+               !options.interpolationSettings.supportsRIFETarget(sourceFPS: probe.fps, interpolationFactor: options.interpolationFactor) {
+                throw ProcessorError.invalidOptions("RIFE 仅支持来源帧率的 2x 或 4x，请改用系统引擎")
+            }
         }
-        let output = uniqueOutputURL(
-            directory: outputDirectory,
-            baseName: "\(input.deletingPathExtension().lastPathComponent)-\(suffix)",
-            extension: "mp4"
+
+        let interpolationSuffix: String = {
+            if options.interpolationSettings.engine == .rife,
+               !slowMotion,
+               options.interpolationSettings.requestedTargetFPS != nil {
+                return "RIFE-\(rifeGenerationFactor)xFPS"
+            }
+            return options.interpolationOutputSuffix
+        }()
+        let targetFPS = interpolationEnabled && !slowMotion ? generationFPS : probe.fps
+        let processingDate = Date()
+        let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory, options: options)
+        let nameScale = mode.performsUpscale ? options.scale : 1
+        let outputBase = outputBaseName(
+            for: input,
+            mode: mode,
+            options: options,
+            width: probe.width * nameScale,
+            height: probe.height * nameScale,
+            fps: targetFPS,
+            date: processingDate,
+            interpolationSuffix: interpolationSuffix
         )
+        let output = uniqueOutputURL(directory: outputDirectory, baseName: options.outputNaming.isTemplateEnabled ? OutputNaming.sanitize(outputBase) : outputBase, extension: "mp4")
         let workRoot = outputDirectory.appendingPathComponent(".jgv-video-\(UUID().uuidString)", isDirectory: true)
         let segmentsDirectory = workRoot.appendingPathComponent("segments", isDirectory: true)
         let chunkDirectory = workRoot.appendingPathComponent("chunk", isDirectory: true)
@@ -462,7 +491,6 @@ extension MediaProcessor {
             fallbackHandler: encoderFallbackHandler,
             progress: progress
         )
-        let targetFPS = probe.fps * (mode.performsInterpolation ? Double(options.interpolationFactor) : 1)
         var segmentURLs: [URL] = []
         var totalOutputFrames = 0
         var extractedSourceFrames = 0
@@ -531,7 +559,7 @@ extension MediaProcessor {
 
             var sceneCutPairPositions: [Int] = []
             let sceneAnalysisHadLeadingContext = precedingInterpolationSceneSignature != nil
-            if mode.performsInterpolation {
+            if interpolationEnabled {
                 let analysis = try interpolationSceneCutPairPositions(
                     in: sourceFrames,
                     frameCount: sourceCount,
@@ -570,7 +598,7 @@ extension MediaProcessor {
                     options: options,
                     inferenceScale: inferenceScale,
                     start: chunkBase + chunkSpan * 0.16,
-                    end: chunkBase + chunkSpan * (requiresResize ? 0.52 : (mode.performsInterpolation ? 0.58 : 0.78)),
+                    end: chunkBase + chunkSpan * (requiresResize ? 0.52 : (interpolationEnabled ? 0.58 : 0.78)),
                     stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
                     expectedItemCount: sourceCount,
                     costKey: AIUpscaleCostKey(model: options.model, requestedScale: options.scale, usesTTA: options.useTTA),
@@ -625,107 +653,180 @@ extension MediaProcessor {
                 }
             }
 
-            if mode.performsInterpolation {
-                guard let rife = tools.rife, let rifeModel = tools.rifeModel else { throw ProcessorError.missingTools("缺少 RIFE") }
+            if interpolationEnabled {
                 let sourceFrameCount = processedFrameCount
                 let hasFollowingChunk = chunkIndex + 1 < plan.chunkCount
                 let trailingSourceFrame = hasFollowingChunk
                     ? try frame(numbered: sourceFrameCount, in: processedFrames)
                     : nil
                 let hasLeadingContext = FileManager.default.fileExists(atPath: interpolationContext.path)
-                if hasLeadingContext {
-                    let leadingFrame = processedFrames.appendingPathComponent("00000000.png")
-                    guard !FileManager.default.fileExists(atPath: leadingFrame.path) else {
-                        throw ProcessorError.outputValidationFailed(
-                            "RIFE 分段上下文与现有帧编号冲突：\(leadingFrame.lastPathComponent)"
-                        )
+                if options.interpolationSettings.engine == .system {
+                    if hasLeadingContext {
+                        try stageBatchInput(from: interpolationContext, to: processedFrames.appendingPathComponent("00000000.png"))
+                        try FileManager.default.removeItem(at: interpolationContext)
                     }
-                    try stageBatchInput(from: interpolationContext, to: leadingFrame)
-                    try FileManager.default.removeItem(at: interpolationContext)
-                }
-                if let trailingSourceFrame {
-                    try stageBatchInput(from: trailingSourceFrame, to: interpolationContext)
-                }
-                guard sceneAnalysisHadLeadingContext == hasLeadingContext else {
-                    throw ProcessorError.outputValidationFailed("切镜分析与 RIFE 分段上下文不一致")
-                }
-                guard let framePlan = Self.interpolationChunkFramePlan(
-                    sourceFrameCount: sourceFrameCount,
-                    interpolationFactor: options.interpolationFactor,
-                    hasLeadingContext: hasLeadingContext,
-                    hasFollowingChunk: hasFollowingChunk
-                ) else {
-                    throw ProcessorError.outputValidationFailed("无法建立 RIFE 分段连续性计划")
-                }
-                try FileManager.default.createDirectory(at: interpolatedFrames, withIntermediateDirectories: true)
-                progress(ProgressUpdate(
-                    fraction: chunkBase + chunkSpan * (mode.performsUpscale ? 0.6 : 0.22),
-                    stage: "RIFE 补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                    detail: "\(options.interpolationFactor)x 帧率"
-                ))
-                if hasLeadingContext || hasFollowingChunk {
+                    if let trailingSourceFrame {
+                        try stageBatchInput(from: trailingSourceFrame, to: interpolationContext)
+                    }
+                    // From the context frame up to this chunk's last frame,
+                    // which the next chunk takes over as its own context.
+                    let ownedFrameCount = sourceFrameCount
+                        + (hasLeadingContext ? 1 : 0) - (hasFollowingChunk ? 1 : 0)
+                    let timelineFirstFrame = hasLeadingContext ? chunk.firstFrame - 1 : chunk.firstFrame
+                    // The last chunk ends the video at the frames that exist,
+                    // whatever count the container reported.
+                    let extractedTotal = chunk.firstFrame + sourceFrameCount
+                    let sourceTotal = hasFollowingChunk
+                        ? max(probe.frameCountIsReported ? probe.frameCount : Int((probe.duration * probe.fps).rounded()), extractedTotal + 1)
+                        : extractedTotal
+                    guard let timeline = InterpolationTimelinePlan(
+                        sourceFrameCount: sourceTotal,
+                        sourceFrameRate: probe.fps,
+                        targetFrameRate: generationFPS,
+                        chunkFirstFrame: timelineFirstFrame,
+                        chunkFrameCount: ownedFrameCount
+                    ) else {
+                        throw ProcessorError.outputValidationFailed("无法建立系统补帧时间计划")
+                    }
+                    try FileManager.default.createDirectory(at: interpolatedFrames, withIntermediateDirectories: true)
+                    let interpolationStart = mode.performsUpscale ? 0.6 : 0.22
                     progress(ProgressUpdate(
-                        fraction: chunkBase + chunkSpan * (mode.performsUpscale ? 0.6 : 0.22),
-                        stage: "RIFE 分段连续性",
-                        detail: "保留相邻帧上下文，避免边界停顿或跳帧",
-                        kind: .log
+                        fraction: chunkBase + chunkSpan * interpolationStart,
+                        stage: "系统补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                        detail: String(format: "%.3f → %.3f FPS", probe.fps, targetFPS)
                     ))
-                }
-                _ = try await runner.run(
-                    executable: rife,
-                    arguments: Self.rifeArguments(
+                    try await SystemFrameRateConversionRunner(processor: self).interpolate(
                         input: processedFrames,
                         output: interpolatedFrames,
-                        generatedFrameCount: framePlan.generatedFrameCount,
-                        model: rifeModel
-                    ),
-                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                    onOutput: rifeProgressForwarder(
-                        start: chunkBase + chunkSpan * (mode.performsUpscale ? 0.6 : 0.22),
-                        end: chunkBase + chunkSpan * 0.8,
-                        stage: "RIFE 补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                        generatedFrameCount: framePlan.generatedFrameCount,
-                        progress: progress
-                    )
-                )
-                let interpolatedCount = countFrames(in: interpolatedFrames)
-                guard interpolatedCount == framePlan.generatedFrameCount else {
-                    throw ProcessorError.outputValidationFailed(
-                        "RIFE 补帧数量不完整：应为 \(framePlan.generatedFrameCount)，实际为 \(interpolatedCount)"
-                    )
-                }
-                if !sceneCutPairPositions.isEmpty {
-                    let protectedFrameCount = try replaceInterpolationFramesAtSceneCuts(
-                        pairStartPositions: sceneCutPairPositions,
-                        sourceFrames: processedFrames,
-                        outputFrames: interpolatedFrames,
+                        sourceFrameCount: sourceFrameCount,
+                        sourceFrameRate: probe.fps,
+                        targetFrameRate: generationFPS,
+                        chunkFirstFrame: chunk.firstFrame,
+                        totalSourceFrameCount: sourceTotal,
                         hasLeadingContext: hasLeadingContext,
-                        framePlan: framePlan,
-                        interpolationFactor: options.interpolationFactor
+                        ownedFrameCount: ownedFrameCount,
+                        onFrame: { completed, total in
+                            let percent = Double(completed) / Double(max(1, total))
+                            progress(ProgressUpdate(
+                                fraction: chunkBase + chunkSpan * (interpolationStart + (0.8 - interpolationStart) * percent),
+                                stage: "系统补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                                detail: "\(Int((percent * 100).rounded()))% · 已生成 \(completed)/\(total) 帧"
+                            ))
+                        },
+                        protectedPairPositions: Set(sceneCutPairPositions),
+                        timelineFirstFrame: timelineFirstFrame
                     )
+                    let interpolatedCount = countFrames(in: interpolatedFrames)
+                    guard interpolatedCount == timeline.outputFrameCount else {
+                        throw ProcessorError.outputValidationFailed("系统补帧数量不完整：应为 \(timeline.outputFrameCount)，实际为 \(interpolatedCount)")
+                    }
+                    if !sceneCutPairPositions.isEmpty {
+                        progress(ProgressUpdate(
+                            fraction: chunkBase + chunkSpan * 0.8,
+                            stage: "系统补帧切镜保护",
+                            detail: "识别 \(sceneCutPairPositions.count) 处硬切，生成时跳过跨镜中间帧",
+                            kind: .log
+                        ))
+                    }
+                    if processedFrames != sourceFrames { try? FileManager.default.removeItem(at: processedFrames) }
+                    processedFrames = interpolatedFrames
+                    processedFrameCount = interpolatedCount
+                } else {
+                    guard let rife = tools.rife, let rifeModel = tools.rifeModel else { throw ProcessorError.missingTools("缺少 RIFE") }
+                    if hasLeadingContext {
+                        let leadingFrame = processedFrames.appendingPathComponent("00000000.png")
+                        guard !FileManager.default.fileExists(atPath: leadingFrame.path) else {
+                            throw ProcessorError.outputValidationFailed(
+                                "RIFE 分段上下文与现有帧编号冲突：\(leadingFrame.lastPathComponent)"
+                            )
+                        }
+                        try stageBatchInput(from: interpolationContext, to: leadingFrame)
+                        try FileManager.default.removeItem(at: interpolationContext)
+                    }
+                    if let trailingSourceFrame {
+                        try stageBatchInput(from: trailingSourceFrame, to: interpolationContext)
+                    }
+                    guard sceneAnalysisHadLeadingContext == hasLeadingContext else {
+                        throw ProcessorError.outputValidationFailed("切镜分析与 RIFE 分段上下文不一致")
+                    }
+                    guard let framePlan = Self.interpolationChunkFramePlan(
+                        sourceFrameCount: sourceFrameCount,
+                        interpolationFactor: rifeGenerationFactor,
+                        hasLeadingContext: hasLeadingContext,
+                        hasFollowingChunk: hasFollowingChunk
+                    ) else {
+                        throw ProcessorError.outputValidationFailed("无法建立 RIFE 分段连续性计划")
+                    }
+                    try FileManager.default.createDirectory(at: interpolatedFrames, withIntermediateDirectories: true)
                     progress(ProgressUpdate(
-                        fraction: chunkBase + chunkSpan * 0.8,
-                        stage: "RIFE 切镜保护",
-                        detail: "识别 \(sceneCutPairPositions.count) 处硬切，已替换 \(protectedFrameCount) 张跨镜中间帧",
-                        kind: .log
+                        fraction: chunkBase + chunkSpan * (mode.performsUpscale ? 0.6 : 0.22),
+                        stage: "RIFE 补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                        detail: "\(rifeGenerationFactor)x 帧率"
                     ))
-                }
-                if framePlan.discardedTrailingFrameCount > 0 {
-                    try removeTrailingFrames(
-                        in: interpolatedFrames,
-                        generatedFrameCount: framePlan.generatedFrameCount,
-                        count: framePlan.discardedTrailingFrameCount
+                    if hasLeadingContext || hasFollowingChunk {
+                        progress(ProgressUpdate(
+                            fraction: chunkBase + chunkSpan * (mode.performsUpscale ? 0.6 : 0.22),
+                            stage: "RIFE 分段连续性",
+                            detail: "保留相邻帧上下文，避免边界停顿或跳帧",
+                            kind: .log
+                        ))
+                    }
+                    _ = try await runner.run(
+                        executable: rife,
+                        arguments: Self.rifeArguments(
+                            input: processedFrames,
+                            output: interpolatedFrames,
+                            generatedFrameCount: framePlan.generatedFrameCount,
+                            model: rifeModel
+                        ),
+                        maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                        onOutput: rifeProgressForwarder(
+                            start: chunkBase + chunkSpan * (mode.performsUpscale ? 0.6 : 0.22),
+                            end: chunkBase + chunkSpan * 0.8,
+                            stage: "RIFE 补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                            generatedFrameCount: framePlan.generatedFrameCount,
+                            progress: progress
+                        )
                     )
+                    let interpolatedCount = countFrames(in: interpolatedFrames)
+                    guard interpolatedCount == framePlan.generatedFrameCount else {
+                        throw ProcessorError.outputValidationFailed(
+                            "RIFE 补帧数量不完整：应为 \(framePlan.generatedFrameCount)，实际为 \(interpolatedCount)"
+                        )
+                    }
+                    if !sceneCutPairPositions.isEmpty {
+                        let protectedFrameCount = try replaceInterpolationFramesAtSceneCuts(
+                            pairStartPositions: sceneCutPairPositions,
+                            sourceFrames: processedFrames,
+                            outputFrames: interpolatedFrames,
+                            hasLeadingContext: hasLeadingContext,
+                            framePlan: framePlan,
+                            interpolationFactor: rifeGenerationFactor
+                        )
+                        progress(ProgressUpdate(
+                            fraction: chunkBase + chunkSpan * 0.8,
+                            stage: "RIFE 切镜保护",
+                            detail: "识别 \(sceneCutPairPositions.count) 处硬切，已替换 \(protectedFrameCount) 张跨镜中间帧",
+                            kind: .log
+                        ))
+                    }
+                    if framePlan.discardedTrailingFrameCount > 0 {
+                        try removeTrailingFrames(
+                            in: interpolatedFrames,
+                            generatedFrameCount: framePlan.generatedFrameCount,
+                            count: framePlan.discardedTrailingFrameCount
+                        )
+                    }
+                    let retainedFrameCount = countFrames(in: interpolatedFrames)
+                    guard retainedFrameCount == framePlan.retainedFrameCount else {
+                        throw ProcessorError.outputValidationFailed(
+                            "RIFE 分段边界裁剪异常：应保留 \(framePlan.retainedFrameCount)，实际为 \(retainedFrameCount)"
+                        )
+                    }
+                    if processedFrames != sourceFrames { try? FileManager.default.removeItem(at: processedFrames) }
+                    processedFrames = interpolatedFrames
+                    processedFrameCount = retainedFrameCount
                 }
-                let retainedFrameCount = countFrames(in: interpolatedFrames)
-                guard retainedFrameCount == framePlan.retainedFrameCount else {
-                    throw ProcessorError.outputValidationFailed(
-                        "RIFE 分段边界裁剪异常：应保留 \(framePlan.retainedFrameCount)，实际为 \(retainedFrameCount)"
-                    )
-                }
-                if processedFrames != sourceFrames { try? FileManager.default.removeItem(at: processedFrames) }
-                processedFrames = interpolatedFrames
-                processedFrameCount = retainedFrameCount
             }
 
             let outputFrameCount = processedFrameCount
@@ -772,13 +873,15 @@ extension MediaProcessor {
 
         try checkCancellation()
         let outputDuration = Double(totalOutputFrames) / targetFPS
-        let needsMux = probe.hasAudio || options.preserveMetadata
+        let needsMux = (!slowMotion && probe.hasAudio) || options.preserveMetadata
         let videoStartOffset = Self.muxVideoStartOffset(for: probe)
         let finalTemporary = workRoot.appendingPathComponent("final.mp4")
-        let audioPlan = Self.audioMuxPlan(for: probe, bitrate: options.videoQuality.audioBitrate)
-        let muxStage = probe.hasAudio ? "合并原始音轨" : "保留媒体信息"
+        let audioPlan = slowMotion ? [] : Self.audioMuxPlan(for: probe, bitrate: options.videoQuality.audioBitrate)
+        let muxStage = slowMotion && probe.hasAudio ? "移除原声并保留媒体信息" : (probe.hasAudio ? "合并原始音轨" : "保留媒体信息")
         let muxDetail: String
-        if probe.hasAudio {
+        if slowMotion && probe.hasAudio {
+            muxDetail = "慢动作不拉长原声，成品不带音轨"
+        } else if probe.hasAudio {
             let copied = audioPlan.filter(\.copiesSource).count
             let converted = audioPlan.count - copied
             switch (copied, converted) {
@@ -808,6 +911,7 @@ extension MediaProcessor {
                         videoStartOffset: videoStartOffset,
                         audioPlan: audioPlan,
                         preserveMetadata: options.preserveMetadata,
+                        includeAudio: !slowMotion,
                         output: finalTemporary
                     ),
                     maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
@@ -842,6 +946,7 @@ extension MediaProcessor {
                         videoStartOffset: videoStartOffset,
                         audioPlan: audioPlan,
                         preserveMetadata: options.preserveMetadata,
+                        includeAudio: !slowMotion,
                         output: finalTemporary
                     ),
                     currentDirectory: segmentsDirectory,
@@ -883,6 +988,7 @@ extension MediaProcessor {
             expectedScale: outputScale,
             expectedFPS: targetFPS,
             expectedFrameCount: totalOutputFrames,
+            slowMotionFactor: slowMotion ? options.interpolationSettings.slowMotionFactor : 1,
             ffmpeg: ffmpeg,
             ffprobe: ffprobe
         )
@@ -892,6 +998,7 @@ extension MediaProcessor {
             input: input,
             recoveryCheckpointHandler: recoveryCheckpointHandler
         )
+        applyPreservedFileDates(output: committedOutput, input: input, options: options, progress: progress)
         progress(ProgressUpdate(
             fraction: 1,
             stage: "已完成",
@@ -972,6 +1079,7 @@ extension MediaProcessor {
         videoStartOffset: Double = 0,
         audioPlan: [AudioMuxItem],
         preserveMetadata: Bool,
+        includeAudio: Bool = true,
         output: URL
     ) -> [String] {
         let offset = videoStartOffset.isFinite && videoStartOffset > 0 ? videoStartOffset : 0
@@ -983,7 +1091,10 @@ extension MediaProcessor {
         }
         arguments += videoInputArguments + [
             "-i", originalInput.path,
-            "-map", "0:v:0", "-map", "1:a?",
+            "-map", "0:v:0",
+        ]
+        if includeAudio { arguments += ["-map", "1:a?"] }
+        arguments += [
             "-c:v", "copy",
             // -t counts from the output start, so the delayed video keeps
             // every frame.
@@ -1019,7 +1130,16 @@ extension MediaProcessor {
         let inferenceScale = options.model.inferenceScale(for: options.scale)
         let upscaleMultiplier = mode.performsUpscale ? Double(options.scale * options.scale) : 1
         let inferenceMultiplier = mode.performsUpscale ? Double(inferenceScale * inferenceScale) : 1
-        let interpolationMultiplier = mode.performsInterpolation ? Double(options.interpolationFactor) : 1
+        let interpolationEnabled = mode.performsInterpolation
+        let interpolationMultiplier: Double
+        if interpolationEnabled {
+            let generatedFPS = options.interpolationSettings.isSlowMotion
+                ? probe.fps * Double(options.interpolationSettings.slowMotionFactor)
+                : options.interpolationSettings.effectiveTargetFPS(sourceFPS: probe.fps, interpolationFactor: options.interpolationFactor)
+            interpolationMultiplier = max(1, generatedFPS / probe.fps)
+        } else {
+            interpolationMultiplier = 1
+        }
         let sourceBytes = basePixels * 3 * 0.72
         let enhancedBytes = basePixels * upscaleMultiplier * 3 * 0.72
         let inferenceBytes = basePixels * inferenceMultiplier * 3 * 0.72
@@ -1030,7 +1150,7 @@ extension MediaProcessor {
                 bytesPerSourceFrame += enhancedBytes
             }
         }
-        if mode.performsInterpolation { bytesPerSourceFrame += enhancedBytes * interpolationMultiplier }
+        if interpolationEnabled { bytesPerSourceFrame += enhancedBytes * interpolationMultiplier }
 
         let requestedBudget = max(1, options.chunkStorageLimitGB) * 1_000_000_000
         let availableBytes = availableSpace(at: outputDirectory)

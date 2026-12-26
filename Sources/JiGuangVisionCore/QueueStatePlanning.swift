@@ -44,6 +44,8 @@ public struct ParkedMediaQueues: Sendable {
 
     public init() {}
 
+    public var files: [URL] { images.files + videos.files }
+
     public mutating func swap(outgoing: MediaQueueState, from mode: TaskMode) -> MediaQueueState {
         // Move the incoming queue out of its slot. A stale parked copy would
         // count the active files twice on the next output-directory change.
@@ -106,10 +108,11 @@ extension ProcessingOptions {
     /// MediaProcessor validates its options again without the queue. Only
     /// omit unrelated boxes from this execution copy, never from the recipe.
     public func processingOptions(for inputs: [URL]) -> Self {
-        guard case .display = imageOutputSizing, !imageProtectionSelections.isEmpty,
-              !hasDisplaySizingConflict(for: inputs) else { return self }
         var copy = self
-        copy.imageProtectionSelections = []
+        if imageOutputSizing != .scale, !imageProtectionSelections.isEmpty,
+           !hasDisplaySizingConflict(for: inputs) {
+            copy.imageProtectionSelections = []
+        }
         return copy
     }
 }

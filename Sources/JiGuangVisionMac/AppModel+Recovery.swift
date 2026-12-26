@@ -118,7 +118,10 @@ extension AppModel {
         if action == .restore {
             restoredSessionPendingTakeover = nil
             mode = session.mode
-            options = session.options
+            var restored = session.options
+            folderRoots = restored.outputNaming.folderRoots
+            restored.outputNaming.folderRoots = []
+            options = restored
             folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
         }
         selectedFiles = remaining

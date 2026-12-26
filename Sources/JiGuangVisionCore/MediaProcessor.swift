@@ -338,8 +338,8 @@ public final class MediaProcessor: @unchecked Sendable {
         )
     }
 
-    func prepareOutputDirectory(for input: URL, override: URL?) throws -> URL {
-        let directory = Self.outputDirectory(for: input, override: override)
+    func prepareOutputDirectory(for input: URL, override: URL?, options: ProcessingOptions? = nil) throws -> URL {
+        let directory = options.map { outputDirectory(for: input, options: $0) } ?? Self.outputDirectory(for: input, override: override)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }
@@ -358,17 +358,21 @@ public final class MediaProcessor: @unchecked Sendable {
     }
 
     public func suggestedOutputURL(for input: URL, mode: TaskMode, options: ProcessingOptions) -> URL {
-        let directory = options.outputDirectory ?? input.deletingLastPathComponent().appendingPathComponent("JiGuang Vision Output", isDirectory: true)
-        let base: String
-        switch mode {
-        case .imageUpscale where options.usesGenerativeImageEngine(for: mode):
-            base = "\(input.deletingPathExtension().lastPathComponent)-GenAI-4x"
-        case .imageUpscale: base = "\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.imageOutputSizing.fileSuffix(scale: options.scale))"
-        case .videoUpscale: base = "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x"
-        case .videoInterpolate: base = "\(input.deletingPathExtension().lastPathComponent)-RIFE-\(options.interpolationFactor)xFPS"
-        case .videoEnhance: base = "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x-RIFE-\(options.interpolationFactor)xFPS"
-        }
-        return directory.appendingPathComponent(base).appendingPathExtension(mode.expectsImages ? options.imageOutputFormat.fileExtension : "mp4")
+        suggestedOutputURL(for: input, mode: mode, options: options, width: nil, height: nil, fps: nil)
+    }
+
+    public func suggestedOutputURL(
+        for input: URL,
+        mode: TaskMode,
+        options: ProcessingOptions,
+        width: Int?,
+        height: Int?,
+        fps: Double?
+    ) -> URL {
+        let directory = options.outputNaming.outputDirectory(for: input, override: options.outputDirectory)
+        let base = outputBaseName(for: input, mode: mode, options: options, width: width, height: height, fps: fps)
+        let ext = mode.expectsImages ? options.imageOutputFormat.fileExtension : "mp4"
+        return directory.appendingPathComponent(base).appendingPathExtension(ext)
     }
 
     func uniqueOutputURL(directory: URL, baseName: String, extension ext: String) -> URL {

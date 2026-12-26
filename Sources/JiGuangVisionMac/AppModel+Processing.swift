@@ -102,12 +102,14 @@ extension AppModel {
             ? (preservingCompletedOutputs ? completedOutputs : [])
             : completedOutputs
         let selectedMode = mode
-        let executionOptions = options.processingOptions(for: inputs)
+        var recipe = options
+        if recipe.outputNaming.preserveFolderStructure { recipe.outputNaming.folderRoots = folderRoots }
+        let executionOptions = recipe.processingOptions(for: inputs)
         activeProcessingSession = PendingProcessingSession(
             identifier: resumedSession?.identifier ?? UUID(),
             startedAt: resumedSession?.startedAt ?? Date(),
             mode: selectedMode,
-            options: options,
+            options: recipe,
             remainingInputs: inputs,
             completedOutputs: existingOutputs
         )
