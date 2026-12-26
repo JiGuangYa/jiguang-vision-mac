@@ -11,6 +11,13 @@ struct WorkspaceMedia: @unchecked Sendable {
     let isVideo: Bool
     let hasAlpha: Bool
     let sourceRevision: WorkspaceSourceRevision
+    /// Length of a video, when it is known.
+    var duration: Double?
+    /// When the first picture of a video appears in its file, in seconds.
+    /// Sound often starts a little earlier.
+    var firstPicture = 0.0
+    /// When this picture appears, in seconds from the first one.
+    var time = 0.0
     var dimensions: String { "\(pixelWidth) × \(pixelHeight)" }
 }
 
@@ -143,7 +150,19 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
         }
     }
 
+    /// The picture of a video shown `time` seconds after its first one. It is
+    /// only passed by on the way to another moment, so it is not cached.
+    func still(_ url: URL, of video: WorkspaceMedia, at time: Double) async throws -> WorkspaceMedia {
+        try await load(url, moment: Moment(firstPicture: video.firstPicture, time: max(0, time)))
+    }
+
+    private struct Moment { let firstPicture: Double; let time: Double }
+
     func load(_ url: URL, maximumPixel: Int = 2048, retry: Bool = false) async throws -> WorkspaceMedia {
+        try await load(url, maximumPixel: maximumPixel, retry: retry, moment: nil)
+    }
+
+    private func load(_ url: URL, maximumPixel: Int = 2048, retry: Bool = false, moment: Moment?) async throws -> WorkspaceMedia {
         let limit = min(2048, max(1, maximumPixel))
         let cancellation = MediaCancellation()
         return try await withTaskCancellationHandler {
@@ -152,7 +171,7 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
                     do {
                         try cancellation.check()
                         let key = CacheKey(path: url.standardizedFileURL.path, revision: try WorkspaceSourceRevision(url), limit: limit)
-                        if !retry, let media = self.cached(key) {
+                        if !retry, moment == nil, let media = self.cached(key) {
                             try cancellation.check()
                             continuation.resume(returning: media)
                             return
@@ -161,11 +180,11 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
                         defer { self.endDecode() }
                         let type = UTType(filenameExtension: url.pathExtension)
                         let media = type?.conforms(to: .movie) == true
-                            ? try Self.video(url, limit: limit, revision: key.revision, cancellation: cancellation)
+                            ? try Self.video(url, moment: moment, limit: limit, revision: key.revision, cancellation: cancellation)
                             : try Self.picture(url, limit: limit, revision: key.revision)
                         try cancellation.check()
                         guard try WorkspaceSourceRevision(url) == key.revision else { throw WorkspaceMediaError.sourceChanged }
-                        self.insert(media, key: key, generation: generation)
+                        if moment == nil { self.insert(media, key: key, generation: generation) }
                         continuation.resume(returning: media)
                     } catch { continuation.resume(throwing: error) }
                 }
@@ -229,11 +248,15 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
         var image: CGImage?
         var error: Error?
         var size = CGSize.zero
+        var duration: Double?
+        var firstPicture = 0.0
+        var time = 0.0
     }
-    private static func video(_ url: URL, limit: Int, revision: WorkspaceSourceRevision, cancellation: MediaCancellation) throws -> WorkspaceMedia {
+    private static func video(_ url: URL, moment: Moment?, limit: Int, revision: WorkspaceSourceRevision, cancellation: MediaCancellation) throws -> WorkspaceMedia {
         let result = VideoResult()
         let ready = DispatchSemaphore(value: 0)
         let task = Task {
+            defer { ready.signal() }
             let asset = AVURLAsset(url: url)
             let generator = AVAssetImageGenerator(asset: asset)
             generator.appliesPreferredTrackTransform = true
@@ -245,13 +268,49 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
                     let size = try await track.load(.naturalSize)
                     let transform = try await track.load(.preferredTransform)
                     let bounds = CGRect(origin: .zero, size: size).applying(transform)
-                    result.lock.withLock { result.size = CGSize(width: abs(bounds.width), height: abs(bounds.height)) }
+                    let (shown, segments) = try await track.load(.timeRange, .segments)
+                    // Pictures that start later than the sound follow an empty
+                    // segment, which `timeRange` includes.
+                    let start = segments.first { !$0.isEmpty }?.timeMapping.target.start ?? shown.start
+                    result.lock.withLock {
+                        result.size = CGSize(width: abs(bounds.width), height: abs(bounds.height))
+                        if start.isNumeric { result.firstPicture = start.seconds }
+                        if start.isNumeric, shown.end.isNumeric { result.duration = (shown.end - start).seconds }
+                    }
                 }
                 try Task.checkCancellation()
-                let (image, _) = try await generator.image(at: .zero)
-                result.lock.withLock { result.image = image }
+                // With any tolerance the nearest key frame is returned, which
+                // may be seconds away.
+                generator.requestedTimeToleranceBefore = .zero
+                generator.requestedTimeToleranceAfter = .zero
+                func picture(at seconds: Double) async throws -> (image: CGImage, actualTime: CMTime) {
+                    try await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 90_000))
+                }
+                if let moment {
+                    let (image, actual) = try await picture(at: moment.firstPicture + moment.time)
+                    result.lock.withLock { result.image = image; result.time = max(0, actual.seconds - moment.firstPicture) }
+                    return
+                }
+                let start = result.lock.withLock { result.firstPicture }
+                do {
+                    // Transport streams have no empty segment. The time of
+                    // the picture itself tells when it appears.
+                    let (image, actual) = try await picture(at: start)
+                    result.lock.withLock {
+                        result.image = image
+                        if actual.isNumeric, actual.seconds > start {
+                            result.firstPicture = actual.seconds
+                            result.duration = result.duration.map { max(0, $0 - (actual.seconds - start)) }
+                        }
+                    }
+                } catch {
+                    try Task.checkCancellation()
+                    generator.requestedTimeToleranceBefore = .positiveInfinity
+                    generator.requestedTimeToleranceAfter = .positiveInfinity
+                    let image = try await generator.image(at: .zero).image
+                    result.lock.withLock { result.image = image }
+                }
             } catch { result.lock.withLock { result.error = error } }
-            ready.signal()
         }
         cancellation.install { task.cancel() }
         defer { cancellation.install(nil) }
@@ -260,10 +319,11 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
         }
         try cancellation.check()
         if let image = result.image {
-            return WorkspaceMedia(image: image, pixelWidth: Int(result.size.width), pixelHeight: Int(result.size.height), isVideo: true, hasAlpha: false, sourceRevision: revision)
+            return WorkspaceMedia(image: image, pixelWidth: Int(result.size.width), pixelHeight: Int(result.size.height), isVideo: true, hasAlpha: false, sourceRevision: revision,
+                                  duration: result.duration, firstPicture: result.firstPicture, time: result.time)
         }
         // AVFoundation cannot open Matroska and some other inputs FFmpeg can.
-        if let media = try firstFrame(url, limit: limit, revision: revision, cancellation: cancellation) { return media }
+        if let media = try picture(of: url, moment: moment, limit: limit, revision: revision, cancellation: cancellation) { return media }
         throw result.error ?? CocoaError(.fileReadCorruptFile)
     }
 
@@ -271,17 +331,26 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
     /// it does not know the app's tool locator.
     nonisolated(unsafe) static var locateFFmpeg: @Sendable () -> URL? = { nil }
 
-    /// The first picture of a video, decoded by the app's own FFmpeg.
-    private static func firstFrame(_ url: URL, limit: Int, revision: WorkspaceSourceRevision, cancellation: MediaCancellation) throws -> WorkspaceMedia? {
+    /// A picture of a video, decoded by the app's own FFmpeg.
+    private static func picture(of url: URL, moment: Moment?, limit: Int, revision: WorkspaceSourceRevision, cancellation: MediaCancellation) throws -> WorkspaceMedia? {
         guard let ffmpeg = locateFFmpeg() else { return nil }
         let frame = FileManager.default.temporaryDirectory.appendingPathComponent("jgv-preview-\(UUID().uuidString).png")
-        defer { try? FileManager.default.removeItem(at: frame) }
+        // FFmpeg's own report holds the length and the times. A file, unlike a
+        // pipe, cannot fill up and block it.
+        let report = frame.appendingPathExtension("txt")
+        FileManager.default.createFile(atPath: report.path, contents: nil)
+        defer {
+            try? FileManager.default.removeItem(at: frame)
+            try? FileManager.default.removeItem(at: report)
+        }
+        let seek = moment.map { ["-ss", String(format: "%.6f", $0.firstPicture + $0.time)] } ?? []
         let process = Process()
         process.executableURL = ffmpeg
-        process.arguments = ["-v", "error", "-nostdin", "-i", url.path, "-map", "0:V:0", "-frames:v", "1", frame.path]
+        process.arguments = ["-hide_banner", "-nostats", "-nostdin"] + seek
+            + ["-i", url.path, "-map", "0:V:0", "-vf", "showinfo", "-frames:v", "1", frame.path]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        process.standardError = try FileHandle(forWritingTo: report)
         try process.run()
         while process.isRunning {
             do { try cancellation.check() } catch { process.terminate(); throw error }
@@ -289,7 +358,21 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
         }
         guard process.terminationStatus == 0,
               let still = try? picture(frame, limit: limit, revision: revision) else { return nil }
+        let log = (try? String(decoding: Data(contentsOf: report), as: UTF8.self)) ?? ""
+        // Counted from where reading began: the start of the file or `-ss`.
+        let shown = max(0, seconds(after: "pts_time:", in: log) ?? 0)
+        let firstPicture = moment?.firstPicture ?? shown
         return WorkspaceMedia(image: still.image, pixelWidth: still.pixelWidth, pixelHeight: still.pixelHeight,
-                              isVideo: true, hasAlpha: false, sourceRevision: revision)
+                              isVideo: true, hasAlpha: false, sourceRevision: revision,
+                              duration: seconds(after: "Duration: ", in: log).map { max(0, $0 - firstPicture) },
+                              firstPicture: firstPicture, time: moment.map { $0.time + shown } ?? 0)
+    }
+
+    /// Reads `12.5` or `00:00:12.50` behind `label`; `N/A` gives `nil`.
+    private static func seconds(after label: String, in log: String) -> Double? {
+        guard let range = log.range(of: label) else { return nil }
+        let parts = log[range.upperBound...].prefix { "0123456789.:".contains($0) }.split(separator: ":").map { Double($0) }
+        guard !parts.isEmpty, !parts.contains(nil) else { return nil }
+        return parts.reduce(0) { $0 * 60 + ($1 ?? 0) }
     }
 }

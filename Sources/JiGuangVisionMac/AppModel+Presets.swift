@@ -52,10 +52,12 @@ extension AppModel {
         guard let snapshot = presetUndoSnapshot, allowTaskConfigurationEditing(), !isProcessing else { return }
         let currentOutputDirectory = options.outputDirectory
         let currentProtectionSelections = options.imageProtectionSelections
+        let currentVideoRanges = options.videoRangeSelections
         var restoredOptions = snapshot.options
         restoredOptions.outputDirectory = currentOutputDirectory
         restoredOptions.outputNaming = options.outputNaming
         restoredOptions.imageProtectionSelections = currentProtectionSelections
+        restoredOptions.videoRangeSelections = currentVideoRanges
         isApplyingPreset = true
         mode = snapshot.mode
         options = restoredOptions

@@ -309,7 +309,7 @@ extension AppModel {
     func queueIntakeAllowed() -> Bool {
         guard isProcessing else { return allowTaskConfigurationEditing() }
         guard let runningQueue, !runningQueue.isSealed, !isWaitingForTermination else {
-            alertMessage = "当前批次即将结束，请在它完成后再添加素材。"
+            alertMessage = isRunningSample ? "正在试做，请在它完成后再添加素材。" : "当前批次即将结束，请在它完成后再添加素材。"
             return false
         }
         return true
@@ -485,6 +485,7 @@ extension AppModel {
         guard browsingURL == input, workspacePreviewInput == input else { return }
         isLoadingWorkspacePreview = false
         workspacePreviewPixelSize = media.map { CGSize(width: $0.pixelWidth, height: $0.pixelHeight) }
+        browsingVideoDuration = media?.duration
         workspacePreviewSourceRevision = media?.sourceRevision
         guard let media else {
             unavailableWorkspacePreviewInput = input

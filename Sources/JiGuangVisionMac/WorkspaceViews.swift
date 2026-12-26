@@ -105,6 +105,8 @@ struct WorkspaceCanvas: View, Equatable {
     var outputSizing: ImageOutputSizing = .scale
     var isProcessing: Bool = false
     let onLoadStarted: () -> Void
+    /// The moment of a video that is shown, in seconds from its first picture.
+    let onTimeChanged: (Double) -> Void
     let onLoadCompleted: (WorkspaceMedia?) -> Void
     @VisionAccessibility private var accessibility
     @State private var media: WorkspaceMedia?
@@ -113,6 +115,9 @@ struct WorkspaceCanvas: View, Equatable {
     @State private var failure: String?
     @State private var frameCount: Int?
     @State private var revision = 0
+    /// Where the timeline stands, and the picture there unless it is the first.
+    @State private var time = 0.0
+    @State private var still: WorkspaceMedia?
 
     // Callbacks capture only model, url and ContentView's @State storage, so equal inputs preserve their behavior.
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
@@ -169,7 +174,7 @@ struct WorkspaceCanvas: View, Equatable {
                         let availableHeight = max(1, geometry.size.height - 32)
                         let factor = min(availableWidth / CGFloat(media.image.width), availableHeight / CGFloat(media.image.height))
                         let showsCrop = showsPlannedCrop(for: media)
-                        PreviewImageSurface(image: media.image)
+                        PreviewImageSurface(image: still?.image ?? media.image)
                             .frame(width: showsCrop ? CGFloat(media.image.width) * factor : availableWidth,
                                    height: showsCrop ? CGFloat(media.image.height) * factor : availableHeight)
                             .overlay {
@@ -209,6 +214,7 @@ struct WorkspaceCanvas: View, Equatable {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
             }
+            if let duration = media?.duration, duration > 0 { timeline(duration: duration) }
         }
         // The floating glass header sits over the canvas colour rather than
         // on a separate opaque row. A view background stays within the
@@ -237,6 +243,7 @@ struct WorkspaceCanvas: View, Equatable {
         .task(id: revision) {
             onLoadStarted()
             media = nil; failure = nil; frameCount = nil
+            still = nil; time = 0; onTimeChanged(0)
             do {
                 let result = try await WorkspaceMediaLoader.shared.load(url, retry: revision > 0)
                 let frames = await Task.detached(priority: .utility) { [url] in ((try? AnimatedImage.read(url)) ?? nil)?.frameCount }.value
@@ -249,7 +256,35 @@ struct WorkspaceCanvas: View, Equatable {
                 if !Task.isCancelled { failure = error.localizedDescription; onLoadCompleted(nil) }
             }
         }
-        .onDisappear { media = nil }
+        .task(id: time) { await showPicture(at: time) }
+        .onDisappear { media = nil; still = nil }
+    }
+
+    private func timeline(duration: Double) -> some View {
+        HStack(spacing: 10) {
+            Text(VideoRange.display(time))
+            Slider(value: $time, in: 0...duration)
+                .accessibilityLabel("视频时间轴")
+                .accessibilityValue("\(VideoRange.display(time))，全长 \(VideoRange.display(duration))")
+                .accessibilityIdentifier("workspace.preview.timeline")
+            Text(VideoRange.display(duration)).foregroundStyle(.secondary)
+        }
+        .font(.caption.monospacedDigit())
+        .help("拖动查看视频的其他画面，用来确定处理范围和试做的位置")
+        .padding(.horizontal, 20).padding(.vertical, 8)
+    }
+
+    private func showPicture(at time: Double) async {
+        guard let media, let duration = media.duration else { return }
+        onTimeChanged(time)
+        guard time > 0 else { still = nil; return }
+        // Dragging passes many moments; load only where it rests.
+        try? await Task.sleep(for: .milliseconds(60))
+        guard !Task.isCancelled,
+              let picture = try? await WorkspaceMediaLoader.shared.still(url, of: media, at: min(time, duration - 0.05)),
+              !Task.isCancelled else { return }
+        still = picture
+        onTimeChanged(picture.time)
     }
 
     private func retryButton(failure: String) -> some View {
@@ -399,6 +434,7 @@ struct WorkspaceQueue: View {
                                 previewRevision: url == model.browsingURL ? previewRevision : 0,
                                 canEdit: model.canEditQueueItem(url),
                                 isStarted: model.startedInputs.contains(url.standardizedFileURL),
+                                range: model.options.videoRange(for: url),
                                 owner: model
                             )
                             .equatable()
@@ -426,11 +462,12 @@ private struct WorkspaceQueueRow: View, Equatable {
     let previewRevision: UInt64
     let canEdit: Bool
     let isStarted: Bool
+    let range: VideoRange?
     let owner: AppModel
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.url == rhs.url && lhs.previewRevision == rhs.previewRevision &&
-            lhs.canEdit == rhs.canEdit && lhs.isStarted == rhs.isStarted && lhs.owner === rhs.owner
+            lhs.canEdit == rhs.canEdit && lhs.isStarted == rhs.isStarted && lhs.range == rhs.range && lhs.owner === rhs.owner
     }
 
     var body: some View {
@@ -441,6 +478,10 @@ private struct WorkspaceQueueRow: View, Equatable {
                 Text(url.deletingLastPathComponent().path)
                     .font(.caption2).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
+                if let range {
+                    Text("只处理 \(range.displayString())")
+                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                }
             }
             .help(url.path)
             Spacer(minLength: 4)

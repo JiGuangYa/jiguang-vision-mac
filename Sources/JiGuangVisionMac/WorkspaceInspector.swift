@@ -126,7 +126,10 @@ private struct InspectorForm: View {
                     if factor > 1 { model.options.interpolationSettings.target = .factor }
                 }
             }
-            if !model.mode.expectsImages { videoSection }
+            if !model.mode.expectsImages {
+                VideoRangeSection(model: model)
+                videoSection
+            }
             outputSection
             advancedSection
         }
@@ -624,6 +627,7 @@ private struct InspectorForm: View {
                 handling: model.options.videoInputHandling,
                 containerSettings: model.options.videoContainerSettings,
                 slowMotion: model.mode.performsInterpolation && model.options.interpolationSettings.isSlowMotion,
+                cutsRange: model.browsingURL.map { model.options.videoRange(for: $0) != nil } ?? false,
                 onContainer: { detectedContainer = $0 }
             )
             VStack(alignment: .leading, spacing: 6) {

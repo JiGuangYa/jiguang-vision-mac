@@ -16,6 +16,7 @@ struct VideoInputConversionView: View {
     let handling: VideoInputHandling
     var containerSettings: VideoContainerSettings = VideoContainerSettings()
     var slowMotion: Bool = false
+    var cutsRange: Bool = false
     var onContainer: (DetectedContainer) -> Void = { _ in }
 
     private struct Request: Equatable {
@@ -23,6 +24,7 @@ struct VideoInputConversionView: View {
         let handling: VideoInputHandling
         let containerSettings: VideoContainerSettings
         let slowMotion: Bool
+        let cutsRange: Bool
     }
 
     private enum Finding: Equatable {
@@ -54,7 +56,7 @@ struct VideoInputConversionView: View {
                 EmptyView()
             }
         }
-        .task(id: Request(input: input, handling: handling, containerSettings: containerSettings, slowMotion: slowMotion)) { await refresh() }
+        .task(id: Request(input: input, handling: handling, containerSettings: containerSettings, slowMotion: slowMotion, cutsRange: cutsRange)) { await refresh() }
     }
 
     private func refresh() async {
@@ -66,11 +68,12 @@ struct VideoInputConversionView: View {
         guard !Task.isCancelled else { return }
         do {
             let inspection = try await MediaProcessor().videoInputInspection(
-                for: input, handling: handling, containerSettings: containerSettings, slowMotion: slowMotion
+                for: input, handling: handling, containerSettings: containerSettings, slowMotion: slowMotion, cutsRange: cutsRange
             )
             guard !Task.isCancelled else { return }
             onContainer(.found(VideoContainerPlan.selectedContainer(
-                settings: containerSettings, subtitles: inspection.probe.subtitleTracks,
+                settings: containerSettings,
+                subtitles: inspection.probe.subtitleTracks.filter { !cutsRange || MediaProcessor.canCutSubtitle($0) },
                 attachments: inspection.probe.attachments, slowMotion: slowMotion
             )))
             finding = .conversions(inspection.conversions)

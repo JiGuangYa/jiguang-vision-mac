@@ -203,10 +203,17 @@ final class JiGuangApplicationDelegate: NSResponder, NSApplicationDelegate, NSUs
         }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "任务仍在处理"
-        alert.informativeText = "继续运行可等待当前任务完成；现在退出会停止当前步骤，下次启动时可恢复剩余队列，已经完成并验收的输出仍会保留。"
-        alert.addButton(withTitle: "继续处理")
-        alert.addButton(withTitle: "退出并稍后恢复")
+        if model.isRunningSample {
+            alert.messageText = "试做仍在进行"
+            alert.informativeText = "现在退出会停止试做，不保留未完成的成品。"
+            alert.addButton(withTitle: "继续试做")
+            alert.addButton(withTitle: "退出")
+        } else {
+            alert.messageText = "任务仍在处理"
+            alert.informativeText = "继续运行可等待当前任务完成；现在退出会停止当前步骤，下次启动时可恢复剩余队列，已经完成并验收的输出仍会保留。"
+            alert.addButton(withTitle: "继续处理")
+            alert.addButton(withTitle: "退出并稍后恢复")
+        }
         if alert.runModal() == .alertSecondButtonReturn {
             return finishTermination(sender, model: model, preservingProcessing: true)
         }

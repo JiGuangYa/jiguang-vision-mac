@@ -542,7 +542,8 @@ extension MediaProcessor {
         for input: URL,
         handling: VideoInputHandling,
         containerSettings: VideoContainerSettings = VideoContainerSettings(),
-        slowMotion: Bool = false
+        slowMotion: Bool = false,
+        cutsRange: Bool = false
     ) async throws -> VideoInputInspection {
         let tools = ToolLocator.discover()
         guard let ffprobe = tools.ffprobe, let ffmpeg = tools.ffmpeg else {
@@ -552,11 +553,13 @@ extension MediaProcessor {
         if let issue = handling.rejection(of: probe.source) { throw ProcessorError.invalidMedia(issue) }
         let fieldOrder = handling.deinterlace == .automatic
             ? try await detectedFieldOrder(input, probe: probe, ffmpeg: ffmpeg) : nil
+        let keepsSubtitles = containerSettings.preserveSubtitles && !slowMotion
         return VideoInputInspection(
             conversions: probe.source.conversionSummaries(fieldOrder: fieldOrder)
+            + (cutsRange && keepsSubtitles ? Self.uncutSubtitleNotices(probe.subtitleTracks) : [])
             + VideoContainerPlan.preflightMessages(
                 settings: containerSettings,
-                subtitles: probe.subtitleTracks,
+                subtitles: cutsRange ? probe.subtitleTracks.filter(Self.canCutSubtitle) : probe.subtitleTracks,
                 attachments: probe.attachments,
                 videoHasClosedCaptions: probe.videoHasClosedCaptions,
                 slowMotion: slowMotion

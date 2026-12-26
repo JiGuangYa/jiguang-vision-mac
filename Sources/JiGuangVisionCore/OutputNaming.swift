@@ -9,6 +9,11 @@ public struct OutputNaming: Codable, Sendable, Equatable, Hashable {
     /// Roots recorded by a folder scan. They are part of a recovery recipe so
     /// a resumed task reconstructs the same relative output paths.
     public var folderRoots: [URL]
+    /// Added to whatever name the settings give, to tell a sample apart.
+    /// Belongs to one run and is not saved.
+    public var suffix = ""
+
+    private enum CodingKeys: String, CodingKey { case nameTemplate, preserveFolderStructure, preserveFileDates, folderRoots }
 
     public init(
         nameTemplate: String? = nil,

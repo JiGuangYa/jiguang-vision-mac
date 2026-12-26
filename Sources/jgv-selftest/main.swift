@@ -108,6 +108,7 @@ struct SelfTest {
         await runRealESRGANRetryTests(into: &failures)
         await runImageOutputFormatTests(into: &failures)
         await runAnimatedImageTests(into: &failures)
+        runVideoRangeTests(into: &failures)
         await runDisplayFitTests(into: &failures)
         runOutputNamingTests(into: &failures)
         await runComparisonTests(into: &failures)

@@ -269,7 +269,7 @@ struct JiGuangVisionCLI {
             let inputPaths = Array(arguments[..<delimiter])
             let optionArguments = Array(arguments[arguments.index(after: delimiter)...])
             guard !inputPaths.isEmpty else { throw CLIError("batch-image 需要至少一张输入图片或文件夹") }
-            var batchOptions = try parseOptions(optionArguments, mode: .imageUpscale)
+            var batchOptions = try parseOptions(optionArguments, mode: .imageUpscale, input: nil)
             let suppliedURLs = inputPaths.map { URL(fileURLWithPath: $0).standardizedFileURL }
             var roots: [URL] = []
             var inputs: [URL] = []
@@ -323,7 +323,7 @@ struct JiGuangVisionCLI {
             case "interpolate": mode = .videoInterpolate
             default: mode = .videoEnhance
             }
-            let options = try parseOptions(arguments, mode: mode)
+            let options = try parseOptions(arguments, mode: mode, input: URL(fileURLWithPath: path))
             let outputs = try await MediaProcessor().process(
                 inputs: [URL(fileURLWithPath: path)],
                 mode: mode,
@@ -355,7 +355,7 @@ struct JiGuangVisionCLI {
         return value
     }
 
-    private static func parseOptions(_ arguments: [String], mode: TaskMode) throws -> ProcessingOptions {
+    private static func parseOptions(_ arguments: [String], mode: TaskMode, input: URL?) throws -> ProcessingOptions {
         var optionArguments = arguments
         var options = ProcessingOptions()
         if let presetIndex = optionArguments.firstIndex(of: "--preset") {
@@ -379,6 +379,8 @@ struct JiGuangVisionCLI {
         var sawTargetFPS = false
         var sawSlowMotion = false
         var sawFPSFactor = false
+        var rangeStart: String?
+        var rangeEnd: String?
         var index = 0
         while index < optionArguments.count {
             let flag = optionArguments[index]
@@ -545,6 +547,9 @@ struct JiGuangVisionCLI {
                     throw CLIError("--container 仅支持视频，值为 auto|mp4|mkv")
                 }
                 options.videoContainerSettings.container = container
+            case "--start", "--end":
+                guard !mode.expectsImages else { throw CLIError("\(flag) 仅用于视频，指定只处理哪一段") }
+                if flag == "--start" { rangeStart = value } else { rangeEnd = value }
             default: throw CLIError("未知选项：\(flag)")
             }
             index += 2
@@ -563,6 +568,7 @@ struct JiGuangVisionCLI {
         }
         if sawTargetFPS && sawFPSFactor { throw CLIError("--target-fps 不能与 --fps-factor 同时使用") }
         if sawTargetFPS && sawSlowMotion { throw CLIError("--target-fps 不能与 --slow-motion 同时使用") }
+        if let input { options.setVideoRange(try VideoRange.parse(start: rangeStart, end: rangeEnd), for: input) }
         // RIFE stays usable for exact 2x/4x targets; processing checks the ratio
         // once the source frame rate is known.
         if sawTargetFPS, explicitInterpolationEngine == nil { options.interpolationSettings.engine = .system }
@@ -630,6 +636,7 @@ struct JiGuangVisionCLI {
           --video-quality compact|balanced|high
           --container auto|mp4|mkv（默认 auto）
           --no-subtitles（视频：不保留字幕与字体附件）
+          --start 时间 --end 时间（视频：只处理这一段，从第一帧画面算起；写秒数或 [时:]分:秒，可只写一个）
           --deinterlace auto|off（隔行视频，默认 auto）
           --hdr sdr|stop（HDR 视频转换为 SDR 或停止，默认 sdr）
           --strip-metadata（仅用于视频，图片任务暂不支持）

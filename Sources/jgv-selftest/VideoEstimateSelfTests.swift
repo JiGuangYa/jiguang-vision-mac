@@ -15,9 +15,9 @@ extension SelfTest {
         let reported = try await workload(["nb_frames": "1800", "duration": "59"])
         let estimated = try await workload(["duration": "60.01", "avg_frame_rate": "30000/1001"])
         let fallback = try await workload(["nb_frames": "N/A", "duration": "N/A", "avg_frame_rate": "0/0"])
-        check(reported == VideoWorkload(frameCount: 1_800, width: 640, height: 360)
-              && estimated == VideoWorkload(frameCount: 1_799, width: 640, height: 360)
-              && fallback == VideoWorkload(frameCount: 1_440, width: 640, height: 360),
+        check(reported == VideoWorkload(frameCount: 1_800, width: 640, height: 360, duration: 59)
+              && estimated == VideoWorkload(frameCount: 1_799, width: 640, height: 360, duration: 60.01)
+              && fallback == VideoWorkload(frameCount: 1_440, width: 640, height: 360, duration: 60),
               "R2-07 正常估时保持报告帧数优先、分数帧率四舍五入和缺失字段回退", into: &failures)
 
         let invalid: [(String, [String: Any])] = [

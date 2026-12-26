@@ -279,6 +279,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     public var imageProtectionSelections: [ImageProtectionSelection]
     public var outputNaming: OutputNaming
     public var videoInputHandling: VideoInputHandling
+    /// The part of each video to process, by file. Image tasks ignore them.
+    public var videoRangeSelections: [VideoRangeSelection]
 
     public init(
         imageEngine: ImageProcessingEngine = .faithful,
@@ -304,6 +306,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         imageProtectionSelections: [ImageProtectionSelection] = [],
         outputNaming: OutputNaming = OutputNaming(),
         videoInputHandling: VideoInputHandling = VideoInputHandling(),
+        videoRangeSelections: [VideoRangeSelection] = [],
         animatedImageFormat: AnimatedImage.Format? = nil
     ) {
         self.imageEngine = imageEngine
@@ -329,6 +332,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.imageProtectionSelections = imageProtectionSelections
         self.outputNaming = outputNaming
         self.videoInputHandling = videoInputHandling
+        self.videoRangeSelections = videoRangeSelections
         self.animatedImageFormat = animatedImageFormat
     }
 
@@ -403,7 +407,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata, videoContainerSettings
         case generativeSeed, generativeColorAlignment
         case imageAIStrength, protectImageText, imageProtectionSelections, outputNaming
-        case videoInputHandling
+        case videoInputHandling, videoRangeSelections
     }
 
     public init(from decoder: Decoder) throws {
@@ -433,6 +437,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         imageProtectionSelections = try values.decodeIfPresent([ImageProtectionSelection].self, forKey: .imageProtectionSelections) ?? []
         outputNaming = try values.decodeIfPresent(OutputNaming.self, forKey: .outputNaming) ?? OutputNaming()
         videoInputHandling = try values.decodeIfPresent(VideoInputHandling.self, forKey: .videoInputHandling) ?? VideoInputHandling()
+        videoRangeSelections = (try values.decodeIfPresent([VideoRangeSelection].self, forKey: .videoRangeSelections) ?? [])
+            .suffix(Self.maximumVideoRangeSelections)
     }
 
     public func requiresPhotoFidelityProcessing(for input: URL) -> Bool {
