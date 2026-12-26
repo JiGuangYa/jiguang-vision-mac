@@ -71,13 +71,27 @@ git tag vX.Y.Z
 ./scripts/publish-update.sh [release-notes.txt]
 ```
 
+`build-app.sh` 在 `dist/` 里同时生成 `JiGuang-Vision.zip` 和安装用的 `JiGuang-Vision.dmg`。GitHub Release 附上 `.dmg`、`.zip`、`SHA256SUMS.txt`、第三方源代码包和模型包。
+
 版本号由 `scripts/release-version.sh` 选取 HEAD 可追溯的最高 `vX.Y.Z` 标签，build 是 `git rev-list --count HEAD`；可用 `APP_VERSION` / `APP_BUILD` 覆盖，脚本会验证三段式版本和正整数构建号。`build-app.sh` 将两者写入成品 Info.plist，源模板不保存版本值。
 
 发布前可用 `UPDATE_SSH_TARGET` 覆盖默认服务器 `root@64.81.112.34`。`UPDATE_REMOTE_DIR` 与 `UPDATE_FEED_URL` 必须同时设置或同时省略。默认的正式目录 `/var/www/updates/vision` 和正式清单 `https://apps.jiguang.fun/updates/vision/update.json` 只能配对使用。测试源两项都要改，远程目录末级名称必须与 URL 中 `update.json` 的父目录名一致。
 
-发布脚本在读取签名密钥和联网前核对更新源、`dist/JiGuang Vision.app` 与 `dist/JiGuang-Vision.zip` 内应用的版本和 build、解压后应用的严格代码签名。`v<版本>` 标签必须指向 HEAD，已跟踪文件不能有已暂存或未暂存的修改。随后核对钥匙串公钥，读取线上清单。只有 HTTP 404 视为尚未发布，HTTP 200 时须确认新 build 更大，签名上传前将旧清单原样备份到 `dist/update-backups/update-<build>-<UTC>.json`（使用旧 build）。其他状态或备份失败都会中止。脚本签名 ZIP，先上传 `JiGuang-Vision-<version>-<build>.zip`，再原子替换 `update.json`，最后核对服务端 build 并逐字节比较下载回的 ZIP。正式发行仍应先按需要完成 Developer ID 签名与公证，并保留匹配的 app/ZIP。第三方源代码及可选模型包继续单独分发。
+发布脚本在读取签名密钥和联网前核对更新源、`dist/JiGuang Vision.app` 与 `dist/JiGuang-Vision.zip` 内应用的版本和 build、解压后应用的严格代码签名。`v<版本>` 标签必须指向 HEAD，已跟踪文件不能有已暂存或未暂存的修改。随后核对钥匙串公钥，读取线上清单。只有 HTTP 404 视为尚未发布，HTTP 200 时须确认新 build 更大，签名上传前将旧清单原样备份到 `dist/update-backups/update-<build>-<UTC>.json`（使用旧 build）。其他状态或备份失败都会中止。读取密钥前还会只读挂载 `dist/JiGuang-Vision.dmg`，检查签名并逐文件对比其中的应用与 ZIP 里的应用。脚本签名 ZIP，上传 `JiGuang-Vision-<version>-<build>.zip` 和临时磁盘映像，核对磁盘映像的 SHA-256 后再上传临时清单。它先把映像改名为网站下载按钮指向的 `JiGuang-Vision.dmg`，再原子替换 `update.json`，最后核对服务端 build、ZIP 内容以及磁盘映像的 SHA-256 和 `Content-Length`。正式发行仍应先按需要完成 Developer ID 签名与公证，并保留匹配的 app/ZIP。第三方源代码及可选模型包继续单独分发。
 
 签名密钥已在发布用的 Mac 上创建，公钥写在 `UpdateConfiguration.publicKey`。换电脑时，从 1Password 恢复“JiGuang Vision update signing”这条登录钥匙串条目，再用 `swift scripts/update-signing.swift public-key` 核对公钥。不要重新运行 `create-key`，否则新密钥和已安装的副本不匹配。`public-key` 与 `sign <file>` 找不到密钥会报错，绝不自动生成。
+
+### 安装磁盘映像
+
+`scripts/make-dmg.sh <应用.app> <输出.dmg>` 把已签名的应用原样放进压缩磁盘映像，加上 Applications 链接和《安装说明.rtf》，窗口里是应用、箭头和 Applications 文件夹，背景提示把应用拖过去。《安装说明》由 `packaging/dmg/install-guide.html` 生成，带上应用的版本、build 和最低 macOS，写明安装、首次打开时在“隐私与安全性”里点“仍要打开”、自动更新和卸载（中英文）。脚本最后只读挂载成品，复核应用的 build 与签名、链接、说明和窗口布局；不需要访达，也不联网。
+
+窗口布局在 `packaging/dmg/`：`layout.json` 是窗口大小、图标大小和位置；`background.tiff`（1× 与 2×）和 `DS_Store`（复制进每个磁盘映像的访达布局文件）由它生成。只有改了应用名称、背景或 `layout.json` 时才需要重新生成，然后在访达里打开新做的磁盘映像，分别看浅色和深色外观，再提交：
+
+```bash
+./scripts/dmg-layout.sh "dist/JiGuang Vision.app"
+```
+
+背景图片的引用只能由访达生成，所以这一步会挂载临时映像让访达设置一次背景（第一次会请求控制访达的权限）；其余部分由 `scripts/dmg-ds-store.py` 按 `layout.json` 写出，不受录制所用 Mac 的访达设置影响。
 
 **签名密钥必须备份到 1Password。** 私钥只保存在本机登录钥匙串，位置为“钥匙串访问 → 登录 → JiGuang Vision update signing”；脚本不打印私钥、不写私钥文件。密钥丢失后，已安装副本再也收不到可验证的更新，只能逐台手动重装。第一个带新更新机制的版本也需要在每台 Mac 上手动安装一次。
 

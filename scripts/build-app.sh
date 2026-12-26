@@ -9,6 +9,7 @@ dist_dir="$project_dir/dist"
 app_name="JiGuang Vision.app"
 app_bundle="$dist_dir/$app_name"
 zip_bundle="$dist_dir/JiGuang-Vision.zip"
+dmg_bundle="$dist_dir/JiGuang-Vision.dmg"
 legacy_app_bundle="$dist_dir/JiGuang Vision Mac.app"
 legacy_zip_bundle="$dist_dir/JiGuang-Vision-Mac.zip"
 release_version="$("$script_dir/release-version.sh")"
@@ -332,6 +333,11 @@ env -u JGV_GENERATIVE_MODELS_DIR PATH="/usr/bin:/bin" JGV_ISOLATED_TOOL_DISCOVER
 "$script_dir/verify-app-runtime.sh" "$verify_dir/$app_name"
 rm -rf "$verify_dir"
 
+# 安装用磁盘映像：与 ZIP 同一份已签名应用，加上 Applications 链接、《安装说明》和
+# packaging/dmg/ 里记录的窗口布局。make-dmg.sh 会挂载成品复核构建号与签名。
+stage_dmg="$stage_dir/JiGuang-Vision.dmg"
+"$script_dir/make-dmg.sh" "$stage_app" "$stage_dmg" >/dev/null
+
 previous_app_bundle="$dist_dir/JiGuang Vision.previous.app"
 if [[ -d "$previous_app_bundle" ]]; then
   find "$previous_app_bundle" -depth -delete
@@ -345,6 +351,7 @@ elif [[ -e "$legacy_app_bundle" ]]; then
 fi
 mv "$stage_app" "$app_bundle"
 mv -f "$stage_zip" "$zip_bundle"
+mv -f "$stage_dmg" "$dmg_bundle"
 if [[ -f "$legacy_zip_bundle" ]]; then
   find "$legacy_zip_bundle" -delete
 fi
@@ -370,8 +377,9 @@ if [[ -d "$previous_app_bundle" ]]; then
 fi
 
 echo "构建完成：$app_bundle"
-echo "版本 $declared_version 构建 $declared_build"
+echo "版本：${declared_version}（构建 ${declared_build}）"
 echo "可分发压缩包：$zip_bundle"
+echo "安装磁盘映像：$dmg_bundle"
 echo "ZIP 已在隔离 PATH 下通过签名与包内工具验证，松散应用也已通过无扩展属性副本复核。"
 echo "提示：若项目位于 iCloud/文稿，文件提供器稍后可能给松散 app 添加 FinderInfo；分发请使用 ZIP，安装脚本会清理后重新签名。"
 echo "命令行工具：$app_bundle/Contents/Resources/jgv-cli"

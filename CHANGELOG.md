@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 发布时同时生成安装用的 `JiGuang-Vision.dmg`：打开后把应用拖到 Applications 即可安装，里面附《安装说明》（首次打开如何在“隐私与安全性”里点“仍要打开”、自动更新与卸载）。`publish-update.sh` 先核对其中应用的版本、build 与签名，发布后把它放到 apps.jiguang.fun 下载按钮直接链接的固定地址。
+
 ## [1.6.4] - 2026-12-26
 
 图标与发布工程更新。安装包继续兼容 macOS 13，同时为 macOS 26/27 提供 Icon Composer 外观。
