@@ -111,6 +111,7 @@ struct WorkspaceCanvas: View, Equatable {
 
     private var floatsHeader: Bool { accessibility.floatsControlsOnGlass }
     @State private var failure: String?
+    @State private var frameCount: Int?
     @State private var revision = 0
 
     // Callbacks capture only model, url and ContentView's @State storage, so equal inputs preserve their behavior.
@@ -141,7 +142,7 @@ struct WorkspaceCanvas: View, Equatable {
                     Text(media.dimensions)
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         .accessibilityIdentifier("workspace.preview.dimensions")
-                    Text(media.isVideo ? "视频静帧" : "适应窗口")
+                    Text(media.isVideo ? "视频静帧" : frameCount.map { "动图 · \($0) 帧" } ?? "适应窗口")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Button { revision += 1 } label: {
@@ -235,11 +236,13 @@ struct WorkspaceCanvas: View, Equatable {
         }
         .task(id: revision) {
             onLoadStarted()
-            media = nil; failure = nil
+            media = nil; failure = nil; frameCount = nil
             do {
                 let result = try await WorkspaceMediaLoader.shared.load(url, retry: revision > 0)
+                let frames = await Task.detached(priority: .utility) { [url] in ((try? AnimatedImage.read(url)) ?? nil)?.frameCount }.value
                 try Task.checkCancellation()
                 media = result
+                frameCount = frames
                 onLoadCompleted(result)
             } catch is CancellationError { }
             catch {

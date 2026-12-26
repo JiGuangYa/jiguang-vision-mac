@@ -4,7 +4,7 @@ import ImageIO
 import JiGuangVisionCore
 
 extension SelfTest {
-    static func runImageOutputFormatTests(into failures: inout [String]) {
+    static func runImageOutputFormatTests(into failures: inout [String]) async {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("jgv-output-formats-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -20,9 +20,9 @@ extension SelfTest {
             // A missing URL proves the processing wrapper does not read pixels,
             // inspect alpha, or run an extra validation pass for default PNG.
             let unreadable = root.appendingPathComponent("not-created.png")
-            let passthrough = try MediaProcessor().encodeImageOutput(
+            let passthrough = try await MediaProcessor().encodeImageOutput(
                 unreadable, in: root, options: ProcessingOptions(),
-                expectedWidth: 64, expectedHeight: 48, input: unreadable, progress: { _ in }
+                expectedWidth: 64, expectedHeight: 48, input: unreadable, ffmpeg: nil, progress: { _ in }
             )
             check(passthrough.url == unreadable && passthrough.format == .png
                   && passthrough.sourceHasTransparentPixels == nil,
@@ -31,9 +31,9 @@ extension SelfTest {
             cancelledProcessor.cancel()
             var cancelled = false
             do {
-                _ = try cancelledProcessor.encodeImageOutput(
+                _ = try await cancelledProcessor.encodeImageOutput(
                     unreadable, in: root, options: ProcessingOptions(),
-                    expectedWidth: 64, expectedHeight: 48, input: unreadable, progress: { _ in }
+                    expectedWidth: 64, expectedHeight: 48, input: unreadable, ffmpeg: nil, progress: { _ in }
                 )
             } catch ProcessorError.cancelled { cancelled = true }
             check(cancelled, "PNG 快速返回仍执行取消检查", into: &failures)
@@ -46,7 +46,9 @@ extension SelfTest {
             check([CGImageAlphaInfo.none, .noneSkipFirst, .noneSkipLast].contains(rgbImage.alphaInfo)
                   && rgbJPEG.sourceHasTransparentPixels == false && rgbJPEG.format == .jpeg,
                   "无 alpha 通道的 RGB PNG 使用不透明分支并正常写出 JPEG", into: &failures)
-            for format in ImageOutputFormat.available {
+            // FFmpeg writes JPEG XL; `runAnimatedImageTests` covers it.
+            let systemFormats = ImageOutputFormat.available.filter { $0 != .jpegXL }
+            for format in systemFormats {
                 for quality in ImageOutputQuality.allCases {
                     guard let encoded = try encodeOutputFormatFixture(
                         opaque, into: root, format: format, quality: quality
@@ -71,7 +73,7 @@ extension SelfTest {
                   && fallback.sourceHasTransparentPixels == true
                   && Data(contentsOf: fallback.url) == Data(contentsOf: transparent),
                   "真正含透明像素的 JPEG 请求回退原始 PNG，alpha 与字节均保留", into: &failures)
-            for format in ImageOutputFormat.available where format.isLossy && format.supportsAlpha {
+            for format in systemFormats where format.isLossy && format.supportsAlpha {
                 guard let encoded = try encodeOutputFormatFixture(
                     transparent, into: root, format: format, quality: .high
                 ) else { continue }
@@ -248,7 +250,7 @@ extension SelfTest {
         return try GenerativeImageProcessor.rgbaBytes(from: image, width: image.width, height: image.height, colorSpace: srgb)
     }
 
-    private static func writeOutputFormatFixture(
+    static func writeOutputFormatFixture(
         to url: URL, transparent: Bool, p3: Bool = false, type: String = "public.png",
         spaceOverride: CGColorSpace? = nil, hasAlphaChannel: Bool = true
     ) throws {

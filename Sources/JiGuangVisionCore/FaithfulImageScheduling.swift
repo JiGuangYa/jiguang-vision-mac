@@ -523,6 +523,10 @@ extension MediaProcessor {
             }
             guard let first = directoryRange.first else { continue }
             let directory = outputDirectories[first]
+            // An animation groups its frames itself, so it must be a job of its
+            // own. A weight above the limit keeps every neighbour out.
+            let isAnimation = directoryRange.map { AnimatedImage.isAnimation(inputs[$0]) }
+            let weights = zip(pixelCounts, isAnimation).map { $1 ? maximumConcurrentFaithfulImagePixels + 1 : $0 }
             // Each job loads the model once, but every inference output stays
             // on disk until its group commits. An unbounded group (a whole
             // batch with an explicit output folder) needed hundreds of GB of
@@ -531,16 +535,19 @@ extension MediaProcessor {
             // most 32 images and 96 MP of inference pixels; one oversized
             // image still forms its own group. Groups for the same folder run
             // one after another, so input order and single-writer hold.
-            for group in imageSubprocessBatchRanges(pixelCounts: pixelCounts) {
+            for group in imageSubprocessBatchRanges(pixelCounts: weights) {
                 let range = (directoryRange.lowerBound + group.lowerBound)..<(directoryRange.lowerBound + group.upperBound)
                 // A child may later hand its whole group to FFmpeg. Budget the
                 // worst possible active group, not only the largest input, so
                 // two children cannot each consume a separate 96 MP allowance
                 // at the same time.
+                let activePixels = isAnimation[group.lowerBound]
+                    ? Array(repeating: pixelCounts[group.lowerBound], count: animationFramesPerGroup)
+                    : Array(pixelCounts[group])
                 jobs.append(FaithfulImageSchedulingJob(
                     inputRange: range,
                     outputDirectory: directory,
-                    estimatedOutputPixels: faithfulImageConcurrentPixelCost(pixelCounts: Array(pixelCounts[group]))
+                    estimatedOutputPixels: faithfulImageConcurrentPixelCost(pixelCounts: activePixels)
                 ))
             }
         }

@@ -402,6 +402,16 @@ public final class MediaProcessor: @unchecked Sendable {
             throw ProcessorError.unsupportedInput(input)
         }
         if mode == .imageUpscale {
+            if let animation = try AnimatedImage.read(input) {
+                return try await processAnimatedImage(
+                    input,
+                    animation: animation,
+                    options: options,
+                    tools: tools,
+                    recoveryCheckpointHandler: recoveryCheckpointHandler,
+                    progress: progress
+                )
+            }
             if options.usesGenerativeImageEngine(for: mode) {
                 return try await processGenerativeImage(
                     input,
