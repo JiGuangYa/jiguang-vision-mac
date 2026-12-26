@@ -24,6 +24,8 @@ private struct InspectorForm: View {
     @State private var targetPixelsDraft = ""
     @State private var targetPixelsError: String?
     @State private var detectedContainer = VideoInputConversionView.DetectedContainer.analyzing
+    /// The animations among the queued pictures.
+    @State private var animations: [URL: AnimatedImage] = [:]
 
     /// Native grouped form, so the inspector follows the system's settings
     /// layout and materials on every supported macOS version.
@@ -39,6 +41,7 @@ private struct InspectorForm: View {
             }
         }
         .formStyle(.grouped)
+        .task(id: model.selectedFiles) { await findAnimations(in: model.selectedFiles) }
         .accessibilityIdentifier("workspace.inspector")
     }
 
@@ -135,12 +138,16 @@ private struct InspectorForm: View {
             Picker("输出格式", selection: $model.options.imageOutputFormat) {
                 ForEach(ImageOutputFormat.allCases) { format in
                     Text(format.title).tag(format)
-                        .disabled(format == .avif && !format.isAvailable)
+                        .disabled([.avif, .jpegXL].contains(format) && !format.isAvailable)
                 }
             }
             .accessibilityIdentifier("settings.imageOutputFormat")
             if model.options.imageOutputFormat == .avif && !ImageOutputFormat.avif.isAvailable {
                 Text("此 Mac 不支持 AVIF 编码，请改选 HEIC 或 PNG")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if model.options.imageOutputFormat == .jpegXL && !ImageOutputFormat.jpegXL.isAvailable {
+                Text("JPEG XL 需要 macOS 14 或更新版本，请改选 HEIC 或 PNG")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if model.options.imageOutputFormat.isLossy {
@@ -153,7 +160,48 @@ private struct InspectorForm: View {
                 Text("含透明像素的图片会自动改存 PNG")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            if !animations.isEmpty { animatedImageRows }
         }
+    }
+
+    @ViewBuilder
+    private var animatedImageRows: some View {
+        Picker(selection: $model.options.animatedImageFormat) {
+            Text("与原图相同").tag(AnimatedImage.Format?.none)
+            ForEach(AnimatedImage.Format.allCases) { Text($0.title).tag(Optional($0)) }
+        } label: {
+            Text("动图格式")
+            Text("动图逐帧放大，帧延迟和循环次数不变")
+        }
+        .accessibilityLabel("动图格式")
+        .accessibilityIdentifier("settings.animatedImageFormat")
+        if model.options.animatedImageFormat == .gif, animations.values.contains(where: { $0.format != .gif }) {
+            Text("GIF 每帧最多 256 色，半透明像素会变成全透明或不透明")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        if let issue = animations.keys.lazy.compactMap({ model.options.animatedImageIssue(for: $0) }).first {
+            Label(issue, systemImage: "exclamationmark.triangle")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("settings.animatedImageIssue")
+        }
+    }
+
+    private func findAnimations(in files: [URL]) async {
+        // A folder arrives in many small steps; wait for the last one.
+        try? await Task.sleep(for: .milliseconds(300))
+        guard !Task.isCancelled else { return }
+        let search = Task.detached(priority: .utility) {
+            var found: [URL: AnimatedImage] = [:]
+            for file in files {
+                if Task.isCancelled { break }
+                // A damaged one is reported when it is processed.
+                if let animation = (try? AnimatedImage.read(file)) ?? nil { found[file] = animation }
+            }
+            return found
+        }
+        let found = await withTaskCancellationHandler { await search.value } onCancel: { search.cancel() }
+        if !Task.isCancelled { animations = found }
     }
 
     /// Native grouped forms show their few advanced options as a permanent
@@ -659,7 +707,10 @@ private struct InspectorForm: View {
         if options.videoContainerSettings.container == .auto, case .found(let container) = detectedContainer {
             options.videoContainerSettings.container = container
         }
-        return model.processor.suggestedOutputURL(for: input, mode: model.mode, options: options, width: width, height: height, fps: nil)
+        let suggested = model.processor.suggestedOutputURL(for: input, mode: model.mode, options: options, width: width, height: height, fps: nil)
+        guard model.mode.expectsImages, let animation = animations[input] else { return suggested }
+        return suggested.deletingPathExtension()
+            .appendingPathExtension((options.animatedImageFormat ?? animation.format).fileExtension)
     }
 
     /// Native rows for the environment disclosure in the inspector form.

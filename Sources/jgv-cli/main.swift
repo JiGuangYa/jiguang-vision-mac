@@ -462,6 +462,11 @@ struct JiGuangVisionCLI {
                 guard mode == .imageUpscale else { throw CLIError("--quality 仅支持图片任务") }
                 guard let quality = ImageOutputQuality(rawValue: value) else { throw CLIError("未知图片质量：\(value)") }
                 options.imageOutputQuality = quality
+            case "--animated-format":
+                guard mode == .imageUpscale else { throw CLIError("--animated-format 仅支持图片任务") }
+                let format = AnimatedImage.Format(rawValue: value)
+                guard value == "auto" || format != nil else { throw CLIError("未知动图格式：\(value)") }
+                options.animatedImageFormat = format
             case "--ai-strength":
                 usedPhotoFidelityOption = flag
                 options.imageAIStrength = try decimal(value, for: flag, in: 0...1)
@@ -609,7 +614,8 @@ struct JiGuangVisionCLI {
 
         模型：realesrgan-x4plus | realesrnet-x4plus | photo-fast | realesr-animevideov3 | realesrgan-x4plus-anime
         图片输出（image / batch-image）：
-          --format png|heic|jpeg|avif（默认 png；AVIF 需要系统支持）
+          --format png|heic|jpeg|avif|jpegxl（默认 png；AVIF 需要系统支持，JPEG XL 需要 macOS 14）
+          --animated-format auto|gif|apng|webp（动图的输出格式，默认 auto 与原图相同）
           --quality standard|high|maximum（有损输出质量，默认 high）
           含透明像素的图片选择 JPEG 时自动改存 PNG。
         其他选项：

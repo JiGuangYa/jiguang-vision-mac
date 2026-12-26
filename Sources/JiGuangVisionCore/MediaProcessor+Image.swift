@@ -417,11 +417,11 @@ extension MediaProcessor {
                                         kind: .log,
                                         input: item.input
                                     ))
-                                    let encoded = try encodeImageOutput(
+                                    let encoded = try await encodeImageOutput(
                                         item.stagedOutput, in: workRoot, options: options,
                                         expectedWidth: item.inputWidth * options.scale,
                                         expectedHeight: item.inputHeight * options.scale,
-                                        input: item.input, progress: progress
+                                        input: item.input, ffmpeg: ffmpeg, progress: progress
                                     )
                                     let output = try commitValidatedOutput(
                                         stagedOutput: encoded.url,
@@ -559,10 +559,10 @@ extension MediaProcessor {
         let sourceSize = try ImageQualityAuditor.orientedPixelSize(at: input)
         output = outputDirectory.appendingPathComponent(outputBaseName(for: input, mode: .imageUpscale, options: options, width: sourceSize.width * 4, height: sourceSize.height * 4, date: processingDate))
             .appendingPathExtension(options.imageOutputFormat.fileExtension)
-        let encoded = try encodeImageOutput(
+        let encoded = try await encodeImageOutput(
             stagedOutput, in: workRoot, options: options,
             expectedWidth: sourceSize.width * 4, expectedHeight: sourceSize.height * 4,
-            input: input, progress: progress
+            input: input, ffmpeg: tools.ffmpeg, progress: progress
         )
         let committedOutput = try commitValidatedOutput(
             stagedOutput: encoded.url,
@@ -761,10 +761,10 @@ extension MediaProcessor {
         } catch {
             throw error
         }
-        let encoded = try encodeImageOutput(
+        let encoded = try await encodeImageOutput(
             stagedOutput, in: workRoot, options: options,
             expectedWidth: plan.finalWidth, expectedHeight: plan.finalHeight,
-            input: input, progress: progress
+            input: input, ffmpeg: ffmpeg, progress: progress
         )
         let committedOutput = try commitValidatedOutput(
             stagedOutput: encoded.url,
@@ -802,8 +802,9 @@ extension MediaProcessor {
         expectedWidth: Int,
         expectedHeight: Int,
         input: URL,
+        ffmpeg: URL?,
         progress: ProgressHandler
-    ) throws -> EncodedImageOutput {
+    ) async throws -> EncodedImageOutput {
         try checkCancellation()
         if options.imageOutputFormat == .png {
             // The lossless staging output has already passed the quality gate.
@@ -821,10 +822,12 @@ extension MediaProcessor {
             try ImageQualityAuditor.writeOrientationNormalizedPNG(from: stagedPNG, to: encodingInput)
         }
         try checkCancellation()
-        let encoded = try ImageOutputEncoder.encode(
-            stagedPNG: encodingInput, into: workDirectory,
-            format: options.imageOutputFormat, quality: options.imageOutputQuality
-        )
+        let encoded = options.imageOutputFormat == .jpegXL
+            ? try await encodeJPEGXL(encodingInput, into: workDirectory, quality: options.imageOutputQuality, ffmpeg: ffmpeg)
+            : try ImageOutputEncoder.encode(
+                stagedPNG: encodingInput, into: workDirectory,
+                format: options.imageOutputFormat, quality: options.imageOutputQuality
+            )
         try checkCancellation()
         try ImageOutputEncoder.validateEncoded(
             encoded.url, expectedWidth: expectedWidth, expectedHeight: expectedHeight,
@@ -835,6 +838,24 @@ extension MediaProcessor {
                 detail: "含透明像素，JPEG 已改存 PNG", kind: .log, input: input))
         }
         return encoded
+    }
+
+    /// The system reads JPEG XL but cannot write it.
+    private func encodeJPEGXL(
+        _ png: URL, into workDirectory: URL, quality: ImageOutputQuality, ffmpeg: URL?
+    ) async throws -> EncodedImageOutput {
+        guard let ffmpeg else { throw ProcessorError.outputValidationFailed("缺少 FFmpeg，无法编码 JPEG XL") }
+        let output = workDirectory.appendingPathComponent("encoded-\(UUID().uuidString)")
+            .appendingPathExtension(ImageOutputFormat.jpegXL.fileExtension)
+        // The pipe formats take a percent sign in the path literally.
+        _ = try await runner.run(executable: ffmpeg, arguments: [
+            "-hide_banner", "-loglevel", "error", "-y", "-f", "png_pipe", "-i", png.path, "-frames:v", "1",
+            "-c:v", "libjxl", "-distance", String(quality.jpegXLDistance), "-f", "image2pipe", output.path,
+        ], maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes)
+        return EncodedImageOutput(
+            url: output, format: .jpegXL, fellBackToPNGForTransparency: false,
+            sourceHasTransparentPixels: try ImageOutputEncoder.hasTransparentPixels(at: png)
+        )
     }
 
     func validateImageOutput(

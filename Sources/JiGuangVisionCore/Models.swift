@@ -179,6 +179,7 @@ public enum VideoQuality: String, CaseIterable, Codable, Identifiable, Sendable 
 
 public enum ImageOutputFormat: String, CaseIterable, Codable, Identifiable, Sendable {
     case png, heic, jpeg, avif
+    case jpegXL = "jpegxl"
 
     public var id: String { rawValue }
     public var title: String {
@@ -187,15 +188,25 @@ public enum ImageOutputFormat: String, CaseIterable, Codable, Identifiable, Send
         case .heic: "HEIC（高效）"
         case .jpeg: "JPEG（兼容）"
         case .avif: "AVIF（高效）"
+        case .jpegXL: "JPEG XL（高效）"
         }
     }
-    public var fileExtension: String { self == .jpeg ? "jpg" : rawValue }
-    public var typeIdentifier: String { "public.\(rawValue)" }
+    public var fileExtension: String {
+        switch self {
+        case .jpeg: "jpg"
+        case .jpegXL: "jxl"
+        default: rawValue
+        }
+    }
+    public var typeIdentifier: String { self == .jpegXL ? "public.jpeg-xl" : "public.\(rawValue)" }
     public var isLossy: Bool { self != .png }
     public var supportsAlpha: Bool { self != .jpeg }
 
+    /// The system writes every format but JPEG XL. FFmpeg writes that one, and
+    /// the system only has to read it back.
     public static let available: [ImageOutputFormat] = supportedFormats(
-        typeIdentifiers: CGImageDestinationCopyTypeIdentifiers() as? [String] ?? []
+        typeIdentifiers: (CGImageDestinationCopyTypeIdentifiers() as? [String] ?? [])
+            + (SupportedMedia.readsJPEGXL ? [ImageOutputFormat.jpegXL.typeIdentifier] : [])
     )
     public var isAvailable: Bool { Self.available.contains(self) }
 
@@ -226,6 +237,14 @@ public enum ImageOutputQuality: String, CaseIterable, Codable, Identifiable, Sen
         case .maximum: 0.97
         }
     }
+    /// Distance 1 is visually lossless.
+    var jpegXLDistance: Double {
+        switch self {
+        case .standard: 2
+        case .high: 1
+        case .maximum: 0.3
+        }
+    }
     public init(from decoder: any Decoder) throws {
         self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .high
     }
@@ -236,6 +255,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     public var imageOutputSizing: ImageOutputSizing
     public var imageOutputFormat: ImageOutputFormat
     public var imageOutputQuality: ImageOutputQuality
+    /// The container for animations; nil keeps the one of each input.
+    public var animatedImageFormat: AnimatedImage.Format?
     public var scale: Int
     public var interpolationFactor: Int
     /// Interpolation backend, target-rate, and slow-motion settings. Kept in
@@ -282,7 +303,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         protectImageText: Bool = false,
         imageProtectionSelections: [ImageProtectionSelection] = [],
         outputNaming: OutputNaming = OutputNaming(),
-        videoInputHandling: VideoInputHandling = VideoInputHandling()
+        videoInputHandling: VideoInputHandling = VideoInputHandling(),
+        animatedImageFormat: AnimatedImage.Format? = nil
     ) {
         self.imageEngine = imageEngine
         self.imageOutputSizing = imageOutputSizing
@@ -307,6 +329,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.imageProtectionSelections = imageProtectionSelections
         self.outputNaming = outputNaming
         self.videoInputHandling = videoInputHandling
+        self.animatedImageFormat = animatedImageFormat
     }
 
     public func validationIssue(
@@ -329,6 +352,9 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         }
         if mode == .imageUpscale, imageOutputFormat == .avif, !availableImageFormats.contains(.avif) {
             return "此 Mac 不支持 AVIF 编码，请改选 HEIC 或 PNG"
+        }
+        if mode == .imageUpscale, imageOutputFormat == .jpegXL, !availableImageFormats.contains(.jpegXL) {
+            return "JPEG XL 需要 macOS 14 或更新版本，请改选 HEIC 或 PNG"
         }
         if mode == .imageUpscale && imageEngine == .faithful {
             guard imageAIStrength.isFinite, (0...1).contains(imageAIStrength) else {
@@ -372,7 +398,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey, CaseIterable {
-        case imageOutputSizing, imageOutputFormat, imageOutputQuality
+        case imageOutputSizing, imageOutputFormat, imageOutputQuality, animatedImageFormat
         case imageEngine, scale, interpolationFactor, interpolationSettings, model, tileSize, outputDirectory
         case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata, videoContainerSettings
         case generativeSeed, generativeColorAlignment
@@ -385,6 +411,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         imageOutputSizing = (try? values.decodeIfPresent(ImageOutputSizing.self, forKey: .imageOutputSizing)) ?? .scale
         imageOutputFormat = try values.decodeIfPresent(ImageOutputFormat.self, forKey: .imageOutputFormat) ?? .png
         imageOutputQuality = try values.decodeIfPresent(ImageOutputQuality.self, forKey: .imageOutputQuality) ?? .high
+        animatedImageFormat = (try? values.decodeIfPresent(AnimatedImage.Format.self, forKey: .animatedImageFormat)) ?? nil
         imageEngine = try values.decodeIfPresent(ImageProcessingEngine.self, forKey: .imageEngine) ?? .faithful
         scale = try values.decodeIfPresent(Int.self, forKey: .scale) ?? 2
         interpolationFactor = try values.decodeIfPresent(Int.self, forKey: .interpolationFactor) ?? 2
@@ -746,7 +773,11 @@ public enum ProcessorError: LocalizedError {
 }
 
 public enum SupportedMedia {
-    public static let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "webp", "heic", "heif", "tif", "tiff", "bmp"]
+    public static let imageExtensions: Set<String> = Set([
+        "jpg", "jpeg", "png", "webp", "heic", "heif", "tif", "tiff", "bmp", "gif", "apng", "avif",
+    ] + (readsJPEGXL ? ["jxl"] : []))
+    /// macOS 13 cannot read JPEG XL.
+    static let readsJPEGXL = (CGImageSourceCopyTypeIdentifiers() as? [String] ?? []).contains(ImageOutputFormat.jpegXL.typeIdentifier)
     public static let nativeUpscaleExtensions: Set<String> = ["jpg", "jpeg", "png", "webp"]
     public static let videoExtensions: Set<String> = ["mp4", "mov", "mkv", "avi", "webm", "m4v", "ts", "mts", "m2ts"]
 
