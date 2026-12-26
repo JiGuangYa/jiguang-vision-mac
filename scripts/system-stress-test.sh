@@ -180,7 +180,8 @@ expect_rejection subtitles '字幕|subtitle|重新封装|remux' \
   -vf "setpts='if(lt(N,30),N/(30*TB),(1+(N-30)/10)/TB)'" \
   -fps_mode vfr -c:v libx264 -pix_fmt yuv420p \
   "$work_dir/input/variable-frame-rate.mp4"
-expect_conversion vfr '可变帧率 → 30 fps' "$work_dir/input/variable-frame-rate.mp4" '640,360,yuv420p,bt709,30/1,120'
+# MP4 容器把 3.9 秒的最后一帧标为隐藏，可见画面止于 3.8 秒：30 fps 网格上是第 0–114 帧。
+expect_conversion vfr '可变帧率 → 30 fps' "$work_dir/input/variable-frame-rate.mp4" '640,360,yuv420p,bt709,30/1,115'
 
 {
   echo "completed_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
