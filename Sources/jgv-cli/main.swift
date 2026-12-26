@@ -397,6 +397,7 @@ struct JiGuangVisionCLI {
             case "--long-edge", "--short-edge", "--width", "--height":
                 guard mode == .imageUpscale else { throw CLIError("\(flag) 仅支持图片任务") }
                 let pixels = try integer(value, for: flag, in: 1...32768)
+                guard customSizing == nil else { throw CLIError("--long-edge、--short-edge、--width 和 --height 只能选一个") }
                 customSizing = switch flag {
                 case "--long-edge": .longEdge(pixels)
                 case "--short-edge": .shortEdge(pixels)
