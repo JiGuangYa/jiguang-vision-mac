@@ -76,6 +76,7 @@ extension MediaProcessor {
         expectedAttachmentCount: Int? = nil,
         preservesSubtitles: Bool = true,
         expectedVideoDuration: Double? = nil,
+        rangePictures: VideoRangePictures? = nil,
         ffmpeg: URL,
         ffprobe: URL
     ) async throws {
@@ -189,12 +190,13 @@ extension MediaProcessor {
             throw ProcessorError.outputValidationFailed("检测到交替黑帧，已阻止保存异常视频")
         }
         try await validateTemporalContinuity(
-            input: input,
+            input: rangePictures?.source ?? input,
             windows: windows,
             outputFreezeDurations: outputAnalysis.freezeDurations,
             timeline: inputProbe.source.timeline,
+            timelineStart: rangePictures?.start ?? 0,
             videoStreamOrdinal: inputProbe.source.streamOrdinal,
-            videoDelay: Self.muxVideoStartOffset(for: inputProbe, preservesSubtitles: preservesSubtitles),
+            videoDelay: rangePictures?.seek ?? Self.muxVideoStartOffset(for: inputProbe, preservesSubtitles: preservesSubtitles),
             slowMotionFactor: slowMotionFactor,
             ffmpeg: ffmpeg
         )
@@ -519,6 +521,7 @@ extension MediaProcessor {
         windows: [TemporalSampleWindow],
         outputFreezeDurations: [Double],
         timeline: VariableFrameTimeline? = nil,
+        timelineStart: Double = 0,
         videoStreamOrdinal: Int = 0,
         videoDelay: Double = 0,
         slowMotionFactor: Int = 1,
@@ -548,7 +551,7 @@ extension MediaProcessor {
             if let timeline {
                 let window = windows[outputIndex], factor = Double(slowMotionFactor)
                 inputFreeze = max(inputFreeze, factor * timeline.longestPause(
-                    from: window.start / factor, duration: window.duration / factor
+                    from: timelineStart + window.start / factor, duration: window.duration / factor
                 ))
             }
             if outputFreeze > inputFreeze + 0.75 {

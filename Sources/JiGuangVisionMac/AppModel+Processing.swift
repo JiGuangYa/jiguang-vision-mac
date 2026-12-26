@@ -100,7 +100,7 @@ extension AppModel {
         }
 
         let existingOutputs = resumedSession == nil
-            ? (preservingCompletedOutputs ? completedOutputs : [])
+            ? (preservingCompletedOutputs ? completedOutputs.filter { !sampleOutputs.contains($0) } : [])
             : completedOutputs
         let selectedMode = mode
         var recipe = options

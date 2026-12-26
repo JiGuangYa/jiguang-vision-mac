@@ -70,6 +70,7 @@ public struct ProcessingPreset: Codable, Equatable, Sendable, Identifiable {
         result.outputDirectory = current.outputDirectory
         result.outputNaming = current.outputNaming
         result.imageProtectionSelections = current.imageProtectionSelections
+        result.videoRangeSelections = current.videoRangeSelections
         return result
     }
 }
@@ -80,6 +81,7 @@ public extension ProcessingOptions {
         copy.outputDirectory = nil
         copy.outputNaming = ProcessingOptions().outputNaming
         copy.imageProtectionSelections = []
+        copy.videoRangeSelections = []
         return copy
     }
 }

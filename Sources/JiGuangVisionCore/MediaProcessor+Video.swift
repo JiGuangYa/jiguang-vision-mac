@@ -12,7 +12,7 @@ public struct VideoChunkFrameRange: Sendable, Equatable {
 
     public var isFinal: Bool { frameCount == nil }
 
-    fileprivate init(index: Int, firstFrame: Int, frameCount: Int?) {
+    init(index: Int, firstFrame: Int, frameCount: Int?) {
         self.index = index
         self.firstFrame = firstFrame
         self.frameCount = frameCount
@@ -439,22 +439,41 @@ extension MediaProcessor {
         guard let ffmpeg = tools.ffmpeg, let ffprobe = tools.ffprobe else {
             throw ProcessorError.missingTools(tools.missingSummary)
         }
-        let probe = try await probe(input, ffprobe: ffprobe)
-        guard probe.width > 0, probe.height > 0, probe.fps > 0, probe.duration > 0 else {
+        let wholeProbe = try await probe(input, ffprobe: ffprobe)
+        guard wholeProbe.width > 0, wholeProbe.height > 0, wholeProbe.fps > 0, wholeProbe.duration > 0 else {
             throw ProcessorError.invalidMedia("分辨率、帧率或时长无效")
         }
-        if let issue = options.videoInputHandling.rejection(of: probe.source) { throw ProcessorError.invalidMedia(issue) }
+        if let issue = options.videoInputHandling.rejection(of: wholeProbe.source) { throw ProcessorError.invalidMedia(issue) }
         let slowMotion = mode.performsInterpolation && options.interpolationSettings.isSlowMotion
+        let preserveSubtitles = options.videoContainerSettings.preserveSubtitles && !slowMotion
+        // With a range, everything below works on `probe` as if the source
+        // held only those pictures. Only the extraction of the pictures and
+        // the companion file look at the whole source.
+        let window = try options.videoRange(for: input)?.window(in: wholeProbe)
+        let probe = window.map {
+            wholeProbe.cut(to: $0, subtitleTracks: wholeProbe.subtitleTracks.filter(Self.canCutSubtitle), attachments: wholeProbe.attachments)
+        } ?? wholeProbe
+        if let window, let range = options.videoRange(for: input) {
+            progress(ProgressUpdate(
+                fraction: 0.002,
+                stage: "处理范围",
+                detail: "只处理 \(range.displayString()) · 共 \(window.frameCount) 帧",
+                kind: .log
+            ))
+            for notice in preserveSubtitles ? Self.uncutSubtitleNotices(wholeProbe.subtitleTracks) : [] {
+                progress(ProgressUpdate(fraction: 0.002, stage: "字幕轨道", detail: notice, kind: .log))
+            }
+        }
         let outputContainer = VideoContainerPlan.selectedContainer(
             settings: options.videoContainerSettings,
             subtitles: probe.subtitleTracks,
             attachments: probe.attachments,
             slowMotion: slowMotion
         )
-        let subtitleTracksForMux = options.videoContainerSettings.preserveSubtitles
+        var subtitleTracksForMux = options.videoContainerSettings.preserveSubtitles
             ? VideoContainerPlan.mappableTracks(for: outputContainer, tracks: probe.subtitleTracks)
             : []
-        let attachmentsForMux = options.videoContainerSettings.preserveSubtitles && outputContainer == .mkv
+        var attachmentsForMux = options.videoContainerSettings.preserveSubtitles && outputContainer == .mkv
             ? probe.attachments.filter(\.isFont) : []
         for message in VideoContainerPlan.preflightMessages(
             settings: options.videoContainerSettings,
@@ -507,7 +526,7 @@ extension MediaProcessor {
             fps: targetFPS,
             date: processingDate,
             interpolationSuffix: interpolationSuffix
-        )
+        ) + options.outputNaming.suffix
         let output = uniqueOutputURL(directory: outputDirectory, baseName: options.outputNaming.isTemplateEnabled ? OutputNaming.sanitize(outputBase) : outputBase, extension: outputContainer.fileExtension)
         let workRoot = outputDirectory.appendingPathComponent(".jgv-video-\(UUID().uuidString)", isDirectory: true)
         let segmentsDirectory = workRoot.appendingPathComponent("segments", isDirectory: true)
@@ -522,7 +541,7 @@ extension MediaProcessor {
         defer { try? FileManager.default.removeItem(at: workRoot) }
 
         let fieldOrder = options.videoInputHandling.deinterlace == .automatic
-            ? try await detectedFieldOrder(input, probe: probe, ffmpeg: ffmpeg) : nil
+            ? try await detectedFieldOrder(input, probe: wholeProbe, ffmpeg: ffmpeg) : nil
         for conversion in probe.source.conversionSummaries(fieldOrder: fieldOrder) {
             progress(ProgressUpdate(fraction: 0.005, stage: "素材转换", detail: conversion, kind: .log))
         }
@@ -576,10 +595,11 @@ extension MediaProcessor {
             ) else {
                 throw ProcessorError.outputValidationFailed("无法建立视频分段计划")
             }
-            let startTime = Double(chunk.firstFrame) / probe.fps
-            let endTime = chunk.frameCount.map { Double(chunk.firstFrame + $0) / probe.fps }
-                ?? max(startTime, probe.duration)
-            let expectedSourceCount = chunk.frameCount
+            let sourceChunk = window?.sourceChunk(for: chunk) ?? chunk
+            let startTime = Double(sourceChunk.firstFrame) / probe.fps
+            let endTime = sourceChunk.frameCount.map { Double(sourceChunk.firstFrame + $0) / probe.fps }
+                ?? max(startTime, wholeProbe.duration)
+            let expectedSourceCount = sourceChunk.frameCount
                 ?? max(1, Int((plan.sourceFrameEstimate - Double(chunk.firstFrame)).rounded()))
             let chunkBase = 0.02 + Double(chunkIndex) / Double(plan.chunkCount) * 0.9
             let chunkSpan = 0.9 / Double(plan.chunkCount)
@@ -593,8 +613,8 @@ extension MediaProcessor {
                 executable: ffmpeg,
                 arguments: Self.videoChunkExtractionArguments(
                     input: input,
-                    chunk: chunk,
-                    probe: probe,
+                    chunk: sourceChunk,
+                    probe: wholeProbe,
                     fieldOrder: fieldOrder,
                     outputDirectory: sourceFrames
                 ),
@@ -610,7 +630,7 @@ extension MediaProcessor {
             let sourceCount = countFrames(in: sourceFrames)
             guard sourceCount > 0 else { throw ProcessorError.noFrames }
             if let issue = Self.videoChunkExtractionIssue(
-                chunk: chunk,
+                chunk: sourceChunk,
                 extractedFrameCount: sourceCount,
                 previouslyExtractedFrameCount: extractedSourceFrames,
                 reportedSourceFrameCount: probe.frameCountIsReported ? probe.frameCount : nil
@@ -937,7 +957,25 @@ extension MediaProcessor {
         try checkCancellation()
         let outputDuration = Double(totalOutputFrames) / targetFPS
         let preserveOutputMetadata = options.preserveMetadata
-        let preserveSubtitles = options.videoContainerSettings.preserveSubtitles && !slowMotion
+        // Slow motion keeps no sound, subtitles or chapters to cut.
+        var companion: VideoRangeCompanion?
+        if let window, !slowMotion {
+            companion = try await makeVideoRangeCompanion(
+                input: input,
+                probe: wholeProbe,
+                window: window,
+                duration: Double(extractedSourceFrames) / probe.fps,
+                subtitleTracks: subtitleTracksForMux,
+                attachments: attachmentsForMux,
+                keepsChapters: preserveOutputMetadata,
+                workRoot: workRoot,
+                ffmpeg: ffmpeg,
+                ffprobe: ffprobe,
+                progress: progress
+            )
+            subtitleTracksForMux = companion?.probe.subtitleTracks ?? []
+            attachmentsForMux = companion?.probe.attachments ?? []
+        }
         let needsMux = outputContainer == .mkv || (!slowMotion && probe.hasAudio) || preserveOutputMetadata || (preserveSubtitles && (!subtitleTracksForMux.isEmpty || !attachmentsForMux.isEmpty))
         let videoStartOffset = Self.muxVideoStartOffset(for: probe, preservesSubtitles: preserveSubtitles && !subtitleTracksForMux.isEmpty)
         let finalTemporary = workRoot.appendingPathComponent("final.\(outputContainer.fileExtension)")
@@ -972,11 +1010,12 @@ extension MediaProcessor {
                     arguments: videoMuxArguments(
                         videoInputArguments: ["-i", onlySegment.path],
                         originalInput: input,
+                        rangeCompanion: companion?.url,
                         outputDuration: outputDuration,
                         videoStartOffset: videoStartOffset,
                         audioPlan: audioPlan,
                         preserveMetadata: preserveOutputMetadata,
-                        preserveChapters: !slowMotion,
+                        preserveChapters: !slowMotion && (window == nil || companion != nil),
                         preserveSubtitles: preserveSubtitles,
                         outputContainer: outputContainer,
                         outputFrameRate: targetFPS,
@@ -1013,11 +1052,12 @@ extension MediaProcessor {
                     arguments: videoMuxArguments(
                         videoInputArguments: ["-f", "concat", "-safe", "0", "-i", manifest.path],
                         originalInput: input,
+                        rangeCompanion: companion?.url,
                         outputDuration: outputDuration,
                         videoStartOffset: videoStartOffset,
                         audioPlan: audioPlan,
                         preserveMetadata: preserveOutputMetadata,
-                        preserveChapters: !slowMotion,
+                        preserveChapters: !slowMotion && (window == nil || companion != nil),
                         preserveSubtitles: preserveSubtitles,
                         outputContainer: outputContainer,
                         outputFrameRate: targetFPS,
@@ -1060,18 +1100,25 @@ extension MediaProcessor {
         progress(ProgressUpdate(fraction: 0.985, stage: "校验输出", detail: "检查分辨率、帧数、音画时序、黑帧和冻结"))
         try await validateVideoOutput(
             finalTemporary,
-            input: input,
-            inputProbe: probe,
+            input: companion?.url ?? input,
+            inputProbe: companion?.probe ?? probe,
             expectedScale: outputScale,
             expectedFPS: targetFPS,
             expectedFrameCount: totalOutputFrames,
             slowMotionFactor: slowMotion ? options.interpolationSettings.slowMotionFactor : 1,
             outputContainer: outputContainer,
             expectedSubtitleTracks: preserveSubtitles ? subtitleTracksForMux : [],
-            expectedChapterCount: preserveOutputMetadata && !slowMotion ? probe.chapterCount : 0,
+            expectedChapterCount: preserveOutputMetadata && !slowMotion ? (companion?.probe ?? probe).chapterCount : 0,
             expectedAttachmentCount: preserveSubtitles && outputContainer == .mkv ? attachmentsForMux.count : 0,
             preservesSubtitles: preserveSubtitles,
-            expectedVideoDuration: slowMotion ? outputDuration : (probe.hasAudio ? probe.duration : outputDuration),
+            expectedVideoDuration: slowMotion || window != nil ? outputDuration : (probe.hasAudio ? probe.duration : outputDuration),
+            rangePictures: window.map {
+                VideoRangePictures(
+                    source: input,
+                    seek: rangeStartTime($0, in: wholeProbe) - wholeProbe.containerStartTime,
+                    start: Double($0.firstFrame) / wholeProbe.fps
+                )
+            },
             ffmpeg: ffmpeg,
             ffprobe: ffprobe
         )
@@ -1193,9 +1240,13 @@ extension MediaProcessor {
         throw ProcessorError.invalidMedia("\(refused)无法写入 \(name)，处理没有开始。请换一种输出容器，或关闭“保留字幕”后再试。\n\(reason)")
     }
 
+    /// `rangeCompanion` holds the sound, subtitles, fonts and chapters when
+    /// only a part of the video was processed; the labels of the file itself
+    /// still come from the original.
     package func videoMuxArguments(
         videoInputArguments: [String],
         originalInput: URL,
+        rangeCompanion: URL? = nil,
         outputDuration: Double,
         videoStartOffset: Double = 0,
         audioPlan: [AudioMuxItem],
@@ -1216,11 +1267,11 @@ extension MediaProcessor {
         if offset > 0 {
             arguments += ["-itsoffset", formatDecimal(offset)]
         }
-        arguments += videoInputArguments + [
-            "-i", originalInput.path,
-            "-map", "0:v:0",
-        ]
-        if includeAudio { arguments += ["-map", "1:a?"] }
+        arguments += videoInputArguments + ["-i", originalInput.path]
+        if let rangeCompanion { arguments += ["-i", rangeCompanion.path] }
+        let streams = rangeCompanion == nil ? 1 : 2
+        arguments += ["-map", "0:v:0"]
+        if includeAudio { arguments += ["-map", "\(streams):a?"] }
         arguments += [
             "-c:v", "copy",
             // -t counts from the output start, so the delayed video keeps
@@ -1238,10 +1289,10 @@ extension MediaProcessor {
             }
         }
         if preserveSubtitles {
-            arguments += VideoContainerPlan.muxArguments(container: outputContainer, tracks: subtitleTracks, attachments: attachments)
+            arguments += VideoContainerPlan.muxArguments(container: outputContainer, tracks: subtitleTracks, attachments: attachments, input: streams)
         }
         if preserveMetadata {
-            arguments += ["-map_metadata", "1", "-map_chapters", preserveChapters ? "1" : "-1"]
+            arguments += ["-map_metadata", "1", "-map_chapters", preserveChapters ? String(streams) : "-1"]
         } else {
             arguments += ["-map_chapters", "-1"]
         }

@@ -37,12 +37,19 @@ final class AppModel: ObservableObject {
         didSet {
             guard browsingURL != oldValue else { return }
             isLoadingWorkspacePreview = false
+            browsingVideoTime = 0
+            browsingVideoDuration = nil
             workspacePreviewInput = nil
             workspacePreviewSourceRevision = nil
             unavailableWorkspacePreviewInput = nil
         }
     }
     @Published var isLoadingWorkspacePreview = false
+    /// Length of the browsed video once its preview is loaded.
+    @Published var browsingVideoDuration: Double?
+    /// The moment the canvas shows. Only read when a button uses it, so
+    /// moving along the timeline does not redraw the window.
+    var browsingVideoTime = 0.0
     @Published var options: ProcessingOptions {
         didSet {
             if !isRevertingFrozenConfiguration,
@@ -66,7 +73,8 @@ final class AppModel: ObservableObject {
                oldValue.outputDirectory?.standardizedFileURL != options.outputDirectory?.standardizedFileURL {
                 applyChangedOutputDirectoryBoundary()
             }
-            if oldValue.model != options.model || oldValue.scale != options.scale || oldValue.useTTA != options.useTTA {
+            if oldValue.model != options.model || oldValue.scale != options.scale || oldValue.useTTA != options.useTTA
+                || oldValue.videoRangeSelections != options.videoRangeSelections {
                 refreshVideoUpscaleEstimate()
             }
             saveSettings()
@@ -186,6 +194,8 @@ final class AppModel: ObservableObject {
     @Published var startedInputs: [URL] = []
     var restoredSessionPendingTakeover: PendingProcessingSession?
     var completedOutputPaths = Set<String>()
+    /// Shown among the finished files but not part of any batch.
+    var sampleOutputs = Set<URL>()
     var processingActivity: NSObjectProtocol?
     var preservesSessionForTermination = false
     var preservesRecoveredOutputsOnNextStart = false
@@ -440,6 +450,10 @@ final class AppModel: ObservableObject {
     }
 
     func saveSettings() {
-        settingsStore?.save(SavedAppSettings(mode: mode, options: options))
+        // A range from an earlier launch would quietly shorten the video when
+        // the same file is opened again.
+        var saved = options
+        saved.videoRangeSelections = []
+        settingsStore?.save(SavedAppSettings(mode: mode, options: saved))
     }
 }

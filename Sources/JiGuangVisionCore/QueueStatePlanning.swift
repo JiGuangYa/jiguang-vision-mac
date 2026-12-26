@@ -107,8 +107,11 @@ extension ProcessingOptions {
 
     /// MediaProcessor validates its options again without the queue. Only
     /// omit unrelated boxes from this execution copy, never from the recipe.
+    /// Ranges of files that take no part are left out in the same way.
     public func processingOptions(for inputs: [URL]) -> Self {
         var copy = self
+        let files = Set(inputs.map(\.standardizedFileURL))
+        copy.videoRangeSelections.removeAll { !files.contains($0.input.standardizedFileURL) }
         if imageOutputSizing != .scale, !imageProtectionSelections.isEmpty,
            !hasDisplaySizingConflict(for: inputs) {
             copy.imageProtectionSelections = []

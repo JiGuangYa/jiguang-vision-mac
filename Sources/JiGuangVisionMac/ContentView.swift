@@ -268,7 +268,7 @@ struct ContentView: View {
                                 .id(result.id)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else if let url = model.browsingURL {
-                            WorkspaceCanvas(url: url, outputSizing: model.options.imageOutputSizing, isProcessing: model.isProcessing, onLoadStarted: { model.workspacePreviewDidStart(url) }) { media in
+                            WorkspaceCanvas(url: url, outputSizing: model.options.imageOutputSizing, isProcessing: model.isProcessing, onLoadStarted: { model.workspacePreviewDidStart(url) }, onTimeChanged: { model.browsingVideoTime = $0 }) { media in
                                 // Refresh the selected thumbnail after a new
                                 // decode or retry, including missing sources.
                                 guard model.browsingURL == url else { return }
@@ -641,14 +641,16 @@ struct ContentView: View {
                     .accessibilityLabel("取消 VOSR 模型安装")
                     .accessibilityIdentifier("modelInstall.cancelAction")
             } else if model.isProcessing {
-                Picker("完成后动作", selection: $model.completionAction) {
-                    ForEach(CompletionAction.allCases, id: \.self) { action in
-                        Text(action.title).tag(action)
+                if !model.isRunningSample {
+                    Picker("完成后动作", selection: $model.completionAction) {
+                        ForEach(CompletionAction.allCases, id: \.self) { action in
+                            Text(action.title).tag(action)
+                        }
                     }
+                    .fixedSize()
+                    .help("只对当前这一批有效；完成后有 60 秒可以取消")
+                    .accessibilityIdentifier("processing.completionAction")
                 }
-                .fixedSize()
-                .help("只对当前这一批有效；完成后有 60 秒可以取消")
-                .accessibilityIdentifier("processing.completionAction")
                 Button(model.isPaused ? "继续" : "暂停") { model.togglePause() }
                     .buttonStyle(.bordered)
                     .keyboardShortcut("p", modifiers: [.command, .option])
@@ -672,6 +674,14 @@ struct ContentView: View {
                     .accessibilityLabel("取消\(model.pendingCompletionAction.title)")
                     .accessibilityIdentifier("processing.cancelCompletionAction")
             } else {
+                if !model.mode.expectsImages {
+                    Button("试做 5 秒", action: model.startSample)
+                        .buttonStyle(.bordered)
+                        .disabled(!model.canStartSample)
+                        .help("从预览的当前画面开始处理 5 秒，先看效果；不改变队列、处理范围和设置")
+                        .accessibilityHint("从预览的当前画面开始处理 5 秒，不改变队列、处理范围和设置")
+                        .accessibilityIdentifier("processing.sample")
+                }
                 Button(action: model.start) {
                     Label(model.startActionTitle, systemImage: "play.fill")
                         .frame(minWidth: 150)

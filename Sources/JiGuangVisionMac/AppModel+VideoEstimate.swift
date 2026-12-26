@@ -26,7 +26,7 @@ extension AppModel {
             guard !Task.isCancelled, let self else { return }
             self.videoWorkloads = known
             self.videoUpscaleEstimate = VideoUpscaleEstimate.summary(
-                for: files.compactMap { known[$0] },
+                for: files.compactMap { url in known[url].map { $0.limited(to: options.videoRange(for: url)) } },
                 options: options,
                 measured: { self.aiCalibration.secondsPerInputMegapixel(for: $0) }
             )

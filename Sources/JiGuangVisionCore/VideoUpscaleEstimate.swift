@@ -34,11 +34,21 @@ public struct VideoWorkload: Sendable, Equatable {
     public let frameCount: Int
     public let width: Int
     public let height: Int
+    /// Zero when it is not known.
+    public let duration: Double
 
-    public init(frameCount: Int, width: Int, height: Int) {
+    public init(frameCount: Int, width: Int, height: Int, duration: Double = 0) {
+        self.duration = duration
         self.frameCount = frameCount
         self.width = width
         self.height = height
+    }
+
+    /// The share of the work that a range leaves.
+    public func limited(to range: VideoRange?) -> VideoWorkload {
+        guard let range, duration > 0, range.issue(forDuration: duration) == nil else { return self }
+        let share = (min(duration, range.end ?? duration) - range.start) / duration
+        return VideoWorkload(frameCount: max(1, Int(Double(frameCount) * share)), width: width, height: height, duration: duration * share)
     }
 
     var frameMegapixels: Double {
@@ -168,7 +178,7 @@ public enum VideoUpscaleEstimate {
         let duration = streamDuration ?? formatDuration ?? 0
         let frames = reportedFrames > 0 ? reportedFrames : Int(exactly: (duration * fps).rounded())
         guard let frames, MediaProcessor.videoFrameCountRange.contains(frames) else { return nil }
-        return VideoWorkload(frameCount: frames, width: Int(width), height: Int(height))
+        return VideoWorkload(frameCount: frames, width: Int(width), height: Int(height), duration: duration)
     }
 
     private static func roundedMinutes(_ seconds: Double) -> Int? {

@@ -19,6 +19,44 @@ private actor RequestGate {
 
 @main
 struct WorkspaceMediaTests {
+    /// Bar i of picture n is white when bit i of n is set. The only key frame
+    /// is the first one, and in the second file the pictures start 0.7 s after
+    /// the sound.
+    static func checkMoments(root: URL, loader: WorkspaceMediaLoader, extensions: [String]) async throws {
+        for fileExtension in extensions {
+            for late in [false, true] {
+                let video = root.appendingPathComponent("moments-\(late).\(fileExtension)")
+                let ffmpeg = Process()
+                ffmpeg.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+                ffmpeg.arguments = ["ffmpeg", "-v", "error"] + (late ? ["-itsoffset", "0.7"] : [])
+                    + ["-f", "lavfi", "-i", "color=black:s=96x64:r=24:d=2,format=gray,geq=lum='if(mod(floor(N/pow(2,floor(X/16))),2),255,0)',format=yuv420p"]
+                    + ["-f", "lavfi", "-i", "sine=d=3", "-map", "0", "-map", "1", "-c:v", "libx264", "-g", "500", "-crf", "5", "-c:a", "aac", video.path]
+                try ffmpeg.run(); ffmpeg.waitUntilExit()
+                precondition(ffmpeg.terminationStatus == 0)
+                let first = try await loader.load(video)
+                precondition(abs(first.firstPicture - (late ? 0.7 : 0)) < 0.06, "\(video.lastPathComponent)：首帧时刻 \(first.firstPicture)")
+                precondition(abs((first.duration ?? 0) - (fileExtension == "mkv" ? (late ? 2.3 : 3) : 2)) < 0.12, "\(video.lastPathComponent)：时长 \(first.duration ?? -1)")
+                precondition(number(of: first.image) == 0, "\(video.lastPathComponent)：预览应是第一帧，实际第 \(number(of: first.image)) 帧")
+                for wanted in [1, 13, 30, 46] {
+                    // A moment inside the picture's time on screen.
+                    let moment = try await loader.still(video, of: first, at: (Double(wanted) + (fileExtension == "mkv" ? -0.4 : 0.4)) / 24)
+                    let shown = number(of: moment.image)
+                    precondition(shown == wanted, "\(video.lastPathComponent)：应显示第 \(wanted) 帧，实际第 \(shown) 帧")
+                    precondition(abs(moment.time - Double(wanted) / 24) < 0.002, "\(video.lastPathComponent)：第 \(wanted) 帧的时刻是 \(moment.time)")
+                }
+            }
+        }
+    }
+
+    static func number(of image: CGImage) -> Int {
+        var pixels = [UInt8](repeating: 0, count: 6 * 4)
+        let context = CGContext(data: &pixels, width: 6, height: 1, bitsPerComponent: 8, bytesPerRow: 24,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: 6, height: 1))
+        return (0..<6).reduce(0) { $0 + (pixels[$1 * 4] > 127 ? 1 << $1 : 0) }
+    }
+
     static func main() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("jgv-media-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -118,6 +156,7 @@ struct WorkspaceMediaTests {
         precondition(ffmpeg.terminationStatus == 0)
         let frame = try await loader.load(video)
         precondition(frame.isVideo && frame.pixelWidth == 128 && frame.pixelHeight == 72)
+        try await checkMoments(root: root, loader: loader, extensions: ["mp4"])
         // Matroska needs the FFmpeg fallback; the real picture size is kept.
         let matroska = root.appendingPathComponent("video.mkv")
         let muxer = Process(); muxer.executableURL = ffmpeg.executableURL
@@ -131,6 +170,7 @@ struct WorkspaceMediaTests {
         let matroskaFrame = try await loader.load(matroska, maximumPixel: 256, retry: true)
         precondition(matroskaFrame.isVideo && matroskaFrame.pixelWidth == 640 && matroskaFrame.pixelHeight == 360)
         precondition(matroskaFrame.image.width == 256)
+        try await checkMoments(root: root, loader: loader, extensions: ["mkv", "ts"])
         let changedVideo = root.appendingPathComponent("changed-video.mp4")
         let encoder = Process(); encoder.executableURL = ffmpeg.executableURL
         encoder.arguments = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=96x128:d=0.2", "-c:v", "libx264", "-pix_fmt", "yuv420p", changedVideo.path]
