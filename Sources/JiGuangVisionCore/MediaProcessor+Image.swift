@@ -37,7 +37,14 @@ extension MediaProcessor {
         // folder on each resume.
         do {
             try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
-            try preflightFaithfulImageSpace(inputs: inputs, options: options, outputDirectory: outputDirectory)
+            let preflightInputs = inputs.filter { input in
+                guard let size = try? ImageQualityAuditor.orientedPixelSize(at: input), size.width > 0, size.height > 0 else { return true }
+                let plan = ImageTargetPlan.plan(sourceWidth: size.width, sourceHeight: size.height, sizing: options.imageOutputSizing, scale: options.scale)
+                return !plan.outputLimitExceeded
+            }
+            if !preflightInputs.isEmpty {
+                try preflightFaithfulImageSpace(inputs: preflightInputs, options: options, outputDirectory: outputDirectory)
+            }
         } catch {
             try rethrowIfCancelled(error)
             return failedFaithfulImageBatch(inputs: inputs, error: error, progress: progress)
@@ -85,6 +92,11 @@ extension MediaProcessor {
                 if options.requiresPhotoFidelityProcessing(for: input) {
                     try PhotoFidelityProcessor.validateScaledSize(width: orientedSize.width, height: orientedSize.height, scale: options.scale)
                 }
+                let plan = ImageTargetPlan.plan(sourceWidth: orientedSize.width, sourceHeight: orientedSize.height,
+                                                sizing: options.imageOutputSizing, scale: options.scale)
+                guard !plan.outputLimitExceeded else {
+                    throw ProcessorError.invalidMedia("目标图片尺寸超出限制（\(ImageTargetPlan.outputLimitText)）")
+                }
                 let identifier = String(format: "%08d", index)
                 let isolated = FaithfulEngineFailureMemory.shared.contains(input)
                 let itemDirectory = isolated ? isolatedDirectory : preparedDirectory
@@ -113,7 +125,7 @@ extension MediaProcessor {
                         try stageBatchInput(from: input, to: preparedInput)
                     }
                 }
-                let preferredOutput = outputDirectory.appendingPathComponent("\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.scale)x")
+                let preferredOutput = outputDirectory.appendingPathComponent(outputBaseName(for: input, mode: .imageUpscale, options: options, width: orientedSize.width * options.scale, height: orientedSize.height * options.scale))
                     .appendingPathExtension(options.imageOutputFormat.fileExtension)
                 let inferenceOutput = inferenceDirectory.appendingPathComponent(identifier).appendingPathExtension("png")
                 let stagedOutput = inferenceScale == options.scale
@@ -418,6 +430,7 @@ extension MediaProcessor {
                                         input: item.input,
                                         recoveryCheckpointHandler: recoveryCheckpointHandler
                                     )
+                                    applyPreservedFileDates(output: output, input: item.input, options: options, progress: progress)
                                     outputsByIndex[item.index] = output
                                     progress(ProgressUpdate(
                                         fraction: end,
@@ -498,8 +511,9 @@ extension MediaProcessor {
         guard let modelDirectory = tools.generativeModels else {
             throw ProcessorError.missingTools("缺少 VOSR 生成式模型包")
         }
-        let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory)
-        let output = outputDirectory.appendingPathComponent("\(input.deletingPathExtension().lastPathComponent)-GenAI-4x")
+        let processingDate = Date()
+        let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory, options: options)
+        var output = outputDirectory.appendingPathComponent(outputBaseName(for: input, mode: .imageUpscale, options: options, width: nil, height: nil, date: processingDate))
             .appendingPathExtension(options.imageOutputFormat.fileExtension)
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-\(UUID().uuidString)", isDirectory: true)
         try checkpointWorkingDirectory(
@@ -543,6 +557,8 @@ extension MediaProcessor {
             throw error
         }
         let sourceSize = try ImageQualityAuditor.orientedPixelSize(at: input)
+        output = outputDirectory.appendingPathComponent(outputBaseName(for: input, mode: .imageUpscale, options: options, width: sourceSize.width * 4, height: sourceSize.height * 4, date: processingDate))
+            .appendingPathExtension(options.imageOutputFormat.fileExtension)
         let encoded = try encodeImageOutput(
             stagedOutput, in: workRoot, options: options,
             expectedWidth: sourceSize.width * 4, expectedHeight: sourceSize.height * 4,
@@ -554,6 +570,7 @@ extension MediaProcessor {
             input: input,
             recoveryCheckpointHandler: recoveryCheckpointHandler
         )
+        applyPreservedFileDates(output: committedOutput, input: input, options: options, progress: progress)
         progress(ProgressUpdate(
             fraction: 1,
             stage: "已完成",
@@ -576,9 +593,10 @@ extension MediaProcessor {
               let ffmpeg = tools.ffmpeg else {
             throw ProcessorError.missingTools(tools.missingSummary(for: .imageUpscale, options: options))
         }
-        let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory)
+        let processingDate = Date()
+        let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory, options: options)
         try preflightFaithfulImageSpace(inputs: [input], options: options, outputDirectory: outputDirectory)
-        let output = outputDirectory.appendingPathComponent("\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.imageOutputSizing.fileSuffix(scale: options.scale))")
+        var output = outputDirectory.appendingPathComponent(outputBaseName(for: input, mode: .imageUpscale, options: options, width: nil, height: nil, date: processingDate))
             .appendingPathExtension(options.imageOutputFormat.fileExtension)
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-\(UUID().uuidString)", isDirectory: true)
         try checkpointWorkingDirectory(
@@ -619,6 +637,11 @@ extension MediaProcessor {
 
         let plan = ImageTargetPlan.plan(sourceWidth: inputSize.width, sourceHeight: inputSize.height,
                                         sizing: options.imageOutputSizing, scale: options.scale)
+        guard !plan.outputLimitExceeded else {
+            throw ProcessorError.invalidMedia("目标图片尺寸超出限制（\(ImageTargetPlan.outputLimitText)）")
+        }
+        output = outputDirectory.appendingPathComponent(outputBaseName(for: input, mode: .imageUpscale, options: options, width: plan.finalWidth, height: plan.finalHeight, date: processingDate))
+            .appendingPathExtension(options.imageOutputFormat.fileExtension)
         let preparedInput: URL
         if plan.sourceCrop != nil {
             try checkCancellation()
@@ -634,7 +657,7 @@ extension MediaProcessor {
             progress(ProgressUpdate(fraction: 0.08, stage: "输出尺寸",
                 detail: "目标超过 4×，AI 放大 4× 后继续用 Lanczos 放大", kind: .log))
         }
-        if case .display = options.imageOutputSizing {
+        if options.imageOutputSizing != .scale {
             let resizeInput: URL
             if let requestedScale = plan.requestedScale {
                 let inferenceScale = options.model.inferenceScale(for: requestedScale)
@@ -749,6 +772,7 @@ extension MediaProcessor {
             input: input,
             recoveryCheckpointHandler: recoveryCheckpointHandler
         )
+        applyPreservedFileDates(output: committedOutput, input: input, options: options, progress: progress)
         progress(ProgressUpdate(
             fraction: 1,
             stage: "已完成",

@@ -253,10 +253,30 @@ struct JiGuangVisionCLI {
             }
             let inputPaths = Array(arguments[..<delimiter])
             let optionArguments = Array(arguments[arguments.index(after: delimiter)...])
-            guard !inputPaths.isEmpty else { throw CLIError("batch-image 需要至少一张输入图片") }
-            let batchOptions = try parseOptions(optionArguments, mode: .imageUpscale)
+            guard !inputPaths.isEmpty else { throw CLIError("batch-image 需要至少一张输入图片或文件夹") }
+            var batchOptions = try parseOptions(optionArguments, mode: .imageUpscale)
+            let suppliedURLs = inputPaths.map { URL(fileURLWithPath: $0).standardizedFileURL }
+            var roots: [URL] = []
+            var inputs: [URL] = []
+            for supplied in suppliedURLs {
+                var isDirectory: ObjCBool = false
+                if FileManager.default.fileExists(atPath: supplied.path, isDirectory: &isDirectory), isDirectory.boolValue {
+                    let excluded = batchOptions.outputDirectory.map { [$0.standardizedFileURL] } ?? []
+                    let result = try MediaFileDiscovery.discover(
+                        in: [supplied], mode: .imageUpscale, excludingSubtrees: excluded
+                    )
+                    if !result.files.isEmpty { roots.append(supplied) }
+                    // Discovery itself is sorted, while supplied arguments and
+                    // duplicate explicit paths retain their original order.
+                    inputs.append(contentsOf: result.files)
+                } else {
+                    inputs.append(supplied)
+                }
+            }
+            if !roots.isEmpty { batchOptions.outputNaming.folderRoots = roots }
+            guard !inputs.isEmpty else { throw CLIError("batch-image 没有找到支持的图片") }
             let report = try await MediaProcessor().processBatch(
-                inputs: inputPaths.map { URL(fileURLWithPath: $0) },
+                inputs: inputs,
                 mode: .imageUpscale,
                 options: batchOptions
             ) { update in
@@ -325,6 +345,7 @@ struct JiGuangVisionCLI {
         var displayTarget: DisplayTarget?
         var displayFit: DisplayFit?
         var explicitScale: Int?
+        var customSizing: ImageOutputSizing?
         var usedFaithfulOnlyOption: String?
         var usedGenerativeOnlyOption: String?
         var usedPhotoFidelityOption: String?
@@ -348,6 +369,22 @@ struct JiGuangVisionCLI {
                 index += 1
                 continue
             }
+            if flag == "--preserve-folders" {
+                options.outputNaming.preserveFolderStructure = true
+                index += 1
+                continue
+            }
+            if flag == "--preserve-dates" {
+                options.outputNaming.preserveFileDates = true
+                index += 1
+                continue
+            }
+            if flag == "--name-template" {
+                guard index + 1 < arguments.count else { throw CLIError("--name-template 缺少值") }
+                options.outputNaming.nameTemplate = arguments[index + 1]
+                index += 2
+                continue
+            }
             if flag == "--strip-metadata" {
                 guard !mode.expectsImages else { throw imageMetadataError }
                 options.preserveMetadata = false
@@ -357,6 +394,15 @@ struct JiGuangVisionCLI {
             guard index + 1 < arguments.count else { throw CLIError("\(flag) 缺少值") }
             let value = arguments[index + 1]
             switch flag {
+            case "--long-edge", "--short-edge", "--width", "--height":
+                guard mode == .imageUpscale else { throw CLIError("\(flag) 仅支持图片任务") }
+                let pixels = try integer(value, for: flag, in: 1...32768)
+                customSizing = switch flag {
+                case "--long-edge": .longEdge(pixels)
+                case "--short-edge": .shortEdge(pixels)
+                case "--width": .width(pixels)
+                default: .height(pixels)
+                }
             case "--fit-display":
                 guard mode == .imageUpscale else { throw CLIError("--fit-display 仅支持图片任务") }
                 if let preset = DisplayTarget.presets.first(where: { $0.name.lowercased() == value.lowercased() }) {
@@ -449,8 +495,11 @@ struct JiGuangVisionCLI {
             index += 2
         }
         if let displayTarget {
-            guard explicitScale == nil else { throw CLIError("--fit-display 不能与 --scale 同时使用") }
+            guard explicitScale == nil, customSizing == nil else { throw CLIError("--fit-display 不能与 --scale 或自定义尺寸同时使用") }
             options.imageOutputSizing = .display(displayTarget, displayFit ?? .fill)
+        } else if let customSizing {
+            guard explicitScale == nil, displayFit == nil else { throw CLIError("自定义尺寸不能与 --scale 或 --display-fit 同时使用") }
+            options.imageOutputSizing = customSizing
         } else if displayFit != nil {
             throw CLIError("--display-fit 需要 --fit-display")
         }
@@ -494,10 +543,12 @@ struct JiGuangVisionCLI {
           jgv-cli compare <图片> [--output 目录]
           jgv-cli compare-engines <图片> [--model 模型] [--seed 数字] [--color-alignment adaptive|none] [--output 目录]
           jgv-cli audit-image <原图> <输出> --scale 1|2|3|4 [--engine faithful|generative]
-          jgv-cli batch-image <图片> [更多图片…] -- [图片处理选项]
+          jgv-cli batch-image <图片或文件夹> [更多输入…] -- [图片处理选项]
           jgv-cli audit-video <原片> <输出> --scale 1|2|3|4 --expected-fps FPS [--expected-frames 数量]
           jgv-cli image <图片> [--engine faithful|generative] [--scale 2|3|4] [--model 模型] [--output 目录]
-          图片尺寸：--fit-display WxH|4k|5k|6k [--display-fit fill|fit]（与 --scale 互斥）
+          图片尺寸：--fit-display WxH|4k|5k|6k [--display-fit fill|fit]，或 --long-edge/--short-edge/--width/--height 像素（与 --scale 互斥）
+          输出：--name-template 模板 [--preserve-folders] [--preserve-dates]
+          模板变量：{name} {model} {scale} {width} {height} {date} {time} {mode} {fps}；其他写法按原样保留
           jgv-cli video-upscale <视频> [选项]
           jgv-cli interpolate <视频> [--fps-factor 2|4 | --target-fps 60|120] [--interpolation-engine rife|system] [--slow-motion 2|4|8] [选项]
           jgv-cli enhance <视频> [--scale 2|3|4] [--fps-factor 2|4 | --target-fps 60|120] [--interpolation-engine rife|system] [--slow-motion 2|4|8] [选项]

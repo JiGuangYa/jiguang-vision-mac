@@ -159,6 +159,7 @@ final class AppModel: ObservableObject {
     var isRevertingFrozenConfiguration = false
     var folderDiscoveredInputPaths = Set<String>()
     var parkedQueues = ParkedMediaQueues()
+    var folderRoots: [URL] = []
     var activeRetryPlan: FailedRetryPlan?
     var terminalDiagnosticFailure: String?
     var lastAttemptedDiagnosticInputs: DiagnosticInputSummary?

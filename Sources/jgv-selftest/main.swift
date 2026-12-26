@@ -90,6 +90,7 @@ struct SelfTest {
         await runRealESRGANRetryTests(into: &failures)
         runImageOutputFormatTests(into: &failures)
         await runDisplayFitTests(into: &failures)
+        runOutputNamingTests(into: &failures)
         await runComparisonTests(into: &failures)
         runVideoChunkTests(into: &failures)
         runPreviewCropTests(into: &failures)

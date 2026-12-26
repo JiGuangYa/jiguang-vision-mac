@@ -431,7 +431,6 @@ extension MediaProcessor {
             }
         }
 
-        let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory)
         let interpolationSuffix: String = {
             if options.interpolationSettings.engine == .rife,
                !slowMotion,
@@ -440,18 +439,21 @@ extension MediaProcessor {
             }
             return options.interpolationOutputSuffix
         }()
-        let suffix: String
-        switch mode {
-        case .videoUpscale: suffix = "AI-\(options.scale)x"
-        case .videoInterpolate: suffix = interpolationSuffix
-        case .videoEnhance: suffix = "AI-\(options.scale)x-\(interpolationSuffix)"
-        case .imageUpscale: suffix = "AI"
-        }
-        let output = uniqueOutputURL(
-            directory: outputDirectory,
-            baseName: "\(input.deletingPathExtension().lastPathComponent)-\(suffix)",
-            extension: "mp4"
+        let targetFPS = interpolationEnabled && !slowMotion ? generationFPS : probe.fps
+        let processingDate = Date()
+        let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory, options: options)
+        let nameScale = mode.performsUpscale ? options.scale : 1
+        let outputBase = outputBaseName(
+            for: input,
+            mode: mode,
+            options: options,
+            width: probe.width * nameScale,
+            height: probe.height * nameScale,
+            fps: targetFPS,
+            date: processingDate,
+            interpolationSuffix: interpolationSuffix
         )
+        let output = uniqueOutputURL(directory: outputDirectory, baseName: options.outputNaming.isTemplateEnabled ? OutputNaming.sanitize(outputBase) : outputBase, extension: "mp4")
         let workRoot = outputDirectory.appendingPathComponent(".jgv-video-\(UUID().uuidString)", isDirectory: true)
         let segmentsDirectory = workRoot.appendingPathComponent("segments", isDirectory: true)
         let chunkDirectory = workRoot.appendingPathComponent("chunk", isDirectory: true)
@@ -489,7 +491,6 @@ extension MediaProcessor {
             fallbackHandler: encoderFallbackHandler,
             progress: progress
         )
-        let targetFPS = slowMotion ? probe.fps : (interpolationEnabled ? generationFPS : probe.fps)
         var segmentURLs: [URL] = []
         var totalOutputFrames = 0
         var extractedSourceFrames = 0
@@ -997,6 +998,7 @@ extension MediaProcessor {
             input: input,
             recoveryCheckpointHandler: recoveryCheckpointHandler
         )
+        applyPreservedFileDates(output: committedOutput, input: input, options: options, progress: progress)
         progress(ProgressUpdate(
             fraction: 1,
             stage: "已完成",

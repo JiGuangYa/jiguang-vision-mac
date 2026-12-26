@@ -255,6 +255,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     public var imageAIStrength: Double
     public var protectImageText: Bool
     public var imageProtectionSelections: [ImageProtectionSelection]
+    public var outputNaming: OutputNaming
 
     public init(
         imageEngine: ImageProcessingEngine = .faithful,
@@ -276,7 +277,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         generativeColorAlignment: GenerativeColorAlignment = .adaptive,
         imageAIStrength: Double = 1,
         protectImageText: Bool = false,
-        imageProtectionSelections: [ImageProtectionSelection] = []
+        imageProtectionSelections: [ImageProtectionSelection] = [],
+        outputNaming: OutputNaming = OutputNaming()
     ) {
         self.imageEngine = imageEngine
         self.imageOutputSizing = imageOutputSizing
@@ -298,6 +300,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.imageAIStrength = imageAIStrength
         self.protectImageText = protectImageText
         self.imageProtectionSelections = imageProtectionSelections
+        self.outputNaming = outputNaming
     }
 
     public func validationIssue(
@@ -305,11 +308,17 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         inputs: [URL]? = nil,
         availableImageFormats: [ImageOutputFormat] = ImageOutputFormat.available
     ) -> String? {
-        if mode == .imageUpscale, case .display(let target, _) = imageOutputSizing {
-            guard target.isValid else { return "目标显示器尺寸必须在 1–32768 像素之间" }
-            guard imageEngine == .faithful else { return "适配显示器目前仅支持忠实超分" }
-            if hasDisplaySizingConflict(for: inputs) {
-                return "适配显示器暂不能与低 AI 感预设或文字保护同时使用"
+        if mode == .imageUpscale {
+            switch imageOutputSizing {
+            case .display(let target, _):
+                guard target.isValid else { return "目标显示器尺寸必须在 1–32768 像素之间" }
+                guard imageEngine == .faithful else { return "适配显示器目前仅支持忠实超分" }
+                if hasDisplaySizingConflict(for: inputs) { return "适配显示器暂不能与低 AI 感预设或文字保护同时使用" }
+            case .longEdge(let value), .shortEdge(let value), .width(let value), .height(let value):
+                guard (1...32768).contains(value) else { return "目标尺寸必须在 1–32768 像素之间" }
+                guard imageEngine == .faithful else { return "自定义尺寸目前仅支持忠实超分" }
+                if hasDisplaySizingConflict(for: inputs) { return "自定义尺寸暂不能与低 AI 感预设或文字保护同时使用" }
+            case .scale: break
             }
         }
         if mode == .imageUpscale, imageOutputFormat == .avif, !availableImageFormats.contains(.avif) {
@@ -361,7 +370,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         case imageEngine, scale, interpolationFactor, interpolationSettings, model, tileSize, outputDirectory
         case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata
         case generativeSeed, generativeColorAlignment
-        case imageAIStrength, protectImageText, imageProtectionSelections
+        case imageAIStrength, protectImageText, imageProtectionSelections, outputNaming
     }
 
     public init(from decoder: Decoder) throws {
@@ -387,6 +396,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         imageAIStrength = try values.decodeIfPresent(Double.self, forKey: .imageAIStrength) ?? 1
         protectImageText = try values.decodeIfPresent(Bool.self, forKey: .protectImageText) ?? false
         imageProtectionSelections = try values.decodeIfPresent([ImageProtectionSelection].self, forKey: .imageProtectionSelections) ?? []
+        outputNaming = try values.decodeIfPresent(OutputNaming.self, forKey: .outputNaming) ?? OutputNaming()
     }
 
     public func requiresPhotoFidelityProcessing(for input: URL) -> Bool {
