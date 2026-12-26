@@ -243,4 +243,23 @@ def _():
             o, _ = job(f"still-{name}-{a}", s, *span(a, b)); found = numbers(o); need(abs(len(found) - (b - a) * 24) <= 1 and len(set(found)) < len(found) / 1.5 and found[-1] >= 262, f"画面：{found}"); in_sync(s, o, a, b - a)
 
 
+@case("unequal-tracks")
+def _():
+    """Sound that outlasts the pictures, or a track that starts late, does not change how long the pictures are said to be."""
+    def job_of(name, s, wanted, *options, synced=None):
+        o, _ = job(name, s, *options); same(numbers(o), list(wanted)); frames_ok(o, len(wanted))
+        if synced: in_sync(s, o, *synced)
+    base, long = ROOT / "unequal-base.mp4", ROOT / "unequal-long.mp4"; numbered(base, 5); numbered(long, 30); untagged = {}
+    for name, pictures, seconds in (("short", base, 10), ("chunks", long, 40)):
+        whole = ROOT / f"unequal-{name}-tagged.mkv"; ff("-i", pictures, *chirp(seconds), "-map", "0", "-map", "1", "-c:v", "copy", "-c:a", "aac", whole); data = whole.read_bytes(); at = data.index(b"DURATION")
+        s = untagged[name] = ROOT / f"unequal-{name}.mkv"; s.write_bytes(data[:at] + b"XXXXXXXX" + data[at + 8:]); need("DURATION" not in streams(s, "video")[0]["tags"], "素材的画面轨仍有时长标签")
+    job_of("unequal-past-end", untagged["short"], range(96, 120), *span(4, 8)); job_of("unequal-tail", untagged["short"], range(48, 120), "--start", "2", synced=(2, 3)); job_of("unequal-whole", untagged["short"], range(120)); job_of("unequal-chunks", untagged["chunks"], range(720))
+    live = ROOT / "unequal-live.mkv"; ff("-i", base, *chirp(5), "-map", "0", "-map", "1", "-c:v", "copy", "-c:a", "aac", "-f", "matroska", "-live", "1", live); need("duration" not in probe(live, "-show_format")["format"], "素材应没有总时长"); job_of("unequal-live", live, range(24, 72), *span(1, 3), synced=(1, 2))
+    for late in (0.7, 3):
+        s = ROOT / f"unequal-picture-{late}.mkv"; ff("-itsoffset", late, "-i", base, *chirp(9), "-map", "0", "-map", "1", "-c:v", "copy", "-c:a", "aac", s); job_of(f"unequal-picture-{late}-whole", s, range(120)); job_of(f"unequal-picture-{late}-part", s, range(96, 120), *span(4, 5.5))
+    for seconds in (2, 6):
+        s = ROOT / f"unequal-sound-{seconds}.mkv"; ff("-i", base, "-itsoffset", "2", *chirp(seconds), "-map", "0", "-map", "1", "-c:v", "copy", "-c:a", "aac", "-t", "5", s)
+        for container in ("mp4", "mkv"): job_of(f"unequal-sound-{seconds}-{container}", s, range(120), "--container", container)
+
+
 exec(compile("chosen = args.only" + runner, "video-container-test.py", "exec"))
