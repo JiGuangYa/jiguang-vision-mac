@@ -16,7 +16,7 @@ public struct CompletionBadge: Sendable {
         }
     }
 
-    public let total: Int
+    public private(set) var total: Int
     public private(set) var completed = 0
     public private(set) var failed = 0
 
@@ -31,6 +31,11 @@ public struct CompletionBadge: Sendable {
         case .failedFile: failed += 1
         case .stage, .log, .workingDirectory: break
         }
+    }
+
+    /// The queue of a running batch was edited.
+    public mutating func changeTotal(by count: Int) {
+        total = max(0, total + count)
     }
 
     /// Raw stages and error details can contain input names and paths. Only

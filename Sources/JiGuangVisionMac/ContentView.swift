@@ -113,14 +113,14 @@ struct ContentView: View {
                     Label("添加文件", systemImage: "plus")
                 }
                 .help(model.mode.expectsImages ? "添加图片（⌘O）" : "添加视频（⌘O）")
-                .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen)
+                .disabled(model.isScanningFiles || model.isTaskConfigurationFrozen)
                 .accessibilityIdentifier("toolbar.addFiles")
 
                 Button(action: model.chooseFolder) {
                     Label("添加文件夹", systemImage: "folder.badge.plus")
                 }
                 .help("扫描素材文件夹（⇧⌘O）")
-                .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen)
+                .disabled(model.isScanningFiles || model.isTaskConfigurationFrozen)
                 .accessibilityIdentifier("toolbar.addFolder")
             }
             ToolbarItemGroup(placement: .primaryAction) {
@@ -306,7 +306,7 @@ struct ContentView: View {
           .frame(width: viewport.size.width, height: viewport.size.height)
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTarget) { providers in
-            guard !model.isProcessing, !model.isScanningFiles, !model.isTaskConfigurationFrozen else { return false }
+            guard !model.isScanningFiles, !model.isTaskConfigurationFrozen else { return false }
             return handleDrop(providers)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -386,7 +386,7 @@ struct ContentView: View {
         .background(isDropTarget ? VisionDesign.accent.opacity(0.08) : .clear,
                     in: RoundedRectangle(cornerRadius: 20))
         .onDrop(of: [.fileURL], isTargeted: $isDropTarget) { providers in
-            guard !model.isProcessing, !model.isScanningFiles, !model.isTaskConfigurationFrozen else { return false }
+            guard !model.isScanningFiles, !model.isTaskConfigurationFrozen else { return false }
             return handleDrop(providers)
         }
         .accessibilityElement(children: .contain)
@@ -641,6 +641,19 @@ struct ContentView: View {
                     .accessibilityLabel("取消 VOSR 模型安装")
                     .accessibilityIdentifier("modelInstall.cancelAction")
             } else if model.isProcessing {
+                Picker("完成后动作", selection: $model.completionAction) {
+                    ForEach(CompletionAction.allCases, id: \.self) { action in
+                        Text(action.title).tag(action)
+                    }
+                }
+                .fixedSize()
+                .help("只对当前这一批有效；完成后有 60 秒可以取消")
+                .accessibilityIdentifier("processing.completionAction")
+                Button(model.isPaused ? "继续" : "暂停") { model.togglePause() }
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut("p", modifiers: [.command, .option])
+                    .accessibilityLabel(model.isPaused ? "继续处理任务" : "暂停处理任务")
+                    .accessibilityIdentifier("processing.pause")
                 Button("取消任务", action: model.cancel)
                     .buttonStyle(.bordered)
                     .tint(.red)
@@ -650,6 +663,14 @@ struct ContentView: View {
                     .visionSecondaryButtonStyle()
                     .disabled(model.isCancellingPreview)
                     .accessibilityIdentifier("preview.cancelAction")
+            } else if model.completionActionRemainingSeconds > 0 {
+                Text("\(model.completionActionRemainingSeconds) 秒后\(model.pendingCompletionAction.title)")
+                    .monospacedDigit()
+                Button("取消", action: model.cancelCompletionAction)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityLabel("取消\(model.pendingCompletionAction.title)")
+                    .accessibilityIdentifier("processing.cancelCompletionAction")
             } else {
                 Button(action: model.start) {
                     Label(model.startActionTitle, systemImage: "play.fill")

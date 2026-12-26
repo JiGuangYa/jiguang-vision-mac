@@ -34,6 +34,8 @@ public final class MediaProcessor: @unchecked Sendable {
     let availableSpaceOverride: (@Sendable (URL) -> Int64)?
     let cancellationLock = NSLock()
     var cancellationRequested = false
+    let pauseLock = NSCondition()
+    var pauseRequested = false
     let childProcessorsLock = NSLock()
     var activeChildProcessors: [UUID: MediaProcessor] = [:]
 
@@ -62,6 +64,7 @@ public final class MediaProcessor: @unchecked Sendable {
 
     public func cancel() {
         markCancellationRequested()
+        resume()
         runner.cancel()
         snapshotChildProcessors().forEach { $0.cancel() }
     }
@@ -71,6 +74,7 @@ public final class MediaProcessor: @unchecked Sendable {
     /// delayed SIGKILL cannot be lost when the parent process disappears.
     public func cancelAndWait() async {
         markCancellationRequested()
+        resume()
         await runner.cancelAndWait()
         let children = snapshotChildProcessors()
         await withTaskGroup(of: Void.self) { group in
@@ -78,6 +82,33 @@ public final class MediaProcessor: @unchecked Sendable {
                 group.addTask { await child.cancelAndWait() }
             }
         }
+    }
+
+    /// Pauses external tools immediately and makes in-process engines stop at
+    /// their next frame or tile boundary. Child processors are paused too.
+    @discardableResult
+    public func pause() -> Bool {
+        pauseLock.lock()
+        pauseRequested = true
+        pauseLock.unlock()
+        let didPause = runner.pause()
+        snapshotChildProcessors().forEach { _ = $0.pause() }
+        return didPause || !snapshotChildProcessors().isEmpty
+    }
+
+    public func resume() {
+        pauseLock.lock()
+        pauseRequested = false
+        pauseLock.broadcast()
+        pauseLock.unlock()
+        _ = runner.resume()
+        snapshotChildProcessors().forEach { $0.resume() }
+    }
+
+    public var isPaused: Bool {
+        pauseLock.lock()
+        defer { pauseLock.unlock() }
+        return pauseRequested
     }
 
     func markCancellationRequested() {
@@ -116,6 +147,10 @@ public final class MediaProcessor: @unchecked Sendable {
             unregisterChildProcessor(identifier: identifier)
             return false
         }
+        pauseLock.lock()
+        let pausedAfterRegistration = pauseRequested
+        pauseLock.unlock()
+        if pausedAfterRegistration { _ = processor.pause() }
         return true
     }
 
@@ -178,11 +213,7 @@ public final class MediaProcessor: @unchecked Sendable {
         let tools = try validatedTools(for: mode, options: options)
         guard !inputs.isEmpty else { return BatchProcessingReport(completions: [], failures: []) }
 
-        if mode == .imageUpscale,
-           options.imageEngine == .faithful,
-           options.imageOutputSizing == .scale,
-           options.imageAIStrength > 0,
-           inputs.count > 1 {
+        if usesFaithfulGroups(mode: mode, options: options), inputs.count > 1 {
             return try await processFaithfulImageGroups(
                 inputs: inputs,
                 options: options,
@@ -202,18 +233,80 @@ public final class MediaProcessor: @unchecked Sendable {
         )
     }
 
+    /// Processes a queue that may be edited while it runs. Work is taken one
+    /// step at a time: a video or a single picture, or for grouped pictures
+    /// exactly the wave of subprocesses `processBatch` would start next, so
+    /// model loads and memory limits are the same and everything behind that
+    /// wave can still be moved, removed or added.
+    public func processQueue(
+        _ queue: RunningQueue,
+        mode: TaskMode,
+        options: ProcessingOptions,
+        encoderFallbackHandler: EncoderFallbackHandler? = nil,
+        recoveryCheckpointHandler: RecoveryCheckpointHandler? = nil,
+        progress: @escaping ProgressHandler
+    ) async throws -> BatchProcessingReport {
+        resetCancellation()
+        defer { queue.seal() }
+        let tools = try validatedTools(for: mode, options: options)
+        let encoderSelections = EncoderSelectionCache()
+        var completions: [BatchProcessingCompletion] = []
+        var failures: [BatchProcessingFailure] = []
+        while true {
+            try checkCancellation()
+            let waiting = queue.unstartedInputs
+            let planned = usesFaithfulGroups(mode: mode, options: options)
+                ? nextFaithfulWave(of: waiting, options: options) : Array(waiting.prefix(1))
+            guard let inputs = queue.claim(planned) else { continue }
+            guard !inputs.isEmpty else { break }
+
+            // One bar for the whole queue, whose length may change meanwhile.
+            let finished = completions.count + failures.count
+            let queueProgress: ProgressHandler = { update in
+                if update.kind == .completedFile || update.kind == .failedFile, let input = update.input { queue.finish(input) }
+                let total = Double(finished + inputs.count + queue.unstartedInputs.count)
+                progress(ProgressUpdate(
+                    fraction: min(1, (Double(finished) + update.fraction * Double(inputs.count)) / total),
+                    stage: update.stage, detail: update.detail, kind: update.kind,
+                    input: update.input, aiCostSample: update.aiCostSample
+                ))
+            }
+            let report = if inputs.count > 1 {
+                try await processFaithfulImageGroups(
+                    inputs: inputs, options: options, tools: tools,
+                    recoveryCheckpointHandler: recoveryCheckpointHandler, progress: queueProgress
+                )
+            } else {
+                try await processBatchIndividually(
+                    inputs: inputs, mode: mode, options: options, tools: tools,
+                    encoderFallbackHandler: encoderFallbackHandler, encoderSelections: encoderSelections,
+                    recoveryCheckpointHandler: recoveryCheckpointHandler, progress: queueProgress
+                )
+            }
+            inputs.forEach(queue.finish)
+            completions += report.completions
+            failures += report.failures
+        }
+        return BatchProcessingReport(completions: completions, failures: failures)
+    }
+
+    func usesFaithfulGroups(mode: TaskMode, options: ProcessingOptions) -> Bool {
+        mode == .imageUpscale && options.imageEngine == .faithful
+            && options.imageOutputSizing == .scale && options.imageAIStrength > 0
+    }
+
     func processBatchIndividually(
         inputs: [URL],
         mode: TaskMode,
         options: ProcessingOptions,
         tools: ToolchainStatus,
         encoderFallbackHandler: EncoderFallbackHandler?,
+        encoderSelections: EncoderSelectionCache = EncoderSelectionCache(),
         recoveryCheckpointHandler: RecoveryCheckpointHandler?,
         progress: @escaping ProgressHandler
     ) async throws -> BatchProcessingReport {
         var completions: [BatchProcessingCompletion] = []
         var failures: [BatchProcessingFailure] = []
-        let encoderSelections = EncoderSelectionCache()
         for (index, input) in inputs.enumerated() {
             try checkCancellation()
             let mappedProgress = mappedProgressHandler(
@@ -490,6 +583,15 @@ public final class MediaProcessor: @unchecked Sendable {
     }
 
     func checkCancellation() throws {
+        pauseLock.lock()
+        while pauseRequested {
+            _ = pauseLock.wait(until: Date().addingTimeInterval(0.1))
+            if Task.isCancelled {
+                pauseLock.unlock()
+                throw CancellationError()
+            }
+        }
+        pauseLock.unlock()
         cancellationLock.lock()
         let cancelled = cancellationRequested
         cancellationLock.unlock()

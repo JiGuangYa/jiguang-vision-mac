@@ -440,6 +440,8 @@ extension AppModel {
             )
         case .workDirectory(let directory):
             activeProcessingSession?.registerWorkDirectory(directory)
+        case .appendedInputs, .reorderedInputs, .removedInput:
+            break // Queue edits copy the running queue's session instead.
         }
     }
 

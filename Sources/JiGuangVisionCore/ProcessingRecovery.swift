@@ -21,6 +21,47 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
         return pendingInputs.filter { !completedInputPaths.contains($0.standardizedFileURL.path) }
     }
 
+    /// Queue edits are deliberately applied to the recovery snapshot as soon
+    /// as they are accepted. This keeps an append, reorder, or removal safe if
+    /// the process is terminated before the next media checkpoint.
+    @discardableResult
+    public mutating func appendPendingInputs(_ inputs: [URL]) -> [URL] {
+        var known = Set(pendingInputs.map { $0.standardizedFileURL.path })
+        let additions = inputs.compactMap { input -> URL? in
+            let normalized = input.standardizedFileURL
+            guard known.insert(normalized.path).inserted else { return nil }
+            return normalized
+        }
+        pendingInputs.append(contentsOf: additions)
+        return additions
+    }
+
+    @discardableResult
+    public mutating func removePendingInput(_ input: URL) -> Bool {
+        let path = input.standardizedFileURL.path
+        guard let index = pendingInputs.firstIndex(where: { $0.standardizedFileURL.path == path }) else { return false }
+        pendingInputs.remove(at: index)
+        return true
+    }
+
+    @discardableResult
+    public mutating func reorderPendingInputs(_ inputs: [URL]) -> Bool {
+        let current = remainingInputs
+        let currentPaths = current.map { $0.standardizedFileURL.path }
+        let proposed = inputs.map { $0.standardizedFileURL }
+        guard proposed.count == current.count,
+              Set(proposed.map(\.path)) == Set(currentPaths) else { return false }
+        // Keep completed inputs in the private backing list for deduplication
+        // and journal replay. Only the remaining portion changes order.
+        var iterator = proposed.makeIterator()
+        pendingInputs = pendingInputs.map { input in
+            completedInputPaths.contains(input.standardizedFileURL.path)
+                ? input
+                : iterator.next()!
+        }
+        return true
+    }
+
     /// A prepared takeover is only safe while the original task contract and
     /// exact remaining queue are unchanged. Reusing the same recovery identity
     /// with different settings or inputs would mix old outputs into a new job.
@@ -120,12 +161,18 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
 public enum ProcessingSessionChange: Sendable, Equatable {
     case completed(input: URL, output: URL)
     case workDirectory(URL)
+    case appendedInputs([URL])
+    case reorderedInputs([URL])
+    case removedInput(URL)
 }
 
 private struct ProcessingSessionJournalEntry: Codable {
     enum Kind: String, Codable {
         case completed
         case workDirectory
+        case appendedInputs
+        case reorderedInputs
+        case removedInput
     }
 
     let sessionIdentifier: UUID
@@ -133,6 +180,7 @@ private struct ProcessingSessionJournalEntry: Codable {
     let input: URL?
     let output: URL?
     let directory: URL?
+    let inputs: [URL]?
 
     init(sessionIdentifier: UUID, change: ProcessingSessionChange) {
         self.sessionIdentifier = sessionIdentifier
@@ -142,11 +190,31 @@ private struct ProcessingSessionJournalEntry: Codable {
             self.input = input.standardizedFileURL
             self.output = output.standardizedFileURL
             directory = nil
+            inputs = nil
         case .workDirectory(let directory):
             kind = .workDirectory
             input = nil
             output = nil
             self.directory = directory.standardizedFileURL
+            inputs = nil
+        case .appendedInputs(let inputs):
+            kind = .appendedInputs
+            input = nil
+            output = nil
+            directory = nil
+            self.inputs = inputs.map(\.standardizedFileURL)
+        case .reorderedInputs(let inputs):
+            kind = .reorderedInputs
+            input = nil
+            output = nil
+            directory = nil
+            self.inputs = inputs.map(\.standardizedFileURL)
+        case .removedInput(let input):
+            kind = .removedInput
+            self.input = input.standardizedFileURL
+            output = nil
+            directory = nil
+            inputs = nil
         }
     }
 
@@ -159,6 +227,12 @@ private struct ProcessingSessionJournalEntry: Codable {
         case .workDirectory:
             guard let directory else { return }
             session.registerWorkDirectory(directory)
+        case .appendedInputs:
+            if let inputs { _ = session.appendPendingInputs(inputs) }
+        case .reorderedInputs:
+            if let inputs { _ = session.reorderPendingInputs(inputs) }
+        case .removedInput:
+            if let input { _ = session.removePendingInput(input) }
         }
     }
 }
@@ -334,6 +408,12 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             case .workDirectory:
                 guard let directory = entry.directory else { continue }
                 merged.registerWorkDirectory(directory)
+            case .appendedInputs:
+                if let inputs = entry.inputs { _ = merged.appendPendingInputs(inputs) }
+            case .reorderedInputs:
+                if let inputs = entry.inputs { _ = merged.reorderPendingInputs(inputs) }
+            case .removedInput:
+                if let input = entry.input { _ = merged.removePendingInput(input) }
             }
         }
         return merged

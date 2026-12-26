@@ -95,6 +95,7 @@ final class JiGuangApplicationDelegate: NSResponder, NSApplicationDelegate, NSUs
         guard instanceLease.isHeld else { return }
         self.model = model
         self.updateController = updateController
+        model.completionActionEnvironmentIsIdle = { [weak updateController] in updateController?.readyUpdate == nil }
         updateController.start(model: model)
         guard !pendingURLs.isEmpty else { return }
         let urls = pendingURLs
@@ -116,7 +117,7 @@ final class JiGuangApplicationDelegate: NSResponder, NSApplicationDelegate, NSUs
     /// this method but not `validateMenuItem`, which would never be called.
     func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
         switch item.action {
-        case #selector(paste(_:)): model?.isProcessing == false && model?.isTaskConfigurationFrozen == false
+        case #selector(paste(_:)): model?.isTaskConfigurationFrozen == false
         case #selector(copy(_:)): model?.copyableSelectionURL != nil
         default: true
         }
@@ -281,13 +282,19 @@ struct JiGuangVisionMacApp: App {
             CommandGroup(after: .newItem) {
                 Button("选择文件…") { model.chooseFiles() }
                     .keyboardShortcut("o")
-                    .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen)
+                    .disabled(model.isScanningFiles || model.isTaskConfigurationFrozen)
                 Button("选择文件夹…") { model.chooseFolder() }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
-                    .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen)
+                    .disabled(model.isScanningFiles || model.isTaskConfigurationFrozen)
                 Button("粘贴素材") { model.pasteFromPasteboard() }
-                    .disabled(model.isProcessing || model.isTaskConfigurationFrozen)
+                    .disabled(model.isTaskConfigurationFrozen)
                     .accessibilityIdentifier("queue.paste")
+                Button("上移选中素材") { model.browsingURL.map { model.moveQueueItem($0, .up) } }
+                    .keyboardShortcut(.upArrow, modifiers: [.command, .option])
+                    .disabled(model.browsingURL.map { !model.canMoveQueueItem($0, .up) } ?? true)
+                Button("下移选中素材") { model.browsingURL.map { model.moveQueueItem($0, .down) } }
+                    .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+                    .disabled(model.browsingURL.map { !model.canMoveQueueItem($0, .down) } ?? true)
                 Divider()
                 Button("智能局部对比") { model.generatePreview() }
                     .keyboardShortcut("p", modifiers: [.command, .option])
@@ -303,6 +310,8 @@ struct JiGuangVisionMacApp: App {
                     .keyboardShortcut(.return, modifiers: [.command, .shift])
                     .disabled(!model.canRetryFailed)
                 if model.isProcessing {
+                    Button(model.isPaused ? "继续任务" : "暂停任务") { model.togglePause() }
+                        .keyboardShortcut("p", modifiers: [.command, .option])
                     Button("取消任务") { model.cancel() }
                         .keyboardShortcut(".", modifiers: .command)
                 } else if model.isGeneratingPreview {

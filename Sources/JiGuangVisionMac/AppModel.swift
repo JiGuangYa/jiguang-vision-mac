@@ -9,7 +9,7 @@ final class AppModel: ObservableObject {
         didSet {
             if !isRevertingFrozenConfiguration,
                mode != oldValue,
-               isTaskConfigurationFrozen {
+               (isTaskConfigurationFrozen || isProcessing) {
                 isRevertingFrozenConfiguration = true
                 mode = oldValue
                 isRevertingFrozenConfiguration = false
@@ -47,7 +47,7 @@ final class AppModel: ObservableObject {
         didSet {
             if !isRevertingFrozenConfiguration,
                options != oldValue,
-               isTaskConfigurationFrozen {
+               (isTaskConfigurationFrozen || isProcessing) {
                 isRevertingFrozenConfiguration = true
                 options = oldValue
                 isRevertingFrozenConfiguration = false
@@ -78,6 +78,26 @@ final class AppModel: ObservableObject {
         didSet {
             // A finished run may have recorded this Mac's speed.
             if oldValue && !isProcessing { refreshVideoUpscaleEstimate() }
+        }
+    }
+    @Published var isPaused = false
+    /// Chosen during a batch and valid for that batch only.
+    @Published var completionAction: CompletionAction = .none
+    /// The action whose countdown is running.
+    @Published var pendingCompletionAction: CompletionAction = .none
+    @Published var completionActionRemainingSeconds: Int = 0
+    var completionActionTask: Task<Void, Never>?
+    var completionActionEnvironmentIsIdle: (@MainActor () -> Bool) = { true }
+    var completionActionExecutor: (@MainActor (CompletionAction) -> Void) = { action in
+        switch action {
+        case .none: break
+        case .sleep:
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+            process.arguments = ["sleepnow"]
+            try? process.run()
+        case .quit:
+            NSApplication.shared.terminate(nil)
         }
     }
     @Published var videoUpscaleEstimate: VideoUpscaleEstimateSummary?
@@ -161,6 +181,9 @@ final class AppModel: ObservableObject {
     let processingSessionStore: ProcessingSessionStore
     let processInstanceLease: ProcessLifetimeLease
     var activeProcessingSession: PendingProcessingSession?
+    var runningQueue: RunningQueue?
+    /// Mirrors `runningQueue.activeInputs` for the queue rows.
+    @Published var startedInputs: [URL] = []
     var restoredSessionPendingTakeover: PendingProcessingSession?
     var completedOutputPaths = Set<String>()
     var processingActivity: NSObjectProtocol?
@@ -290,7 +313,7 @@ final class AppModel: ObservableObject {
     var canRestartForUpdate: Bool {
         processInstanceLease.isHeld && !isWaitingForTermination && !isProcessing && !isGeneratingPreview
             && !isInstallingGenerativeModels && !isScanningFiles && !isCleaningRecoveryArtifacts
-            && !continuationSavePending && !recoveryCleanupPending
+            && !continuationSavePending && !recoveryCleanupPending && completionActionRemainingSeconds == 0
     }
 
     var canStart: Bool {

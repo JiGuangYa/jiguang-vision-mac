@@ -66,6 +66,21 @@ struct SelfTest {
             try? store.clear()
             return
         }
+        if arguments.count == 3, arguments[1] == "--pause-parent-child" {
+            await runPauseParentDeathChild(marker: URL(fileURLWithPath: arguments[2]))
+            return
+        }
+        if arguments.count == 5, arguments[1] == "--pause-video-fixture" {
+            let code = await runPauseVideoFixture(
+                input: URL(fileURLWithPath: arguments[2]),
+                outputDirectory: URL(fileURLWithPath: arguments[3], isDirectory: true),
+                paused: arguments[4] == "paused"
+            )
+            exit(code)
+        }
+        if arguments.contains("--running-queue-acceptance") {
+            exit(await RunningQueueAcceptance.run(throughput: arguments.contains("--throughput")))
+        }
 
         if arguments.count == 4, arguments[1] == "--faithful-group-fixture" {
             exit(await runFaithfulGroupFixture(root: URL(fileURLWithPath: arguments[2], isDirectory: true), scenario: arguments[3]))
@@ -83,9 +98,11 @@ struct SelfTest {
               "自检入口清除继承的生成式模型目录", into: &failures)
         runTestIsolationTests(into: &failures)
         await runProcessRunnerTests(into: &failures)
+        await runPauseParentDeathSelfTest(into: &failures)
         runMediaTests(into: &failures)
         runVideoContainerTests(into: &failures)
         runQueueStateTests(into: &failures)
+        await runQueueControlTests(into: &failures)
         runCompletionNotifierTests(into: &failures)
         runFastPhotoModelTests(into: &failures)
         await runRealESRGANRetryTests(into: &failures)
