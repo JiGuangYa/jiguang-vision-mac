@@ -388,11 +388,14 @@ public struct VideoSourceTraits: Equatable, Sendable {
     public var isFlaggedInterlaced: Bool
     public var color: VideoColorTraits
     public var timeline: VariableFrameTimeline?
+    /// Streams a finished video never carries, in the words the user reads.
+    public var omittedStreams: [String]
 
     public init(
         streamOrdinal: Int = 0, orientation: VideoOrientation = .upright,
         pixelAspectWidth: Int = 1, pixelAspectHeight: Int = 1, isFlaggedInterlaced: Bool = false,
-        color: VideoColorTraits = .standard, timeline: VariableFrameTimeline? = nil
+        color: VideoColorTraits = .standard, timeline: VariableFrameTimeline? = nil,
+        omittedStreams: [String] = []
     ) {
         self.streamOrdinal = streamOrdinal
         self.orientation = orientation
@@ -401,10 +404,24 @@ public struct VideoSourceTraits: Equatable, Sendable {
         self.isFlaggedInterlaced = isFlaggedInterlaced
         self.color = color
         self.timeline = timeline
+        self.omittedStreams = omittedStreams
     }
 
     public var hasSquarePixels: Bool { pixelAspectWidth == pixelAspectHeight }
     public var pixelAspect: Double { Double(pixelAspectWidth) / Double(pixelAspectHeight) }
+
+    /// Cover art, timecode and further pictures. Other data tracks, which
+    /// every phone clip has, mean nothing to the user.
+    package static func omittedStreams(in streams: [[String: Any]]) -> [String] {
+        func isCover(_ stream: [String: Any]) -> Bool {
+            ((stream["disposition"] as? [String: Any])?["attached_pic"] as? NSNumber)?.intValue == 1
+        }
+        let pictures = streams.filter { $0["codec_type"] as? String == "video" }
+        let further = pictures.count { !isCover($0) } - 1
+        let hasTimecode = streams.contains { $0["codec_tag_string"] as? String == "tmcd" }
+        return (pictures.contains(where: isCover) ? ["封面图"] : []) + (further > 0 ? ["另外 \(further) 条视频轨"] : [])
+            + (hasTimecode ? ["时间码轨"] : [])
+    }
 
     package static func pixelAspect(_ text: String?, swapped: Bool) -> (width: Int, height: Int) {
         let parts = (text ?? "").split(separator: ":").compactMap { Int($0) }
@@ -427,6 +444,7 @@ public struct VideoSourceTraits: Equatable, Sendable {
         if fieldOrder != nil { result.append("隔行 → 逐行") }
         if let timeline { result.append("可变帧率 → \(String(format: "%.4g", timeline.frameRate)) fps") }
         if let summary = color.conversionSummary { result.append(summary) }
+        if !omittedStreams.isEmpty { result.append("成品不带原有的\(omittedStreams.joined(separator: "、"))") }
         return result
     }
 }

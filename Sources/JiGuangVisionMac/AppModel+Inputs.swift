@@ -97,12 +97,19 @@ extension AppModel {
         }
         if isProcessing {
             // The running queue decides; nothing is listed that will not run.
-            if !filesToAdd.isEmpty { selectedFiles += appendToRunningQueue(filesToAdd) }
+            if !filesToAdd.isEmpty {
+                do {
+                    selectedFiles += try appendToRunningQueue(filesToAdd)
+                } catch {
+                    alertMessage = "没有添加素材：\(error.localizedDescription)"
+                }
+            }
             if skippedCount > 0, alertMessage == nil {
                 alertMessage = "已向当前任务添加 \(filesToAdd.count) 个素材；另有 \(skippedCount) 个类型不符或已在队列中，已跳过。"
             }
         } else if !filesToAdd.isEmpty {
             selectedFiles.append(contentsOf: filesToAdd)
+            cancelCompletionAction()
             closePreview()
             if directories.isEmpty { refreshModelRecommendation() }
         }
@@ -212,17 +219,31 @@ extension AppModel {
                 } onCancel: {
                     discoveryTask.cancel()
                 }
-                guard let self,
-                      !Task.isCancelled,
-                      generation == self.fileScanGeneration,
-                      selectedMode == self.mode,
-                      selectedOutputDirectory == self.options.outputDirectory?.standardizedFileURL else { return }
-
-                var existing = Set(self.selectedFiles.map(\.standardizedFileURL))
-                let found = result.files.filter { existing.insert($0.standardizedFileURL).inserted }
-                let joinsRunningBatch = self.isProcessing
-                // The batch may have ended or sealed while the scan was running.
-                let filesToAdd = joinsRunningBatch && !found.isEmpty ? self.appendToRunningQueue(found) : found
+                @MainActor func isCurrent(_ model: AppModel) -> Bool {
+                    !Task.isCancelled && generation == model.fileScanGeneration && selectedMode == model.mode
+                        && selectedOutputDirectory == model.options.outputDirectory?.standardizedFileURL
+                }
+                @MainActor func newFiles(_ model: AppModel) -> [URL] {
+                    var existing = Set(model.selectedFiles.map(\.standardizedFileURL))
+                    return result.files.filter { existing.insert($0.standardizedFileURL).inserted }
+                }
+                guard let self, isCurrent(self) else { return }
+                var filesToAdd = newFiles(self)
+                var joinsRunningBatch = false
+                if self.isProcessing, !filesToAdd.isEmpty {
+                    do {
+                        filesToAdd = try self.appendToRunningQueue(filesToAdd)
+                        joinsRunningBatch = true
+                    } catch RunningQueueError.sealed {
+                        // The last file is done and the batch is being wrapped
+                        // up. What was found forms the next queue.
+                        self.fileScanDetail = "扫描完成，正在等待当前批次收尾…"
+                        await self.processingTask?.value
+                        guard isCurrent(self) else { return }
+                        filesToAdd = newFiles(self)
+                        if !filesToAdd.isEmpty, !self.allowTaskConfigurationEditing() { filesToAdd = [] }
+                    }
+                }
                 if !filesToAdd.isEmpty { self.recordFolderRoots(scannableDirectories) }
                 let addedCount = filesToAdd.count
                 if !filesToAdd.isEmpty {
@@ -230,6 +251,8 @@ extension AppModel {
                     self.folderDiscoveredInputPaths.formUnion(
                         filesToAdd.map { $0.standardizedFileURL.path }
                     )
+                    // Sleeping or quitting was meant for the batch before.
+                    if !joinsRunningBatch { self.cancelCompletionAction() }
                 }
                 self.isScanningFiles = false
                 self.fileScanTask = nil
@@ -258,8 +281,8 @@ extension AppModel {
                 guard let self, generation == self.fileScanGeneration else { return }
                 self.isScanningFiles = false
                 self.fileScanTask = nil
-                self.fileScanDetail = "文件夹扫描失败"
-                self.alertMessage = "无法扫描素材文件夹：\(error.localizedDescription)"
+                self.fileScanDetail = "没有加入文件夹中的素材"
+                self.alertMessage = "无法加入文件夹中的素材：\(error.localizedDescription)"
                 if !self.selectedFiles.isEmpty { self.refreshModelRecommendation() }
             }
         }
@@ -299,18 +322,13 @@ extension AppModel {
     }
 
     /// Accepts inputs into the running batch and returns those that joined it.
-    private func appendToRunningQueue(_ inputs: [URL]) -> [URL] {
-        guard let runningQueue else { return [] }
-        do {
-            let added = try runningQueue.append(inputs).added
-            activeProcessingSession = runningQueue.session
-            completionCounts.changeTotal(by: added.count)
-            completionNotifier.updateBadge(remaining: completionCounts.remaining)
-            return added
-        } catch {
-            alertMessage = "没有添加素材：\(error.localizedDescription)"
-            return []
-        }
+    private func appendToRunningQueue(_ inputs: [URL]) throws -> [URL] {
+        guard let runningQueue else { throw RunningQueueError.sealed }
+        let added = try runningQueue.append(inputs).added
+        activeProcessingSession = runningQueue.session
+        completionCounts.changeTotal(by: added.count)
+        completionNotifier.updateBadge(remaining: completionCounts.remaining)
+        return added
     }
 
     /// Moves waiting inputs so that `index` of the other waiting inputs stay

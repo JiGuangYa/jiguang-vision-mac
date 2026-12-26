@@ -208,6 +208,12 @@ extension SelfTest {
               "处理前列出当前素材的转换", into: &failures)
         traits = VideoSourceTraits()
         check(traits.conversionSummaries(fieldOrder: nil).isEmpty, "普通视频没有转换说明", into: &failures)
+        let main: [String: Any] = ["codec_type": "video", "disposition": ["attached_pic": 0]]
+        let cover: [String: Any] = ["codec_type": "video", "disposition": ["attached_pic": 1]]
+        let phoneData: [String: Any] = ["codec_type": "data", "codec_tag_string": "mebx"]
+        let timecode: [String: Any] = ["codec_type": "data", "codec_tag_string": "tmcd"]
+        check(VideoSourceTraits.omittedStreams(in: [main, phoneData, ["codec_type": "audio"]]).isEmpty, "手机视频的数据轨不提示", into: &failures)
+        check(VideoSourceTraits.omittedStreams(in: [cover, main, main, timecode]) == ["封面图", "另外 1 条视频轨", "时间码轨"], "说明成品不带的轨道", into: &failures)
 
         var options = ProcessingOptions()
         options.videoInputHandling = VideoInputHandling(deinterlace: .off, hdr: .stop)
