@@ -121,7 +121,7 @@ extension AppModel {
 
     func exportPreset(_ preset: ProcessingPreset) {
         guard let url = dialogs.chooseSaveLocation(AppSavePanel(
-            title: "导出预设", prompt: "导出", allowedContentTypes: [.json], suggestedName: "\(preset.name).json")) else { return }
+            title: "导出预设", prompt: "导出", allowedContentTypes: [.json], suggestedName: "\(OutputNaming.sanitize(preset.name, maxUTF8Bytes: 200)).json")) else { return }
         do { try presetStore.export(preset, to: url); announcePreset("预设已导出") }
         catch { alertMessage = error.localizedDescription }
     }

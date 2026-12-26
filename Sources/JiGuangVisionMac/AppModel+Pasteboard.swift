@@ -69,14 +69,10 @@ extension AppModel {
     }
 
     private func pngDataPreservingPixels(_ data: Data) throws -> Data {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-        guard let bestIndex = PasteboardIntake.largestImageFrame(data)?.index else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-        guard let image = CGImageSourceCreateImageAtIndex(source, bestIndex, nil) else {
-            throw CocoaError(.fileReadCorruptFile)
+        let bestIndex = try PasteboardIntake.frameToPaste(data)
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, bestIndex, nil) else {
+            throw PasteboardIntakeError.unreadableImage
         }
         let destinationData = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(destinationData, UTType.png.identifier as CFString, 1, nil) else {

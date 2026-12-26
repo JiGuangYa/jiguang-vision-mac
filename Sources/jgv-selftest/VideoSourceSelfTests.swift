@@ -118,6 +118,28 @@ extension SelfTest {
               && color("yuv420p10le", "bt2020nc", "bt2020", "smpte2084").conversionSummary == "HDR（PQ）→ SDR"
               && color("p010le", "bt2020nc", "bt2020", "arib-std-b67").conversionSummary == "HDR（HLG）→ SDR",
               "颜色转换说明区分位深、广色域与 HDR", into: &failures)
+        let untagged = color("yuv420p10le", "bt2020nc", "bt2020")
+        let stripped = color("yuv420p10le", "bt2020nc", "bt2020", "unknown", peak: 1_000)
+        let stop = VideoInputHandling(hdr: .stop)
+        check(untagged.dynamicRange == .sdr && untagged.conversionSummary?.contains("没有标明亮度曲线") == true
+              && stop.rejection(of: VideoSourceTraits(color: untagged))?.contains("可能是 HDR") == true
+              && VideoInputHandling().rejection(of: VideoSourceTraits(color: untagged)) == nil,
+              "没有亮度曲线标记的 10-bit BT.2020 按 SDR 处理并说明，选择停止 HDR 时不处理", into: &failures)
+        check(stripped.dynamicRange == .pq && stripped.effectiveTransfer == "smpte2084"
+              && stripped.extractionFilter?.contains("color_trc=smpte2084") == true
+              && stripped.conversionSummary == "HDR（PQ）→ SDR"
+              && stop.rejection(of: VideoSourceTraits(color: stripped)) != nil,
+              "保留 HDR10 亮度信息但丢了曲线标记的视频仍按 PQ 转换", into: &failures)
+        check(["bt709", "bt2020-10"].allSatisfy { color("yuv420p10le", "bt2020nc", "bt2020", $0).conversionSummary == "广色域 → Rec.709" }
+              && color("yuv420p", "bt2020nc", "bt2020").conversionSummary == "广色域 → Rec.709"
+              && stop.rejection(of: VideoSourceTraits(color: color("yuv420p10le", "bt2020nc", "bt2020", "bt2020-10"))) == nil
+              && color("yuv420p10le", "bt709", "bt709", nil, peak: 100).dynamicRange == .sdr,
+              "标明 SDR 曲线的 BT.2020 和 10-bit Rec.709 不受影响", into: &failures)
+        func turnNote(_ degrees: Double) -> String? {
+            VideoSourceTraits(orientation: .arbitrary(degrees: degrees)).conversionSummaries(fieldOrder: nil).first
+        }
+        check(turnNote(45) == "旋转标记（顺时针 45°）→ 直接写入画面" && turnNote(315) == "旋转标记（逆时针 45°）→ 直接写入画面",
+              "任意角度旋转说明方向", into: &failures)
         let bitDepths: [(String, Int)] = [
             ("yuv420p", 8), ("nv12", 8), ("yuv420p10le", 10), ("p010le", 10), ("yuv422p12be", 12),
             ("gbrp10le", 10), ("gray16le", 16), ("yuva444p10le", 10), ("rgb48le", 16), ("yuv410p", 8), ("p210le", 10),

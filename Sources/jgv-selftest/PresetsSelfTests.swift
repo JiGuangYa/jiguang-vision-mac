@@ -102,6 +102,9 @@ extension SelfTest {
         try? Data(repeating: 0, count: ProcessingPresetStore.maximumFileBytes + 1).write(to: file)
         check(store.load().count == 6, "超大预设文件被拒绝读取", into: &failures)
 
+        runPresetNameTests(folder: root, into: &failures)
+        runPresetConcurrencyTests(folder: root, into: &failures)
+
         check(PasteboardIntake.classify(PasteboardSnapshot(fileURLs: [URL(string: "https://example.com/a.png")!], imageData: Data([1]), textPresent: true)) == .image,
               "HTTP 链接加图片数据优先识别图片", into: &failures)
         check(PasteboardIntake.classify(PasteboardSnapshot(fileURLs: [URL(fileURLWithPath: "/tmp/a.png"), URL(fileURLWithPath: "/tmp/b.png")])) == .files([URL(fileURLWithPath: "/tmp/a.png"), URL(fileURLWithPath: "/tmp/b.png")]),
@@ -112,7 +115,52 @@ extension SelfTest {
               "服务和粘贴过滤非文件 URL", into: &failures)
         let tiff = makeMultiFrameTIFF()
         check(tiff.flatMap(PasteboardIntake.largestImageFrame)?.index == 1, "多分辨率 TIFF 选择像素最多的帧", into: &failures)
+        check(tiff.flatMap { try? PasteboardIntake.frameToPaste($0, maximumPixels: 4) } == 1, "粘贴上限以内的图片照常解码", into: &failures)
+        do {
+            _ = try PasteboardIntake.frameToPaste(tiff ?? Data(), maximumPixels: 3)
+            check(false, "超过粘贴上限的图片在解码前拒绝", into: &failures)
+        } catch { check(error as? PasteboardIntakeError == .imageTooLarge(pixels: 4), "超过粘贴上限的图片在解码前拒绝", into: &failures) }
         runPasteboardReadingTests(tiff: tiff, folder: root, into: &failures)
+    }
+
+    private static func runPresetNameTests(folder: URL, into failures: inout [String]) {
+        check(ProcessingPreset.cleanName(" 甲\u{1B}[31m\u{0}乙\n丙\u{202E} ") == "甲[31m乙 丙"
+              && ProcessingPreset.cleanName("👩‍👩‍👧 家庭 2×") == "👩‍👩‍👧 家庭 2×",
+              "预设名称去掉控制字符和反向书写标记，保留表情", into: &failures)
+        let store = ProcessingPresetStore(fileURL: folder.appendingPathComponent("names.json"))
+        let source = folder.appendingPathComponent("hostile.json")
+        do {
+            try Data("{\"name\":\"坏\\u001b[2J名\\n字\",\"mode\":\"imageUpscale\",\"options\":{\"scale\":2}}".utf8).write(to: source)
+            let imported = try store.importPreset(from: source)
+            let saved = String(decoding: try Data(contentsOf: store.fileURL), as: UTF8.self)
+            check(imported.name == "坏[2J名 字" && store.preset(named: imported.name)?.id == imported.id
+                  && !saved.contains("u001b") && !saved.contains("\\n字"),
+                  "导入的预设名称清理后再保存", into: &failures)
+        } catch { check(false, "导入的预设名称清理后再保存：\(error)", into: &failures) }
+        try? Data("{\"name\":\"\\u0000\\u0007\",\"mode\":\"imageUpscale\"}".utf8).write(to: source)
+        check((try? store.importPreset(from: source)) == nil, "只含控制字符的预设名称被拒绝", into: &failures)
+    }
+
+    /// Every store value opens its own lock file, like a second copy of the app.
+    private static func runPresetConcurrencyTests(folder: URL, into failures: inout [String]) {
+        let file = folder.appendingPathComponent("shared.json")
+        let count = 48
+        DispatchQueue.concurrentPerform(iterations: count) { index in
+            try? ProcessingPresetStore(fileURL: file)
+                .saveCustom(ProcessingPreset(name: "并发 \(index)", mode: .imageUpscale, options: ProcessingOptions()))
+        }
+        let store = ProcessingPresetStore(fileURL: file)
+        let saved = store.load().filter { !store.isBuiltIn($0) }
+        check(saved.count == count, "同时保存的预设一个不丢（\(saved.count)/\(count)）", into: &failures)
+        DispatchQueue.concurrentPerform(iterations: count) { index in
+            guard index.isMultiple(of: 2) else { return }
+            if let preset = saved.first(where: { $0.name == "并发 \(index)" }) {
+                try? ProcessingPresetStore(fileURL: file).deleteCustom(id: preset.id)
+            }
+        }
+        let remaining = Set(store.load().filter { !store.isBuiltIn($0) }.map(\.name))
+        check(remaining == Set((0..<count).filter { !$0.isMultiple(of: 2) }.map { "并发 \($0)" }),
+              "同时删除的预设都生效（剩 \(remaining.count)/\(count / 2)）", into: &failures)
     }
 
     /// Reads real but privately named pasteboards; the general one is untouched.

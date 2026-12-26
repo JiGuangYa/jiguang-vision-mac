@@ -40,8 +40,12 @@ public struct VideoInputHandling: Codable, Sendable, Equatable {
         self.hdr = hdr
     }
 
-    func rejection(of source: VideoSourceTraits) -> String? {
-        guard hdr == .stop, source.color.dynamicRange.isHDR else { return nil }
+    package func rejection(of source: VideoSourceTraits) -> String? {
+        guard hdr == .stop else { return nil }
+        if source.color.mayBeUnmarkedHDR {
+            return "这段视频是 10-bit BT.2020，但没有标明亮度曲线，可能是 HDR，已按设置停止处理。确认要继续，请把“HDR 视频”改为“转换为 SDR”。"
+        }
+        guard source.color.dynamicRange.isHDR else { return nil }
         return "这是 HDR 视频，成品只能是 SDR，已按设置停止处理。要继续，请把“HDR 视频”改为“转换为 SDR”。"
     }
 
@@ -66,7 +70,8 @@ public enum VideoOrientation: Equatable, Sendable {
     case counterclockwise
     case clockwiseMirrored
     case counterclockwiseMirrored
-    /// Not a multiple of 90°. FFmpeg rotates inside the original frame size.
+    /// Not a multiple of 90°, counted clockwise. FFmpeg rotates inside the
+    /// original frame size.
     case arbitrary(degrees: Double)
 
     /// `matrix` is the 3×3 display matrix in ffprobe's row order.
@@ -171,6 +176,9 @@ public struct VideoColorTraits: Equatable, Sendable {
         dynamicRange = if lacksViewableBaseLayer { .dolbyVisionOnly }
             else if self.transfer == "smpte2084" { .pq }
             else if self.transfer == "arib-std-b67" { .hlg }
+            // Only HDR10 carries a mastering or content light level. A file
+            // that kept it but lost its transfer tag is still PQ.
+            else if self.transfer == nil, self.primaries == "bt2020", peakNits != nil { .pq }
             else { .sdr }
         self.peakNits = peakNits
     }
@@ -208,13 +216,21 @@ public struct VideoColorTraits: Equatable, Sendable {
         }
     }
     package var effectiveTransfer: String {
+        if dynamicRange == .pq { return "smpte2084" }
         switch transfer {
-        case "smpte2084", "arib-std-b67", "iec61966-2-1", "linear": transfer!
+        case "arib-std-b67", "iec61966-2-1", "linear": return transfer!
         // The camera curves of SD, HD and UHD television are the same curve.
-        default: "bt709"
+        default: return "bt709"
         }
     }
     package var effectiveRange: String { range ?? (isRGB ? "pc" : "tv") }
+
+    /// High bit depth BT.2020 that does not say which brightness curve it
+    /// uses. Players show it as SDR and so does the pipeline, but it may be an
+    /// HDR file whose tags were lost, so the user has to be told.
+    package var mayBeUnmarkedHDR: Bool {
+        dynamicRange == .sdr && transfer == nil && bitDepth > 8 && effectivePrimaries == "bt2020"
+    }
 
     /// Whether values must be recomputed rather than only decoded. Plain
     /// 8-bit Rec.709 or untagged video keeps FFmpeg's own decoding to RGB.
@@ -251,6 +267,9 @@ public struct VideoColorTraits: Equatable, Sendable {
         case .hlg: return "HDR（HLG）→ SDR"
         case .dolbyVisionOnly: return nil
         case .sdr: break
+        }
+        if mayBeUnmarkedHDR {
+            return "广色域 → Rec.709（来源没有标明亮度曲线，按 SDR 处理；如果它是 HDR，成品颜色会不准）"
         }
         // Television primaries differ too little from Rec.709 to mention.
         if ["bt2020", "smpte431", "smpte432", "film"].contains(effectivePrimaries) { return "广色域 → Rec.709" }
@@ -399,7 +418,9 @@ public struct VideoSourceTraits: Equatable, Sendable {
         switch orientation {
         case .upright: break
         case .mirroredHorizontally, .mirroredVertically: result.append("镜像标记 → 直接写入画面")
-        case .arbitrary(let degrees): result.append(String(format: "旋转标记 %.0f° → 直接写入画面", degrees))
+        case .arbitrary(let degrees):
+            let turn = degrees <= 180 ? ("顺时针", degrees) : ("逆时针", 360 - degrees)
+            result.append(String(format: "旋转标记（%@ %.0f°）→ 直接写入画面", turn.0, turn.1))
         default: result.append("旋转标记 → 直接写入画面")
         }
         if !hasSquarePixels { result.append("像素比例 \(pixelAspectWidth):\(pixelAspectHeight) → 成品保持相同显示比例") }

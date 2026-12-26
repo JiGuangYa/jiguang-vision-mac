@@ -46,7 +46,9 @@ JiGuang Vision 是面向 Apple Silicon 的原生 macOS 本地 AI 影像增强工
 
 ## 发布判断
 
-当前版本为 `v1.8.0` / build 194，于 2026-12-26 通过同一自托管更新发布，已安装的 1.6.0 及以后版本会在应用内收到更新。它让竖拍与镜像、可变帧率、HDR / 10-bit、隔行和非方形像素的视频可以直接处理，修正 BT.709 高清视频的轻微偏色，以及裁剪过的 MP4 / MOV 和画面晚于声音开始的慢动作处理失败的问题。安装包仍为 ad-hoc 签名、未经公证；生成式模型包从 [GitHub 最新 Release](https://github.com/JiGuangYa/jiguang-vision-mac/releases/latest) 获取。
+当前版本为 `v1.9.0` / build 201，于 2026-12-26 通过同一自托管更新发布，已安装的 1.6.0 及以后版本会在应用内收到更新。它新增处理预设、粘贴素材、把成品拖出或拷贝到其他应用、访达“服务”入口，以及命令行 `--preset`。安装包仍为 ad-hoc 签名、未经公证；生成式模型包从 [GitHub 最新 Release](https://github.com/JiGuangYa/jiguang-vision-mac/releases/latest) 获取。
+
+`v1.8.0` / build 194 于 2026-12-26 通过同一自托管更新发布。它让竖拍与镜像、可变帧率、HDR / 10-bit、隔行和非方形像素的视频可以直接处理，修正 BT.709 高清视频的轻微偏色，以及裁剪过的 MP4 / MOV 和画面晚于声音开始的慢动作处理失败的问题。
 
 `v1.7.0` / build 190 于 2026-12-26 通过同一自托管更新发布。它新增系统补帧引擎、60 / 120 fps 目标帧率、慢动作、自定义图片尺寸、命名模板、保留文件夹结构和文件日期，并提供 DMG 安装包。调研与批次安排见 `docs/reviews/2026-12-26-round-2-research.md`。
 
