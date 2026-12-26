@@ -21,7 +21,7 @@ public struct ProcessingPreset: Codable, Equatable, Sendable, Identifiable {
         schemaVersion: Int = ProcessingPreset.currentSchemaVersion
     ) {
         self.id = id
-        self.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.name = Self.cleanName(name)
         self.mode = mode
         self.options = options.withoutPresetExcludedValues
         self.reason = reason
@@ -33,7 +33,7 @@ public struct ProcessingPreset: Codable, Equatable, Sendable, Identifiable {
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         id = try values.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        name = try values.decode(String.self, forKey: .name)
+        name = Self.cleanName(try values.decode(String.self, forKey: .name))
         mode = try values.decode(TaskMode.self, forKey: .mode)
         // A hand-written or edited file may still carry the excluded values.
         // Dropping them here keeps an imported entry readable afterwards.
@@ -41,6 +41,21 @@ public struct ProcessingPreset: Codable, Equatable, Sendable, Identifiable {
             .withoutPresetExcludedValues
         reason = try values.decodeIfPresent(String.self, forKey: .reason)
         schemaVersion = try values.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+    }
+
+    /// Names from imported files reach menus, file names and terminals. Drops
+    /// control characters and marks that reverse the text direction; line
+    /// breaks and tabs become spaces.
+    package static func cleanName(_ name: String) -> String {
+        var cleaned = String.UnicodeScalarView()
+        for scalar in name.unicodeScalars {
+            switch scalar.value {
+            case 0x09...0x0D, 0x85, 0x2028, 0x2029: cleaned.append(" ")
+            case 0x200E, 0x200F, 0x202A...0x202E, 0x2066...0x2069, 0xFEFF: continue
+            default: if scalar.properties.generalCategory != .control { cleaned.append(scalar) }
+            }
+        }
+        return String(cleaned).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public var validationIssue: String? {
@@ -249,7 +264,7 @@ public struct ProcessingPresetStore {
     public func load() -> [ProcessingPreset] { loadReport().presets }
 
     public func preset(named name: String) -> ProcessingPreset? {
-        let key = name.trimmingCharacters(in: .whitespacesAndNewlines).folding(options: .caseInsensitive, locale: .current)
+        let key = ProcessingPreset.cleanName(name).folding(options: .caseInsensitive, locale: .current)
         return load().first { $0.name.folding(options: .caseInsensitive, locale: .current) == key }
     }
 
@@ -259,6 +274,8 @@ public struct ProcessingPresetStore {
 
     private func saveCustom(_ preset: ProcessingPreset, replacingID: UUID?, rawOverride: [String: Any]?) throws {
         guard preset.validationIssue == nil else { throw ProcessingPresetError.invalid(preset.validationIssue!) }
+        let lock = try acquireWriteLock()
+        defer { lock.release() }
         var file = try readRawFile()
         if file.wasCorrupt {
             try backupCorruptFile()
@@ -288,6 +305,8 @@ public struct ProcessingPresetStore {
     }
 
     public func deleteCustom(id: UUID) throws {
+        let lock = try acquireWriteLock()
+        defer { lock.release() }
         var file = try readRawFile()
         if file.wasCorrupt {
             try backupCorruptFile()
@@ -321,6 +340,7 @@ public struct ProcessingPresetStore {
             guard preset.validationIssue == nil else { throw ProcessingPresetError.invalid(preset.validationIssue!) }
             var normalizedObject = object
             normalizedObject["id"] = preset.id.uuidString
+            normalizedObject["name"] = preset.name
             try saveCustom(preset, replacingID: nil, rawOverride: normalizedObject)
             return preset
         } catch let error as ProcessingPresetError { throw error }
@@ -349,7 +369,7 @@ public struct ProcessingPresetStore {
 
     private func rawName(_ raw: Any) -> String? {
         guard let dictionary = rawDictionary(raw), let name = dictionary["name"] as? String else { return nil }
-        return name.trimmingCharacters(in: .whitespacesAndNewlines).folding(options: .caseInsensitive, locale: .current)
+        return ProcessingPreset.cleanName(name).folding(options: .caseInsensitive, locale: .current)
     }
 
     private func loadNames(in entries: [Any]) -> Set<String> {
@@ -378,6 +398,25 @@ public struct ProcessingPresetStore {
             if let value = replacementObject[key] { dictionary[key] = value } else { dictionary.removeValue(forKey: key) }
         }
         return dictionary
+    }
+
+    /// A change reads the whole file, edits it and replaces it. Without a lock
+    /// two copies of the app would each keep only their own change.
+    private func acquireWriteLock() throws -> AdvisoryFileLock {
+        do { try fileManager.createDirectory(at: directoryURL, withIntermediateDirectories: true) }
+        catch { throw ProcessingPresetError.cannotWrite(error.localizedDescription) }
+        let deadline = Date().addingTimeInterval(3)
+        while true {
+            do { return try AdvisoryFileLock.acquire(at: fileURL.appendingPathExtension("lock"), blocking: false) }
+            catch AdvisoryFileLock.AcquisitionError.contended {
+                guard Date() < deadline else {
+                    throw ProcessingPresetError.cannotWrite("另一个 JiGuang Vision 正在保存预设，请稍后再试")
+                }
+                usleep(10_000)
+            } catch let error as AdvisoryFileLock.AcquisitionError {
+                throw ProcessingPresetError.cannotWrite(error.systemMessage)
+            }
+        }
     }
 
     private func backupCorruptFile() throws {

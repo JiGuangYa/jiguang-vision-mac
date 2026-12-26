@@ -52,7 +52,31 @@ public enum PasteboardIntakeAction: Equatable, Sendable {
     case unsupported
 }
 
+public enum PasteboardIntakeError: LocalizedError, Equatable {
+    case unreadableImage
+    case imageTooLarge(pixels: Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unreadableImage: "剪贴板里的图片无法读取。"
+        case .imageTooLarge(let pixels):
+            "图片有 \(pixels / 1_000_000) 百万像素，超过粘贴上限 \(PasteboardIntake.maximumPixels / 1_000_000) 百万。请先存成文件，再添加到队列。"
+        }
+    }
+}
+
 public enum PasteboardIntake {
+    /// Pasted pictures are decoded in memory in one piece, at 4 to 8 bytes per
+    /// pixel. Files take a path that bounds memory instead.
+    public static let maximumPixels = 200_000_000
+
+    /// The frame to decode, checked before any pixel is decoded.
+    public static func frameToPaste(_ data: Data, maximumPixels: Int = maximumPixels) throws -> Int {
+        guard let frame = largestImageFrame(data) else { throw PasteboardIntakeError.unreadableImage }
+        guard frame.pixels <= maximumPixels else { throw PasteboardIntakeError.imageTooLarge(pixels: frame.pixels) }
+        return frame.index
+    }
+
     public static func fileURLsOnly(_ urls: [URL]) -> [URL] {
         urls.filter { $0.isFileURL }
     }
