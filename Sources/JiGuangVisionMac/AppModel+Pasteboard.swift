@@ -10,7 +10,7 @@ extension AppModel {
     /// text paste untouched. Tests can pass a named NSPasteboard here.
     @discardableResult
     func pasteFromPasteboard(_ pasteboard: NSPasteboard = .general) -> Bool {
-        guard !isProcessing, allowTaskConfigurationEditing() else { return true }
+        guard queueIntakeAllowed() else { return true }
 
         let snapshot = PasteboardSnapshot(reading: pasteboard)
         switch PasteboardIntake.classify(snapshot) {

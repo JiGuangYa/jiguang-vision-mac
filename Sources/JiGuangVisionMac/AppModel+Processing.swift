@@ -52,6 +52,7 @@ extension AppModel {
             return false
         }
         guard isReadyForProcessing, !inputs.isEmpty else { return false }
+        cancelCompletionAction()
         let resumedSession = restoredSessionPendingTakeover.flatMap { restored in
             interruptedSession?.identifier == restored.identifier ? restored : nil
         }
@@ -141,14 +142,15 @@ extension AppModel {
         continuationSavePending = false
         preservesSessionForTermination = false
         recoveryRecordCleanupWarning = nil
+        let queue = RunningQueue(session: activeProcessingSession!, store: processingSessionStore)
+        runningQueue = queue
+        startedInputs = []
         isProcessing = true
+        isPaused = false
         completionCounts = CompletionBadge(total: inputs.count)
         completionNotifier.batchStarted()
         completionNotifier.updateBadge(remaining: completionCounts.remaining)
-        processingActivity = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiated, .idleSystemSleepDisabled],
-            reason: "JiGuang Vision 正在处理图片或视频"
-        )
+        beginProcessingActivity()
         live.progress = 0
         live.stage = "准备处理"
         live.stageDetail = inputs.first?.lastPathComponent ?? ""
@@ -162,17 +164,16 @@ extension AppModel {
         softwareEncoderFallbackDecision = nil
         let progressMailbox = ProgressUpdateMailbox()
         activeProgressMailbox = progressMailbox
-        let processingSessionIdentifier = activeProcessingSession!.identifier
-        let recoveryStore = processingSessionStore
 
         processingTask = Task { [weak self] in
             guard let self else { return }
+            var finishedWithFailures: Bool?
             do {
                 let sourceSizes = await Task.detached {
                     selectedMode.expectsImages ? inputs.map { ComparisonImagePipeline.pixelSize(at: $0) } : []
                 }.value
-                let report = try await processor.processBatch(
-                    inputs: inputs,
+                let report = try await processor.processQueue(
+                    queue,
                     mode: selectedMode,
                     options: executionOptions,
                     encoderFallbackHandler: { [weak self] request in
@@ -184,7 +185,7 @@ extension AppModel {
                         // for a work-directory intent or committed output. Core
                         // does not create/clean the directory or return from the
                         // output commit boundary until this call succeeds.
-                        try recoveryStore.append([change], to: processingSessionIdentifier)
+                        try queue.record(change)
                     }
                 ) { [weak self] update in
                     let shouldScheduleDrain = progressMailbox.submit(update)
@@ -213,6 +214,7 @@ extension AppModel {
                     let results = await Task.detached {
                         report.completions.map { completion in
                             let source = inputs.firstIndex(of: completion.input).flatMap { sourceSizes[$0] }
+                                ?? ComparisonImagePipeline.pixelSize(at: completion.input)
                             let region = source.map {
                                 ImageTargetPlan.plan(sourceWidth: $0.width, sourceHeight: $0.height,
                                     sizing: executionOptions.imageOutputSizing, scale: executionOptions.scale).normalizedSourceRegion
@@ -246,6 +248,7 @@ extension AppModel {
                 self.appendLog("[批量汇总] 尝试 \(report.attemptedCount) 个，成功 \(report.succeededCount) 个，失败 \(report.failedCount) 个")
                 if !self.preservesSessionForTermination { self.announceTerminalState() }
                 self.notifyBatchFinished(report.failures.isEmpty ? .succeeded : .failed)
+                finishedWithFailures = !report.failures.isEmpty
                 await self.finishActiveProcessingSession()
             } catch is CancellationError {
                 self.drainProgressUpdates(from: progressMailbox)
@@ -316,9 +319,18 @@ extension AppModel {
                 )
             }
             self.isProcessing = false
+            self.isPaused = false
             self.processingTask = nil
             self.activeProgressMailbox = nil
+            self.runningQueue = nil
+            self.startedInputs = []
             self.endProcessingActivity()
+            // The choice belongs to this batch, however it ended.
+            let completionAction = self.completionAction
+            self.completionAction = .none
+            if let finishedWithFailures {
+                self.scheduleCompletionAction(completionAction, hasFailures: finishedWithFailures)
+            }
             if !self.isTaskConfigurationFrozen && !self.selectedFiles.isEmpty {
                 self.refreshModelRecommendation()
             }
@@ -385,9 +397,65 @@ extension AppModel {
 
     func cancel() {
         preservesSessionForTermination = false
+        isPaused = false
         processor.cancel()
         processingTask?.cancel()
         live.stage = "正在取消…"
+    }
+
+    /// Starts the countdown for the action chosen for the batch that just ended.
+    func scheduleCompletionAction(_ action: CompletionAction, hasFailures: Bool) {
+        cancelCompletionAction()
+        guard CompletionActionPlanner.allows(action, hasFailures: hasFailures) else { return }
+        pendingCompletionAction = action
+        completionActionRemainingSeconds = CompletionActionPlanner.countdownSeconds
+        completionActionTask = Task { [weak self] in
+            while let self, self.completionActionRemainingSeconds > 0 {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { return }
+                self.completionActionRemainingSeconds -= 1
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.cancelCompletionAction()
+            guard !self.isProcessing, !self.isGeneratingPreview, !self.isInstallingGenerativeModels,
+                  !self.isScanningFiles, !self.isWaitingForTermination, self.completionActionEnvironmentIsIdle() else {
+                self.appendLog("应用仍在工作，没有执行“\(action.title)”")
+                return
+            }
+            self.completionActionExecutor(action)
+        }
+    }
+
+    func cancelCompletionAction() {
+        completionActionTask?.cancel()
+        completionActionTask = nil
+        completionActionRemainingSeconds = 0
+        pendingCompletionAction = .none
+    }
+
+    func togglePause() {
+        guard isProcessing else { return }
+        isPaused.toggle()
+        if isPaused {
+            processor.pause()
+            // Nothing runs while paused, so the Mac may sleep.
+            endProcessingActivity()
+            live.stage = "已暂停"
+            live.stageDetail = "继续后从原处接着处理"
+        } else {
+            beginProcessingActivity()
+            live.stage = "继续处理"
+            live.stageDetail = ""
+            processor.resume()
+        }
+    }
+
+    func beginProcessingActivity() {
+        endProcessingActivity()
+        processingActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .idleSystemSleepDisabled],
+            reason: "JiGuang Vision 正在处理图片或视频"
+        )
     }
 
     func drainProgressUpdates(from mailbox: ProgressUpdateMailbox) {
@@ -396,6 +464,8 @@ extension AppModel {
 
     func receive(_ updates: [ProgressUpdate]) {
         guard !updates.isEmpty else { return }
+        // Rows of started inputs lose their move and remove controls.
+        if let active = runningQueue?.activeInputs, active != startedInputs { startedInputs = active }
         var newLogEntries: [String] = []
 
         for update in updates {

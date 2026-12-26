@@ -141,6 +141,28 @@ extension MediaProcessor {
     /// forward progress.
     public static let maximumConcurrentFaithfulImagePixels: Int64 = 96_000_000
 
+    /// The inputs of the first wave `processFaithfulImageGroups` would run for
+    /// this list. A wave has at most one job per slot and a job at most 32
+    /// pictures, so looking further ahead cannot change it.
+    func nextFaithfulWave(of inputs: [URL], options: ProcessingOptions) -> [URL] {
+        let taskLimit = faithfulInferenceTaskLimit
+        let candidates = Array(inputs.prefix(taskLimit * 32))
+        let jobs = Self.faithfulImageSchedulingJobs(
+            inputs: candidates,
+            outputDirectories: candidates.map { options.outputNaming.outputDirectory(for: $0, override: options.outputDirectory) },
+            scale: max(options.model.inferenceScale(for: options.scale), options.scale)
+        )
+        let wave = Self.faithfulImageExecutionWaves(jobs: jobs, maximumConcurrentTasks: taskLimit).first ?? []
+        return Array(candidates.prefix(wave.last?.inputRange.upperBound ?? 1))
+    }
+
+    var faithfulInferenceTaskLimit: Int {
+        faithfulInferenceConcurrencyOverride ?? Self.faithfulImageInferenceConcurrency(
+            activeProcessorCount: ProcessInfo.processInfo.activeProcessorCount,
+            physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory
+        )
+    }
+
     /// Runs faithful image subprocesses in deterministic, resource-bounded
     /// waves. Distinct output directories may overlap only on machines with
     /// enough unified memory; one directory always has a single writer.
@@ -158,10 +180,7 @@ extension MediaProcessor {
             outputDirectories: outputDirectories,
             scale: max(inferenceScale, options.scale)
         )
-        let taskLimit = faithfulInferenceConcurrencyOverride ?? Self.faithfulImageInferenceConcurrency(
-            activeProcessorCount: ProcessInfo.processInfo.activeProcessorCount,
-            physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory
-        )
+        let taskLimit = faithfulInferenceTaskLimit
         let waves = Self.faithfulImageExecutionWaves(
             jobs: jobs,
             maximumConcurrentTasks: taskLimit
@@ -309,6 +328,8 @@ extension MediaProcessor {
             return ProgressUpdate(fraction: 0, stage: "已完成", detail: output.path, kind: .completedFile, input: input)
         case .workDirectory(let directory):
             return ProgressUpdate(fraction: 0, stage: "记录暂存目录", detail: directory.path, kind: .workingDirectory)
+        case .appendedInputs, .reorderedInputs, .removedInput:
+            return nil
         }
     }
 

@@ -145,6 +145,11 @@ public final class ProcessRunner: @unchecked Sendable {
     private var activeProcessToken: ProcessRunToken?
     private var activeProcessWasCancelled = false
     private var activeProcessHasScheduledEscalation = false
+    private var pauseRequested = false
+    private var activeProcessIsPaused = false
+    private var activeProcessGroupID: pid_t = 0
+    private var pauseWatchdog: Process?
+    private var pauseWatchdogWriter: FileHandle?
 
     public init(cancellationEscalationDelay: TimeInterval = ProcessRunner.defaultCancellationEscalationDelay) {
         self.cancellationEscalationDelay = cancellationEscalationDelay.isFinite
@@ -161,6 +166,46 @@ public final class ProcessRunner: @unchecked Sendable {
     public func cancel() {
         guard let (process, token) = requestCancellation() else { return }
         terminateCancelledProcess(process, token: token)
+    }
+
+    /// Suspends the active process group. A group is used so ffmpeg/decoder
+    /// children stop together with the tool that Process launched. The call is
+    /// idempotent and returns false when there is no live child.
+    @discardableResult
+    public func pause() -> Bool {
+        stateLock.lock()
+        pauseRequested = true
+        guard let process = activeProcess, activeProcessToken != nil, process.isRunning else {
+            stateLock.unlock()
+            return true
+        }
+        activeProcessIsPaused = signalActiveProcessLocked(SIGSTOP)
+        if activeProcessIsPaused { startPauseWatchdogLocked() }
+        stateLock.unlock()
+        return activeProcessIsPaused
+    }
+
+    /// Resumes a process group previously paused by `pause`.
+    @discardableResult
+    public func resume() -> Bool {
+        stateLock.lock()
+        pauseRequested = false
+        guard let process = activeProcess, process.isRunning else {
+            activeProcessIsPaused = false
+            stateLock.unlock()
+            return false
+        }
+        let resumed = signalActiveProcessLocked(SIGCONT)
+        activeProcessIsPaused = false
+        stopPauseWatchdogLocked()
+        stateLock.unlock()
+        return resumed
+    }
+
+    public var isPaused: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return activeProcessIsPaused
     }
 
     /// Requests cancellation and keeps the caller alive through the bounded
@@ -269,10 +314,13 @@ public final class ProcessRunner: @unchecked Sendable {
                         && self?.activeProcessToken === runToken
                     let wasCancelled = isActiveRun && (self?.activeProcessWasCancelled ?? false)
                     if isActiveRun {
+                        self?.stopPauseWatchdogLocked()
                         self?.activeProcess = nil
                         self?.activeProcessToken = nil
                         self?.activeProcessWasCancelled = false
                         self?.activeProcessHasScheduledEscalation = false
+                        self?.activeProcessIsPaused = false
+                        self?.activeProcessGroupID = 0
                     }
                     self?.stateLock.unlock()
                     runToken.signalExit()
@@ -300,10 +348,19 @@ public final class ProcessRunner: @unchecked Sendable {
                     activeProcessToken = runToken
                     activeProcessWasCancelled = false
                     activeProcessHasScheduledEscalation = false
+                    activeProcessIsPaused = pauseRequested
+                    activeProcessGroupID = 0
                     stateLock.unlock()
                     try Task.checkCancellation()
                     try process.run()
                     stateLock.lock()
+                    let identifier = process.processIdentifier
+                    let group = Darwin.getpgid(identifier)
+                    activeProcessGroupID = group == identifier ? group : 0
+                    if pauseRequested {
+                        activeProcessIsPaused = signalActiveProcessLocked(SIGSTOP)
+                        if activeProcessIsPaused { startPauseWatchdogLocked() }
+                    }
                     let cancellationRequested = activeProcess === process
                         && activeProcessToken === runToken
                         && activeProcessWasCancelled
@@ -316,10 +373,13 @@ public final class ProcessRunner: @unchecked Sendable {
                 } catch {
                     stateLock.lock()
                     if activeProcess === process, activeProcessToken === runToken {
+                        stopPauseWatchdogLocked()
                         activeProcess = nil
                         activeProcessToken = nil
                         activeProcessWasCancelled = false
                         activeProcessHasScheduledEscalation = false
+                        activeProcessIsPaused = false
+                        activeProcessGroupID = 0
                     }
                     stateLock.unlock()
                     pipeStreams.forEach { $0.handle.readabilityHandler = nil }
@@ -336,12 +396,60 @@ public final class ProcessRunner: @unchecked Sendable {
         stateLock.lock()
         guard let process = activeProcess,
               let token = activeProcessToken else {
+            pauseRequested = false
             stateLock.unlock()
             return nil
         }
         activeProcessWasCancelled = true
+        pauseRequested = false
         stateLock.unlock()
         return (process, token)
+    }
+
+    private func signalActiveProcessLocked(_ signal: Int32) -> Bool {
+        guard let process = activeProcess, process.isRunning else { return false }
+        let pid = process.processIdentifier
+        guard pid > 0 else { return false }
+        if activeProcessGroupID == pid {
+            return Darwin.kill(-pid, signal) == 0
+        }
+        return Darwin.kill(pid, signal) == 0
+    }
+
+    private func startPauseWatchdogLocked() {
+        guard pauseWatchdog == nil, activeProcessGroupID > 0 else { return }
+        let pipe = Pipe()
+        let watchdog = Process()
+        watchdog.executableURL = URL(fileURLWithPath: "/bin/sh")
+        watchdog.arguments = [
+            "-c",
+            "if IFS= read -r _; then exit 0; else kill -CONT -- \"-$1\" 2>/dev/null; kill -KILL -- \"-$1\" 2>/dev/null; fi",
+            "jgv-pause-watchdog",
+            String(activeProcessGroupID),
+        ]
+        watchdog.standardInput = pipe
+        watchdog.standardOutput = FileHandle.nullDevice
+        watchdog.standardError = FileHandle.nullDevice
+        do {
+            try watchdog.run()
+            pauseWatchdog = watchdog
+            // Ending the pause must not raise SIGPIPE if the watchdog is gone.
+            _ = fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+            pauseWatchdogWriter = pipe.fileHandleForWriting
+        } catch {
+            pauseWatchdog = nil
+            pauseWatchdogWriter = nil
+        }
+    }
+
+    private func stopPauseWatchdogLocked() {
+        if let writer = pauseWatchdogWriter {
+            try? writer.write(contentsOf: Data("done\n".utf8))
+            try? writer.close()
+        }
+        pauseWatchdogWriter = nil
+        if let watchdog = pauseWatchdog, watchdog.isRunning { watchdog.terminate() }
+        pauseWatchdog = nil
     }
 
     private func terminateCancelledProcess(_ process: Process, token: ProcessRunToken) {
@@ -355,6 +463,11 @@ public final class ProcessRunner: @unchecked Sendable {
         }
 
         let processIdentifier = process.processIdentifier
+        // SIGTERM does not wake a stopped process. Continue first, then signal
+        // the entire group so cancellation while paused cannot leave a child.
+        if activeProcessIsPaused { _ = signalActiveProcessLocked(SIGCONT); activeProcessIsPaused = false }
+        stopPauseWatchdogLocked()
+        _ = signalActiveProcessLocked(SIGTERM)
         process.terminate()
         let shouldScheduleEscalation = processIdentifier > 0 && !activeProcessHasScheduledEscalation
         if shouldScheduleEscalation { activeProcessHasScheduledEscalation = true }
@@ -381,7 +494,7 @@ public final class ProcessRunner: @unchecked Sendable {
               activeProcessWasCancelled,
               process.isRunning,
               process.processIdentifier == processIdentifier else { return }
-        _ = Darwin.kill(processIdentifier, SIGKILL)
+        _ = signalActiveProcessLocked(SIGKILL)
     }
 
     /// Returns the bytes already buffered in the pipe without waiting for more,

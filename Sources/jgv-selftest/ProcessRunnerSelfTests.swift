@@ -40,6 +40,28 @@ extension SelfTest {
         }
         check(cancellationWasImmediate, "启动窗口取消不会继续运行子进程", into: &failures)
 
+        let prePauseReady = FileManager.default.temporaryDirectory.appendingPathComponent("jgv-pre-pause-\(UUID())")
+        let prePauseRunner = ProcessRunner(cancellationEscalationDelay: 0.1)
+        let prePauseRequested = prePauseRunner.pause()
+        let prePauseTask = Task {
+            try await prePauseRunner.run(
+                executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", "printf '%d' \"$$\" > \"$1\"; exec /bin/sleep 30", "jgv-selftest", prePauseReady.path]
+            )
+        }
+        _ = await waitForFile(at: prePauseReady, timeout: 2)
+        try? await Task.sleep(for: .milliseconds(80))
+        let prePauseHeld = prePauseRunner.isPaused
+        _ = prePauseRunner.resume()
+        let prePauseResumed = await waitForFile(at: prePauseReady, timeout: 2)
+        await prePauseRunner.cancelAndWait()
+        _ = try? await prePauseTask.value
+        check(
+            prePauseRequested && prePauseHeld && prePauseResumed,
+            "检查点竞态：启动前请求暂停会在新进程启动后立即 SIGSTOP",
+            into: &failures
+        )
+
         let manager = FileManager.default
         let directory = manager.temporaryDirectory.appendingPathComponent("jgv-process-runner-\(UUID())", isDirectory: true)
         do {
@@ -211,6 +233,55 @@ extension SelfTest {
             into: &failures
         )
 
+        let pausePIDFile = directory.appendingPathComponent("jgv-pause-pid-\(UUID())")
+        let pauseRunner = ProcessRunner(cancellationEscalationDelay: 0.1)
+        let pauseTask = Task {
+            try await pauseRunner.run(
+                executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", "printf '%d' \"$$\" > \"$1\"; exec /bin/sleep 30", "jgv-selftest", pausePIDFile.path]
+            )
+        }
+        let pauseStarted = await waitForFile(at: pausePIDFile, timeout: 2)
+        let pausePID = (try? String(contentsOf: pausePIDFile, encoding: .utf8))
+            .flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let pauseRequested = pauseRunner.pause()
+        try? await Task.sleep(for: .milliseconds(80))
+        let pauseState = pausePID.map(processState) ?? ""
+        let resumed = pauseRunner.resume()
+        await pauseRunner.cancelAndWait()
+        _ = try? await pauseTask.value
+        check(
+            pauseStarted && pauseRequested && resumed && pauseState.contains("T"),
+            "外部进程暂停后呈 T 状态，继续后可结束且不留子进程",
+            into: &failures
+        )
+
+        let pausedCancelPIDFile = directory.appendingPathComponent("jgv-paused-cancel-pid-\(UUID())")
+        let pausedCancelRunner = ProcessRunner(cancellationEscalationDelay: 0.1)
+        let pausedCancelTask = Task {
+            try await pausedCancelRunner.run(
+                executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", "printf '%d' \"$$\" > \"$1\"; exec /bin/sleep 30", "jgv-selftest", pausedCancelPIDFile.path]
+            )
+        }
+        let pausedCancelStarted = await waitForFile(at: pausedCancelPIDFile, timeout: 2)
+        let pausedCancelPID = (try? String(contentsOf: pausedCancelPIDFile, encoding: .utf8))
+            .flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        _ = pausedCancelRunner.pause()
+        let pausedCancelState = pausedCancelPID.map(processState) ?? ""
+        await pausedCancelRunner.cancelAndWait()
+        _ = try? await pausedCancelTask.value
+        let pausedCancelGone = pausedCancelPID.map { pid in
+            errno = 0
+            return Darwin.kill(pid, 0) == -1 && errno == ESRCH
+        } ?? false
+        print("JGV_PAUSE_CANCEL_PS state=\(pausedCancelState.trimmingCharacters(in: .whitespacesAndNewlines)) gone=\(pausedCancelGone)")
+        check(
+            pausedCancelStarted && pausedCancelState.contains("T") && pausedCancelGone,
+            "暂停状态取消先唤醒再终止，正常退出路径无孤儿",
+            into: &failures
+        )
+
         // ffprobe prints decoder warnings for lightly damaged media that it
         // still decodes; they must not land inside the JSON it returns.
         let separatedOutput = try? await ProcessRunner().run(
@@ -244,6 +315,70 @@ extension SelfTest {
             try? await Task.sleep(for: .milliseconds(10))
         }
         return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    private static func processState(_ pid: pid_t) -> String {
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/ps")
+        process.arguments = ["-o", "stat=", "-p", "\(pid)"]
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        } catch { return "" }
+    }
+
+    static func runPauseParentDeathChild(marker: URL) async {
+        let runner = ProcessRunner(cancellationEscalationDelay: 0.1)
+        let ready = marker.appendingPathExtension("ready")
+        let task = Task {
+            try await runner.run(
+                executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", "printf '%d' \"$$\" > \"$1\"; exec /bin/sleep 30", "jgv-selftest", ready.path]
+            )
+        }
+        guard await waitForFile(at: ready, timeout: 2),
+              let pid = (try? String(contentsOf: ready, encoding: .utf8)).flatMap({ pid_t($0) }) else {
+            exit(2)
+        }
+        _ = runner.pause()
+        try? Data("\(pid)".utf8).write(to: marker, options: .atomic)
+        try? await Task.sleep(for: .seconds(30))
+        _ = try? await task.value
+    }
+
+    static func runPauseParentDeathSelfTest(into failures: inout [String]) async {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent("jgv-parent-death-\(UUID())")
+        defer {
+            try? FileManager.default.removeItem(at: marker)
+            try? FileManager.default.removeItem(at: marker.appendingPathExtension("ready"))
+        }
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        child.arguments = ["--pause-parent-child", marker.path]
+        child.standardInput = FileHandle.nullDevice
+        child.standardOutput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
+        do { try child.run() } catch {
+            failures.append("父进程 SIGKILL 夹具启动：\(error.localizedDescription)")
+            return
+        }
+        guard await waitForFile(at: marker, timeout: 3),
+              let toolPID = (try? String(contentsOf: marker, encoding: .utf8)).flatMap({ pid_t($0) }) else {
+            if child.isRunning { _ = Darwin.kill(child.processIdentifier, SIGKILL) }
+            failures.append("父进程 SIGKILL 夹具未写入子进程 PID")
+            return
+        }
+        let childPID = child.processIdentifier
+        _ = Darwin.kill(childPID, SIGKILL)
+        child.waitUntilExit()
+        try? await Task.sleep(for: .milliseconds(800))
+        errno = 0
+        let gone = Darwin.kill(toolPID, 0) == -1 && errno == ESRCH
+        check(gone, "父进程 SIGKILL 后看护收尾暂停子进程且无孤儿", into: &failures)
     }
 }
 

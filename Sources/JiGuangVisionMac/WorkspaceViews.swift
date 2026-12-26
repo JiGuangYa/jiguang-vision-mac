@@ -394,12 +394,15 @@ struct WorkspaceQueue: View {
                             WorkspaceQueueRow(
                                 url: url,
                                 previewRevision: url == model.browsingURL ? previewRevision : 0,
-                                canRemove: !model.isProcessing && !model.isScanningFiles && !model.isTaskConfigurationFrozen,
+                                canEdit: model.canEditQueueItem(url),
+                                isStarted: model.startedInputs.contains(url.standardizedFileURL),
                                 owner: model
                             )
                             .equatable()
                             .tag(url)
+                            .moveDisabled(!model.canEditQueueItem(url))
                         }
+                        .onMove(perform: model.moveQueueItems)
                     }
                     .listStyle(.inset)
                     // One content background under the floating glass controls.
@@ -418,12 +421,13 @@ struct WorkspaceQueue: View {
 private struct WorkspaceQueueRow: View, Equatable {
     let url: URL
     let previewRevision: UInt64
-    let canRemove: Bool
+    let canEdit: Bool
+    let isStarted: Bool
     let owner: AppModel
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.url == rhs.url && lhs.previewRevision == rhs.previewRevision &&
-            lhs.canRemove == rhs.canRemove && lhs.owner === rhs.owner
+            lhs.canEdit == rhs.canEdit && lhs.isStarted == rhs.isStarted && lhs.owner === rhs.owner
     }
 
     var body: some View {
@@ -437,11 +441,21 @@ private struct WorkspaceQueueRow: View, Equatable {
             }
             .help(url.path)
             Spacer(minLength: 4)
+            if isStarted { Text("处理中").font(.caption2).foregroundStyle(.secondary) }
             Button { owner.remove(url) } label: { Image(systemName: "xmark") }
                 .visionIconButtonStyle()
                 .help("从队列移除")
-                .disabled(!canRemove)
+                .disabled(!canEdit)
                 .accessibilityLabel("移除 \(url.lastPathComponent)")
+        }
+        .contextMenu {
+            // Evaluated when the menu opens, so the position is current.
+            Button("移到最前") { owner.moveQueueItem(url, .first) }.disabled(!owner.canMoveQueueItem(url, .first))
+            Button("上移") { owner.moveQueueItem(url, .up) }.disabled(!owner.canMoveQueueItem(url, .up))
+            Button("下移") { owner.moveQueueItem(url, .down) }.disabled(!owner.canMoveQueueItem(url, .down))
+            Button("移到最后") { owner.moveQueueItem(url, .last) }.disabled(!owner.canMoveQueueItem(url, .last))
+            Divider()
+            Button("从队列移除") { owner.remove(url) }.disabled(!canEdit)
         }
         .padding(.vertical, 2)
         .accessibilityElement(children: .contain)

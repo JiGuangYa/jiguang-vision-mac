@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 // Adding, scanning and removing inputs, and browsing the queue.
 extension AppModel {
     func chooseFiles() {
-        guard !isProcessing, !isScanningFiles, allowTaskConfigurationEditing() else { return }
+        guard !isScanningFiles, queueIntakeAllowed() else { return }
         let urls = dialogs.chooseItems(AppOpenPanel(
             title: mode.expectsImages ? "选择要超分的图片" : "选择要处理的视频",
             prompt: "添加",
@@ -17,11 +17,7 @@ extension AppModel {
     }
 
     func openExternalURLs(_ urls: [URL]) {
-        guard !isProcessing else {
-            alertMessage = "当前任务正在处理，请完成或取消后再添加素材。"
-            return
-        }
-        guard allowTaskConfigurationEditing() else { return }
+        guard queueIntakeAllowed() else { return }
         let directories = urls.filter { url in
             var isDirectory: ObjCBool = false
             return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
@@ -40,7 +36,9 @@ extension AppModel {
             return
         }
 
-        let targetMode: TaskMode = if let firstSupported {
+        let targetMode: TaskMode = if isProcessing {
+            activeProcessingSession?.mode ?? mode
+        } else if let firstSupported {
             if SupportedMedia.accepts(firstSupported, for: .imageUpscale) {
                 .imageUpscale
             } else {
@@ -49,7 +47,7 @@ extension AppModel {
         } else {
             mode
         }
-        if mode != targetMode { mode = targetMode }
+        if !isProcessing, mode != targetMode { mode = targetMode }
 
         let accepted = urls.filter {
             !directoryPaths.contains($0.standardizedFileURL.path)
@@ -63,7 +61,7 @@ extension AppModel {
     }
 
     func chooseFolder() {
-        guard !isProcessing, !isScanningFiles, allowTaskConfigurationEditing() else { return }
+        guard !isScanningFiles, queueIntakeAllowed() else { return }
         let directory = dialogs.chooseItems(AppOpenPanel(
             title: "选择素材文件夹", prompt: "扫描文件夹", canChooseFiles: false, canChooseDirectories: true
         )).first
@@ -71,15 +69,13 @@ extension AppModel {
     }
 
     func addURLs(_ urls: [URL]) {
-        guard !isProcessing else {
-            alertMessage = "当前任务正在处理，请完成或取消后再添加素材。"
-            return
-        }
         guard !isScanningFiles else {
             alertMessage = "正在扫描素材文件夹；可等待完成或先取消扫描。"
             return
         }
-        guard allowTaskConfigurationEditing() else { return }
+        guard queueIntakeAllowed() else { return }
+        let intakeMode = isProcessing ? activeProcessingSession?.mode ?? mode : mode
+        var skippedCount = 0
         var existing = Set(selectedFiles.map(\.standardizedFileURL))
         var filesToAdd: [URL] = []
         var directories: [URL] = []
@@ -92,12 +88,20 @@ extension AppModel {
                 // An explicitly selected file is intentional even if the same
                 // path was previously found by a folder scan.
                 folderDiscoveredInputPaths.remove(standardized.path)
-                if SupportedMedia.accepts(standardized, for: mode), existing.insert(standardized).inserted {
+                if SupportedMedia.accepts(standardized, for: intakeMode), existing.insert(standardized).inserted {
                     filesToAdd.append(standardized)
+                } else {
+                    skippedCount += 1
                 }
             }
         }
-        if !filesToAdd.isEmpty {
+        if isProcessing {
+            // The running queue decides; nothing is listed that will not run.
+            if !filesToAdd.isEmpty { selectedFiles += appendToRunningQueue(filesToAdd) }
+            if skippedCount > 0, alertMessage == nil {
+                alertMessage = "已向当前任务添加 \(filesToAdd.count) 个素材；另有 \(skippedCount) 个类型不符或已在队列中，已跳过。"
+            }
+        } else if !filesToAdd.isEmpty {
             selectedFiles.append(contentsOf: filesToAdd)
             closePreview()
             if directories.isEmpty { refreshModelRecommendation() }
@@ -106,7 +110,7 @@ extension AppModel {
     }
 
     func addDirectory(_ directory: URL) {
-        guard !isProcessing, !isScanningFiles, allowTaskConfigurationEditing() else { return }
+        guard !isScanningFiles, queueIntakeAllowed() else { return }
         scanDirectories([directory])
     }
 
@@ -116,7 +120,20 @@ extension AppModel {
     }
 
     func remove(_ url: URL) {
-        guard allowTaskConfigurationEditing() else { return }
+        if isProcessing {
+            guard let runningQueue else { return }
+            do {
+                try runningQueue.remove(url)
+            } catch {
+                alertMessage = "没有移除素材：\(error.localizedDescription)"
+                return
+            }
+            activeProcessingSession = runningQueue.session
+            completionCounts.changeTotal(by: -1)
+            completionNotifier.updateBadge(remaining: completionCounts.remaining)
+        } else {
+            guard allowTaskConfigurationEditing() else { return }
+        }
         selectedFiles.removeAll { $0 == url }
         folderDiscoveredInputPaths.remove(url.standardizedFileURL.path)
         closePreview()
@@ -144,7 +161,7 @@ extension AppModel {
     }
 
     func scanDirectories(_ directories: [URL]) {
-        guard !directories.isEmpty, !isProcessing, !isScanningFiles else { return }
+        guard !directories.isEmpty, !isScanningFiles, queueIntakeAllowed() else { return }
         let selectedOutputDirectory = options.outputDirectory?.standardizedFileURL
         let scannableDirectories: [URL]
         let blockedDirectoryCount: Int
@@ -202,7 +219,10 @@ extension AppModel {
                       selectedOutputDirectory == self.options.outputDirectory?.standardizedFileURL else { return }
 
                 var existing = Set(self.selectedFiles.map(\.standardizedFileURL))
-                let filesToAdd = result.files.filter { existing.insert($0.standardizedFileURL).inserted }
+                let found = result.files.filter { existing.insert($0.standardizedFileURL).inserted }
+                let joinsRunningBatch = self.isProcessing
+                // The batch may have ended or sealed while the scan was running.
+                let filesToAdd = joinsRunningBatch && !found.isEmpty ? self.appendToRunningQueue(found) : found
                 if !filesToAdd.isEmpty { self.recordFolderRoots(scannableDirectories) }
                 let addedCount = filesToAdd.count
                 if !filesToAdd.isEmpty {
@@ -219,7 +239,10 @@ extension AppModel {
                 let blockedSuffix = blockedDirectoryCount > 0
                     ? "，另阻止回扫 \(blockedDirectoryCount) 个输出目录内文件夹"
                     : ""
-                self.fileScanDetail = "已检查 \(result.examinedEntryCount) 项，新增 \(addedCount) 个素材\(skippedSuffix)\(blockedSuffix)"
+                // A running batch keeps the folder roots it started with.
+                let layoutSuffix = joinsRunningBatch && addedCount > 0 && self.options.outputNaming.preserveFolderStructure
+                    ? "；处理中加入的文件夹不保留目录层级" : ""
+                self.fileScanDetail = "已检查 \(result.examinedEntryCount) 项，新增 \(addedCount) 个素材\(skippedSuffix)\(blockedSuffix)\(layoutSuffix)"
                 if !self.selectedFiles.isEmpty {
                     self.refreshModelRecommendation()
                 } else {
@@ -256,6 +279,103 @@ extension AppModel {
 
     var currentQueue: MediaQueueState {
         MediaQueueState(files: selectedFiles, folderDiscoveredInputPaths: folderDiscoveredInputPaths, browsingURL: browsingURL)
+    }
+
+    /// Adding inputs is possible before a run and, through the running queue,
+    /// during one.
+    func queueIntakeAllowed() -> Bool {
+        guard isProcessing else { return allowTaskConfigurationEditing() }
+        guard let runningQueue, !runningQueue.isSealed, !isWaitingForTermination else {
+            alertMessage = "当前批次即将结束，请在它完成后再添加素材。"
+            return false
+        }
+        return true
+    }
+
+    /// Whether this input can be moved or removed right now.
+    func canEditQueueItem(_ url: URL) -> Bool {
+        guard !isTaskConfigurationFrozen else { return false }
+        return isProcessing ? runningQueue?.isEditable(url) == true : !isScanningFiles
+    }
+
+    /// Accepts inputs into the running batch and returns those that joined it.
+    private func appendToRunningQueue(_ inputs: [URL]) -> [URL] {
+        guard let runningQueue else { return [] }
+        do {
+            let added = try runningQueue.append(inputs).added
+            activeProcessingSession = runningQueue.session
+            completionCounts.changeTotal(by: added.count)
+            completionNotifier.updateBadge(remaining: completionCounts.remaining)
+            return added
+        } catch {
+            alertMessage = "没有添加素材：\(error.localizedDescription)"
+            return []
+        }
+    }
+
+    /// Moves waiting inputs so that `index` of the other waiting inputs stay
+    /// in front of them. Started inputs keep their row.
+    private func moveInRunningQueue(_ items: [URL], after index: Int) {
+        guard let runningQueue else { return }
+        do {
+            try runningQueue.move(items, after: index)
+        } catch {
+            alertMessage = "没有调整顺序：\(error.localizedDescription)"
+            return
+        }
+        activeProcessingSession = runningQueue.session
+        let waiting = runningQueue.unstartedInputs
+        let paths = Set(waiting.map(\.path))
+        var next = waiting.makeIterator()
+        selectedFiles = selectedFiles.map { paths.contains($0.standardizedFileURL.path) ? next.next() ?? $0 : $0 }
+    }
+
+    enum QueueMove { case first, up, down, last }
+
+    func canMoveQueueItem(_ url: URL, _ move: QueueMove) -> Bool {
+        guard canEditQueueItem(url) else { return false }
+        let waiting = runningQueue?.unstartedInputs ?? selectedFiles
+        let item = runningQueue == nil ? url : url.standardizedFileURL
+        switch move {
+        case .first, .up: return waiting.first != item
+        case .down, .last: return waiting.last != item
+        }
+    }
+
+    func moveQueueItem(_ url: URL, _ move: QueueMove) {
+        guard canMoveQueueItem(url, move) else { return }
+        let waiting = runningQueue?.unstartedInputs ?? selectedFiles
+        guard let index = waiting.firstIndex(of: runningQueue == nil ? url : url.standardizedFileURL) else { return }
+        let target = switch move {
+        case .first: 0
+        case .up: index - 1
+        case .down: index + 1
+        case .last: waiting.count - 1
+        }
+        if isProcessing {
+            moveInRunningQueue([url], after: target)
+        } else if allowTaskConfigurationEditing() {
+            selectedFiles.insert(selectedFiles.remove(at: index), at: target)
+        }
+    }
+
+    /// Drag and drop inside the list; `destination` is an offset before the move.
+    func moveQueueItems(from offsets: IndexSet, to destination: Int) {
+        let moving = offsets.map { selectedFiles[$0] }
+        guard moving.allSatisfy(canEditQueueItem) else {
+            if isProcessing { alertMessage = RunningQueueError.alreadyStarted.errorDescription }
+            return
+        }
+        let chosen = Set(moving)
+        if isProcessing {
+            let ahead = selectedFiles[..<destination].filter { !chosen.contains($0) && canEditQueueItem($0) }.count
+            moveInRunningQueue(moving, after: ahead)
+        } else if allowTaskConfigurationEditing() {
+            let target = destination - offsets.count(in: 0..<destination)
+            var files = selectedFiles.filter { !chosen.contains($0) }
+            files.insert(contentsOf: moving, at: target)
+            selectedFiles = files
+        }
     }
 
     func applyChangedOutputDirectoryBoundary() {
