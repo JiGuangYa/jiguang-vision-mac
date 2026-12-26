@@ -76,16 +76,33 @@ extension MediaProcessor {
             throw Self.invalidVideoNumbers("帧率必须为有限数值")
         }
         var fps = averageFPS > 0 ? averageFPS : realFPS
-        // Matroska/WebM keep per-stream durations only in tags. The container
-        // duration also covers a longer audio track, which overstated the
-        // frame estimate and planned video chunks past the last frame.
+        let audioStreams = streams.filter { ($0["codec_type"] as? String) == "audio" }
+        let formatDuration = try numberDouble(format?["duration"]).map(Self.checkedDuration)
+        // Matroska/WebM keep the length of a track only in a tag, and some
+        // files lack even that. The container duration also covers a longer
+        // audio track, which overstated the frame estimate and planned video
+        // chunks past the last frame. The tag itself counts from the zero of
+        // the clock or from the first packet, depending on the writing
+        // program, which matters once the track starts late.
+        func taggedDuration(_ stream: [String: Any]) throws -> Double? {
+            try ((stream["tags"] as? [String: Any])?["DURATION"] as? String).flatMap(Self.checkedClockDuration)
+        }
+        func needsMeasuring(_ stream: [String: Any], lateness: Double) throws -> Bool {
+            guard numberDouble(stream["duration"]) == nil, numberInt(stream["nb_frames"]) == 0 else { return false }
+            return try taggedDuration(stream) == nil || abs(numberDouble(stream["start_time"]) ?? 0) > lateness
+        }
+        var unclear: Set<Int> = []
+        if try needsMeasuring(video, lateness: 0.5 / max(fps, 1)) { unclear.insert(numberInt(video["index"])) }
+        for stream in audioStreams where try needsMeasuring(stream, lateness: 0.1) { unclear.insert(numberInt(stream["index"])) }
+        let trackEnds = unclear.isEmpty ? [:] : try await trackEnds(input, ffprobe: ffprobe, streams: unclear)
         func streamDuration(_ stream: [String: Any]) throws -> Double? {
             if let duration = numberDouble(stream["duration"]) { return try Self.checkedDuration(duration) }
-            guard let tags = stream["tags"] as? [String: Any],
-                  let taggedDuration = tags["DURATION"] as? String else { return nil }
-            return try Self.checkedClockDuration(taggedDuration)
+            if let end = trackEnds[numberInt(stream["index"])] {
+                let length = end - (numberDouble(stream["start_time"]) ?? 0)
+                if length > 0 { return try Self.checkedDuration(length) }
+            }
+            return try taggedDuration(stream)
         }
-        let formatDuration = try numberDouble(format?["duration"]).map(Self.checkedDuration)
         let duration = try streamDuration(video) ?? formatDuration ?? 0
         let reportedFrames = numberInt(video["nb_frames"])
         var frameCount: Int
@@ -97,7 +114,6 @@ extension MediaProcessor {
         } else {
             throw Self.invalidVideoNumbers("估算帧数超出可处理范围")
         }
-        let audioStreams = streams.filter { ($0["codec_type"] as? String) == "audio" }
         let audioStreamCount = audioStreams.count
         let videoStartTime = numberDouble(video["start_time"]) ?? 0
         let containerStartTime = numberDouble(format?["start_time"]) ?? 0
@@ -220,6 +236,45 @@ extension MediaProcessor {
             estimatedAudioDurationIndices: Set(reportedAudioDurations.indices.filter { reportedAudioDurations[$0] == nil }),
             source: source
         )
+    }
+
+    /// Where the last packet of each track ends, on the clock of the file.
+    /// Reading from the last seek point is enough for tracks that go on to the
+    /// end; the file is read through only when one of them stopped earlier.
+    private func trackEnds(_ input: URL, ffprobe: URL, streams: Set<Int>) async throws -> [Int: Double] {
+        for interval in [["-read_intervals", "100000000%"], []] {
+            let output = try? await runner.run(
+                executable: ffprobe,
+                arguments: ["-v", "error"] + interval + [
+                    "-show_entries", "packet=stream_index,pts_time,duration_time,flags", "-of", "csv=p=0", input.path,
+                ],
+                maximumCapturedOutputBytes: 256 * 1_048_576,
+                separatesStandardError: true
+            )
+            try checkCancellation()
+            let ends = Self.trackEnds(inPacketList: output ?? "")
+            if streams.isSubset(of: ends.keys) || interval.isEmpty { return ends }
+        }
+        return [:]
+    }
+
+    /// Lines of `stream,time,duration,flags`. Hidden packets do not count, and
+    /// a packet without a duration lasts as long as the one shown before it;
+    /// packets are stored in decoding order, not in the order they are shown.
+    package static func trackEnds(inPacketList text: String) -> [Int: Double] {
+        var last: [Int: (time: Double, length: Double?, before: Double?)] = [:]
+        for line in text.split(whereSeparator: \.isNewline) {
+            let fields = line.split(separator: ",", omittingEmptySubsequences: false)
+            guard fields.count >= 4, !fields[3].contains("D"), let stream = Int(fields[0]),
+                  let time = Double(fields[1]), time.isFinite else { continue }
+            let length = Double(fields[2]).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+            if let latest = last[stream], time <= latest.time {
+                if time < latest.time { last[stream]?.before = max(time, latest.before ?? time) }
+            } else {
+                last[stream] = (time, length, last[stream]?.time)
+            }
+        }
+        return last.mapValues { $0.time + ($0.length ?? ($0.time - ($0.before ?? $0.time))) }
     }
 
     /// Sources the pipeline cannot reproduce even after conversion. Everything

@@ -60,6 +60,20 @@ extension SelfTest {
         for clock in ["inf:00:00", "1e300:00:00", "999999999999:59:59"] {
             check(MediaProcessor.parseClockDuration(clock) == nil, "拒绝异常时长 \(clock)", into: &failures)
         }
+        let ends = MediaProcessor.trackEnds(inPacketList: """
+        0,4.875000,0.041000,K__
+        0,4.958000,0.041000,___
+        0,4.917000,0.041000,___
+        0,5.000000,0.041000,_D_
+        1,9.750000,N/A,K__
+        1,9.950000,N/A,___
+        1,9.850000,N/A,___
+        1,9.900000,N/A,___
+        2,N/A,N/A,K__
+        3,1.000000,0.500000,K__,
+        """)
+        check(ends.count == 3 && abs((ends[0] ?? 0) - 4.999) < 1e-9 && abs((ends[1] ?? 0) - 10) < 1e-9 && ends[3] == 1.5,
+              "各轨终点取显示时间最晚的可见数据包，缺少时长时沿用前一间隔", into: &failures)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("jgv-audit-\(UUID())")
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
