@@ -74,9 +74,13 @@ struct JiGuangVisionCLI {
 
         case "probe":
             guard let path = arguments.first else { throw CLIError("probe 需要输入文件") }
-            let probe = try await MediaProcessor().probe(URL(fileURLWithPath: path))
+            let input = URL(fileURLWithPath: path)
+            let probe = try await MediaProcessor().probe(input)
             print(String(format: "%dx%d | %.6f fps | %.3f s | %d 帧 | %d 条音轨",
                          probe.width, probe.height, probe.fps, probe.duration, probe.frameCount, probe.audioStreamCount))
+            for conversion in try await MediaProcessor().videoInputConversions(for: input, handling: VideoInputHandling()) {
+                print("处理时转换：\(conversion)")
+            }
 
         case "recommend":
             guard !arguments.isEmpty else { throw CLIError("recommend 需要至少一个输入文件") }
@@ -483,6 +487,16 @@ struct JiGuangVisionCLI {
                 }
                 options.tileSize = tile
                 usedFaithfulOnlyOption = usedFaithfulOnlyOption ?? flag
+            case "--deinterlace":
+                guard !mode.expectsImages, ["auto", "off"].contains(value) else {
+                    throw CLIError("--deinterlace 必须是 auto 或 off，且只用于视频")
+                }
+                options.videoInputHandling.deinterlace = value == "auto" ? .automatic : .off
+            case "--hdr":
+                guard !mode.expectsImages, ["sdr", "stop"].contains(value) else {
+                    throw CLIError("--hdr 必须是 sdr 或 stop，且只用于视频")
+                }
+                options.videoInputHandling.hdr = value == "sdr" ? .convertToSDR : .stop
             case "--output": options.outputDirectory = URL(fileURLWithPath: value, isDirectory: true)
             case "--chunk-gb": options.chunkStorageLimitGB = try decimal(value, for: flag, in: 1...64)
             case "--codec":
@@ -569,6 +583,8 @@ struct JiGuangVisionCLI {
           --tta
           --codec automatic|hevc|h264
           --video-quality compact|balanced|high
+          --deinterlace auto|off（隔行视频，默认 auto）
+          --hdr sdr|stop（HDR 视频转换为 SDR 或停止，默认 sdr）
           --strip-metadata（仅用于视频，图片任务暂不支持）
         """)
     }

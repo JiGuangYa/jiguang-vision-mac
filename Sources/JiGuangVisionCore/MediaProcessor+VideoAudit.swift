@@ -63,6 +63,15 @@ extension MediaProcessor {
                 "视频尺寸应为 \(expectedWidth)x\(expectedHeight)，实际为 \(result.width)x\(result.height)"
             )
         }
+        guard result.source.orientation == .upright else {
+            throw ProcessorError.outputValidationFailed("成品仍带有旋转标记，播放时画面会再转一次")
+        }
+        guard abs(result.source.pixelAspect / inputProbe.source.pixelAspect - 1) <= 0.01 else {
+            throw ProcessorError.outputValidationFailed(
+                "像素比例应为 \(inputProbe.source.pixelAspectWidth):\(inputProbe.source.pixelAspectHeight)，"
+                    + "实际为 \(result.source.pixelAspectWidth):\(result.source.pixelAspectHeight)"
+            )
+        }
         let fpsTolerance = max(0.01, expectedFPS * 0.001)
         guard abs(result.fps - expectedFPS) <= fpsTolerance else {
             throw ProcessorError.outputValidationFailed(
@@ -104,6 +113,7 @@ extension MediaProcessor {
             in: output,
             windows: windows,
             includesLumaSamples: true,
+            videoDelay: Self.muxVideoStartOffset(for: result),
             ffmpeg: ffmpeg
         )
         if Self.hasAlternatingBlackPattern(outputAnalysis.lumaSamples) {
@@ -113,6 +123,9 @@ extension MediaProcessor {
             input: input,
             windows: windows,
             outputFreezeDurations: outputAnalysis.freezeDurations,
+            timeline: inputProbe.source.timeline,
+            videoStreamOrdinal: inputProbe.source.streamOrdinal,
+            videoDelay: Self.muxVideoStartOffset(for: inputProbe),
             slowMotionFactor: slowMotionFactor,
             ffmpeg: ffmpeg
         )
@@ -305,6 +318,9 @@ extension MediaProcessor {
         input: URL,
         windows: [TemporalSampleWindow],
         outputFreezeDurations: [Double],
+        timeline: VariableFrameTimeline? = nil,
+        videoStreamOrdinal: Int = 0,
+        videoDelay: Double = 0,
         slowMotionFactor: Int = 1,
         ffmpeg: URL
     ) async throws {
@@ -319,12 +335,22 @@ extension MediaProcessor {
             windows: suspiciousWindows,
             includesLumaSamples: false,
             slowMotionFactor: slowMotionFactor,
+            videoStreamOrdinal: videoStreamOrdinal,
+            videoDelay: videoDelay,
             ffmpeg: ffmpeg
         )
         for (position, outputIndex) in suspiciousIndices.enumerated() {
             let outputFreeze = outputFreezeDurations[outputIndex]
-            let inputFreeze = inputAnalysis.freezeDurations.indices.contains(position)
+            var inputFreeze = inputAnalysis.freezeDurations.indices.contains(position)
                 ? inputAnalysis.freezeDurations[position] : 0
+            // A variable frame rate source stores nothing while it stands
+            // still, so its decoded frames never look frozen.
+            if let timeline {
+                let window = windows[outputIndex], factor = Double(slowMotionFactor)
+                inputFreeze = max(inputFreeze, factor * timeline.longestPause(
+                    from: window.start / factor, duration: window.duration / factor
+                ))
+            }
             if outputFreeze > inputFreeze + 0.75 {
                 throw ProcessorError.outputValidationFailed(String(
                     format: "在 %.1f 秒附近检测到新增长冻结：输出 %.2f 秒，原片 %.2f 秒",
@@ -336,18 +362,22 @@ extension MediaProcessor {
 
     /// `windows` are in output time. A source shown `slowMotionFactor` times
     /// slower is read at the matching source time and stretched the same way.
+    /// Windows count from the first picture, which may follow the audio by
+    /// `videoDelay`; `-ss` counts from the start of the container.
     func analyzeTemporalWindows(
         in video: URL,
         windows: [TemporalSampleWindow],
         includesLumaSamples: Bool,
         slowMotionFactor: Int = 1,
+        videoStreamOrdinal: Int = 0,
+        videoDelay: Double = 0,
         ffmpeg: URL
     ) async throws -> TemporalWindowAnalysis {
         guard !windows.isEmpty else { return TemporalWindowAnalysis(lumaSamples: [], freezeDurations: []) }
         var arguments = ["-hide_banner", "-loglevel", "info", "-nostats"]
         for window in windows {
             arguments += [
-                "-ss", formatDecimal(window.start / Double(slowMotionFactor)),
+                "-ss", formatDecimal(videoDelay + window.start / Double(slowMotionFactor)),
                 "-t", formatDecimal(window.duration / Double(slowMotionFactor)),
                 "-i", video.path,
             ]
@@ -363,7 +393,7 @@ extension MediaProcessor {
                 outputLabels.append("jgv_luma")
                 freezeInput = "jgv_freeze_input"
             } else {
-                freezeInput = "\(index):v"
+                freezeInput = "\(index):v:\(videoStreamOrdinal)"
             }
             let outputLabel = "jgv_freeze_\(index)"
             filters.append(
@@ -394,7 +424,7 @@ extension MediaProcessor {
                 try checkCancellation()
                 let single = try await analyzeTemporalWindows(
                     in: video, windows: [window], includesLumaSamples: false,
-                    slowMotionFactor: slowMotionFactor, ffmpeg: ffmpeg
+                    slowMotionFactor: slowMotionFactor, videoStreamOrdinal: videoStreamOrdinal, videoDelay: videoDelay, ffmpeg: ffmpeg
                 )
                 freezeDurations.append(single.freezeDurations.first ?? 0)
             }

@@ -257,7 +257,7 @@ check_multi_chunk_video multi-chunk-30fps.webm 30 60 \
   -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -row-mt 1 -pix_fmt yuv420p -c:a libopus
 
 # A low-frame-rate CFR source must remain valid, while duplicate presentation
-# timestamps must be rejected even when stream-level rates both claim 30 FPS.
+# timestamps must be noticed even when stream-level rates both claim 30 FPS.
 "$ffmpeg" -hide_banner -loglevel error -y \
   -f lavfi -i 'color=s=64x64:r=1:d=20' -c:v ffv1 \
   "$test_dir/cfr-1fps.mkv"
@@ -268,15 +268,10 @@ JGV_RESOURCES_DIR="$fixture_resources" "$cli" probe "$test_dir/cfr-1fps.mkv" \
   -f lavfi -i 'testsrc2=size=64x48:rate=30:duration=4' \
   -vf 'setpts=floor(N/2)*2/(30*TB)' -fps_mode passthrough -c:v ffv1 \
   "$test_dir/duplicate-pts.mkv"
-set +e
 JGV_RESOURCES_DIR="$fixture_resources" "$cli" probe "$test_dir/duplicate-pts.mkv" \
-  >"$test_dir/duplicate-pts.stdout.log" 2>"$test_dir/duplicate-pts.stderr.log"
-duplicate_pts_status=$?
-set -e
-[[ "$duplicate_pts_status" -ne 0 ]] || fail "重复 PTS 的 VFR 视频被静默接受"
-grep -Eiq '可变帧率|VFR|恒定帧率|CFR' \
-  "$test_dir/duplicate-pts.stdout.log" "$test_dir/duplicate-pts.stderr.log" \
-  || fail "重复 PTS 的拒绝信息不明确"
+  >"$test_dir/duplicate-pts.log" || fail "重复 PTS 的视频无法重建恒定帧率"
+grep -q '处理时转换：可变帧率 → 15 fps' "$test_dir/duplicate-pts.log" \
+  || fail "重复 PTS 的视频没有按可变帧率重建：$(cat "$test_dir/duplicate-pts.log")"
 
-echo "CI 媒体冒烟通过：真实 FFmpeg 解码/编码、图片/RIFE 管线、尺寸/帧率/音轨/质量闸门、多分段补帧逐帧计数，以及低帧率 CFR 与重复 PTS VFR 边界均已执行"
+echo "CI 媒体冒烟通过：真实 FFmpeg 解码/编码、图片/RIFE 管线、尺寸/帧率/音轨/质量闸门、多分段补帧逐帧计数，以及低帧率 CFR 与重复 PTS 的恒定帧率重建均已执行"
 echo "说明：推理后端由确定性夹具替代；真实 GPU 推理由 hardware-media-regression 门禁负责。"

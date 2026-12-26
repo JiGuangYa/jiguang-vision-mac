@@ -44,8 +44,8 @@ extension SelfTest {
                 && MediaProcessor.resizesVideoFramesBeforeEncoding(mode: .videoEnhance, inferenceScale: 4, requestedScale: 2)
                 && !MediaProcessor.resizesVideoFramesBeforeEncoding(mode: .videoEnhance, inferenceScale: 2, requestedScale: 2)
                 && MediaProcessor.videoEncodeFilter(resize: "scale=iw*2/4:ih*2/4:flags=lanczos")
-                    == "scale=iw*2/4:ih*2/4:flags=lanczos,scale=trunc(iw/2)*2:trunc(ih/2)*2"
-                && MediaProcessor.videoEncodeFilter(resize: nil) == "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                    == "scale=iw*2/4:ih*2/4:flags=lanczos,format=gbrp,scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+                && MediaProcessor.videoEncodeFilter(resize: nil) == "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
               "只超分的视频由编码器缩放到目标倍率，补帧前才单独缩放", into: &failures)
 
         let ffmpeg7Help = """

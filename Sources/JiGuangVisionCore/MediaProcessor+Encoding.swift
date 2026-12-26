@@ -286,13 +286,14 @@ extension MediaProcessor {
     }
 
     func encodeArguments(
-        frames: URL, fps: Double, encoder: VideoEncoder, resizeFilter: String? = nil, output: URL
+        frames: URL, fps: Double, encoder: VideoEncoder, resizeFilter: String? = nil,
+        source: VideoSourceTraits = VideoSourceTraits(), output: URL
     ) -> [String] {
         [
             "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
             "-framerate", Self.frameRateArgument(fps),
             "-i", Self.frameSequencePattern(in: frames),
-            "-an", "-vf", Self.videoEncodeFilter(resize: resizeFilter),
+            "-an", "-vf", Self.videoEncodeFilter(resize: resizeFilter, source: source),
         ] + encoder.arguments + ["-pix_fmt", "yuv420p", "-movflags", "+faststart", output.path]
     }
 
@@ -302,9 +303,15 @@ extension MediaProcessor {
         mode.performsUpscale && inferenceScale != requestedScale && mode.performsInterpolation
     }
 
-    /// The encoder's filter: an optional resize, then even dimensions for 4:2:0.
-    public static func videoEncodeFilter(resize: String?) -> String {
-        let evenDimensions = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
-        return resize.map { "\($0),\(evenDimensions)" } ?? evenDimensions
+    /// The encoder's filter: an optional resize, then even dimensions for
+    /// 4:2:0. Frames arrive as RGB, which FFmpeg turns into Rec.601 values
+    /// unless told otherwise, and players read untagged HD as Rec.709. Convert
+    /// to Rec.709 and say so on every frame. PNG frames also carry no pixel
+    /// shape, so it is restored here.
+    public static func videoEncodeFilter(resize: String?, source: VideoSourceTraits = VideoSourceTraits()) -> String {
+        let shape = source.hasSquarePixels ? "" : "setsar=\(source.pixelAspectWidth)/\(source.pixelAspectHeight),"
+        return (resize.map { "\($0),format=gbrp," } ?? "")
+            + "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv,format=yuv420p,\(shape)"
+            + "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
     }
 }

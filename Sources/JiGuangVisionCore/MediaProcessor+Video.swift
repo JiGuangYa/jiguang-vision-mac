@@ -172,20 +172,49 @@ extension MediaProcessor {
     /// seek landed past the window. The first chunk has no lower bound and the
     /// final chunk no upper bound, so frames off the nominal grid at either
     /// end of the stream are never lost.
+    ///
+    /// Whatever the source needs is added to the same filter chain. FFmpeg
+    /// itself turns rotated pictures before the first filter, except when
+    /// fields still have to be joined first.
     public static func videoChunkExtractionArguments(
         input: URL,
         chunk: VideoChunkFrameRange,
         probe: MediaProbe,
+        fieldOrder: VideoFieldOrder? = nil,
         outputDirectory: URL
     ) -> [String] {
+        let turnsExplicitly = fieldOrder != nil && probe.source.orientation.filter != nil
         func boundary(beforeFrame frame: Int) -> Double {
             videoChunkBoundaryTime(beforeFrame: frame, fps: probe.fps, videoStartTime: probe.videoStartTime)
         }
         var arguments = [
             "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y", "-copyts",
-        ]
+        ] + (turnsExplicitly ? ["-noautorotate"] : [])
+        var filters: [String] = []
+        if let fieldOrder { filters.append("bwdif=mode=send_frame:parity=\(fieldOrder.rawValue):deint=all") }
+        let map = "0:v:\(probe.source.streamOrdinal)"
+        var frameLimit: [String] = []
+        if let timeline = probe.source.timeline {
+            // Rebuild a constant rate on one grid counted from the first
+            // frame. Each chunk starts decoding at the source frame its first
+            // output frame shows, which may lie far back in a still passage,
+            // so splitting never changes a frame.
+            if chunk.firstFrame > 0 {
+                let seek = timeline.seekTime(beforeFrame: chunk.firstFrame) - probe.containerStartTime
+                if seek > 0 { arguments += ["-ss", decimalArgument(seek)] }
+            }
+            let rate = frameRateArgument(timeline.frameRate)
+            let start = Double(chunk.firstFrame) / timeline.frameRate
+            filters.append("setpts=PTS-\(decimalArgument(timeline.timestamps[0]))/TB")
+            filters.append("fps=\(rate):start_time=\(decimalArgument(start)):round=near")
+            let count = chunk.frameCount ?? max(1, timeline.frameCount - chunk.firstFrame)
+            // The last picture stays up until the end of the stream.
+            if chunk.frameCount == nil { filters.append("tpad=stop=-1:stop_mode=clone") }
+            frameLimit = ["-frames:v", String(count)]
+            arguments += ["-i", input.path, "-map", map]
+        }
         var trimBounds: [String] = []
-        if chunk.firstFrame > 0 {
+        if probe.source.timeline == nil, chunk.firstFrame > 0 {
             let windowStart = boundary(beforeFrame: chunk.firstFrame)
             // Input -ss counts from the container start, not the video start.
             let seek = windowStart - videoChunkSeekPreroll - probe.containerStartTime
@@ -194,14 +223,17 @@ extension MediaProcessor {
             }
             trimBounds.append("start=\(decimalArgument(windowStart))")
         }
-        arguments += ["-i", input.path, "-map", "0:v:0"]
-        if let frameCount = chunk.frameCount {
-            trimBounds.append("end=\(decimalArgument(boundary(beforeFrame: chunk.firstFrame + frameCount)))")
+        if probe.source.timeline == nil {
+            arguments += ["-i", input.path, "-map", map]
+            if let frameCount = chunk.frameCount {
+                trimBounds.append("end=\(decimalArgument(boundary(beforeFrame: chunk.firstFrame + frameCount)))")
+            }
         }
-        if !trimBounds.isEmpty {
-            arguments += ["-vf", "trim=" + trimBounds.joined(separator: ":")]
-        }
-        return arguments + [
+        if !trimBounds.isEmpty { filters.append("trim=" + trimBounds.joined(separator: ":")) }
+        if let color = probe.source.color.extractionFilter { filters.append(color) }
+        if turnsExplicitly, let turn = probe.source.orientation.filter { filters.append(turn) }
+        if !filters.isEmpty { arguments += ["-vf", filters.joined(separator: ",")] }
+        return arguments + frameLimit + [
             "-fps_mode", "passthrough",
             "-compression_level", String(intermediatePNGCompressionLevel),
             frameSequencePattern(in: outputDirectory),
@@ -411,6 +443,7 @@ extension MediaProcessor {
         guard probe.width > 0, probe.height > 0, probe.fps > 0, probe.duration > 0 else {
             throw ProcessorError.invalidMedia("分辨率、帧率或时长无效")
         }
+        if let issue = options.videoInputHandling.rejection(of: probe.source) { throw ProcessorError.invalidMedia(issue) }
 
         let slowMotion = mode.performsInterpolation && options.interpolationSettings.isSlowMotion
         let interpolationEnabled = mode.performsInterpolation
@@ -465,6 +498,12 @@ extension MediaProcessor {
         )
         try FileManager.default.createDirectory(at: segmentsDirectory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: workRoot) }
+
+        let fieldOrder = options.videoInputHandling.deinterlace == .automatic
+            ? try await detectedFieldOrder(input, probe: probe, ffmpeg: ffmpeg) : nil
+        for conversion in probe.source.conversionSummaries(fieldOrder: fieldOrder) {
+            progress(ProgressUpdate(fraction: 0.005, stage: "素材转换", detail: conversion, kind: .log))
+        }
 
         let plan = try makeChunkPlan(probe: probe, mode: mode, options: options, outputDirectory: outputDirectory)
         progress(ProgressUpdate(
@@ -534,6 +573,7 @@ extension MediaProcessor {
                     input: input,
                     chunk: chunk,
                     probe: probe,
+                    fieldOrder: fieldOrder,
                     outputDirectory: sourceFrames
                 ),
                 maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
@@ -841,7 +881,8 @@ extension MediaProcessor {
             _ = try await runner.run(
                 executable: ffmpeg,
                 arguments: encodeArguments(
-                    frames: processedFrames, fps: targetFPS, encoder: encoder, resizeFilter: encodeResizeFilter, output: segmentURL
+                    frames: processedFrames, fps: targetFPS, encoder: encoder, resizeFilter: encodeResizeFilter,
+                    source: probe.source, output: segmentURL
                 ),
                 maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                 onOutput: ffmpegProgressForwarder(

@@ -208,11 +208,14 @@ extension SelfTest {
     /// Extracts every chunk of a real video with the production FFmpeg
     /// arguments and renumbers the frames into one sequence, so
     /// `scripts/video-chunk-boundary-test.sh` can compare it frame by frame
-    /// with an uninterrupted decode. Needs FFmpeg, so `main` never runs it.
+    /// with an uninterrupted decode, or with one single chunk where frames are
+    /// converted on the way. Needs FFmpeg, so `main` never runs it.
     static func runVideoChunkFixture(input: URL, framesPerChunk: Int, outputDirectory: URL) async -> Int32 {
         do {
             guard let ffmpeg = ToolLocator.discover().ffmpeg else { throw FixtureError("缺少 FFmpeg") }
-            let probe = try await MediaProcessor().probe(input)
+            let processor = MediaProcessor()
+            let probe = try await processor.probe(input)
+            let fieldOrder = try await processor.detectedFieldOrder(input, probe: probe, ffmpeg: ffmpeg)
             let chunkCount = MediaProcessor.videoChunkCount(
                 sourceFrameEstimate: MediaProcessor.videoSourceFrameEstimate(for: probe),
                 framesPerChunk: framesPerChunk
@@ -237,6 +240,7 @@ extension SelfTest {
                         input: input,
                         chunk: chunk,
                         probe: probe,
+                        fieldOrder: fieldOrder,
                         outputDirectory: chunkDirectory
                     ),
                     maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
