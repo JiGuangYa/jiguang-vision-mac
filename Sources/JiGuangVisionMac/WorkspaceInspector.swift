@@ -21,6 +21,8 @@ private struct InspectorForm: View {
     @ObservedObject var model: AppModel
     @ObservedObject var displayCatalog: DisplayCatalog
     let openImageProtectionEditor: () -> Void
+    @State private var targetPixelsDraft = ""
+    @State private var targetPixelsError: String?
 
     /// Native grouped form, so the inspector follows the system's settings
     /// layout and materials on every supported macOS version.
@@ -334,18 +336,39 @@ private struct InspectorForm: View {
     @ViewBuilder
     private var displaySizingRows: some View {
         let hasFidelity = model.options.hasDisplaySizingConflict(for: model.selectedFiles)
-        Picker("输出尺寸", selection: Binding(
-            get: { model.options.imageOutputSizing != .scale },
-            set: { model.options.imageOutputSizing = $0 ? .display(selectedDisplayTarget, .fill) : .scale }
-        )) {
-            Text("按倍率").tag(false)
-            Text("适配显示器").tag(true).disabled(hasFidelity)
+        let kind = Binding<String>(
+            get: {
+                switch model.options.imageOutputSizing {
+                case .scale: return "scale"
+                case .display: return "display"
+                case .longEdge: return "longEdge"
+                case .shortEdge: return "shortEdge"
+                case .width: return "width"
+                case .height: return "height"
+                }
+            },
+            set: { value in
+                switch value {
+                case "display": model.options.imageOutputSizing = .display(selectedDisplayTarget, selectedDisplayFit)
+                case "longEdge": model.options.imageOutputSizing = .longEdge(model.options.imageOutputSizing.customPixels ?? 2048)
+                case "shortEdge": model.options.imageOutputSizing = .shortEdge(model.options.imageOutputSizing.customPixels ?? 2048)
+                case "width": model.options.imageOutputSizing = .width(model.options.imageOutputSizing.customPixels ?? 2048)
+                case "height": model.options.imageOutputSizing = .height(model.options.imageOutputSizing.customPixels ?? 2048)
+                default: model.options.imageOutputSizing = .scale
+                }
+            }
+        )
+        Picker("输出尺寸", selection: kind) {
+            Text("按倍率").tag("scale")
+            Text("适配显示器").tag("display").disabled(hasFidelity)
+            Text("长边像素").tag("longEdge").disabled(hasFidelity)
+            Text("短边像素").tag("shortEdge").disabled(hasFidelity)
+            Text("宽度像素").tag("width").disabled(hasFidelity)
+            Text("高度像素").tag("height").disabled(hasFidelity)
         }
         .accessibilityIdentifier("settings.imageOutputSizing")
         if hasFidelity {
-            Text(model.options.imageOutputSizing == .scale
-                 ? "使用适配显示器前，请将 AI 强度恢复为 100%，关闭文字保护并清除当前队列中的手动保护框。"
-                 : "当前队列的照片保真设置与适配显示器冲突，请切换到“按倍率”后调整。")
+            Text("当前低 AI 感或文字保护设置与指定尺寸冲突，请先切换到按倍率并调整。")
                 .font(.caption).foregroundStyle(.secondary)
         }
         if case .display(let target, _) = model.options.imageOutputSizing {
@@ -368,19 +391,56 @@ private struct InspectorForm: View {
             }
             .pickerStyle(.segmented)
             .accessibilityIdentifier("settings.displayFit")
-            if model.workspacePreviewInput == model.browsingURL,
-               let size = model.workspacePreviewPixelSize, size.width > 0, size.height > 0 {
-                let plan = ImageTargetPlan.plan(sourceWidth: Int(size.width), sourceHeight: Int(size.height),
-                    sizing: model.options.imageOutputSizing, scale: model.options.scale)
-                if plan.requestedScale == nil {
-                    Text("原图已覆盖目标尺寸，将直接缩放、不经过 AI")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                if plan.exceedsModel {
-                    Text("目标超过 4×，AI 放大 4× 后继续用 Lanczos 放大")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+        }
+        if let custom = model.options.imageOutputSizing.customPixels {
+            LabeledContent("目标像素") {
+                TextField("1–32768", text: $targetPixelsDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 100)
+                    .onAppear { targetPixelsDraft = String(custom) }
+                    .onChange(of: targetPixelsDraft) { _ in commitTargetPixels() }
+                    .onChange(of: custom) { value in
+                        if Int(targetPixelsDraft) != value { targetPixelsDraft = String(value) }
+                    }
+                    .accessibilityLabel("目标像素")
             }
+            if let targetPixelsError {
+                Text(targetPixelsError).font(.caption).foregroundStyle(.red)
+            }
+        }
+        if model.workspacePreviewInput == model.browsingURL,
+           let size = model.workspacePreviewPixelSize, size.width > 0, size.height > 0 {
+            let plan = ImageTargetPlan.plan(sourceWidth: Int(size.width), sourceHeight: Int(size.height), sizing: model.options.imageOutputSizing, scale: model.options.scale)
+            Text("当前素材结果：\(plan.pixelSizeText)").font(.caption).foregroundStyle(.secondary)
+            if plan.requestedScale == nil, model.options.imageOutputSizing != .scale {
+                Text("原图已覆盖目标尺寸，将直接缩放、不经过 AI").font(.caption).foregroundStyle(.secondary)
+            }
+            if plan.outputLimitExceeded {
+                Text("目标尺寸超出限制（\(ImageTargetPlan.outputLimitText)），这张图片会处理失败。")
+                    .font(.caption).foregroundStyle(.red)
+            } else if plan.exceedsModel {
+                Text("目标超过 4×，AI 放大 4× 后继续用 Lanczos 放大").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// Every valid number applies at once, so pressing Start with the cursor
+    /// still in the field uses what it shows. Anything else keeps the last
+    /// valid size and says so.
+    private func commitTargetPixels() {
+        guard let current = model.options.imageOutputSizing.customPixels else { return }
+        guard let number = Int(targetPixelsDraft), (1...32768).contains(number) else {
+            targetPixelsError = "请输入 1–32768 之间的整数，目前仍按 \(current) 像素处理"
+            return
+        }
+        targetPixelsError = nil
+        guard number != current else { return }
+        switch model.options.imageOutputSizing {
+        case .longEdge: model.options.imageOutputSizing = .longEdge(number)
+        case .shortEdge: model.options.imageOutputSizing = .shortEdge(number)
+        case .width: model.options.imageOutputSizing = .width(number)
+        case .height: model.options.imageOutputSizing = .height(number)
+        default: break
         }
     }
 
@@ -480,7 +540,40 @@ private struct InspectorForm: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
+            Toggle("保留文件夹结构", isOn: $model.options.outputNaming.preserveFolderStructure)
+                .disabled(model.options.outputDirectory == nil)
+                .accessibilityIdentifier("settings.preserveFolderStructure")
+            if model.options.outputDirectory == nil {
+                Text("选择自定义输出目录后才能按原文件夹存放成品。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Toggle("保留原文件日期", isOn: $model.options.outputNaming.preserveFileDates)
+                .accessibilityIdentifier("settings.preserveFileDates")
+            TextField("命名模板（可选）", text: Binding(
+                get: { model.options.outputNaming.nameTemplate ?? "" },
+                set: { model.options.outputNaming.nameTemplate = $0.isEmpty ? nil : $0 }
+            ))
+            .accessibilityLabel("文件名模板")
+            .accessibilityIdentifier("settings.nameTemplate")
+            Text("支持 {name} {model} {scale} {width} {height} {date} {time} {mode} {fps}；日期和时间取处理开始时刻，留空使用默认命名。")
+                .font(.caption).foregroundStyle(.secondary)
+            if let input = model.browsingURL {
+                Text("文件名预览：\(suggestedPreviewURL(for: input).lastPathComponent)")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
         }
+    }
+
+    private func suggestedPreviewURL(for input: URL) -> URL {
+        var width: Int?
+        var height: Int?
+        if model.mode.expectsImages,
+           let size = model.workspacePreviewPixelSize, size.width > 0, size.height > 0 {
+            let plan = ImageTargetPlan.plan(sourceWidth: Int(size.width), sourceHeight: Int(size.height), sizing: model.options.imageOutputSizing, scale: model.options.scale)
+            width = plan.finalWidth
+            height = plan.finalHeight
+        }
+        return model.processor.suggestedOutputURL(for: input, mode: model.mode, options: model.options, width: width, height: height, fps: nil)
     }
 
     /// Native rows for the environment disclosure in the inspector form.

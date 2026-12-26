@@ -152,9 +152,10 @@ extension MediaProcessor {
         progress: @escaping ProgressHandler
     ) async throws -> BatchProcessingReport {
         let inferenceScale = options.model.inferenceScale(for: options.scale)
+        let outputDirectories = inputs.map { options.outputNaming.outputDirectory(for: $0, override: options.outputDirectory) }
         let jobs = Self.faithfulImageSchedulingJobs(
             inputs: inputs,
-            outputDirectory: options.outputDirectory,
+            outputDirectories: outputDirectories,
             scale: max(inferenceScale, options.scale)
         )
         let taskLimit = faithfulInferenceConcurrencyOverride ?? Self.faithfulImageInferenceConcurrency(
@@ -359,14 +360,20 @@ extension MediaProcessor {
         inputs: [URL],
         outputDirectory override: URL?
     ) -> [Range<Int>] {
-        guard !inputs.isEmpty else { return [] }
-        if override != nil { return [0..<inputs.count] }
+        let directories = inputs.map { outputDirectory(for: $0, override: override) }
+        return faithfulImageBatchRanges(inputs: inputs, outputDirectories: directories)
+    }
 
+    public static func faithfulImageBatchRanges(
+        inputs: [URL],
+        outputDirectories: [URL]
+    ) -> [Range<Int>] {
+        guard !inputs.isEmpty, outputDirectories.count == inputs.count else { return [] }
         var ranges: [Range<Int>] = []
         var start = 0
-        var previousDirectory = outputDirectory(for: inputs[0], override: nil).path
+        var previousDirectory = outputDirectories[0].standardizedFileURL.path
         for index in inputs.indices.dropFirst() {
-            let directory = outputDirectory(for: inputs[index], override: nil).path
+            let directory = outputDirectories[index].standardizedFileURL.path
             if directory != previousDirectory {
                 ranges.append(start..<index)
                 start = index
@@ -475,9 +482,18 @@ extension MediaProcessor {
         outputDirectory override: URL?,
         scale: Int
     ) -> [FaithfulImageSchedulingJob] {
+        let directories = inputs.map { outputDirectory(for: $0, override: override) }
+        return faithfulImageSchedulingJobs(inputs: inputs, outputDirectories: directories, scale: scale)
+    }
+
+    static func faithfulImageSchedulingJobs(
+        inputs: [URL],
+        outputDirectories: [URL],
+        scale: Int
+    ) -> [FaithfulImageSchedulingJob] {
         let scale = max(1, scale)
         var jobs: [FaithfulImageSchedulingJob] = []
-        for directoryRange in faithfulImageBatchRanges(inputs: inputs, outputDirectory: override) {
+        for directoryRange in faithfulImageBatchRanges(inputs: inputs, outputDirectories: outputDirectories) {
             let pixelCounts = directoryRange.map { index -> Int64 in
                 guard let size = try? ImageQualityAuditor.orientedPixelSize(at: inputs[index]) else {
                     return 1
@@ -485,7 +501,7 @@ extension MediaProcessor {
                 return scaledPixelCount(width: size.width, height: size.height, scale: scale)
             }
             guard let first = directoryRange.first else { continue }
-            let directory = outputDirectory(for: inputs[first], override: override)
+            let directory = outputDirectories[first]
             // Each job loads the model once, but every inference output stays
             // on disk until its group commits. An unbounded group (a whole
             // batch with an explicit output folder) needed hundreds of GB of
@@ -537,6 +553,9 @@ extension MediaProcessor {
         inputs: [URL], options: ProcessingOptions, outputDirectory: URL
     ) throws {
         let requiredBytes = Self.faithfulImageGroupRequiredBytes(inputs: inputs, options: options)
+        if requiredBytes == Int64.max {
+            throw ProcessorError.invalidMedia("目标图片尺寸超出限制（\(ImageTargetPlan.outputLimitText)）")
+        }
         let availableBytes = availableSpace(at: outputDirectory)
         guard requiredBytes <= availableBytes else {
             throw ProcessorError.insufficientSpace(
@@ -570,6 +589,7 @@ extension MediaProcessor {
             guard size.width <= Int.max / 4, size.height <= Int.max / 4 else { return Int64.max }
             let plan = ImageTargetPlan.plan(sourceWidth: size.width, sourceHeight: size.height,
                                             sizing: options.imageOutputSizing, scale: options.scale)
+            guard !plan.outputLimitExceeded else { return Int64.max }
             let width = plan.sourceCrop?.width ?? size.width
             let height = plan.sourceCrop?.height ?? size.height
             let fidelity = options.requiresPhotoFidelityProcessing(for: input)

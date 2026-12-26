@@ -412,19 +412,11 @@ extension MediaProcessor {
             throw ProcessorError.invalidMedia("分辨率、帧率或时长无效")
         }
 
-        let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory)
-        let suffix: String
-        switch mode {
-        case .videoUpscale: suffix = "AI-\(options.scale)x"
-        case .videoInterpolate: suffix = "RIFE-\(options.interpolationFactor)xFPS"
-        case .videoEnhance: suffix = "AI-\(options.scale)x-RIFE-\(options.interpolationFactor)xFPS"
-        case .imageUpscale: suffix = "AI"
-        }
-        let output = uniqueOutputURL(
-            directory: outputDirectory,
-            baseName: "\(input.deletingPathExtension().lastPathComponent)-\(suffix)",
-            extension: "mp4"
-        )
+        let processingDate = Date()
+        let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory, options: options)
+        let targetFPS = probe.fps * (mode.performsInterpolation ? Double(options.interpolationFactor) : 1)
+        let outputBase = outputBaseName(for: input, mode: mode, options: options, width: probe.width * (mode.performsUpscale ? options.scale : 1), height: probe.height * (mode.performsUpscale ? options.scale : 1), fps: targetFPS, date: processingDate)
+        let output = uniqueOutputURL(directory: outputDirectory, baseName: options.outputNaming.isTemplateEnabled ? OutputNaming.sanitize(outputBase) : outputBase, extension: "mp4")
         let workRoot = outputDirectory.appendingPathComponent(".jgv-video-\(UUID().uuidString)", isDirectory: true)
         let segmentsDirectory = workRoot.appendingPathComponent("segments", isDirectory: true)
         let chunkDirectory = workRoot.appendingPathComponent("chunk", isDirectory: true)
@@ -462,7 +454,6 @@ extension MediaProcessor {
             fallbackHandler: encoderFallbackHandler,
             progress: progress
         )
-        let targetFPS = probe.fps * (mode.performsInterpolation ? Double(options.interpolationFactor) : 1)
         var segmentURLs: [URL] = []
         var totalOutputFrames = 0
         var extractedSourceFrames = 0
@@ -892,6 +883,7 @@ extension MediaProcessor {
             input: input,
             recoveryCheckpointHandler: recoveryCheckpointHandler
         )
+        applyPreservedFileDates(output: committedOutput, input: input, options: options, progress: progress)
         progress(ProgressUpdate(
             fraction: 1,
             stage: "已完成",

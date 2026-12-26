@@ -203,6 +203,7 @@ extension AppModel {
 
                 var existing = Set(self.selectedFiles.map(\.standardizedFileURL))
                 let filesToAdd = result.files.filter { existing.insert($0.standardizedFileURL).inserted }
+                if !filesToAdd.isEmpty { self.recordFolderRoots(scannableDirectories) }
                 let addedCount = filesToAdd.count
                 if !filesToAdd.isEmpty {
                     self.selectedFiles.append(contentsOf: filesToAdd)
@@ -288,6 +289,21 @@ extension AppModel {
     func retainFolderDiscoveryMarkersForCurrentQueue() {
         let currentPaths = Set(selectedFiles.map { $0.standardizedFileURL.path })
         folderDiscoveredInputPaths.formIntersection(currentPaths)
+    }
+
+    /// Remembers scanned folders for "保留文件夹结构". They stay with the queue
+    /// rather than in `options`: they are neither a setting nor part of a preset.
+    func recordFolderRoots(_ directories: [URL]) {
+        // Folders whose files have all left both queues no longer count, so a
+        // new folder with the same name is not numbered because of them.
+        let queued = (selectedFiles + parkedQueues.files).map { $0.standardizedFileURL.path }
+        folderRoots.removeAll { root in
+            let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+            return !queued.contains { $0.hasPrefix(prefix) }
+        }
+        for root in directories.map(\.standardizedFileURL) where !folderRoots.contains(root) {
+            folderRoots.append(root)
+        }
     }
 
     func swapSelectedQueue(from oldMode: TaskMode, to newMode: TaskMode) {
