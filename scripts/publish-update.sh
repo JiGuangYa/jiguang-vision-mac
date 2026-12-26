@@ -11,6 +11,9 @@ dmg_path="$project_dir/dist/JiGuang-Vision.dmg"
 installer_name="JiGuang-Vision.dmg"
 notes_file="${1:-}"
 ssh_target="${UPDATE_SSH_TARGET:-root@64.81.112.34}"
+# A dropped connection must fail within about a minute instead of hanging the release.
+ssh() { command ssh -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$@"; }
+scp() { command scp -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$@"; }
 production_dir=/var/www/updates/vision
 production_feed=https://apps.jiguang.fun/updates/vision/update.json
 remote_dir="${UPDATE_REMOTE_DIR-$production_dir}"

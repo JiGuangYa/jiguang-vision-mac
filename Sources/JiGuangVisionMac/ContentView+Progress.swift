@@ -112,10 +112,11 @@ struct PreviewStageText: View {
 
 struct CompletedOutputsList: View, Equatable {
     let completedOutputs: [URL]
+    let selectedCompletedOutput: URL?
     let owner: AppModel
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.completedOutputs == rhs.completedOutputs && lhs.owner === rhs.owner
+        lhs.completedOutputs == rhs.completedOutputs && lhs.selectedCompletedOutput == rhs.selectedCompletedOutput && lhs.owner === rhs.owner
     }
 
     var body: some View {
@@ -136,10 +137,16 @@ struct CompletedOutputsList: View, Equatable {
                         Spacer()
                         Button("显示") { owner.revealOutput(output) }
                             .font(.caption)
-                            .accessibilityLabel("在 Finder 中显示 \(output.lastPathComponent)")
+                            .accessibilityLabel("在访达中显示 \(output.lastPathComponent)")
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
+                    .background(selectedCompletedOutput == output ? Color.accentColor.opacity(0.16) : .clear)
+                    .accessibilityAddTraits(selectedCompletedOutput == output ? .isSelected : [])
+                    .contentShape(Rectangle())
+                    .onTapGesture { owner.selectedCompletedOutput = output }
+                    .contextMenu { Button("拷贝") { owner.copyFiles([output]) }; Button("在访达中显示") { owner.revealOutput(output) } }
+                    .onDrag { owner.itemProvider(for: output) }
                     if output != completedOutputs.last { Divider().padding(.leading, 40) }
                 }
             }

@@ -99,6 +99,7 @@ struct SelfTest {
         await runArchiveHardeningTests(into: &failures)
         runDurabilityTests(into: &failures)
         runSettingsAndMediaTests(into: &failures)
+        runPresetTests(into: &failures)
         runInterpolationSettingsTests(into: &failures)
         await runVideoTimelineTests(into: &failures)
         runVideoSourceTests(into: &failures)

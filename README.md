@@ -98,7 +98,7 @@ git tag vX.Y.Z
 ## 使用
 
 1. 打开“应用程序”中的 JiGuang Vision。
-2. 选择任务，拖入图片或视频，也可以扫描文件夹；多文件拖放会保持原始顺序并一次更新队列，文件夹会在可取消的后台任务中递归扫描，不会阻塞界面。Finder 中多选素材后使用“打开方式”同样会一次加入完整队列。
+2. 选择任务，拖入图片或视频，也可以扫描文件夹；多文件拖放会保持原始顺序并一次更新队列，文件夹会在可取消的后台任务中递归扫描，不会阻塞界面。Finder 中多选素材后使用“打开方式”或右键“服务”里的“用 JiGuang Vision 处理”同样会一次加入完整队列。也可以直接粘贴：拷贝的文件和文件夹加入队列，拷贝的图片先存为“图片/JiGuang Vision”中的 PNG 再加入。
 3. 选择模型、倍率、补帧方式和输出目录。
 4. 点击“应用设置后开始”。
 
@@ -107,6 +107,8 @@ git tag vX.Y.Z
 源文件在其他软件中编辑或替换后，可用预览标题栏的重新加载按钮更新画布和当前缩略图，也可以切换到其他素材后返回。加载时会重新核对文件身份与时间；文件正在保存或暂时缺失时会显示重试提示，不使用旧缓存冒充当前内容。此操作只更新显示，不修改源文件、处理顺序或已锁定的续跑配置。
 
 默认在素材旁创建 `JiGuang Vision Output`。扫描整个文件夹时会自动跳过当前输出目录、旧版 `SnowLeopard Output`，以及位于扫描树内的自定义输出目录，避免把软件自己的结果再次加入队列并重复放大。更改输出目录会取消正在进行的扫描。选定新的自定义目录时，图片和视频队列都会移除从该目录扫描到的素材，手动添加的文件保留。
+
+设置顶部的“预设”可以一次套用一组参数，内置六个常用场景；也能保存、更新、改名、导入和导出自己的预设，自定义预设存放在 `~/Library/Application Support/JiGuang Vision Mac/presets.json`。预设不包含输出目录、文件命名和手动保护框，套用后可以撤销。
 
 “输出”设置里可以填写命名模板，支持 `{name}` `{model}` `{scale}` `{width}` `{height}` `{date}` `{time}` `{mode}` `{fps}`，日期和时间取开始处理的时刻，其他写法按原样保留；路径分隔符和控制字符会替换为 `-`，同名文件自动编号，留空使用默认命名。选定自定义输出目录后可打开“保留文件夹结构”，成品会放在以被扫描文件夹命名的目录下，并重建其中的子文件夹；同名的多个文件夹会自动编号。“保留原文件日期”把原文件的创建和修改日期写到成品上，写入失败只记日志，不影响成品。
 
@@ -185,6 +187,8 @@ FFmpeg 还会检查开头最多 16 帧是否交替出现黑帧，并抽查画面
 .build/release/jgv-cli check
 .build/release/jgv-cli install-generative-models /path/to/JiGuang-VOSR-CoreML.zip
 .build/release/jgv-cli recommend input.jpg more-inputs.jpg
+.build/release/jgv-cli presets
+.build/release/jgv-cli image input.jpg --preset "照片 2× 自然" --output ~/Pictures
 .build/release/jgv-cli compare input.jpg --output preview-directory
 .build/release/jgv-cli compare-engines input.jpg --model realesrnet-x4plus --seed 42 --output preview-directory
 .build/release/jgv-cli audit-image input.jpg output.png --scale 4 --engine faithful

@@ -28,6 +28,7 @@ case "${0##*/}" in
       *) exit 2 ;;
     esac ;;
   ssh)
+    while [[ "$1" == -o ]]; do shift 2; done
     echo "ssh $*" >> "$ROOT/calls"
     if [[ "$2" == *"mv -f .update.json.tmp"* && "$STATUS" == 200 ]]; then
       cmp "$ROOT/old.json" "$ROOT"/project/dist/update-backups/update-41-*.json
@@ -40,6 +41,7 @@ case "${0##*/}" in
       fi
     fi ;;
   scp)
+    while [[ "$1" == -o ]]; do shift 2; done
     echo "scp $3" >> "$ROOT/calls"
     case "$3" in
       */.update.json.tmp) cp "$2" "$ROOT/served.json" ;;

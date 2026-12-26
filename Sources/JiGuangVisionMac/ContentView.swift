@@ -496,8 +496,8 @@ struct ContentView: View {
                             .accessibilityIdentifier("processing.retryFailures")
                     }
                     if !model.completedOutputs.isEmpty {
-                        Button("在 Finder 中显示全部", action: model.openOutputFolder)
-                            .accessibilityLabel("在 Finder 中显示全部输出")
+                        Button("在访达中显示全部", action: model.openOutputFolder)
+                            .accessibilityLabel("在访达中显示全部输出")
                             .accessibilityIdentifier("outputs.revealAll")
                     }
                 }
@@ -506,7 +506,7 @@ struct ContentView: View {
 
             if !model.completedOutputs.isEmpty {
                 DisclosureGroup("成功输出", isExpanded: $showsCompletedOutputs) {
-                    CompletedOutputsList(completedOutputs: model.completedOutputs, owner: model)
+                    CompletedOutputsList(completedOutputs: model.completedOutputs, selectedCompletedOutput: model.selectedCompletedOutput, owner: model)
                         .equatable()
                 }
                 .font(.caption)

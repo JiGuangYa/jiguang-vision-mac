@@ -359,9 +359,11 @@ struct WorkspaceQueue: View {
                         .accessibilityIdentifier("result.item.\(result.input.lastPathComponent)")
                         .contextMenu {
                             Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([result.output]) }
+                            Button("拷贝") { model.copyFiles([result.output]) }
                             ResultWallpaperMenu(result: result, model: model, fullscreen: fullscreen)
                             Button("从列表移除") { model.removeImageResult(result.id) }
                         }
+                        .onDrag { model.itemProvider(for: result.output) }
                     }
                 }.listStyle(.inset).frame(height: max(60, height - 72))
                     .accessibilityIdentifier("result.list")

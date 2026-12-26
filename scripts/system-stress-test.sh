@@ -153,8 +153,8 @@ expect_conversion() {
 }
 "$ffmpeg" -hide_banner -loglevel error -y \
   -f lavfi -i 'testsrc2=size=320x180:rate=2:duration=1' \
-  -vf format=yuv420p10le -c:v libx265 -pix_fmt yuv420p10le \
-  -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc \
+  -vf format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc \
+  -c:v libx265 -pix_fmt yuv420p10le \
   "$work_dir/input/hdr-10bit.mp4"
 expect_rejection hdr-stop 'HDR' \
   env JGV_RESOURCES_DIR="$resources" "$cli" video-upscale \
