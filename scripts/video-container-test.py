@@ -378,6 +378,16 @@ def _():
     need(result.returncode == 0, (result.stdout + result.stderr).strip()[-300:])
 
 
+@case("omitted-streams")
+def _():
+    """Cover art and timecode are not kept; the log says so instead of losing them silently."""
+    picture = ROOT / "cover.png"; ff("-f", "lavfi", "-i", "color=red:size=80x80", "-frames:v", "1", picture); plain = ROOT / "plain.mp4"; ff(*video(1), *X264, plain)
+    cover = ROOT / "cover.mp4"; ff("-i", plain, "-i", picture, "-map", "0", "-map", "1", "-c", "copy", "-disposition:v:1", "attached_pic", cover)
+    clock = ROOT / "clock.mp4"; ff("-i", plain, "-c", "copy", "-timecode", "01:02:03:00", clock)
+    for s, words in ((cover, "成品不带原有的封面图"), (clock, "成品不带原有的时间码轨"), (plain, None)):
+        o, log = job(f"omitted-{s.stem}", s); frames_ok(o, 24); need(words in log if words else "成品不带" not in log, f"{s.name} 的日志：{log[-300:]}")
+
+
 @case("baseline")
 def _():
     """Sources without subtitles give the same file parameters as the older release."""

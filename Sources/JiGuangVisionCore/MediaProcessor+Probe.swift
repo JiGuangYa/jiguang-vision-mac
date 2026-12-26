@@ -197,7 +197,8 @@ extension MediaProcessor {
                 height: encodedHeight,
                 peakNits: peakNits(in: sideData)
             ),
-            timeline: timeline
+            timeline: timeline,
+            omittedStreams: VideoSourceTraits.omittedStreams(in: streams)
         )
         return MediaProbe(
             width: width,
