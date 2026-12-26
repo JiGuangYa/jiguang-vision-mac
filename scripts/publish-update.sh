@@ -108,6 +108,6 @@ archive_url="${feed_url%/*}/$archive_name"
 curl -fsS --max-time 300 "$archive_url" -o "$work_dir/served.zip"
 [[ "$served_build" == "$build" ]] && cmp -s "$zip_path" "$work_dir/served.zip" \
   || fail "服务器返回的构建号或 ZIP 内容不一致"
-echo "已发布 JiGuang Vision $version（构建 $build）："
+echo "已发布 JiGuang Vision $version 构建 $build"
 echo "  $feed_url"
 echo "  $archive_url"
