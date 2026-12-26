@@ -20,6 +20,7 @@ final class AppModel: ObservableObject {
             swapSelectedQueue(from: oldValue, to: mode)
             closePreview()
             saveSettings()
+            markPresetModifiedIfNeeded()
             refreshModelRecommendation()
             refreshVideoUpscaleEstimate()
         }
@@ -69,6 +70,7 @@ final class AppModel: ObservableObject {
                 refreshVideoUpscaleEstimate()
             }
             saveSettings()
+            markPresetModifiedIfNeeded()
         }
     }
     @Published var toolStatus: ToolchainStatus
@@ -89,7 +91,14 @@ final class AppModel: ObservableObject {
     @Published var showsImageResults = false
     @Published var selectedImageResultID: UUID?
     var wallpaperSetter = WallpaperSetter()
-    @Published var completedOutputs: [URL] = []
+    @Published var selectedCompletedOutput: URL?
+    @Published var completedOutputs: [URL] = [] {
+        didSet {
+            if let selectedCompletedOutput, !completedOutputs.contains(selectedCompletedOutput) {
+                self.selectedCompletedOutput = nil
+            }
+        }
+    }
     @Published var failedItems: [BatchProcessingFailure] = []
     /// Messages waiting to be read, oldest first; the first is on screen.
     /// Changed through `alertMessage` and `dismissAlert(_:)`.
@@ -141,6 +150,14 @@ final class AppModel: ObservableObject {
     var isChangingModelFromRecommendation = false
     var recommendationDismissed = false
     let settingsStore: AppSettingsStore?
+    let presetStore: ProcessingPresetStore
+    @Published var availablePresets: [ProcessingPreset] = []
+    var presetLoadIssue: String?
+    var presetLoadIssueReported = false
+    @Published var selectedPresetID: UUID?
+    @Published var presetIsModified = false
+    var presetUndoSnapshot: (mode: TaskMode, options: ProcessingOptions, selectedPresetID: UUID?)?
+    var isApplyingPreset = false
     let processingSessionStore: ProcessingSessionStore
     let processInstanceLease: ProcessLifetimeLease
     var activeProcessingSession: PendingProcessingSession?
@@ -158,6 +175,7 @@ final class AppModel: ObservableObject {
     var activeProgressMailbox: ProgressUpdateMailbox?
     var isRevertingFrozenConfiguration = false
     var folderDiscoveredInputPaths = Set<String>()
+    var pastedImageFiles: [String: URL] = [:]
     var parkedQueues = ParkedMediaQueues()
     var folderRoots: [URL] = []
     var activeRetryPlan: FailedRetryPlan?
@@ -179,6 +197,10 @@ final class AppModel: ObservableObject {
             .appendingPathComponent("Library/Application Support/JiGuang Vision Mac/models/vosr-coreml", isDirectory: true)
             ?? GenerativeModelInstaller.defaultDestinationURL
         let settingsStore = uiSmokeTestRoot == nil ? AppSettingsStore(defaults: defaults) : nil
+        let presetDirectory = uiSmokeTestRoot?
+            .appendingPathComponent("Library/Application Support/JiGuang Vision Mac", isDirectory: true)
+            .appendingPathComponent("presets.json")
+        let presetStore = ProcessingPresetStore(fileURL: presetDirectory)
         let activeProcessingSessionStore: ProcessingSessionStore
         if !processInstanceLease.isHeld {
             // Do not even evaluate the default store factory: resolving its
@@ -197,6 +219,10 @@ final class AppModel: ObservableObject {
             activeProcessingSessionStore = processingSessionStore()
         }
         self.settingsStore = settingsStore
+        self.presetStore = presetStore
+        let presetLoadReport = presetStore.loadReport()
+        self.availablePresets = presetLoadReport.presets
+        self.presetLoadIssue = presetLoadReport.issue
         // Isolated UI tests keep measured speeds in memory only.
         self.aiCalibration = AIUpscaleCalibrationStore(defaults: uiSmokeTestRoot == nil ? defaults : nil)
         self.processingSessionStore = activeProcessingSessionStore
@@ -250,6 +276,11 @@ final class AppModel: ObservableObject {
             \(message)
             """
         }
+        if let presetLoadIssue, !presetLoadIssueReported {
+            alertMessage = presetLoadIssue
+            presetLoadIssueReported = true
+        }
+        selectMatchingPreset()
     }
 
     @Published var isWaitingForTermination = false
@@ -377,6 +408,9 @@ final class AppModel: ObservableObject {
     func restoreDefaultSettings() {
         guard !isProcessing, allowTaskConfigurationEditing() else { return }
         options = ProcessingOptions()
+        selectedPresetID = nil
+        presetIsModified = false
+        presetUndoSnapshot = nil
         settingsStore?.reset()
         saveSettings()
     }

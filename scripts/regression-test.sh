@@ -561,11 +561,11 @@ env \
 rg -q -- '-fps_mode passthrough -compression_level 1 .*source/%08d\.png' \
   "$test_dir/png-compression-calls.log" \
   || fail "视频画面提取没有使用快速无损 PNG"
-# 仅超分时由编码器直接缩放到目标倍率，不再写一套缩放中间帧。
+# 仅超分时由编码器直接缩放到目标倍率并转为 Rec.709，不再写一套缩放中间帧。
 if rg -q -- 'resized/%08d\.png' "$test_dir/png-compression-calls.log"; then
   fail "仅超分的视频不应再写目标倍率中间帧"
 fi
-rg -q -- '-vf scale=iw\*2/4:ih\*2/4:flags=lanczos,scale=trunc\(iw/2\)\*2:trunc\(ih/2\)\*2 ' \
+rg -q -- '-vf scale=iw\*2/4:ih\*2/4:flags=lanczos,format=gbrp,scale=trunc\(iw/2\)\*2:trunc\(ih/2\)\*2:out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709 ' \
   "$test_dir/png-compression-calls.log" \
   || fail "仅超分的视频没有在编码时缩放到目标倍率"
 # 补帧前 RIFE 需要目标尺寸的帧，这一缩放仍写快速无损 PNG。

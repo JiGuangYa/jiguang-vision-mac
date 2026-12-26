@@ -1,0 +1,165 @@
+import AppKit
+import Foundation
+import CoreGraphics
+import ImageIO
+import JiGuangVisionCore
+
+extension SelfTest {
+    static func runPresetTests(into failures: inout [String]) {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("jgv-presets-\(UUID().uuidString)", isDirectory: true)
+        let file = root.appendingPathComponent("presets.json")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ProcessingPresetStore(fileURL: file)
+        let builtIns = store.builtInPresets()
+        check(builtIns.count == 6 && builtIns.allSatisfy { $0.validationIssue == nil }, "预设内置场景与参数有效", into: &failures)
+        check(store.builtInPresets().map(\.id) == builtIns.map(\.id), "内置预设 ID 固定", into: &failures)
+        let custom = ProcessingPreset(name: "测试预设", mode: .imageUpscale,
+                                      options: ProcessingOptions(scale: 4, outputDirectory: URL(fileURLWithPath: "/tmp/out")),
+                                      reason: "保留原因")
+        check(custom.options.outputDirectory == nil, "预设编码排除输出目录", into: &failures)
+        do {
+            try store.saveCustom(custom)
+            check(store.preset(named: "测试预设") != nil, "自定义预设原子写入后可读取", into: &failures)
+            let exported = root.appendingPathComponent("export.json")
+            try store.export(custom, to: exported)
+            let imported = try store.preset(fromReference: exported.path)
+            check(imported.options.scale == 4, "预设 JSON 可导入导出", into: &failures)
+            let missingIDURL = root.appendingPathComponent("missing-id.json")
+            try Data("{\"name\":\"导入无 ID\",\"mode\":\"imageUpscale\",\"options\":{\"scale\":2}}".utf8).write(to: missingIDURL)
+            let importedMissing = try store.importPreset(from: missingIDURL)
+            let savedEntries = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [[String: Any]] ?? []
+            let savedMissing = savedEntries.first { ($0["name"] as? String) == "导入无 ID" }
+            check(savedMissing?["id"] as? String == importedMissing.id.uuidString && !store.isBuiltIn(importedMissing), "导入预设分配新 ID", into: &failures)
+            let withUnknown = "{\"id\":\"B7B64A72-3E76-4F93-BF23-DA7EA7D76F09\",\"name\":\"未知字段保留\",\"mode\":\"imageUpscale\",\"options\":{\"scale\":2},\"futureSetting\":{\"x\":1}}"
+            try Data("[\(withUnknown)]".utf8).write(to: file)
+            let future = try JSONDecoder().decode(ProcessingPreset.self, from: Data(withUnknown.utf8))
+            try store.saveCustom(future, replacingID: future.id)
+            let rewritten = String(decoding: try Data(contentsOf: file), as: UTF8.self)
+            check(rewritten.contains("futureSetting"), "更新预设保留未知字段", into: &failures)
+        } catch { check(false, "预设 JSON 导入导出与未知字段保留", into: &failures) }
+        try? Data("[{\"name\":\"旧无 ID\",\"mode\":\"imageUpscale\",\"options\":{\"scale\":2}}]".utf8).write(to: file)
+        let stableFirst = store.preset(named: "旧无 ID")?.id
+        let stableSecond = store.preset(named: "旧无 ID")?.id
+        check(stableFirst != nil && stableFirst == stableSecond, "旧无 ID 预设读取 ID 稳定", into: &failures)
+        if let stableFirst {
+            try? store.deleteCustom(id: stableFirst)
+            check(store.preset(named: "旧无 ID") == nil, "旧无 ID 预设可删除", into: &failures)
+        }
+        try? Data("[{\"id\":\"A7B64A72-3E76-4F93-BF23-DA7EA7D76F01\",\"name\":\"改名内置副本\",\"mode\":\"imageUpscale\",\"options\":{\"scale\":2}}]".utf8).write(to: file)
+        if let copiedBuiltIn = store.preset(named: "改名内置副本") {
+            check(!store.isBuiltIn(copiedBuiltIn), "旧内置 ID 条目读取为可管理自定义预设", into: &failures)
+            let renamed = ProcessingPreset(id: copiedBuiltIn.id, name: "内置副本二次改名", mode: copiedBuiltIn.mode, options: copiedBuiltIn.options)
+            try? store.saveCustom(renamed, replacingID: copiedBuiltIn.id)
+            check(store.preset(named: "内置副本二次改名")?.id == copiedBuiltIn.id, "旧内置 ID 条目可改名", into: &failures)
+            try? store.deleteCustom(id: copiedBuiltIn.id)
+            check(store.preset(named: "内置副本二次改名") == nil, "旧内置 ID 条目可删除", into: &failures)
+        } else { check(false, "旧内置 ID 条目读取为可管理自定义预设", into: &failures) }
+        let nested = "[{\"id\":\"B7B64A72-3E76-4F93-BF23-DA7EA7D76F19\",\"name\":\"嵌套未知\",\"mode\":\"imageUpscale\",\"options\":{\"scale\":2,\"futureOption\":123}}]"
+        try? Data(nested.utf8).write(to: file)
+        if let nestedPreset = store.preset(named: "嵌套未知") {
+            let updatedNested = ProcessingPreset(id: nestedPreset.id, name: nestedPreset.name, mode: nestedPreset.mode, options: ProcessingOptions(scale: 4))
+            try? store.saveCustom(updatedNested, replacingID: nestedPreset.id)
+            let nestedText = String(decoding: (try? Data(contentsOf: file)) ?? Data(), as: UTF8.self)
+            check(nestedText.contains("futureOption") && nestedText.contains("\"scale\" : 4") || nestedText.contains("\"scale\": 4"), "更新预设保留 options 未知字段", into: &failures)
+        }
+        do {
+            let carried = root.appendingPathComponent("carried.json")
+            try Data("{\"name\":\"带输出目录\",\"mode\":\"imageUpscale\",\"options\":{\"scale\":3,\"outputDirectory\":\"file:///tmp/out/\"}}".utf8).write(to: carried)
+            let imported = try store.importPreset(from: carried)
+            let reread = store.preset(named: "带输出目录")
+            check(reread?.id == imported.id && reread?.options.scale == 3 && reread?.options.outputDirectory == nil,
+                  "带输出目录的预设导入后仍可读取", into: &failures)
+        } catch { check(false, "带输出目录的预设导入后仍可读取", into: &failures) }
+        var personal = ProcessingOptions(scale: 2, outputDirectory: URL(fileURLWithPath: "/tmp/mine"))
+        personal.outputNaming.nameTemplate = "{name}-{date}"
+        let recipe = ProcessingPreset(name: "命名测试", mode: .imageUpscale, options: personal)
+        check(recipe.options.outputNaming == ProcessingOptions().outputNaming, "预设不保存命名设置", into: &failures)
+        let applied = builtIns[1].applying(to: personal)
+        check(applied.scale == 4 && applied.outputNaming == personal.outputNaming && applied.outputDirectory == personal.outputDirectory,
+              "套用预设保留输出目录与命名设置", into: &failures)
+        check(builtIns[5].options.interpolationSettings.target == .fps60 && !builtIns[5].options.interpolationSettings.isSlowMotion,
+              "“流畅 60 帧”以 60 fps 为目标", into: &failures)
+        let missing = try? JSONDecoder().decode(ProcessingPreset.self, from: Data("{\"name\":\"缺字段\",\"mode\":\"imageUpscale\",\"options\":{\"scale\":3}}".utf8))
+        check(missing?.options.scale == 3 && missing?.options.preserveMetadata == true, "缺少字段使用默认值", into: &failures)
+        let unknown = try? JSONDecoder().decode(ProcessingPreset.self, from: Data("{\"name\":\"未知字段\",\"mode\":\"imageUpscale\",\"newField\":42}".utf8))
+        check(unknown != nil, "未知预设字段被忽略", into: &failures)
+        try? Data("[{\"name\":\"坏条目\"},{\"name\":\"健康\",\"mode\":\"imageUpscale\",\"options\":{\"scale\":2}}]".utf8).write(to: file)
+        check(store.preset(named: "健康") != nil && store.load().count == 7, "单个损坏预设不影响其他预设", into: &failures)
+        do {
+            let rename = ProcessingPreset(name: "改名 A", mode: .imageUpscale, options: ProcessingOptions())
+            try store.saveCustom(rename)
+            let conflict = ProcessingPreset(id: rename.id, name: builtIns[0].name, mode: rename.mode, options: rename.options)
+            do { try store.saveCustom(conflict, replacingID: rename.id); check(false, "改名拒绝同名预设", into: &failures) }
+            catch { check((error as? ProcessingPresetError).map { if case .duplicateName = $0 { true } else { false } } == true, "改名拒绝同名预设", into: &failures) }
+        } catch { check(false, "改名拒绝同名预设", into: &failures) }
+        try? Data("not-json".utf8).write(to: file)
+        do {
+            let next = ProcessingPreset(name: "损坏后新增", mode: .imageUpscale, options: ProcessingOptions())
+            try store.saveCustom(next)
+            let backups = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil))?.filter { $0.lastPathComponent.contains("corrupt-") } ?? []
+            check(!backups.isEmpty && store.preset(named: "损坏后新增") != nil, "整体损坏文件先备份再写入", into: &failures)
+        } catch { check(false, "整体损坏文件先备份再写入", into: &failures) }
+        try? Data(repeating: 0, count: ProcessingPresetStore.maximumFileBytes + 1).write(to: file)
+        check(store.load().count == 6, "超大预设文件被拒绝读取", into: &failures)
+
+        check(PasteboardIntake.classify(PasteboardSnapshot(fileURLs: [URL(string: "https://example.com/a.png")!], imageData: Data([1]), textPresent: true)) == .image,
+              "HTTP 链接加图片数据优先识别图片", into: &failures)
+        check(PasteboardIntake.classify(PasteboardSnapshot(fileURLs: [URL(fileURLWithPath: "/tmp/a.png"), URL(fileURLWithPath: "/tmp/b.png")])) == .files([URL(fileURLWithPath: "/tmp/a.png"), URL(fileURLWithPath: "/tmp/b.png")]),
+              "多文件粘贴识别文件 URL", into: &failures)
+        check(PasteboardIntake.classify(PasteboardSnapshot(textPresent: true)) == .text, "纯文本粘贴不入队", into: &failures)
+        check(PasteboardIntake.classify(PasteboardSnapshot()) == .empty, "空剪贴板识别为空", into: &failures)
+        check(PasteboardIntake.fileURLsOnly([URL(fileURLWithPath: "/tmp/folder", isDirectory: true), URL(string: "https://example.com")!]).count == 1,
+              "服务和粘贴过滤非文件 URL", into: &failures)
+        let tiff = makeMultiFrameTIFF()
+        check(tiff.flatMap(PasteboardIntake.largestImageFrame)?.index == 1, "多分辨率 TIFF 选择像素最多的帧", into: &failures)
+        runPasteboardReadingTests(tiff: tiff, folder: root, into: &failures)
+    }
+
+    /// Reads real but privately named pasteboards; the general one is untouched.
+    private static func runPasteboardReadingTests(tiff: Data?, folder: URL, into failures: inout [String]) {
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("com.jiguang.visionmac.selftest.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        func action(_ items: [NSPasteboardWriting]) -> PasteboardIntakeAction {
+            pasteboard.clearContents()
+            if !items.isEmpty { pasteboard.writeObjects(items) }
+            return PasteboardIntake.classify(PasteboardSnapshot(reading: pasteboard))
+        }
+        func item(_ contents: [(NSPasteboard.PasteboardType, Data)]) -> NSPasteboardItem {
+            let item = NSPasteboardItem()
+            for (type, data) in contents { item.setData(data, forType: type) }
+            return item
+        }
+        guard let tiff, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else {
+            check(false, "剪贴板测试素材可生成", into: &failures)
+            return
+        }
+        let first = folder.appendingPathComponent("a.png"), second = folder.appendingPathComponent("b.mov")
+        check(action([]) == .empty, "读取空剪贴板", into: &failures)
+        check(action(["一段文字" as NSString]) == .text, "读取纯文本剪贴板", into: &failures)
+        check(action([first as NSURL, second as NSURL]) == .files([first, second]), "读取多个文件", into: &failures)
+        check(action([folder as NSURL]) == .files([folder]) || action([folder as NSURL]) == .files([URL(fileURLWithPath: folder.path, isDirectory: true)]),
+              "读取文件夹", into: &failures)
+        check(action([item([(.png, png)])]) == .image, "读取 PNG", into: &failures)
+        check(action([item([(.png, png), (.tiff, tiff)])]) == .image
+              && PasteboardSnapshot(reading: pasteboard).imageData.flatMap(PasteboardIntake.largestImageFrame)?.pixels == 4,
+              "多种编码并存时取像素最多的一份", into: &failures)
+        check(action([item([(.URL, Data("https://example.com/a.png".utf8)), (.string, Data("https://example.com/a.png".utf8)), (.png, png)])]) == .image,
+              "网页图片优先于链接", into: &failures)
+        check(action([item([(.init("com.jiguang.selftest.unknown"), Data([1]))])]) == .unsupported, "未知内容给出说明", into: &failures)
+    }
+}
+
+private func makeMultiFrameTIFF() -> Data? {
+    let destinationData = NSMutableData()
+    guard let destination = CGImageDestinationCreateWithData(destinationData, "public.tiff" as CFString, 2, nil) else { return nil }
+    func image(width: Int, height: Int) -> CGImage? {
+        let bytes = Data(repeating: 180, count: width * height * 4)
+        guard let provider = CGDataProvider(data: bytes as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue), provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    }
+    guard let small = image(width: 1, height: 1), let large = image(width: 2, height: 2) else { return nil }
+    CGImageDestinationAddImage(destination, small, nil)
+    CGImageDestinationAddImage(destination, large, nil)
+    guard CGImageDestinationFinalize(destination) else { return nil }
+    return destinationData as Data
+}

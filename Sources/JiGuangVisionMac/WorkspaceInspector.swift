@@ -724,9 +724,11 @@ private struct InspectorForm: View {
 
     private var settingsHeaderActions: some View {
         HStack(spacing: 8) {
-            Label("自动保存", systemImage: "checkmark.icloud")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            PresetMenu(model: model)
+            if model.presetIsModified {
+                Text("已修改").font(.caption).foregroundStyle(.orange)
+                    .accessibilityIdentifier("settings.presetModified")
+            }
             if model.isTaskConfigurationFrozen {
                 Label("续跑配置已锁定", systemImage: "lock.fill")
                     .font(.caption.weight(.medium))
@@ -851,4 +853,55 @@ private struct InspectorForm: View {
         return "版本 \(version)（构建 \(build)）"
     }
 
+}
+
+private struct PresetMenu: View {
+    @ObservedObject var model: AppModel
+
+    private var selectedIsCustom: Bool {
+        guard let selected = model.selectedPreset else { return false }
+        return !model.presetStore.isBuiltIn(selected)
+    }
+
+    var body: some View {
+        Menu {
+            presetChoices
+            Divider()
+            Button("保存当前设置为预设…", action: model.promptSaveCurrentPreset)
+            if selectedIsCustom, let selected = model.selectedPreset {
+                Button("更新当前预设") { _ = model.updateSelectedPreset() }
+                Button("重命名当前预设…") { model.promptRenamePreset(selected) }
+                Button("导出当前预设…") { model.exportPreset(selected) }
+                Button("删除当前预设", role: .destructive) { model.deletePreset(selected) }
+            }
+            Button("导入预设…", action: model.importPreset)
+            if model.presetUndoSnapshot != nil {
+                Divider()
+                Button("撤销套用", action: model.undoPresetApplication)
+            }
+        } label: {
+            Label(model.selectedPreset?.name ?? "预设", systemImage: model.presetIsModified ? "pencil" : "slider.horizontal.3")
+                .font(.caption.weight(.medium))
+        }
+        .menuStyle(.borderlessButton)
+        .accessibilityLabel("处理预设")
+        .accessibilityValue(model.selectedPreset.map { $0.name + (model.presetIsModified ? "，已修改" : "") } ?? "自定义")
+        .accessibilityIdentifier("settings.presets")
+    }
+
+    @ViewBuilder
+    private var presetChoices: some View {
+        ForEach(model.availablePresets) { preset in
+            Button {
+                model.applyPreset(preset)
+            } label: {
+                if preset.id == model.selectedPresetID && !model.presetIsModified {
+                    Label(preset.name, systemImage: "checkmark")
+                } else {
+                    Text(preset.name)
+                }
+            }
+            .help(preset.reason ?? "")
+        }
+    }
 }

@@ -368,7 +368,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         mode == .imageUpscale && imageEngine == .generative
     }
 
-    private enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case imageOutputSizing, imageOutputFormat, imageOutputQuality
         case imageEngine, scale, interpolationFactor, interpolationSettings, model, tileSize, outputDirectory
         case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata

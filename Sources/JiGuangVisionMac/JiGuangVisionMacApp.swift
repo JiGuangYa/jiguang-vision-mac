@@ -35,11 +35,12 @@ enum JiGuangInstanceLease {
 }
 
 @MainActor
-final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
+final class JiGuangApplicationDelegate: NSResponder, NSApplicationDelegate, NSUserInterfaceValidations {
     private weak var model: AppModel?
     private weak var updateController: UpdateController?
     private var pendingURLs: [URL] = []
     private var terminationIsWaitingForWork = false
+    private var serviceProvider: JiGuangServiceProvider?
     private let instanceLease = JiGuangInstanceLease.shared
 
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -71,6 +72,14 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
             forEventClass: AEEventClass(kCoreEventClass),
             andEventID: AEEventID(kAEOpenDocuments)
         )
+        // Unlike an opened document, a service call does not bring the app forward.
+        let provider = JiGuangServiceProvider { [weak self] urls in
+            guard let self else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            self.application(NSApp, open: urls)
+        }
+        serviceProvider = provider
+        NSApp.servicesProvider = provider
 
         guard let instanceLeaseError = instanceLease.acquisitionError else { return }
         let alert = NSAlert()
@@ -91,6 +100,26 @@ final class JiGuangApplicationDelegate: NSObject, NSApplicationDelegate {
         let urls = pendingURLs
         pendingURLs.removeAll()
         model.openExternalURLs(urls)
+    }
+
+    // Paste and copy reach this delegate only when nothing in the window, such
+    // as a text field, handles them first.
+    @objc func paste(_ sender: Any?) {
+        _ = model?.pasteFromPasteboard()
+    }
+
+    @objc func copy(_ sender: Any?) {
+        model?.copyCurrentSelection()
+    }
+
+    /// SwiftUI's own delegate stands between AppKit and this one. It forwards
+    /// this method but not `validateMenuItem`, which would never be called.
+    func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        switch item.action {
+        case #selector(paste(_:)): model?.isProcessing == false && model?.isTaskConfigurationFrozen == false
+        case #selector(copy(_:)): model?.copyableSelectionURL != nil
+        default: true
+        }
     }
 
     @objc private func handleOpenDocumentsEvent(
@@ -256,6 +285,9 @@ struct JiGuangVisionMacApp: App {
                 Button("选择文件夹…") { model.chooseFolder() }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
                     .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen)
+                Button("粘贴素材") { model.pasteFromPasteboard() }
+                    .disabled(model.isProcessing || model.isTaskConfigurationFrozen)
+                    .accessibilityIdentifier("queue.paste")
                 Divider()
                 Button("智能局部对比") { model.generatePreview() }
                     .keyboardShortcut("p", modifiers: [.command, .option])

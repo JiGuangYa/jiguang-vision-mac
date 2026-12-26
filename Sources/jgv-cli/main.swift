@@ -60,6 +60,17 @@ struct JiGuangVisionCLI {
                 FileHandle.standardError.write(Data(("警告：模型虽已安装，但需要注意：\(warning)\n").utf8))
             }
 
+        case "presets":
+            let store = ProcessingPresetStore()
+            let report = store.loadReport()
+            if let issue = report.issue {
+                FileHandle.standardError.write(Data(("警告：\(issue)\n").utf8))
+            }
+            for preset in report.presets {
+                let kind = store.isBuiltIn(preset) ? "内置" : "自定义"
+                print("\(preset.name)\t\(kind)\t\(preset.mode.rawValue)")
+            }
+
         case "check":
             let status = ToolLocator.discover()
             print("FFmpeg: \(status.ffmpeg?.path ?? "缺少")")
@@ -345,7 +356,18 @@ struct JiGuangVisionCLI {
     }
 
     private static func parseOptions(_ arguments: [String], mode: TaskMode) throws -> ProcessingOptions {
+        var optionArguments = arguments
         var options = ProcessingOptions()
+        if let presetIndex = optionArguments.firstIndex(of: "--preset") {
+            guard presetIndex + 1 < optionArguments.count else { throw CLIError("--preset 缺少名称或文件") }
+            let reference = optionArguments[presetIndex + 1]
+            let preset: ProcessingPreset
+            do { preset = try ProcessingPresetStore().preset(fromReference: reference) }
+            catch { throw CLIError(error.localizedDescription) }
+            guard preset.mode == mode else { throw CLIError("预设“\(preset.name)”用于 \(preset.mode.title)，不能用于当前任务") }
+            options = preset.options
+            optionArguments.removeSubrange(presetIndex...presetIndex + 1)
+        }
         var displayTarget: DisplayTarget?
         var displayFit: DisplayFit?
         var explicitScale: Int?
@@ -358,8 +380,8 @@ struct JiGuangVisionCLI {
         var sawSlowMotion = false
         var sawFPSFactor = false
         var index = 0
-        while index < arguments.count {
-            let flag = arguments[index]
+        while index < optionArguments.count {
+            let flag = optionArguments[index]
             if flag == "--protect-text" {
                 usedPhotoFidelityOption = flag
                 options.protectImageText = true
@@ -395,8 +417,8 @@ struct JiGuangVisionCLI {
                 index += 1
                 continue
             }
-            guard index + 1 < arguments.count else { throw CLIError("\(flag) 缺少值") }
-            let value = arguments[index + 1]
+            guard index + 1 < optionArguments.count else { throw CLIError("\(flag) 缺少值") }
+            let value = optionArguments[index + 1]
             switch flag {
             case "--long-edge", "--short-edge", "--width", "--height":
                 guard mode == .imageUpscale else { throw CLIError("\(flag) 仅支持图片任务") }
@@ -464,6 +486,7 @@ struct JiGuangVisionCLI {
                     throw CLIError("--target-fps 仅支持 60 或 120，且只用于视频补帧")
                 }
                 options.interpolationSettings.target = value == "60" ? .fps60 : .fps120
+                if !sawSlowMotion { options.interpolationSettings.slowMotionFactor = 1 }
                 sawTargetFPS = true
             case "--interpolation-engine":
                 guard mode.performsInterpolation, let engine = InterpolationEngine(rawValue: value) else {
@@ -476,6 +499,7 @@ struct JiGuangVisionCLI {
                     throw CLIError("--slow-motion 必须是 2、4 或 8")
                 }
                 options.interpolationSettings.slowMotionFactor = factor
+                if !sawTargetFPS { options.interpolationSettings.target = .factor }
                 sawSlowMotion = true
             case "--model":
                 guard let model = UpscaleModel(rawValue: value) else { throw CLIError("未知模型：\(value)") }
@@ -517,6 +541,9 @@ struct JiGuangVisionCLI {
             options.imageOutputSizing = customSizing
         } else if displayFit != nil {
             throw CLIError("--display-fit 需要 --fit-display")
+        } else if explicitScale != nil {
+            // An explicit scale also replaces a pixel size that came from a preset.
+            options.imageOutputSizing = .scale
         }
         if sawTargetFPS && sawFPSFactor { throw CLIError("--target-fps 不能与 --fps-factor 同时使用") }
         if sawTargetFPS && sawSlowMotion { throw CLIError("--target-fps 不能与 --slow-motion 同时使用") }
@@ -552,6 +579,7 @@ struct JiGuangVisionCLI {
 
           jgv-cli version
           jgv-cli check
+          jgv-cli presets
           jgv-cli install-generative-models <VOSR ZIP 或目录>
           jgv-cli probe <视频>
           jgv-cli recommend <图片或视频> [更多同类素材…]
@@ -560,13 +588,13 @@ struct JiGuangVisionCLI {
           jgv-cli audit-image <原图> <输出> --scale 1|2|3|4 [--engine faithful|generative]
           jgv-cli batch-image <图片或文件夹> [更多输入…] -- [图片处理选项]
           jgv-cli audit-video <原片> <输出> --scale 1|2|3|4 --expected-fps FPS [--expected-frames 数量]
-          jgv-cli image <图片> [--engine faithful|generative] [--scale 2|3|4] [--model 模型] [--output 目录]
+          jgv-cli image <图片> [--preset 名称或 JSON 文件] [--engine faithful|generative] [--scale 2|3|4] [--model 模型] [--output 目录]
           图片尺寸：--fit-display WxH|4k|5k|6k [--display-fit fill|fit]，或 --long-edge/--short-edge/--width/--height 像素（与 --scale 互斥）
           输出：--name-template 模板 [--preserve-folders] [--preserve-dates]
           模板变量：{name} {model} {scale} {width} {height} {date} {time} {mode} {fps}；其他写法按原样保留
-          jgv-cli video-upscale <视频> [选项]
-          jgv-cli interpolate <视频> [--fps-factor 2|4 | --target-fps 60|120] [--interpolation-engine rife|system] [--slow-motion 2|4|8] [选项]
-          jgv-cli enhance <视频> [--scale 2|3|4] [--fps-factor 2|4 | --target-fps 60|120] [--interpolation-engine rife|system] [--slow-motion 2|4|8] [选项]
+          jgv-cli video-upscale <视频> [--preset 名称或 JSON 文件] [选项]
+          jgv-cli interpolate <视频> [--preset 名称或 JSON 文件] [--fps-factor 2|4 | --target-fps 60|120] [--interpolation-engine rife|system] [--slow-motion 2|4|8] [选项]
+          jgv-cli enhance <视频> [--preset 名称或 JSON 文件] [--scale 2|3|4] [--fps-factor 2|4 | --target-fps 60|120] [--interpolation-engine rife|system] [--slow-motion 2|4|8] [选项]
 
         模型：realesrgan-x4plus | realesrnet-x4plus | photo-fast | realesr-animevideov3 | realesrgan-x4plus-anime
         图片输出（image / batch-image）：
