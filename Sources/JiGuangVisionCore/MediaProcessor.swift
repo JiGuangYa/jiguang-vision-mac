@@ -371,7 +371,15 @@ public final class MediaProcessor: @unchecked Sendable {
     ) -> URL {
         let directory = options.outputNaming.outputDirectory(for: input, override: options.outputDirectory)
         let base = outputBaseName(for: input, mode: mode, options: options, width: width, height: height, fps: fps)
-        let ext = mode.expectsImages ? options.imageOutputFormat.fileExtension : "mp4"
+        let ext: String
+        if mode.expectsImages {
+            ext = options.imageOutputFormat.fileExtension
+        } else {
+            // A synchronous preview cannot probe all subtitle tracks. Explicit
+            // MKV is exact, while auto keeps the legacy MP4 preview until the
+            // input analysis selects a container.
+            ext = options.videoContainerSettings.container == .mkv ? "mkv" : "mp4"
+        }
         return directory.appendingPathComponent(base).appendingPathExtension(ext)
     }
 

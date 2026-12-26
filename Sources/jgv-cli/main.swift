@@ -417,6 +417,12 @@ struct JiGuangVisionCLI {
                 index += 1
                 continue
             }
+            if flag == "--no-subtitles" {
+                guard !mode.expectsImages else { throw CLIError("--no-subtitles 仅用于视频") }
+                options.videoContainerSettings.preserveSubtitles = false
+                index += 1
+                continue
+            }
             guard index + 1 < optionArguments.count else { throw CLIError("\(flag) 缺少值") }
             let value = optionArguments[index + 1]
             switch flag {
@@ -529,6 +535,11 @@ struct JiGuangVisionCLI {
             case "--video-quality":
                 guard let quality = VideoQuality(rawValue: value) else { throw CLIError("未知视频质量：\(value)") }
                 options.videoQuality = quality
+            case "--container":
+                guard !mode.expectsImages, let container = VideoOutputContainer(rawValue: value) else {
+                    throw CLIError("--container 仅支持视频，值为 auto|mp4|mkv")
+                }
+                options.videoContainerSettings.container = container
             default: throw CLIError("未知选项：\(flag)")
             }
             index += 2
@@ -611,6 +622,8 @@ struct JiGuangVisionCLI {
           --tta
           --codec automatic|hevc|h264
           --video-quality compact|balanced|high
+          --container auto|mp4|mkv（默认 auto）
+          --no-subtitles（视频：不保留字幕与字体附件）
           --deinterlace auto|off（隔行视频，默认 auto）
           --hdr sdr|stop（HDR 视频转换为 SDR 或停止，默认 sdr）
           --strip-metadata（仅用于视频，图片任务暂不支持）

@@ -75,6 +75,8 @@ public struct DiagnosticProcessingSummary: Sendable, Equatable {
     public let videoCodec: VideoCodec
     public let videoQuality: VideoQuality
     public let preserveMetadata: Bool
+    public let videoContainer: VideoOutputContainer
+    public let preserveSubtitles: Bool
     public let generativeSeed: Int
     public let generativeColorAlignment: GenerativeColorAlignment
 
@@ -96,6 +98,8 @@ public struct DiagnosticProcessingSummary: Sendable, Equatable {
         videoCodec = options.videoCodec
         videoQuality = options.videoQuality
         preserveMetadata = options.preserveMetadata
+        videoContainer = options.videoContainerSettings.container
+        preserveSubtitles = options.videoContainerSettings.preserveSubtitles
         generativeSeed = options.generativeSeed
         generativeColorAlignment = options.generativeColorAlignment
     }

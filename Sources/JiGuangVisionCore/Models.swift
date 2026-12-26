@@ -249,6 +249,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     public var videoCodec: VideoCodec
     public var videoQuality: VideoQuality
     public var preserveMetadata: Bool
+    public var videoContainerSettings: VideoContainerSettings
     public var generativeSeed: Int
     public var generativeColorAlignment: GenerativeColorAlignment
     /// 1 keeps the existing AI output; 0 uses only interpolation of the source.
@@ -274,6 +275,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         videoCodec: VideoCodec = .automatic,
         videoQuality: VideoQuality = .balanced,
         preserveMetadata: Bool = true,
+        videoContainerSettings: VideoContainerSettings = VideoContainerSettings(),
         generativeSeed: Int = 42,
         generativeColorAlignment: GenerativeColorAlignment = .adaptive,
         imageAIStrength: Double = 1,
@@ -297,6 +299,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.videoCodec = videoCodec
         self.videoQuality = videoQuality
         self.preserveMetadata = preserveMetadata
+        self.videoContainerSettings = videoContainerSettings
         self.generativeSeed = generativeSeed
         self.generativeColorAlignment = generativeColorAlignment
         self.imageAIStrength = imageAIStrength
@@ -371,7 +374,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey, CaseIterable {
         case imageOutputSizing, imageOutputFormat, imageOutputQuality
         case imageEngine, scale, interpolationFactor, interpolationSettings, model, tileSize, outputDirectory
-        case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata
+        case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata, videoContainerSettings
         case generativeSeed, generativeColorAlignment
         case imageAIStrength, protectImageText, imageProtectionSelections, outputNaming
         case videoInputHandling
@@ -394,6 +397,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         videoCodec = try values.decodeIfPresent(VideoCodec.self, forKey: .videoCodec) ?? .automatic
         videoQuality = try values.decodeIfPresent(VideoQuality.self, forKey: .videoQuality) ?? .balanced
         preserveMetadata = try values.decodeIfPresent(Bool.self, forKey: .preserveMetadata) ?? true
+        videoContainerSettings = try values.decodeIfPresent(VideoContainerSettings.self, forKey: .videoContainerSettings) ?? VideoContainerSettings()
         generativeSeed = try values.decodeIfPresent(Int.self, forKey: .generativeSeed) ?? 42
         generativeColorAlignment = try values.decodeIfPresent(GenerativeColorAlignment.self, forKey: .generativeColorAlignment) ?? .adaptive
         // Old settings and recovery recipes must retain their original output.
@@ -520,6 +524,10 @@ public struct MediaProbe: Sendable, Equatable {
     public let estimatedAudioDurationIndices: Set<Int>
     public let audioStreamStartTimes: [Double]
     public let audioStreamCodecs: [String]
+    public let subtitleTracks: [VideoSubtitleTrack]
+    public let attachments: [VideoAttachmentInfo]
+    public let chapterCount: Int
+    public let videoHasClosedCaptions: Bool
     /// Orientation, pixel shape, fields, colour and timing of the video
     /// stream. `width`, `height` and `fps` above already include them.
     public let source: VideoSourceTraits
@@ -539,6 +547,10 @@ public struct MediaProbe: Sendable, Equatable {
         audioStreamDurations: [Double] = [],
         audioStreamStartTimes: [Double] = [],
         audioStreamCodecs: [String] = [],
+        subtitleTracks: [VideoSubtitleTrack] = [],
+        attachments: [VideoAttachmentInfo] = [],
+        chapterCount: Int = 0,
+        videoHasClosedCaptions: Bool = false,
         estimatedAudioDurationIndices: Set<Int> = [],
         source: VideoSourceTraits = VideoSourceTraits()
     ) {
@@ -555,6 +567,10 @@ public struct MediaProbe: Sendable, Equatable {
         self.estimatedAudioDurationIndices = estimatedAudioDurationIndices
         self.audioStreamStartTimes = audioStreamStartTimes
         self.audioStreamCodecs = audioStreamCodecs
+        self.subtitleTracks = subtitleTracks
+        self.attachments = attachments
+        self.chapterCount = chapterCount
+        self.videoHasClosedCaptions = videoHasClosedCaptions
         self.source = source
     }
 }
