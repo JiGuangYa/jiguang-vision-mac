@@ -49,12 +49,19 @@ extension MediaProcessor {
         guard let data = output.data(using: .utf8),
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let streams = json["streams"] as? [[String: Any]],
-              let video = streams.first(where: { ($0["codec_type"] as? String) == "video" }) else {
+              let (streamOrdinal, video) = streams
+                  .filter({ ($0["codec_type"] as? String) == "video" }).enumerated()
+                  .first(where: { numberInt(($0.element["disposition"] as? [String: Any])?["attached_pic"]) == 0 })
+                  .map({ ($0.offset, $0.element) }) else {
             throw ProcessorError.invalidMedia(input.lastPathComponent)
         }
         let format = json["format"] as? [String: Any]
-        let width = numberInt(video["width"])
-        let height = numberInt(video["height"])
+        let encodedWidth = numberInt(video["width"])
+        let encodedHeight = numberInt(video["height"])
+        let sideData = (video["side_data_list"] as? [[String: Any]]) ?? []
+        let orientation = VideoOrientation(displayMatrix: Self.displayMatrix(in: sideData))
+        let width = orientation.swapsDimensions ? encodedHeight : encodedWidth
+        let height = orientation.swapsDimensions ? encodedWidth : encodedHeight
         let averageFrameRate = (video["avg_frame_rate"] as? String) ?? "0/1"
         let realFrameRate = (video["r_frame_rate"] as? String) ?? averageFrameRate
         let averageFPS = Self.parseRate(averageFrameRate)
@@ -68,7 +75,7 @@ extension MediaProcessor {
         guard averageFPS.isFinite, realFPS.isFinite else {
             throw Self.invalidVideoNumbers("帧率必须为有限数值")
         }
-        let fps = averageFPS > 0 ? averageFPS : realFPS
+        var fps = averageFPS > 0 ? averageFPS : realFPS
         // Matroska/WebM keep per-stream durations only in tags. The container
         // duration also covers a longer audio track, which overstated the
         // frame estimate and planned video chunks past the last frame.
@@ -81,7 +88,7 @@ extension MediaProcessor {
         let formatDuration = try numberDouble(format?["duration"]).map(Self.checkedDuration)
         let duration = try streamDuration(video) ?? formatDuration ?? 0
         let reportedFrames = numberInt(video["nb_frames"])
-        let frameCount: Int
+        var frameCount: Int
         if reportedFrames > 0 {
             frameCount = reportedFrames
         } else if let estimate = Self.roundedFrameCount(duration * fps) {
@@ -104,30 +111,66 @@ extension MediaProcessor {
             averageFrameRate: averageFrameRate,
             realFrameRate: realFrameRate
         )
-        let sampledTimestampsReportVFR = metadataReportsVFR
-            ? false
-            : try await sampledVideoHasVariableFrameRate(
+        if let issue = Self.videoInputRejection(
+            lacksViewableBaseLayer: Self.lacksViewableBaseLayer(in: sideData),
+            subtitleStreamCount: subtitleStreamCount
+        ) {
+            throw ProcessorError.invalidMedia(issue)
+        }
+        var timeline: VariableFrameTimeline?
+        let looksVariable = if metadataReportsVFR { true } else {
+            try await sampledVideoHasVariableFrameRate(
                 input,
                 ffprobe: ffprobe,
                 nominalFrameRate: fps,
                 duration: duration,
-                expectedFrameCount: frameCount
+                expectedFrameCount: frameCount,
+                streamOrdinal: streamOrdinal
             )
-        if let issue = Self.videoInputCompatibilityIssue(
-            pixelFormat: (video["pix_fmt"] as? String) ?? "",
-            bitsPerRawSample: max(
-                numberInt(video["bits_per_raw_sample"]),
-                numberInt(video["bits_per_component"])
-            ),
-            colorTransfer: (video["color_transfer"] as? String) ?? "",
-            colorPrimaries: (video["color_primaries"] as? String) ?? "",
-            averageFrameRate: averageFrameRate,
-            realFrameRate: realFrameRate,
-            subtitleStreamCount: subtitleStreamCount,
-            hasVariableFrameTimestamps: sampledTimestampsReportVFR
-        ) {
-            throw ProcessorError.invalidMedia(issue)
         }
+        // MP4 and MOV count stored frames, including those an edit list hides
+        // in a trimmed clip. The duration covers visible frames only.
+        let hidesFrames = reportedFrames > 0 && duration > 0 && abs(duration * fps - Double(reportedFrames)) > 0.5
+        if looksVariable || hidesFrames {
+            let (timestamps, untimedCount) = try await visibleFrameTimes(input, ffprobe: ffprobe, streamOrdinal: streamOrdinal)
+            let isComplete = untimedCount == 0 && !timestamps.isEmpty
+            if !looksVariable {
+                if isComplete { frameCount = timestamps.count }
+            } else if !isComplete {
+                throw ProcessorError.invalidMedia("视频缺少完整的时间戳，无法重建恒定帧率。请先导出恒定帧率（CFR）副本后再处理。")
+            } else if let constant = VariableFrameTimeline.constantFrameRate(of: timestamps, reported: fps) {
+                fps = constant
+                frameCount = timestamps.count
+            } else if let rebuilt = VariableFrameTimeline(timestamps: timestamps, endTime: videoStartTime + duration) {
+                timeline = rebuilt
+                fps = rebuilt.frameRate
+                frameCount = rebuilt.frameCount
+            } else {
+                throw ProcessorError.invalidMedia("视频的时间戳无效，无法重建恒定帧率。请先导出恒定帧率（CFR）副本后再处理。")
+            }
+        }
+        let pixelAspect = VideoSourceTraits.pixelAspect(
+            video["sample_aspect_ratio"] as? String, swapped: orientation.swapsDimensions
+        )
+        let source = VideoSourceTraits(
+            streamOrdinal: streamOrdinal,
+            orientation: orientation,
+            pixelAspectWidth: pixelAspect.width,
+            pixelAspectHeight: pixelAspect.height,
+            isFlaggedInterlaced: ["tt", "bb", "tb", "bt"].contains((video["field_order"] as? String) ?? ""),
+            color: VideoColorTraits(
+                pixelFormat: (video["pix_fmt"] as? String) ?? "",
+                bitDepth: max(numberInt(video["bits_per_raw_sample"]), numberInt(video["bits_per_component"])),
+                matrix: video["color_space"] as? String,
+                primaries: video["color_primaries"] as? String,
+                transfer: video["color_transfer"] as? String,
+                range: video["color_range"] as? String,
+                width: encodedWidth,
+                height: encodedHeight,
+                peakNits: peakNits(in: sideData)
+            ),
+            timeline: timeline
+        )
         return MediaProbe(
             width: width,
             height: height,
@@ -135,53 +178,50 @@ extension MediaProcessor {
             duration: duration,
             frameCount: frameCount,
             audioStreamCount: audioStreamCount,
-            frameCountIsReported: reportedFrames > 0,
+            frameCountIsReported: reportedFrames > 0 || timeline != nil,
             videoStartTime: videoStartTime,
             containerStartTime: containerStartTime,
             audioStreamDurations: reportedAudioDurations.map { $0 ?? formatDuration ?? duration },
             audioStreamStartTimes: audioStartTimes,
             audioStreamCodecs: audioCodecs,
-            estimatedAudioDurationIndices: Set(reportedAudioDurations.indices.filter { reportedAudioDurations[$0] == nil })
+            estimatedAudioDurationIndices: Set(reportedAudioDurations.indices.filter { reportedAudioDurations[$0] == nil }),
+            source: source
         )
     }
 
-    /// The current frame pipeline intentionally emits 8-bit SDR CFR video and
-    /// the MP4 mux maps video plus audio only. Reject sources whose semantics
-    /// would otherwise be silently destroyed. This boundary can be removed
-    /// only after extraction, inference, encoding, muxing, and validation all
-    /// preserve the corresponding capability end to end.
-    public static func videoInputCompatibilityIssue(
-        pixelFormat: String,
-        bitsPerRawSample: Int,
-        colorTransfer: String,
-        colorPrimaries: String,
-        averageFrameRate: String,
-        realFrameRate: String,
-        subtitleStreamCount: Int,
-        hasVariableFrameTimestamps: Bool = false
-    ) -> String? {
-        let format = pixelFormat.lowercased()
-        let transfer = colorTransfer.lowercased()
-        let primaries = colorPrimaries.lowercased()
-        let highBitDepthMarkers = [
-            "p9", "p10", "p12", "p14", "p16", "p010", "p012", "p016",
-            "10le", "12le", "16le",
-        ]
-        let hasHighBitDepth = bitsPerRawSample > 8
-            || highBitDepthMarkers.contains(where: format.contains)
-        let hasHDRTransfer = ["smpte2084", "arib-std-b67", "hlg", "pq"].contains(where: transfer.contains)
-        let hasWideColor = primaries.contains("bt2020")
-        if hasHighBitDepth || hasHDRTransfer || hasWideColor {
-            return "检测到 HDR、广色域或高于 8-bit 的视频。当前增强管线只能可靠输出 8-bit SDR（Rec.709），继续处理会丢失动态范围或色彩。请先用剪辑软件导出 8-bit SDR Rec.709 副本后再处理，并保留原片。"
+    /// Sources the pipeline cannot reproduce even after conversion. Everything
+    /// else that differs from plain 8-bit Rec.709 is described by
+    /// `VideoSourceTraits` and converted during frame extraction.
+    public static func videoInputRejection(lacksViewableBaseLayer: Bool, subtitleStreamCount: Int) -> String? {
+        if lacksViewableBaseLayer {
+            return "检测到 Dolby Vision Profile 5 视频。它没有可以单独观看的基础画面，直接处理会得到错误的颜色。请先导出 HDR10、HLG 或 SDR 副本后再处理。"
         }
         if subtitleStreamCount > 0 {
             return "检测到 \(subtitleStreamCount) 条字幕轨。当前 MP4 合成不会保留字幕；请先导出无字幕副本，增强完成后再重新封装原字幕。"
         }
-        if hasVariableFrameTimestamps
-            || isVariableFrameRate(averageFrameRate: averageFrameRate, realFrameRate: realFrameRate) {
-            return "检测到可变帧率视频。当前逐帧增强会按固定帧率重建，可能改变原始时间戳。请先转为恒定帧率（CFR）副本后再处理。"
-        }
         return nil
+    }
+
+    /// ffprobe prints the matrix as three rows of raw integers, each after a
+    /// hexadecimal offset and a colon.
+    static func displayMatrix(in sideData: [[String: Any]]) -> [Double] {
+        guard let text = sideData.lazy.compactMap({ $0["displaymatrix"] as? String }).first else { return [] }
+        return text.split(whereSeparator: \.isNewline).flatMap { line in
+            (line.split(separator: ":").last ?? "").split(separator: " ").compactMap { Double($0) }
+        }
+    }
+
+    static func lacksViewableBaseLayer(in sideData: [[String: Any]]) -> Bool {
+        sideData.contains { entry in
+            guard let profile = entry["dv_profile"] as? NSNumber else { return false }
+            let compatibility = (entry["dv_bl_signal_compatibility_id"] as? NSNumber)?.intValue ?? 0
+            return profile.intValue == 5 || (compatibility == 0 && profile.intValue != 4 && profile.intValue != 7)
+        }
+    }
+
+    func peakNits(in sideData: [[String: Any]]) -> Double? {
+        if let content = sideData.lazy.compactMap({ self.numberDouble($0["max_content"]) }).first, content > 0 { return content }
+        return sideData.lazy.compactMap { ($0["max_luminance"] as? String).map(Self.parseRate) }.first { $0 > 0 }
     }
 
     public static func isVariableFrameRate(
@@ -230,7 +270,8 @@ extension MediaProcessor {
         ffprobe: URL,
         nominalFrameRate: Double,
         duration: Double,
-        expectedFrameCount: Int
+        expectedFrameCount: Int,
+        streamOrdinal: Int = 0
     ) async throws -> Bool {
         guard expectedFrameCount >= 4, duration > 0 else { return false }
         let minimumFourFrameWindow = nominalFrameRate.isFinite && nominalFrameRate > 0
@@ -256,7 +297,7 @@ extension MediaProcessor {
                 executable: ffprobe,
                 arguments: [
                     "-v", "error",
-                    "-select_streams", "v:0",
+                    "-select_streams", "v:\(streamOrdinal)",
                     "-read_intervals", interval,
                     "-show_frames",
                     "-show_entries", "frame=best_effort_timestamp_time",

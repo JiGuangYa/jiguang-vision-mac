@@ -135,15 +135,31 @@ video_output="$work_dir/output/1080p-AI-2x.mp4"
 [[ "$("$ffprobe" -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$video_output")" == "3840x2160" ]] \
   || fail "视频输出不是 4K"
 
-# 当前引擎是 8-bit SDR/CFR，以下输入必须在创建输出前明确拒绝，不能静默降级。
+# HDR、10-bit 与可变帧率素材自动转换为 8-bit SDR/CFR，并说明做了什么转换；
+# 选择“停止处理”的 HDR 与内嵌字幕必须在创建输出前明确拒绝。
+expect_conversion() {
+  local name="$1" note="$2" input="$3" expected="$4" stem output_file
+  stem="$(basename "${input%.*}")"
+  output_file="$work_dir/output/$stem-AI-2x.mp4"
+  env JGV_RESOURCES_DIR="$resources" "$cli" video-upscale "$input" --scale 2 \
+    --model realesr-animevideov3 --output "$work_dir/output" > "$work_dir/$name.log" 2>&1 \
+    || fail "$name 转换处理失败：$(tail -n 3 "$work_dir/$name.log")"
+  grep -q "$note" "$work_dir/$name.log" || fail "$name 没有说明转换内容"
+  local actual
+  actual="$("$ffprobe" -v error -count_packets -select_streams v:0 \
+    -show_entries stream=width,height,pix_fmt,color_transfer,r_frame_rate,nb_read_packets -of csv=p=0 "$output_file")"
+  [[ "$actual" == "$expected" ]] || fail "$name 输出不符：$actual，应为 $expected"
+  echo "转换通过：$name · $actual"
+}
 "$ffmpeg" -hide_banner -loglevel error -y \
   -f lavfi -i 'testsrc2=size=320x180:rate=2:duration=1' \
   -vf format=yuv420p10le -c:v libx265 -pix_fmt yuv420p10le \
   -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc \
   "$work_dir/input/hdr-10bit.mp4"
-expect_rejection hdr-10bit 'HDR|10.?bit|位深|BT\.2020|Rec\.709' \
+expect_rejection hdr-stop 'HDR' \
   env JGV_RESOURCES_DIR="$resources" "$cli" video-upscale \
-  "$work_dir/input/hdr-10bit.mp4" --scale 2 --output "$work_dir/output"
+  "$work_dir/input/hdr-10bit.mp4" --scale 2 --hdr stop --output "$work_dir/output"
+expect_conversion hdr-10bit 'HDR（PQ）→ SDR' "$work_dir/input/hdr-10bit.mp4" '640,360,yuv420p,bt709,2/1,2'
 
 cat > "$work_dir/input/subtitles.srt" <<'SRT'
 1
@@ -164,9 +180,7 @@ expect_rejection subtitles '字幕|subtitle|重新封装|remux' \
   -vf "setpts='if(lt(N,30),N/(30*TB),(1+(N-30)/10)/TB)'" \
   -fps_mode vfr -c:v libx264 -pix_fmt yuv420p \
   "$work_dir/input/variable-frame-rate.mp4"
-expect_rejection vfr '可变帧率|VFR|恒定帧率|CFR' \
-  env JGV_RESOURCES_DIR="$resources" "$cli" video-upscale \
-  "$work_dir/input/variable-frame-rate.mp4" --scale 2 --output "$work_dir/output"
+expect_conversion vfr '可变帧率 → 30 fps' "$work_dir/input/variable-frame-rate.mp4" '640,360,yuv420p,bt709,30/1,120'
 
 {
   echo "completed_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -178,5 +192,5 @@ expect_rejection vfr '可变帧率|VFR|恒定帧率|CFR' \
   pmset -g therm 2>/dev/null || true
 } >> "$summary"
 
-echo "系统压力验证通过：真实 4K→8K 图片、$photo_count 张批量图片、${video_duration}s 1080p→4K 视频，以及 HDR/10-bit/字幕/VFR 安全拒绝"
+echo "系统压力验证通过：真实 4K→8K 图片、$photo_count 张批量图片、${video_duration}s 1080p→4K 视频，HDR/10-bit/VFR 自动转换，以及 HDR 停止与字幕安全拒绝"
 echo "报告：$report_dir"

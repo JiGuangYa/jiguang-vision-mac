@@ -1,0 +1,65 @@
+import JiGuangVisionCore
+import SwiftUI
+
+/// Tells the user, before a run, what processing will change about the
+/// selected video: turning it upright, joining fields, rebuilding the frame
+/// rate, tone mapping. Ordinary videos show nothing.
+struct VideoInputConversionView: View {
+    let input: URL?
+    let handling: VideoInputHandling
+
+    private struct Request: Equatable {
+        let input: URL?
+        let handling: VideoInputHandling
+    }
+
+    private enum Finding: Equatable {
+        case conversions([String])
+        case rejected(String)
+    }
+
+    @State private var finding: Finding?
+
+    var body: some View {
+        Group {
+            switch finding {
+            case .conversions(let conversions) where !conversions.isEmpty:
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("当前素材会自动转换")
+                    ForEach(conversions, id: \.self) { conversion in
+                        Text(conversion).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("settings.videoInputConversions")
+            case .rejected(let reason):
+                Label(reason, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("settings.videoInputRejection")
+            default:
+                EmptyView()
+            }
+        }
+        .task(id: Request(input: input, handling: handling)) { await refresh() }
+    }
+
+    private func refresh() async {
+        finding = nil
+        guard let input else { return }
+        // Reading a long 4K video takes a moment; skip files only passed over.
+        try? await Task.sleep(for: .milliseconds(500))
+        guard !Task.isCancelled else { return }
+        do {
+            let conversions = try await MediaProcessor().videoInputConversions(for: input, handling: handling)
+            guard !Task.isCancelled else { return }
+            finding = .conversions(conversions)
+        } catch ProcessorError.invalidMedia(let reason) {
+            guard !Task.isCancelled else { return }
+            finding = .rejected(reason)
+        } catch {
+            // Missing tools and unreadable files are reported where they block a run.
+        }
+    }
+}

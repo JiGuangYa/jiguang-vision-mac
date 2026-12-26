@@ -649,96 +649,24 @@ extension SelfTest {
         check(MediaProcessor.parseRate("60/1") == 60, "解析整数帧率", into: &failures)
         check(MediaProcessor.parseRate("0/0") == 0, "处理无效帧率", into: &failures)
         check(
-            MediaProcessor.videoInputCompatibilityIssue(
-                pixelFormat: "yuv420p",
-                bitsPerRawSample: 8,
-                colorTransfer: "bt709",
-                colorPrimaries: "bt709",
-                averageFrameRate: "24000/1001",
-                realFrameRate: "24000/1001",
-                subtitleStreamCount: 0
-            ) == nil,
-            "媒体能力预检接受 8-bit SDR 恒定帧率且无字幕的视频",
+            MediaProcessor.videoInputRejection(lacksViewableBaseLayer: false, subtitleStreamCount: 0) == nil
+                && MediaProcessor.videoInputRejection(lacksViewableBaseLayer: false, subtitleStreamCount: 2)?.contains("2 条字幕轨") == true
+                && MediaProcessor.videoInputRejection(lacksViewableBaseLayer: true, subtitleStreamCount: 0)?.contains("Dolby Vision") == true,
+            "媒体能力预检只拒绝字幕轨和没有基础画面的 Dolby Vision",
             into: &failures
         )
         check(
-            MediaProcessor.videoInputCompatibilityIssue(
-                pixelFormat: "yuv420p10le",
-                bitsPerRawSample: 10,
-                colorTransfer: "smpte2084",
-                colorPrimaries: "bt2020",
-                averageFrameRate: "30/1",
-                realFrameRate: "30/1",
-                subtitleStreamCount: 0
-            )?.contains("8-bit SDR") == true,
-            "媒体能力预检拒绝会被静默降级的 HDR/10-bit 视频并给出 SDR 转换提示",
-            into: &failures
-        )
-        check(
-            MediaProcessor.videoInputCompatibilityIssue(
-                pixelFormat: "yuv420p",
-                bitsPerRawSample: 8,
-                colorTransfer: "bt709",
-                colorPrimaries: "bt709",
-                averageFrameRate: "30/1",
-                realFrameRate: "30/1",
-                subtitleStreamCount: 2
-            )?.contains("2 条字幕轨") == true,
-            "媒体能力预检拒绝当前合成无法保留的字幕轨",
-            into: &failures
-        )
-        check(
-            MediaProcessor.isVariableFrameRate(
-                averageFrameRate: "24000/1001",
-                realFrameRate: "30/1"
-            )
-                && !MediaProcessor.isVariableFrameRate(
-                    averageFrameRate: "30000/1001",
-                    realFrameRate: "30/1"
-                )
-                && MediaProcessor.videoInputCompatibilityIssue(
-                    pixelFormat: "yuv420p",
-                    bitsPerRawSample: 8,
-                    colorTransfer: "bt709",
-                    colorPrimaries: "bt709",
-                    averageFrameRate: "24000/1001",
-                    realFrameRate: "30/1",
-                    subtitleStreamCount: 0
-                )?.contains("可变帧率") == true,
+            MediaProcessor.isVariableFrameRate(averageFrameRate: "24000/1001", realFrameRate: "30/1")
+                && !MediaProcessor.isVariableFrameRate(averageFrameRate: "30000/1001", realFrameRate: "30/1"),
             "媒体能力预检识别显著 VFR 且容忍常见 29.97/30 名义帧率差",
             into: &failures
         )
         check(
-            !MediaProcessor.hasVariableFrameTimestamps(
-                [0, 1.0 / 30, 2.0 / 30, 3.0 / 30, 4.0 / 30],
-                nominalFrameRate: 30
-            )
-                && !MediaProcessor.hasVariableFrameTimestamps(
-                    [0, 1, 2, 3, 4],
-                    nominalFrameRate: 1
-                )
-                && MediaProcessor.hasVariableFrameTimestamps(
-                    [0, 1.0 / 30, 2.0 / 30, 2.0 / 30 + 0.1, 2.0 / 30 + 0.2],
-                    nominalFrameRate: 30
-                )
-                && MediaProcessor.hasVariableFrameTimestamps(
-                    [0, 0, 2.0 / 30, 2.0 / 30],
-                    nominalFrameRate: 30
-                )
-                && MediaProcessor.hasVariableFrameTimestamps(
-                    [0, 1.0 / 30, 2.0 / 30, 32.0 / 30, 33.0 / 30],
-                    nominalFrameRate: 30
-                )
-                && MediaProcessor.videoInputCompatibilityIssue(
-                    pixelFormat: "yuv420p",
-                    bitsPerRawSample: 8,
-                    colorTransfer: "bt709",
-                    colorPrimaries: "bt709",
-                    averageFrameRate: "30/1",
-                    realFrameRate: "30/1",
-                    subtitleStreamCount: 0,
-                    hasVariableFrameTimestamps: true
-                )?.contains("可变帧率") == true,
+            !MediaProcessor.hasVariableFrameTimestamps([0, 1.0 / 30, 2.0 / 30, 3.0 / 30, 4.0 / 30], nominalFrameRate: 30)
+                && !MediaProcessor.hasVariableFrameTimestamps([0, 1, 2, 3, 4], nominalFrameRate: 1)
+                && MediaProcessor.hasVariableFrameTimestamps([0, 1.0 / 30, 2.0 / 30, 2.0 / 30 + 0.1, 2.0 / 30 + 0.2], nominalFrameRate: 30)
+                && MediaProcessor.hasVariableFrameTimestamps([0, 0, 2.0 / 30, 2.0 / 30], nominalFrameRate: 30)
+                && MediaProcessor.hasVariableFrameTimestamps([0, 1.0 / 30, 2.0 / 30, 32.0 / 30, 33.0 / 30], nominalFrameRate: 30),
             "时间戳抽样可识别元数据伪装为恒定帧率的 VFR",
             into: &failures
         )

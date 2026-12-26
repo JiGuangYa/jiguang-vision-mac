@@ -546,6 +546,17 @@ private struct InspectorForm: View {
             }
             .pickerStyle(.segmented)
             .accessibilityIdentifier("settings.videoQuality")
+            Picker("隔行视频", selection: $model.options.videoInputHandling.deinterlace) {
+                ForEach(VideoInputHandling.Deinterlace.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.menu)
+            .accessibilityIdentifier("settings.deinterlace")
+            Picker("HDR 视频", selection: $model.options.videoInputHandling.hdr) {
+                ForEach(VideoInputHandling.HDR.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.menu)
+            .accessibilityIdentifier("settings.hdrInput")
+            VideoInputConversionView(input: model.browsingURL, handling: model.options.videoInputHandling)
             VStack(alignment: .leading, spacing: 6) {
                 LabeledContent("每段临时空间上限") {
                     Text("\(Int(model.options.chunkStorageLimitGB)) GB").monospacedDigit()

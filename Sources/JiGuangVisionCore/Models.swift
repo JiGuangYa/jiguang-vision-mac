@@ -256,6 +256,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     public var protectImageText: Bool
     public var imageProtectionSelections: [ImageProtectionSelection]
     public var outputNaming: OutputNaming
+    public var videoInputHandling: VideoInputHandling
 
     public init(
         imageEngine: ImageProcessingEngine = .faithful,
@@ -278,7 +279,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         imageAIStrength: Double = 1,
         protectImageText: Bool = false,
         imageProtectionSelections: [ImageProtectionSelection] = [],
-        outputNaming: OutputNaming = OutputNaming()
+        outputNaming: OutputNaming = OutputNaming(),
+        videoInputHandling: VideoInputHandling = VideoInputHandling()
     ) {
         self.imageEngine = imageEngine
         self.imageOutputSizing = imageOutputSizing
@@ -301,6 +303,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.protectImageText = protectImageText
         self.imageProtectionSelections = imageProtectionSelections
         self.outputNaming = outputNaming
+        self.videoInputHandling = videoInputHandling
     }
 
     public func validationIssue(
@@ -371,6 +374,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata
         case generativeSeed, generativeColorAlignment
         case imageAIStrength, protectImageText, imageProtectionSelections, outputNaming
+        case videoInputHandling
     }
 
     public init(from decoder: Decoder) throws {
@@ -397,6 +401,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         protectImageText = try values.decodeIfPresent(Bool.self, forKey: .protectImageText) ?? false
         imageProtectionSelections = try values.decodeIfPresent([ImageProtectionSelection].self, forKey: .imageProtectionSelections) ?? []
         outputNaming = try values.decodeIfPresent(OutputNaming.self, forKey: .outputNaming) ?? OutputNaming()
+        videoInputHandling = try values.decodeIfPresent(VideoInputHandling.self, forKey: .videoInputHandling) ?? VideoInputHandling()
     }
 
     public func requiresPhotoFidelityProcessing(for input: URL) -> Bool {
@@ -515,6 +520,9 @@ public struct MediaProbe: Sendable, Equatable {
     public let estimatedAudioDurationIndices: Set<Int>
     public let audioStreamStartTimes: [Double]
     public let audioStreamCodecs: [String]
+    /// Orientation, pixel shape, fields, colour and timing of the video
+    /// stream. `width`, `height` and `fps` above already include them.
+    public let source: VideoSourceTraits
 
     public var hasAudio: Bool { audioStreamCount > 0 }
 
@@ -531,7 +539,8 @@ public struct MediaProbe: Sendable, Equatable {
         audioStreamDurations: [Double] = [],
         audioStreamStartTimes: [Double] = [],
         audioStreamCodecs: [String] = [],
-        estimatedAudioDurationIndices: Set<Int> = []
+        estimatedAudioDurationIndices: Set<Int> = [],
+        source: VideoSourceTraits = VideoSourceTraits()
     ) {
         self.width = width
         self.height = height
@@ -546,6 +555,7 @@ public struct MediaProbe: Sendable, Equatable {
         self.estimatedAudioDurationIndices = estimatedAudioDurationIndices
         self.audioStreamStartTimes = audioStreamStartTimes
         self.audioStreamCodecs = audioStreamCodecs
+        self.source = source
     }
 }
 
