@@ -118,6 +118,19 @@ struct WorkspaceMediaTests {
         precondition(ffmpeg.terminationStatus == 0)
         let frame = try await loader.load(video)
         precondition(frame.isVideo && frame.pixelWidth == 128 && frame.pixelHeight == 72)
+        // Matroska needs the FFmpeg fallback; the real picture size is kept.
+        let matroska = root.appendingPathComponent("video.mkv")
+        let muxer = Process(); muxer.executableURL = ffmpeg.executableURL
+        muxer.arguments = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=640x360:d=0.2", "-c:v", "libx264", "-pix_fmt", "yuv420p", matroska.path]
+        try muxer.run(); muxer.waitUntilExit()
+        do { _ = try await loader.load(matroska); fatalError("Matroska opened without FFmpeg") } catch { }
+        WorkspaceMediaLoader.locateFFmpeg = {
+            ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].map { URL(fileURLWithPath: $0) }
+                .first { FileManager.default.isExecutableFile(atPath: $0.path) }
+        }
+        let matroskaFrame = try await loader.load(matroska, maximumPixel: 256, retry: true)
+        precondition(matroskaFrame.isVideo && matroskaFrame.pixelWidth == 640 && matroskaFrame.pixelHeight == 360)
+        precondition(matroskaFrame.image.width == 256)
         let changedVideo = root.appendingPathComponent("changed-video.mp4")
         let encoder = Process(); encoder.executableURL = ffmpeg.executableURL
         encoder.arguments = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=96x128:d=0.2", "-c:v", "libx264", "-pix_fmt", "yuv420p", changedVideo.path]

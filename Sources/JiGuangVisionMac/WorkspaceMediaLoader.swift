@@ -259,7 +259,37 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
             do { try cancellation.check() } catch { task.cancel() }
         }
         try cancellation.check()
-        guard let image = result.image else { throw result.error ?? CocoaError(.fileReadCorruptFile) }
-        return WorkspaceMedia(image: image, pixelWidth: Int(result.size.width), pixelHeight: Int(result.size.height), isVideo: true, hasAlpha: false, sourceRevision: revision)
+        if let image = result.image {
+            return WorkspaceMedia(image: image, pixelWidth: Int(result.size.width), pixelHeight: Int(result.size.height), isVideo: true, hasAlpha: false, sourceRevision: revision)
+        }
+        // AVFoundation cannot open Matroska and some other inputs FFmpeg can.
+        if let media = try firstFrame(url, limit: limit, revision: revision, cancellation: cancellation) { return media }
+        throw result.error ?? CocoaError(.fileReadCorruptFile)
+    }
+
+    /// Set once at launch. This file is also compiled on its own for tests, so
+    /// it does not know the app's tool locator.
+    nonisolated(unsafe) static var locateFFmpeg: @Sendable () -> URL? = { nil }
+
+    /// The first picture of a video, decoded by the app's own FFmpeg.
+    private static func firstFrame(_ url: URL, limit: Int, revision: WorkspaceSourceRevision, cancellation: MediaCancellation) throws -> WorkspaceMedia? {
+        guard let ffmpeg = locateFFmpeg() else { return nil }
+        let frame = FileManager.default.temporaryDirectory.appendingPathComponent("jgv-preview-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: frame) }
+        let process = Process()
+        process.executableURL = ffmpeg
+        process.arguments = ["-v", "error", "-nostdin", "-i", url.path, "-map", "0:V:0", "-frames:v", "1", frame.path]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        while process.isRunning {
+            do { try cancellation.check() } catch { process.terminate(); throw error }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        guard process.terminationStatus == 0,
+              let still = try? picture(frame, limit: limit, revision: revision) else { return nil }
+        return WorkspaceMedia(image: still.image, pixelWidth: still.pixelWidth, pixelHeight: still.pixelHeight,
+                              isVideo: true, hasAlpha: false, sourceRevision: revision)
     }
 }

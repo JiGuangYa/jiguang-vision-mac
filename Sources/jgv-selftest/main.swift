@@ -84,6 +84,7 @@ struct SelfTest {
         runTestIsolationTests(into: &failures)
         await runProcessRunnerTests(into: &failures)
         runMediaTests(into: &failures)
+        runVideoContainerTests(into: &failures)
         runQueueStateTests(into: &failures)
         runCompletionNotifierTests(into: &failures)
         runFastPhotoModelTests(into: &failures)

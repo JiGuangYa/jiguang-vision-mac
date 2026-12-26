@@ -136,7 +136,7 @@ video_output="$work_dir/output/1080p-AI-2x.mp4"
   || fail "视频输出不是 4K"
 
 # HDR、10-bit 与可变帧率素材自动转换为 8-bit SDR/CFR，并说明做了什么转换；
-# 选择“停止处理”的 HDR 与内嵌字幕必须在创建输出前明确拒绝。
+# 选择“停止处理”的 HDR 必须在创建输出前明确拒绝，字幕则应被保留。
 expect_conversion() {
   local name="$1" note="$2" input="$3" expected="$4" stem output_file
   stem="$(basename "${input%.*}")"
@@ -171,9 +171,13 @@ SRT
   -f srt -i "$work_dir/input/subtitles.srt" \
   -map 0:v:0 -map 1:0 -c:v libx264 -pix_fmt yuv420p -c:s mov_text \
   "$work_dir/input/subtitled.mp4"
-expect_rejection subtitles '字幕|subtitle|重新封装|remux' \
-  env JGV_RESOURCES_DIR="$resources" "$cli" video-upscale \
-  "$work_dir/input/subtitled.mp4" --scale 2 --output "$work_dir/output"
+env JGV_RESOURCES_DIR="$resources" "$cli" video-upscale \
+  "$work_dir/input/subtitled.mp4" --scale 2 --output "$work_dir/output" > "$work_dir/subtitles.log" 2>&1 \
+  || fail "字幕保留处理失败：$(tail -n 3 "$work_dir/subtitles.log")"
+subtitle_output="$work_dir/output/subtitled-AI-2x.mp4"
+subtitle_count="$("$ffprobe" -v error -select_streams s -show_entries stream=index -of csv=p=0 "$subtitle_output" | wc -l | tr -d ' ')"
+[[ "$subtitle_count" == "1" ]] || fail "字幕未保留：实际轨道数 $subtitle_count"
+echo "字幕保留通过：轨道数=$subtitle_count"
 
 "$ffmpeg" -hide_banner -loglevel error -y \
   -f lavfi -i 'testsrc2=size=320x180:rate=30:duration=2' \
@@ -193,5 +197,5 @@ expect_conversion vfr '可变帧率 → 30 fps' "$work_dir/input/variable-frame-
   pmset -g therm 2>/dev/null || true
 } >> "$summary"
 
-echo "系统压力验证通过：真实 4K→8K 图片、$photo_count 张批量图片、${video_duration}s 1080p→4K 视频，HDR/10-bit/VFR 自动转换，以及 HDR 停止与字幕安全拒绝"
+echo "系统压力验证通过：真实 4K→8K 图片、$photo_count 张批量图片、${video_duration}s 1080p→4K 视频，HDR/10-bit/VFR 自动转换，HDR 停止与字幕保留"
 echo "报告：$report_dir"

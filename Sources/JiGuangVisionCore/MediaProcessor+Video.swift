@@ -444,8 +444,30 @@ extension MediaProcessor {
             throw ProcessorError.invalidMedia("分辨率、帧率或时长无效")
         }
         if let issue = options.videoInputHandling.rejection(of: probe.source) { throw ProcessorError.invalidMedia(issue) }
-
         let slowMotion = mode.performsInterpolation && options.interpolationSettings.isSlowMotion
+        let outputContainer = VideoContainerPlan.selectedContainer(
+            settings: options.videoContainerSettings,
+            subtitles: probe.subtitleTracks,
+            attachments: probe.attachments,
+            slowMotion: slowMotion
+        )
+        let subtitleTracksForMux = options.videoContainerSettings.preserveSubtitles
+            ? VideoContainerPlan.mappableTracks(for: outputContainer, tracks: probe.subtitleTracks)
+            : []
+        let attachmentsForMux = options.videoContainerSettings.preserveSubtitles && outputContainer == .mkv
+            ? probe.attachments.filter(\.isFont) : []
+        for message in VideoContainerPlan.preflightMessages(
+            settings: options.videoContainerSettings,
+            subtitles: probe.subtitleTracks,
+            attachments: probe.attachments,
+            videoHasClosedCaptions: probe.videoHasClosedCaptions,
+            slowMotion: slowMotion
+        ) {
+            progress(ProgressUpdate(fraction: 0.003, stage: "字幕轨道", detail: message, kind: .log))
+        }
+        if !slowMotion {
+            try await rehearseSubtitleMux(input, container: outputContainer, tracks: subtitleTracksForMux, attachments: attachmentsForMux, ffmpeg: ffmpeg)
+        }
         let interpolationEnabled = mode.performsInterpolation
         let requestedInterpolationFPS = slowMotion ? nil : options.interpolationSettings.requestedTargetFPS
         let generationFPS = slowMotion
@@ -486,7 +508,7 @@ extension MediaProcessor {
             date: processingDate,
             interpolationSuffix: interpolationSuffix
         )
-        let output = uniqueOutputURL(directory: outputDirectory, baseName: options.outputNaming.isTemplateEnabled ? OutputNaming.sanitize(outputBase) : outputBase, extension: "mp4")
+        let output = uniqueOutputURL(directory: outputDirectory, baseName: options.outputNaming.isTemplateEnabled ? OutputNaming.sanitize(outputBase) : outputBase, extension: outputContainer.fileExtension)
         let workRoot = outputDirectory.appendingPathComponent(".jgv-video-\(UUID().uuidString)", isDirectory: true)
         let segmentsDirectory = workRoot.appendingPathComponent("segments", isDirectory: true)
         let chunkDirectory = workRoot.appendingPathComponent("chunk", isDirectory: true)
@@ -914,10 +936,12 @@ extension MediaProcessor {
 
         try checkCancellation()
         let outputDuration = Double(totalOutputFrames) / targetFPS
-        let needsMux = (!slowMotion && probe.hasAudio) || options.preserveMetadata
-        let videoStartOffset = Self.muxVideoStartOffset(for: probe)
-        let finalTemporary = workRoot.appendingPathComponent("final.mp4")
-        let audioPlan = slowMotion ? [] : Self.audioMuxPlan(for: probe, bitrate: options.videoQuality.audioBitrate)
+        let preserveOutputMetadata = options.preserveMetadata
+        let preserveSubtitles = options.videoContainerSettings.preserveSubtitles && !slowMotion
+        let needsMux = outputContainer == .mkv || (!slowMotion && probe.hasAudio) || preserveOutputMetadata || (preserveSubtitles && (!subtitleTracksForMux.isEmpty || !attachmentsForMux.isEmpty))
+        let videoStartOffset = Self.muxVideoStartOffset(for: probe, preservesSubtitles: preserveSubtitles && !subtitleTracksForMux.isEmpty)
+        let finalTemporary = workRoot.appendingPathComponent("final.\(outputContainer.fileExtension)")
+        let audioPlan = slowMotion ? [] : Self.audioMuxPlan(for: probe, bitrate: options.videoQuality.audioBitrate, container: outputContainer)
         let muxStage = slowMotion && probe.hasAudio ? "移除原声并保留媒体信息" : (probe.hasAudio ? "合并原始音轨" : "保留媒体信息")
         let muxDetail: String
         if slowMotion && probe.hasAudio {
@@ -951,8 +975,14 @@ extension MediaProcessor {
                         outputDuration: outputDuration,
                         videoStartOffset: videoStartOffset,
                         audioPlan: audioPlan,
-                        preserveMetadata: options.preserveMetadata,
-                        includeAudio: !slowMotion,
+                        preserveMetadata: preserveOutputMetadata,
+                        preserveChapters: !slowMotion,
+                        preserveSubtitles: preserveSubtitles,
+                        outputContainer: outputContainer,
+                        outputFrameRate: targetFPS,
+                        subtitleTracks: subtitleTracksForMux,
+                        attachments: attachmentsForMux,
+                        includeAudio: !slowMotion && probe.hasAudio,
                         output: finalTemporary
                     ),
                     maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
@@ -986,8 +1016,14 @@ extension MediaProcessor {
                         outputDuration: outputDuration,
                         videoStartOffset: videoStartOffset,
                         audioPlan: audioPlan,
-                        preserveMetadata: options.preserveMetadata,
-                        includeAudio: !slowMotion,
+                        preserveMetadata: preserveOutputMetadata,
+                        preserveChapters: !slowMotion,
+                        preserveSubtitles: preserveSubtitles,
+                        outputContainer: outputContainer,
+                        outputFrameRate: targetFPS,
+                        subtitleTracks: subtitleTracksForMux,
+                        attachments: attachmentsForMux,
+                        includeAudio: !slowMotion && probe.hasAudio,
                         output: finalTemporary
                     ),
                     currentDirectory: segmentsDirectory,
@@ -1030,6 +1066,12 @@ extension MediaProcessor {
             expectedFPS: targetFPS,
             expectedFrameCount: totalOutputFrames,
             slowMotionFactor: slowMotion ? options.interpolationSettings.slowMotionFactor : 1,
+            outputContainer: outputContainer,
+            expectedSubtitleTracks: preserveSubtitles ? subtitleTracksForMux : [],
+            expectedChapterCount: preserveOutputMetadata && !slowMotion ? probe.chapterCount : 0,
+            expectedAttachmentCount: preserveSubtitles && outputContainer == .mkv ? attachmentsForMux.count : 0,
+            preservesSubtitles: preserveSubtitles,
+            expectedVideoDuration: slowMotion ? outputDuration : (probe.hasAudio ? probe.duration : outputDuration),
             ffmpeg: ffmpeg,
             ffprobe: ffprobe
         )
@@ -1107,10 +1149,48 @@ extension MediaProcessor {
     /// comes after its first audio sample (MPEG-TS/AVCHD, many MKV files)
     /// must have its video delayed by that gap, or the copied audio plays
     /// late by exactly that much.
-    public static func muxVideoStartOffset(for probe: MediaProbe) -> Double {
-        guard probe.hasAudio else { return 0 }
+    public static func muxVideoStartOffset(for probe: MediaProbe, preservesSubtitles: Bool = true) -> Double {
+        guard probe.hasAudio || (preservesSubtitles && !probe.subtitleTracks.isEmpty) else { return 0 }
         let offset = probe.videoStartTime - probe.containerStartTime
         return offset.isFinite && offset > 0.0005 ? offset : 0
+    }
+
+    /// Writes only the file header with the streams that will be kept, so a
+    /// track the container refuses is reported before hours of upscaling and
+    /// not after them. Takes about 0.1 s whatever the length of the video.
+    func rehearseSubtitleMux(
+        _ input: URL,
+        container: VideoOutputContainer,
+        tracks: [VideoSubtitleTrack],
+        attachments: [VideoAttachmentInfo],
+        ffmpeg: URL
+    ) async throws {
+        func attempt(_ tracks: [VideoSubtitleTrack], _ attachments: [VideoAttachmentInfo]) async throws -> String? {
+            do {
+                _ = try await runner.run(
+                    executable: ffmpeg,
+                    arguments: ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", input.path]
+                        + VideoContainerPlan.muxArguments(container: container, tracks: tracks, attachments: attachments, input: 0)
+                        + ["-t", "0", "-f", container == .mkv ? "matroska" : "mp4", "/dev/null"],
+                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
+                )
+                return nil
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch ProcessorError.cancelled {
+                throw ProcessorError.cancelled
+            } catch {
+                return error.localizedDescription
+            }
+        }
+        guard !tracks.isEmpty || !attachments.isEmpty,
+              var reason = try await attempt(tracks, attachments) else { return }
+        var refused = "字幕或字体附件"
+        for track in tracks {
+            if let detail = try await attempt([track], []) { refused = "\(track.displayName)的字幕（\(track.codec)）"; reason = detail; break }
+        }
+        let name = container == .mkv ? "MKV" : "MP4"
+        throw ProcessorError.invalidMedia("\(refused)无法写入 \(name)，处理没有开始。请换一种输出容器，或关闭“保留字幕”后再试。\n\(reason)")
     }
 
     package func videoMuxArguments(
@@ -1120,6 +1200,12 @@ extension MediaProcessor {
         videoStartOffset: Double = 0,
         audioPlan: [AudioMuxItem],
         preserveMetadata: Bool,
+        preserveChapters: Bool = true,
+        preserveSubtitles: Bool = true,
+        outputContainer: VideoOutputContainer = .mp4,
+        outputFrameRate: Double? = nil,
+        subtitleTracks: [VideoSubtitleTrack] = [],
+        attachments: [VideoAttachmentInfo] = [],
         includeAudio: Bool = true,
         output: URL
     ) -> [String] {
@@ -1139,16 +1225,25 @@ extension MediaProcessor {
             "-c:v", "copy",
             // -t counts from the output start, so the delayed video keeps
             // every frame.
-            "-t", formatDecimal(offset + outputDuration), "-movflags", "+faststart",
+            "-t", formatDecimal(offset + outputDuration),
         ]
+        if outputContainer == .mkv, let outputFrameRate, outputFrameRate.isFinite, outputFrameRate > 0 {
+            arguments += ["-r", Self.frameRateArgument(outputFrameRate)]
+        }
+        if outputContainer == .mp4 { arguments += ["-movflags", "+faststart"] }
         for (index, item) in audioPlan.enumerated() {
             arguments += ["-c:a:\(index)", item.copiesSource ? "copy" : item.outputCodec]
             if !item.copiesSource {
                 arguments += ["-b:a:\(index)", item.bitrate]
             }
         }
+        if preserveSubtitles {
+            arguments += VideoContainerPlan.muxArguments(container: outputContainer, tracks: subtitleTracks, attachments: attachments)
+        }
         if preserveMetadata {
-            arguments += ["-map_metadata", "1", "-map_chapters", "1"]
+            arguments += ["-map_metadata", "1", "-map_chapters", preserveChapters ? "1" : "-1"]
+        } else {
+            arguments += ["-map_chapters", "-1"]
         }
         arguments.append(output.path)
         return arguments

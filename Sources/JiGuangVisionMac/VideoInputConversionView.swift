@@ -5,12 +5,24 @@ import SwiftUI
 /// selected video: turning it upright, joining fields, rebuilding the frame
 /// rate, tone mapping. Ordinary videos show nothing.
 struct VideoInputConversionView: View {
+    /// What “automatic” will choose for this video, for the file name preview.
+    enum DetectedContainer: Equatable {
+        case analyzing
+        case found(VideoOutputContainer)
+        case unknown
+    }
+
     let input: URL?
     let handling: VideoInputHandling
+    var containerSettings: VideoContainerSettings = VideoContainerSettings()
+    var slowMotion: Bool = false
+    var onContainer: (DetectedContainer) -> Void = { _ in }
 
     private struct Request: Equatable {
         let input: URL?
         let handling: VideoInputHandling
+        let containerSettings: VideoContainerSettings
+        let slowMotion: Bool
     }
 
     private enum Finding: Equatable {
@@ -42,24 +54,34 @@ struct VideoInputConversionView: View {
                 EmptyView()
             }
         }
-        .task(id: Request(input: input, handling: handling)) { await refresh() }
+        .task(id: Request(input: input, handling: handling, containerSettings: containerSettings, slowMotion: slowMotion)) { await refresh() }
     }
 
     private func refresh() async {
         finding = nil
+        onContainer(.analyzing)
         guard let input else { return }
         // Reading a long 4K video takes a moment; skip files only passed over.
         try? await Task.sleep(for: .milliseconds(500))
         guard !Task.isCancelled else { return }
         do {
-            let conversions = try await MediaProcessor().videoInputConversions(for: input, handling: handling)
+            let inspection = try await MediaProcessor().videoInputInspection(
+                for: input, handling: handling, containerSettings: containerSettings, slowMotion: slowMotion
+            )
             guard !Task.isCancelled else { return }
-            finding = .conversions(conversions)
+            onContainer(.found(VideoContainerPlan.selectedContainer(
+                settings: containerSettings, subtitles: inspection.probe.subtitleTracks,
+                attachments: inspection.probe.attachments, slowMotion: slowMotion
+            )))
+            finding = .conversions(inspection.conversions)
         } catch ProcessorError.invalidMedia(let reason) {
             guard !Task.isCancelled else { return }
+            onContainer(.unknown)
             finding = .rejected(reason)
         } catch {
             // Missing tools and unreadable files are reported where they block a run.
+            guard !Task.isCancelled else { return }
+            onContainer(.unknown)
         }
     }
 }

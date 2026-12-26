@@ -2,6 +2,20 @@ import CoreGraphics
 import Foundation
 import ImageIO
 
+private final class CSVTimeAccumulator: @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var values: [Double] = []
+    private(set) var lines: [String] = []
+    func append(_ text: String) {
+        lock.lock(); defer { lock.unlock() }
+        for line in text.split(whereSeparator: \.isNewline) {
+            let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            lines.append(clean)
+            if let value = Double(clean), value.isFinite { values.append(value) }
+        }
+    }
+}
+
 // Checks a finished video against its source: size, timing, audio, black frames and freezes.
 extension MediaProcessor {
     /// Audits an already-produced video without modifying it. Used by the CLI,
@@ -39,6 +53,10 @@ extension MediaProcessor {
             expectedScale: expectedScale,
             expectedFPS: expectedFPS,
             expectedFrameCount: expectedFrames,
+            outputContainer: output.pathExtension.lowercased() == "mkv" ? .mkv : .mp4,
+            expectedSubtitleTracks: nil,
+            expectedChapterCount: nil,
+            expectedAttachmentCount: nil,
             ffmpeg: ffmpeg,
             ffprobe: ffprobe
         )
@@ -52,6 +70,12 @@ extension MediaProcessor {
         expectedFPS: Double,
         expectedFrameCount: Int,
         slowMotionFactor: Int = 1,
+        outputContainer: VideoOutputContainer = .mp4,
+        expectedSubtitleTracks: [VideoSubtitleTrack]? = nil,
+        expectedChapterCount: Int? = nil,
+        expectedAttachmentCount: Int? = nil,
+        preservesSubtitles: Bool = true,
+        expectedVideoDuration: Double? = nil,
         ffmpeg: URL,
         ffprobe: URL
     ) async throws {
@@ -73,13 +97,16 @@ extension MediaProcessor {
             )
         }
         let fpsTolerance = max(0.01, expectedFPS * 0.001)
-        guard abs(result.fps - expectedFPS) <= fpsTolerance else {
+        let mkvFrameAudit = outputContainer == .mkv
+            ? try await auditMatroskaFrameTimeline(output, expectedFPS: expectedFPS, expectedFrameCount: expectedFrameCount, ffprobe: ffprobe)
+            : nil
+        guard outputContainer == .mkv || abs(result.fps - expectedFPS) <= fpsTolerance else {
             throw ProcessorError.outputValidationFailed(
-                String(format: "视频帧率应为 %.3f，实际为 %.3f", expectedFPS, result.fps)
+                String(format: "视频帧率应为 %.3f，实际为 %.3f（时长 %.3f 秒，帧数 %d）", expectedFPS, result.fps, result.duration, result.frameCount)
             )
         }
         let slowMotion = slowMotionFactor > 1
-        let expectedOutputDuration = inputProbe.duration * Double(slowMotionFactor)
+        let expectedOutputDuration = expectedVideoDuration ?? inputProbe.duration * Double(slowMotionFactor)
         let durationTolerance = max(0.5, 2 / max(1, expectedFPS))
         guard abs(result.duration - expectedOutputDuration) <= durationTolerance else {
             throw ProcessorError.outputValidationFailed(
@@ -91,10 +118,52 @@ extension MediaProcessor {
                 "输入含 \(inputProbe.audioStreamCount) 条音轨，输出只有 \(result.audioStreamCount) 条"
             )
         }
-        if !slowMotion, let codecIssue = Self.audioCodecIssue(input: inputProbe, output: result) {
+        if !slowMotion, let expectedSubtitleTracks {
+            if result.subtitleTracks.count != expectedSubtitleTracks.count {
+                throw ProcessorError.outputValidationFailed(
+                    "字幕轨数量应为 \(expectedSubtitleTracks.count)，实际为 \(result.subtitleTracks.count)"
+                )
+            }
+            for (index, expected) in expectedSubtitleTracks.enumerated() {
+                guard result.subtitleTracks.indices.contains(index) else { break }
+                let actual = result.subtitleTracks[index]
+                let expectedCodec = VideoContainerPlan.outputCodec(of: expected, container: outputContainer)
+                if actual.codec.lowercased() != expectedCodec {
+                    throw ProcessorError.outputValidationFailed("第 \(index + 1) 条字幕编码应为 \(expectedCodec)，实际为 \(actual.codec)")
+                }
+            }
+            if !expectedSubtitleTracks.isEmpty {
+                try await auditSubtitleTimings(
+                    input: input,
+                    output: output,
+                    tracks: expectedSubtitleTracks,
+                    outputDuration: expectedOutputDuration,
+                    ffprobe: ffprobe
+                )
+            }
+        }
+        if let expectedChapterCount, result.chapterCount != expectedChapterCount {
+            throw ProcessorError.outputValidationFailed(
+                "章节数量应为 \(expectedChapterCount)，实际为 \(result.chapterCount)"
+            )
+        }
+        if let expectedChapterCount, expectedChapterCount > 0 {
+            try await auditChapterTimes(input: input, output: output, expectedCount: expectedChapterCount, ffprobe: ffprobe)
+        }
+        if let expectedAttachmentCount, result.attachments.count != expectedAttachmentCount {
+            throw ProcessorError.outputValidationFailed(
+                "字体附件数量应为 \(expectedAttachmentCount)，实际为 \(result.attachments.count)"
+            )
+        }
+        if !slowMotion, let codecIssue = Self.audioCodecIssue(input: inputProbe, output: result, container: outputContainer) {
             throw ProcessorError.outputValidationFailed(codecIssue)
         }
-        if result.frameCountIsReported && abs(result.frameCount - expectedFrameCount) > 1 {
+        if let mkvFrameAudit, mkvFrameAudit.frameCount != expectedFrameCount {
+            throw ProcessorError.outputValidationFailed(
+                "MKV 视频包数量应为 \(expectedFrameCount)，实际为 \(mkvFrameAudit.frameCount)"
+            )
+        }
+        if outputContainer != .mkv, result.frameCountIsReported && abs(result.frameCount - expectedFrameCount) > 1 {
             throw ProcessorError.outputValidationFailed(
                 "视频应包含约 \(expectedFrameCount) 帧，实际编码 \(result.frameCount) 帧"
             )
@@ -113,7 +182,7 @@ extension MediaProcessor {
             in: output,
             windows: windows,
             includesLumaSamples: true,
-            videoDelay: Self.muxVideoStartOffset(for: result),
+            videoDelay: Self.muxVideoStartOffset(for: result, preservesSubtitles: preservesSubtitles),
             ffmpeg: ffmpeg
         )
         if Self.hasAlternatingBlackPattern(outputAnalysis.lumaSamples) {
@@ -125,10 +194,139 @@ extension MediaProcessor {
             outputFreezeDurations: outputAnalysis.freezeDurations,
             timeline: inputProbe.source.timeline,
             videoStreamOrdinal: inputProbe.source.streamOrdinal,
-            videoDelay: Self.muxVideoStartOffset(for: inputProbe),
+            videoDelay: Self.muxVideoStartOffset(for: inputProbe, preservesSubtitles: preservesSubtitles),
             slowMotionFactor: slowMotionFactor,
             ffmpeg: ffmpeg
         )
+    }
+
+    private struct MatroskaFrameAudit {
+        let frameCount: Int
+    }
+
+    private func auditSubtitleTimings(
+        input: URL,
+        output: URL,
+        tracks: [VideoSubtitleTrack],
+        outputDuration: Double,
+        ffprobe: URL
+    ) async throws {
+        func firstPacketTime(_ file: URL, selector: String) async throws -> Double? {
+            let accumulator = CSVTimeAccumulator()
+            _ = try await runner.run(
+                executable: ffprobe,
+                // The first pictures in decoding order hold the earliest one.
+                arguments: ["-v", "error", "-select_streams", selector, "-read_intervals", "%+#64", "-show_packets",
+                            "-show_entries", "packet=pts_time", "-of", "csv=p=0", file.path],
+                maximumCapturedOutputBytes: 4_096,
+                separatesStandardError: true
+            ) { accumulator.append($0) }
+            return accumulator.lines.compactMap { line in
+                Double(line.split(separator: ",", maxSplits: 1).first.map(String.init) ?? "")
+            }.filter(\.isFinite).min()
+        }
+        func bounds(_ file: URL, ordinal: Int, skipEmptyPackets: Bool) async throws -> (Double, Double)? {
+            let accumulator = CSVTimeAccumulator()
+            _ = try await runner.run(
+                executable: ffprobe,
+                arguments: ["-v", "error", "-select_streams", "s:\(ordinal)", "-show_packets",
+                            "-show_entries", "packet=pts_time,duration_time,size", "-of", "csv=p=0", file.path],
+                maximumCapturedOutputBytes: 8_192,
+                separatesStandardError: true
+            ) { accumulator.append($0) }
+            let times = accumulator.lines.compactMap { line -> (Double, Double)? in
+                let fields = line.split(separator: ",", omittingEmptySubsequences: false)
+                guard let pts = Double(fields.first.map(String.init) ?? ""), pts.isFinite else { return nil }
+                let duration = fields.count > 1 ? Double(fields[1]) ?? 0 : 0
+                let size = fields.count > 2 ? Int(fields[2]) ?? 0 : 0
+                if skipEmptyPackets && size > 0 && size <= 2 { return nil }
+                return (pts, duration.isFinite ? duration : 0)
+            }.sorted { $0.0 < $1.0 }
+            guard let first = times.first, let last = times.last else { return nil }
+            return (first.0, last.0 + max(0, last.1))
+        }
+        let inputOrigin = try await firstPacketTime(input, selector: "v:0") ?? 0
+        let outputOrigin = try await firstPacketTime(output, selector: "v:0") ?? 0
+        for (index, track) in tracks.enumerated() {
+            guard let sourceRaw = try await bounds(input, ordinal: track.ordinal, skipEmptyPackets: track.codec.lowercased() == "mov_text") else { continue }
+            guard let outputRaw = try await bounds(output, ordinal: index, skipEmptyPackets: output.pathExtension.lowercased() == "mp4") else {
+                throw ProcessorError.outputValidationFailed("第 \(index + 1) 条字幕包缺失")
+            }
+            let source = (sourceRaw.0 - inputOrigin, sourceRaw.1 - inputOrigin)
+            let outputBounds = (outputRaw.0 - outputOrigin, outputRaw.1 - outputOrigin)
+            let sourceEnd = min(source.1, outputDuration)
+            let endWasClipped = source.1 > outputDuration - 0.05
+            let endMismatch = endWasClipped
+                ? (outputBounds.1 > source.1 + 0.05)
+                : abs(outputBounds.1 - sourceEnd) > 0.05
+            if abs(outputBounds.0 - source.0) > 0.05 || endMismatch {
+                throw ProcessorError.outputValidationFailed(
+                    String(format: "第 %d 条字幕首末时间偏差超过 50 ms（输入 %.3f–%.3f，输出 %.3f–%.3f）", index + 1, source.0, source.1, outputBounds.0, outputBounds.1)
+                )
+            }
+        }
+    }
+
+    private func auditChapterTimes(
+        input: URL,
+        output: URL,
+        expectedCount: Int,
+        ffprobe: URL
+    ) async throws {
+        func read(_ file: URL) async throws -> [(Double, Double)] {
+            let text = try await runner.run(
+                executable: ffprobe,
+                arguments: ["-v", "error", "-show_chapters", "-of", "json", file.path],
+                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                separatesStandardError: true
+            )
+            guard let data = text.data(using: .utf8),
+                  let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let chapters = object["chapters"] as? [[String: Any]] else { return [] }
+            return chapters.compactMap { chapter in
+                guard let start = Double((chapter["start_time"] as? String) ?? ""),
+                      let end = Double((chapter["end_time"] as? String) ?? "") else { return nil }
+                return (start, end)
+            }
+        }
+        let source = try await read(input)
+        let result = try await read(output)
+        guard source.count == expectedCount, result.count == expectedCount else { return }
+        for (index, (sourcePair, resultPair)) in zip(source, result).enumerated() {
+            if abs(resultPair.0 - sourcePair.0) > 0.05 || abs(resultPair.1 - sourcePair.1) > 0.05 {
+                throw ProcessorError.outputValidationFailed("第 \(index + 1) 章时间偏差超过 50 ms")
+            }
+        }
+    }
+
+    private func auditMatroskaFrameTimeline(
+        _ output: URL,
+        expectedFPS: Double,
+        expectedFrameCount: Int,
+        ffprobe: URL
+    ) async throws -> MatroskaFrameAudit {
+        let accumulator = CSVTimeAccumulator()
+        _ = try await runner.run(
+            executable: ffprobe,
+            arguments: ["-v", "error", "-select_streams", "v:0", "-show_packets",
+                        "-show_entries", "packet=pts_time", "-of", "csv=p=0", output.path],
+            maximumCapturedOutputBytes: 4_096,
+            separatesStandardError: true
+        ) { accumulator.append($0) }
+        let times = accumulator.values.sorted()
+        guard times.count == expectedFrameCount, let first = times.first else {
+            return MatroskaFrameAudit(frameCount: times.count)
+        }
+        let interval = 1 / expectedFPS
+        for (index, time) in times.enumerated() {
+            let expected = first + Double(index) * interval
+            if abs(time - expected) > 0.0011 {
+                throw ProcessorError.outputValidationFailed(
+                    String(format: "MKV 第 %d 个视频包时间戳偏差 %.3f ms", index + 1, abs(time - expected) * 1000)
+                )
+            }
+        }
+        return MatroskaFrameAudit(frameCount: times.count)
     }
 
     struct TemporalSampleWindow {
@@ -222,8 +420,10 @@ extension MediaProcessor {
     /// Conservative QuickTime/MP4 allowlist. Codecs outside this set are
     /// transcoded independently so one incompatible track does not force a
     /// lossy re-encode of every other track.
-    public static func audioMuxPlan(for input: MediaProbe, bitrate: String) -> [AudioMuxItem] {
-        let copyableCodecs: Set<String> = ["aac", "alac", "ac3", "eac3", "mp3"]
+    public static func audioMuxPlan(for input: MediaProbe, bitrate: String, container: VideoOutputContainer = .mp4) -> [AudioMuxItem] {
+        let copyableCodecs: Set<String> = container == .mkv
+            ? ["aac", "alac", "ac3", "eac3", "mp3", "flac", "opus", "vorbis", "dts", "truehd", "pcm_s16le", "pcm_s24le", "pcm_s32le"]
+            : ["aac", "alac", "ac3", "eac3", "mp3"]
         return (0..<input.audioStreamCount).map { index in
             let source = input.audioStreamCodecs.indices.contains(index)
                 ? input.audioStreamCodecs[index].lowercased()
@@ -238,8 +438,8 @@ extension MediaProcessor {
         }
     }
 
-    public static func audioCodecIssue(input: MediaProbe, output: MediaProbe) -> String? {
-        let expected = audioMuxPlan(for: input, bitrate: "").map(\.outputCodec)
+    public static func audioCodecIssue(input: MediaProbe, output: MediaProbe, container: VideoOutputContainer = .mp4) -> String? {
+        let expected = audioMuxPlan(for: input, bitrate: "", container: container).map(\.outputCodec)
         guard expected.count == output.audioStreamCount else {
             return "音轨数量不一致，无法验证编码格式"
         }

@@ -515,7 +515,17 @@ extension MediaProcessor {
     }
 
     /// What processing will change about this video, for display before it starts.
-    public func videoInputConversions(for input: URL, handling: VideoInputHandling) async throws -> [String] {
+    public struct VideoInputInspection: Sendable {
+        public let conversions: [String]
+        public let probe: MediaProbe
+    }
+
+    public func videoInputInspection(
+        for input: URL,
+        handling: VideoInputHandling,
+        containerSettings: VideoContainerSettings = VideoContainerSettings(),
+        slowMotion: Bool = false
+    ) async throws -> VideoInputInspection {
         let tools = ToolLocator.discover()
         guard let ffprobe = tools.ffprobe, let ffmpeg = tools.ffmpeg else {
             throw ProcessorError.missingTools("缺少 FFmpeg/FFprobe")
@@ -524,6 +534,24 @@ extension MediaProcessor {
         if let issue = handling.rejection(of: probe.source) { throw ProcessorError.invalidMedia(issue) }
         let fieldOrder = handling.deinterlace == .automatic
             ? try await detectedFieldOrder(input, probe: probe, ffmpeg: ffmpeg) : nil
-        return probe.source.conversionSummaries(fieldOrder: fieldOrder)
+        return VideoInputInspection(
+            conversions: probe.source.conversionSummaries(fieldOrder: fieldOrder)
+            + VideoContainerPlan.preflightMessages(
+                settings: containerSettings,
+                subtitles: probe.subtitleTracks,
+                attachments: probe.attachments,
+                videoHasClosedCaptions: probe.videoHasClosedCaptions,
+                slowMotion: slowMotion
+            ), probe: probe
+        )
+    }
+
+    public func videoInputConversions(
+        for input: URL,
+        handling: VideoInputHandling,
+        containerSettings: VideoContainerSettings = VideoContainerSettings(),
+        slowMotion: Bool = false
+    ) async throws -> [String] {
+        try await videoInputInspection(for: input, handling: handling, containerSettings: containerSettings, slowMotion: slowMotion).conversions
     }
 }

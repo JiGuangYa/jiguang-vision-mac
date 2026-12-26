@@ -43,7 +43,7 @@ extension MediaProcessor {
     package func probe(_ input: URL, ffprobe: URL) async throws -> MediaProbe {
         let output = try await runner.run(
             executable: ffprobe,
-            arguments: ["-v", "error", "-show_streams", "-show_format", "-of", "json", input.path],
+            arguments: ["-v", "error", "-show_streams", "-show_format", "-show_chapters", "-of", "json", input.path],
             separatesStandardError: true
         )
         guard let data = output.data(using: .utf8),
@@ -89,6 +89,7 @@ extension MediaProcessor {
         let duration = try streamDuration(video) ?? formatDuration ?? 0
         let reportedFrames = numberInt(video["nb_frames"])
         var frameCount: Int
+        let frameCountWasReported = reportedFrames > 0
         if reportedFrames > 0 {
             frameCount = reportedFrames
         } else if let estimate = Self.roundedFrameCount(duration * fps) {
@@ -106,15 +107,42 @@ extension MediaProcessor {
             throw Self.invalidVideoNumbers("音视频起点必须为有限数值")
         }
         let audioCodecs = audioStreams.map { ($0["codec_name"] as? String) ?? "" }
-        let subtitleStreamCount = streams.filter { ($0["codec_type"] as? String) == "subtitle" }.count
+        let subtitleEntries = streams.enumerated().filter { ($0.element["codec_type"] as? String) == "subtitle" }
+        let subtitleTracks = subtitleEntries.enumerated().map { ordinal, pair in
+            let (index, stream) = pair
+            let tags = stream["tags"] as? [String: Any]
+            let disposition = stream["disposition"] as? [String: Any]
+            let language = (tags?["language"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let title = ((tags?["title"] as? String) ?? (tags?["handler_name"] as? String)).flatMap { value in
+                let lowered = value.lowercased()
+                return ["subtitlehandler", "subtitlehandler", "subtitles"].contains(lowered) ? nil : value
+            }
+            return VideoSubtitleTrack(
+                streamIndex: index,
+                ordinal: ordinal,
+                codec: (stream["codec_name"] as? String) ?? "",
+                language: language,
+                title: title,
+                isDefault: numberInt(disposition?["default"]) != 0,
+                isForced: numberInt(disposition?["forced"]) != 0,
+                hasClosedCaptions: false
+            )
+        }
+        let attachmentEntries = streams.enumerated().filter { ($0.element["codec_type"] as? String) == "attachment" }
+        let attachments = attachmentEntries.map { index, stream in
+            let tags = stream["tags"] as? [String: Any]
+            return VideoAttachmentInfo(
+                streamIndex: index,
+                filename: tags?["filename"] as? String,
+                mimeType: (tags?["mimetype"] as? String) ?? (tags?["mime_type"] as? String)
+            )
+        }
+        let subtitleStreamCount = subtitleTracks.count
         let metadataReportsVFR = Self.isVariableFrameRate(
             averageFrameRate: averageFrameRate,
             realFrameRate: realFrameRate
         )
-        if let issue = Self.videoInputRejection(
-            lacksViewableBaseLayer: Self.lacksViewableBaseLayer(in: sideData),
-            subtitleStreamCount: subtitleStreamCount
-        ) {
+        if let issue = Self.videoInputRejection(lacksViewableBaseLayer: Self.lacksViewableBaseLayer(in: sideData), subtitleStreamCount: subtitleStreamCount) {
             throw ProcessorError.invalidMedia(issue)
         }
         var timeline: VariableFrameTimeline?
@@ -178,12 +206,16 @@ extension MediaProcessor {
             duration: duration,
             frameCount: frameCount,
             audioStreamCount: audioStreamCount,
-            frameCountIsReported: reportedFrames > 0 || timeline != nil,
+            frameCountIsReported: frameCountWasReported || timeline != nil,
             videoStartTime: videoStartTime,
             containerStartTime: containerStartTime,
             audioStreamDurations: reportedAudioDurations.map { $0 ?? formatDuration ?? duration },
             audioStreamStartTimes: audioStartTimes,
             audioStreamCodecs: audioCodecs,
+            subtitleTracks: subtitleTracks,
+            attachments: attachments,
+            chapterCount: (json["chapters"] as? [[String: Any]])?.count ?? 0,
+            videoHasClosedCaptions: numberInt(video["closed_captions"]) != 0,
             estimatedAudioDurationIndices: Set(reportedAudioDurations.indices.filter { reportedAudioDurations[$0] == nil }),
             source: source
         )
@@ -195,9 +227,6 @@ extension MediaProcessor {
     public static func videoInputRejection(lacksViewableBaseLayer: Bool, subtitleStreamCount: Int) -> String? {
         if lacksViewableBaseLayer {
             return "检测到 Dolby Vision Profile 5 视频。它没有可以单独观看的基础画面，直接处理会得到错误的颜色。请先导出 HDR10、HLG 或 SDR 副本后再处理。"
-        }
-        if subtitleStreamCount > 0 {
-            return "检测到 \(subtitleStreamCount) 条字幕轨。当前 MP4 合成不会保留字幕；请先导出无字幕副本，增强完成后再重新封装原字幕。"
         }
         return nil
     }

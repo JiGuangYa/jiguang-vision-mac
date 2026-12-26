@@ -23,6 +23,7 @@ private struct InspectorForm: View {
     let openImageProtectionEditor: () -> Void
     @State private var targetPixelsDraft = ""
     @State private var targetPixelsError: String?
+    @State private var detectedContainer = VideoInputConversionView.DetectedContainer.analyzing
 
     /// Native grouped form, so the inspector follows the system's settings
     /// layout and materials on every supported macOS version.
@@ -536,6 +537,20 @@ private struct InspectorForm: View {
 
     private var videoSection: some View {
         Section("视频") {
+            Picker("输出容器", selection: $model.options.videoContainerSettings.container) {
+                ForEach(VideoOutputContainer.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.menu)
+            .accessibilityLabel("输出容器")
+            .accessibilityIdentifier("settings.videoContainer")
+            Toggle("保留字幕", isOn: $model.options.videoContainerSettings.preserveSubtitles)
+                .accessibilityLabel("保留字幕")
+                .accessibilityHint("保留字幕轨、语言、标题、默认和强制标记；需要时自动选择 MKV")
+                .accessibilityIdentifier("settings.preserveSubtitles")
+            if model.options.videoContainerSettings.container == .auto {
+                Text("自动会根据字幕类型选择 MP4 或 MKV。MKV 不能在访达快速查看和 QuickTime 中直接播放。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Picker("视频编码", selection: $model.options.videoCodec) {
                 ForEach(VideoCodec.allCases) { Text($0.title).tag($0) }
             }
@@ -556,7 +571,13 @@ private struct InspectorForm: View {
             }
             .pickerStyle(.menu)
             .accessibilityIdentifier("settings.hdrInput")
-            VideoInputConversionView(input: model.browsingURL, handling: model.options.videoInputHandling)
+            VideoInputConversionView(
+                input: model.browsingURL,
+                handling: model.options.videoInputHandling,
+                containerSettings: model.options.videoContainerSettings,
+                slowMotion: model.mode.performsInterpolation && model.options.interpolationSettings.isSlowMotion,
+                onContainer: { detectedContainer = $0 }
+            )
             VStack(alignment: .leading, spacing: 6) {
                 LabeledContent("每段临时空间上限") {
                     Text("\(Int(model.options.chunkStorageLimitGB)) GB").monospacedDigit()
@@ -614,8 +635,13 @@ private struct InspectorForm: View {
             Text("支持 {name} {model} {scale} {width} {height} {date} {time} {mode} {fps}；日期和时间取处理开始时刻，留空使用默认命名。")
                 .font(.caption).foregroundStyle(.secondary)
             if let input = model.browsingURL {
-                Text("文件名预览：\(suggestedPreviewURL(for: input).lastPathComponent)")
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                if !model.mode.expectsImages, model.options.videoContainerSettings.container == .auto, detectedContainer == .analyzing {
+                    Text("文件名预览：正在分析字幕轨道…")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("文件名预览：\(suggestedPreviewURL(for: input).lastPathComponent)")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
             }
         }
     }
@@ -629,7 +655,11 @@ private struct InspectorForm: View {
             width = plan.finalWidth
             height = plan.finalHeight
         }
-        return model.processor.suggestedOutputURL(for: input, mode: model.mode, options: model.options, width: width, height: height, fps: nil)
+        var options = model.options
+        if options.videoContainerSettings.container == .auto, case .found(let container) = detectedContainer {
+            options.videoContainerSettings.container = container
+        }
+        return model.processor.suggestedOutputURL(for: input, mode: model.mode, options: options, width: width, height: height, fps: nil)
     }
 
     /// Native rows for the environment disclosure in the inspector form.

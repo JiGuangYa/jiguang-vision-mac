@@ -650,9 +650,9 @@ extension SelfTest {
         check(MediaProcessor.parseRate("0/0") == 0, "处理无效帧率", into: &failures)
         check(
             MediaProcessor.videoInputRejection(lacksViewableBaseLayer: false, subtitleStreamCount: 0) == nil
-                && MediaProcessor.videoInputRejection(lacksViewableBaseLayer: false, subtitleStreamCount: 2)?.contains("2 条字幕轨") == true
+                && MediaProcessor.videoInputRejection(lacksViewableBaseLayer: false, subtitleStreamCount: 2) == nil
                 && MediaProcessor.videoInputRejection(lacksViewableBaseLayer: true, subtitleStreamCount: 0)?.contains("Dolby Vision") == true,
-            "媒体能力预检只拒绝字幕轨和没有基础画面的 Dolby Vision",
+            "媒体能力预检允许字幕轨并拒绝没有基础画面的 Dolby Vision",
             into: &failures
         )
         check(

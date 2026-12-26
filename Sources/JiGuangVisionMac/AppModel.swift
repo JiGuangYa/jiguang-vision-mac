@@ -239,6 +239,7 @@ final class AppModel: ObservableObject {
         // corrupt files. The shared lifetime lease makes this independent of
         // whether SwiftUI initializes the model or delegate first.
         guard processInstanceLease.isHeld else { return }
+        WorkspaceMediaLoader.locateFFmpeg = { ToolLocator.discover().ffmpeg }
         WorkspaceMediaLoader.shared.onMemoryPressure = {
             Task { await ComparisonImagePipeline.shared.purge() }
         }
