@@ -622,7 +622,7 @@ extension MediaProcessor {
             let height = plan.sourceCrop?.height ?? size.height
             let fidelity = options.requiresPhotoFidelityProcessing(for: input)
             let normalizes = (fidelity || plan.sourceCrop != nil)
-                && requiresNormalizedImageInput(input, orientation: ImageQualityAuditor.orientation(at: input))
+                && requiresNormalizedImageInput(input, orientation: ImageQualityAuditor.orientation(at: input), colorSpace: options.imageColorSpace)
             if fidelity {
                 // Fidelity always freezes the source, then either normalizes
                 // it to PNG or prepares a second byte-for-byte copy.
@@ -679,6 +679,8 @@ extension MediaProcessor {
         items: [FaithfulImageBatchItem],
         inferenceScale: Int,
         requestedScale: Int,
+        colorSpacePreference: ImageColorSpace,
+        bitsPerComponent: Int = 8,
         ffmpeg: URL,
         progress: @escaping ProgressHandler
     ) async throws -> [Int: String] {
@@ -692,74 +694,71 @@ extension MediaProcessor {
             let chunk = Array(items[range])
             let batchIndex = groupOffset + 1
             let groupStart = 0.82 + 0.06 * Double(batchIndex - 1) / Double(max(1, batchCount))
-            let groupEnd = 0.82 + 0.06 * Double(batchIndex) / Double(max(1, batchCount))
             progress(ProgressUpdate(
                 fraction: groupStart,
                 stage: "批量生成目标倍率",
                 detail: "第 \(batchIndex)/\(batchCount) 组 · 合并处理 \(chunk.count) 张 · 原生 \(inferenceScale)x → \(requestedScale)x"
             ))
-            do {
-                _ = try await runner.run(
-                    executable: ffmpeg,
-                    arguments: batchImageResizeArguments(
-                        items: chunk,
-                        inferenceScale: inferenceScale,
-                        requestedScale: requestedScale
-                    ),
-                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                    onOutput: logForwarder(stage: "批量生成目标倍率", progress: progress)
-                )
-            } catch {
-                try rethrowIfCancelled(error)
-                progress(ProgressUpdate(
-                    fraction: max(groupStart, groupEnd - 0.001),
-                    stage: "批量生成目标倍率",
-                    detail: "合并处理失败，正在逐文件定位并隔离问题",
-                    kind: .log
-                ))
-                for item in chunk {
-                    try checkCancellation()
-                    do {
+            let useLegacyScaler = bitsPerComponent == 8 && chunk.allSatisfy {
+                let source = ImageMetadata.workingColorSpace(at: $0.input, preference: colorSpacePreference).name
+                let srgb = ImageMetadata.workingColorSpace(at: $0.input, preference: .sRGB).name
+                return source == srgb
+            }
+            if useLegacyScaler {
+                do {
+                    _ = try await runner.run(
+                        executable: ffmpeg,
+                        arguments: batchImageResizeArguments(items: chunk, inferenceScale: inferenceScale, requestedScale: requestedScale),
+                        maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                        onOutput: logForwarder(stage: "批量生成目标倍率", progress: progress)
+                    )
+                    continue
+                } catch {
+                    try rethrowIfCancelled(error)
+                    progress(ProgressUpdate(fraction: groupStart, stage: "批量生成目标倍率", detail: "合并处理失败，正在逐文件定位并隔离问题", kind: .log))
+                }
+            }
+            for item in chunk {
+                try checkCancellation()
+                do {
+                    if useLegacyScaler {
                         _ = try await runner.run(
                             executable: ffmpeg,
-                            arguments: [
-                                "-hide_banner", "-loglevel", "warning", "-y",
-                                "-i", item.inferenceOutput.path,
-                                "-frames:v", "1", "-update", "1",
-                                "-vf", resizeFilter(from: inferenceScale, to: requestedScale),
-                                item.stagedOutput.path,
-                            ],
+                            arguments: ["-hide_banner", "-loglevel", "warning", "-y", "-i", item.inferenceOutput.path,
+                                        "-frames:v", "1", "-update", "1", "-vf",
+                                        resizeFilter(from: inferenceScale, to: requestedScale), item.stagedOutput.path],
                             maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                             onOutput: logForwarder(stage: "生成目标倍率", progress: progress)
                         )
-                    } catch {
-                        try rethrowIfCancelled(error)
-                        try? FileManager.default.removeItem(at: item.stagedOutput)
-                        failures[item.index] = error.localizedDescription
+                        continue
                     }
+                    let colorSpace = ImageMetadata.workingColorSpace(
+                        at: item.input, preference: colorSpacePreference
+                    )
+                    try await Task.detached(priority: .userInitiated) {
+                        try ImageMetadata.resizePNG(
+                            from: item.inferenceOutput, to: item.stagedOutput,
+                            width: item.inputWidth * requestedScale,
+                            height: item.inputHeight * requestedScale,
+                            colorSpace: colorSpace, bitsPerComponent: bitsPerComponent
+                        )
+                    }.value
+                } catch {
+                    try rethrowIfCancelled(error)
+                    try? FileManager.default.removeItem(at: item.stagedOutput)
+                    failures[item.index] = error.localizedDescription
                 }
             }
         }
         return failures
     }
 
-    private func batchImageResizeArguments(
-        items: [FaithfulImageBatchItem],
-        inferenceScale: Int,
-        requestedScale: Int
-    ) -> [String] {
+    private func batchImageResizeArguments(items: [FaithfulImageBatchItem], inferenceScale: Int, requestedScale: Int) -> [String] {
         var arguments = ["-hide_banner", "-loglevel", "warning", "-y"]
-        for item in items {
-            arguments.append(contentsOf: ["-i", item.inferenceOutput.path])
-        }
+        for item in items { arguments.append(contentsOf: ["-i", item.inferenceOutput.path]) }
         for (offset, item) in items.enumerated() {
-            arguments.append(contentsOf: [
-                "-map", "\(offset):v:0",
-                "-frames:v", "1",
-                "-update", "1",
-                "-vf", resizeFilter(from: inferenceScale, to: requestedScale),
-                item.stagedOutput.path,
-            ])
+            arguments.append(contentsOf: ["-map", "\(offset):v:0", "-frames:v", "1", "-update", "1",
+                                          "-vf", resizeFilter(from: inferenceScale, to: requestedScale), item.stagedOutput.path])
         }
         return arguments
     }
