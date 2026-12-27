@@ -28,7 +28,7 @@ public struct VideoInputHandling: Codable, Sendable, Equatable {
         public var title: String {
             switch self {
             case .convertToSDR: "转换为 SDR"
-            case .keep: "保留 HDR（仅系统补帧）"
+            case .keep: "保留 HDR（系统补帧）"
             case .stop: "停止处理该视频"
             }
         }
@@ -36,10 +36,22 @@ public struct VideoInputHandling: Codable, Sendable, Equatable {
 
     public var deinterlace: Deinterlace
     public var hdr: HDR
+    public var denoise: VideoDenoiseLevel
+    public var deblock: Bool
+    public var deband: Bool
 
-    public init(deinterlace: Deinterlace = .automatic, hdr: HDR = .convertToSDR) {
+    public init(
+        deinterlace: Deinterlace = .automatic,
+        hdr: HDR = .convertToSDR,
+        denoise: VideoDenoiseLevel = .off,
+        deblock: Bool = false,
+        deband: Bool = false
+    ) {
         self.deinterlace = deinterlace
         self.hdr = hdr
+        self.denoise = denoise
+        self.deblock = deblock
+        self.deband = deband
     }
 
     package func rejection(of source: VideoSourceTraits) -> String? {
@@ -51,26 +63,26 @@ public struct VideoInputHandling: Codable, Sendable, Equatable {
         return "这是 HDR 视频，成品只能是 SDR，已按设置停止处理。要继续，请把“HDR 视频”改为“转换为 SDR”。"
     }
 
-    package func keepRejection(mode: TaskMode, codec: VideoCodec, engine: InterpolationEngine? = nil) -> String? {
-        guard hdr == .keep else { return nil }
-        guard mode == .videoInterpolate else {
-            return "保留 HDR 只支持系统补帧。请把处理方式改为“视频补帧”，并选择系统引擎。"
-        }
-        guard engine == nil || engine == .system else {
-            return "保留 HDR 只支持系统补帧。请把“补帧引擎”改为系统引擎。"
-        }
-        guard codec == .automatic || codec == .hevc10 || codec == .prores422 || codec == .prores422HQ else {
-            return "保留 HDR 需要 HEVC 10 位（hevc10）或 ProRes。请把“视频编码”改为 HEVC 10 位或 ProRes。"
-        }
-        return nil
+    /// A concise notice shown before processing starts. It is separate from
+    /// source conversions because cleaning is an explicit user choice.
+    public func cleanupSummary() -> String? {
+        guard denoise != .off || deblock || deband else { return nil }
+        var items: [String] = []
+        if denoise != .off { items.append("降噪（\(denoise.title)）") }
+        if deblock { items.append("去压缩方块") }
+        if deband { items.append("去色带") }
+        return "素材清理：" + items.joined(separator: "、")
     }
 
-    private enum CodingKeys: String, CodingKey { case deinterlace, hdr }
+    private enum CodingKeys: String, CodingKey { case deinterlace, hdr, denoise, deblock, deband }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         deinterlace = try values.decodeIfPresent(Deinterlace.self, forKey: .deinterlace) ?? .automatic
         hdr = try values.decodeIfPresent(HDR.self, forKey: .hdr) ?? .convertToSDR
+        denoise = try values.decodeIfPresent(VideoDenoiseLevel.self, forKey: .denoise) ?? .off
+        deblock = try values.decodeIfPresent(Bool.self, forKey: .deblock) ?? false
+        deband = try values.decodeIfPresent(Bool.self, forKey: .deband) ?? false
     }
 }
 
@@ -259,13 +271,26 @@ public struct VideoColorTraits: Equatable, Sendable {
     /// 203 nits is the HDR reference white of ITU-R BT.2408.
     static let referenceWhiteNits = 203.0
 
+    /// Names the source's colours on every frame, also where the file did not.
+    var tagFilter: String {
+        "setparams=color_primaries=\(effectivePrimaries):color_trc=\(effectiveTransfer)"
+            + ":colorspace=\(isRGB ? "gbr" : effectiveMatrix):range=\(effectiveRange)"
+    }
+
+    package var keptTitle: String {
+        switch dynamicRange {
+        case .pq, .dolbyVisionOnly: "HDR（PQ）"
+        case .hlg: "HDR（HLG）"
+        case .sdr: "广色域"
+        }
+    }
+
     package var extractionFilter: String? {
         guard needsConversion else {
             // FFmpeg decodes untagged video as Rec.601 whatever its size.
             return matrix == nil && !isRGB ? "setparams=colorspace=\(effectiveMatrix)" : nil
         }
-        let source = "setparams=color_primaries=\(effectivePrimaries):color_trc=\(effectiveTransfer)"
-            + ":colorspace=\(isRGB ? "gbr" : effectiveMatrix):range=\(effectiveRange)"
+        let source = tagFilter
         let target = "matrix=gbr:primaries=bt709:range=pc"
         guard dynamicRange == .pq || dynamicRange == .hlg else {
             return "\(source),zscale=filter=bicubic:\(target):transfer=bt709:dither=error_diffusion,format=gbrp"
@@ -411,6 +436,8 @@ public struct VideoSourceTraits: Equatable, Sendable {
     public var codecName: String
     public var codecTag: String
     public var profile: String
+    /// The picture also carries Dolby Vision's per-scene instructions.
+    public var hasDolbyVision = false
     /// Source SMPTE timecode, when the file contains one.
     public var timecode: String?
     /// Streams a finished video never carries, in the words the user reads.
@@ -460,7 +487,7 @@ public struct VideoSourceTraits: Equatable, Sendable {
     }
 
     /// What the user is told, before and during processing.
-    public func conversionSummaries(fieldOrder: VideoFieldOrder?) -> [String] {
+    public func conversionSummaries(fieldOrder: VideoFieldOrder?, handling: VideoInputHandling = VideoInputHandling()) -> [String] {
         var result: [String] = []
         switch orientation {
         case .upright: break
@@ -473,10 +500,14 @@ public struct VideoSourceTraits: Equatable, Sendable {
         if !hasSquarePixels { result.append("像素比例 \(pixelAspectWidth):\(pixelAspectHeight) → 成品保持相同显示比例") }
         if fieldOrder != nil { result.append("隔行 → 逐行") }
         if let timeline { result.append("可变帧率 → \(String(format: "%.4g", timeline.frameRate)) fps") }
-        if let summary = color.conversionSummary { result.append(summary) }
+        if handling.keepsColor(of: color) {
+            result.append("\(color.keptTitle) → 保留，成品为 10 位")
+            if hasDolbyVision { result.append("杜比视界的动态元数据不保留，成品只有兼容的 HDR 画面") }
+        } else if let summary = color.conversionSummary { result.append(summary) }
         if !omittedStreams.isEmpty { result.append("成品不带原有的\(omittedStreams.joined(separator: "、"))") }
         return result
     }
+
 }
 
 public enum VideoFieldOrder: String, Equatable, Sendable {
@@ -573,7 +604,8 @@ extension MediaProcessor {
         handling: VideoInputHandling,
         containerSettings: VideoContainerSettings = VideoContainerSettings(),
         slowMotion: Bool = false,
-        cutsRange: Bool = false
+        cutsRange: Bool = false,
+        planned: (mode: TaskMode, options: ProcessingOptions)? = nil
     ) async throws -> VideoInputInspection {
         let tools = ToolLocator.discover()
         guard let ffprobe = tools.ffprobe, let ffmpeg = tools.ffmpeg else {
@@ -581,11 +613,15 @@ extension MediaProcessor {
         }
         let probe = try await probe(input, ffprobe: ffprobe)
         if let issue = handling.rejection(of: probe.source) { throw ProcessorError.invalidMedia(issue) }
+        if let planned, let issue = handling.keepRejection(of: probe.source.color, mode: planned.mode, options: planned.options) {
+            throw ProcessorError.invalidMedia(issue)
+        }
         let fieldOrder = handling.deinterlace == .automatic
             ? try await detectedFieldOrder(input, probe: probe, ffmpeg: ffmpeg) : nil
         let keepsSubtitles = containerSettings.preserveSubtitles && !slowMotion
         return VideoInputInspection(
-            conversions: probe.source.conversionSummaries(fieldOrder: fieldOrder)
+            conversions: probe.source.conversionSummaries(fieldOrder: fieldOrder, handling: handling)
+            + (handling.cleanupSummary().map { [$0] } ?? [])
             + (cutsRange && keepsSubtitles ? Self.uncutSubtitleNotices(probe.subtitleTracks) : [])
             + VideoContainerPlan.preflightMessages(
                 settings: containerSettings,

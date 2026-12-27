@@ -77,7 +77,7 @@ extension MediaProcessor {
         expectedAttachmentCount: Int? = nil,
         expectedCoverCount: Int? = nil,
         expectedVideoCodec: VideoCodec = .automatic,
-        preservesHDR: Bool = false,
+        keepsColor: Bool = false,
         expectedTimecode: String? = nil,
         preservesSubtitles: Bool = true,
         expectedVideoDuration: Double? = nil,
@@ -96,7 +96,7 @@ extension MediaProcessor {
         guard result.source.orientation == .upright else {
             throw ProcessorError.outputValidationFailed("成品仍带有旋转标记，播放时画面会再转一次")
         }
-        if let codecIssue = Self.videoCodecIssue(source: result.source, expected: expectedVideoCodec, container: outputContainer, preservesHDR: preservesHDR, expectedColor: inputProbe.source.color) {
+        if let codecIssue = Self.videoCodecIssue(source: result.source, expected: expectedVideoCodec, container: outputContainer, keptColor: keepsColor ? inputProbe.source.color : nil) {
             throw ProcessorError.outputValidationFailed(codecIssue)
         }
         if let expectedTimecode {
@@ -483,17 +483,16 @@ extension MediaProcessor {
     /// legacy automatic, HEVC and H.264 paths keep their existing acceptance
     /// rules, while 10-bit and ProRes outputs fail closed on profile, format,
     /// tag or colour metadata drift.
-    public static func videoCodecIssue(source: VideoSourceTraits, expected: VideoCodec, container: VideoOutputContainer, preservesHDR: Bool = false, expectedColor: VideoColorTraits? = nil) -> String? {
+    public static func videoCodecIssue(source: VideoSourceTraits, expected: VideoCodec, container: VideoOutputContainer, keptColor: VideoColorTraits? = nil) -> String? {
         let format = source.color.pixelFormat.lowercased()
         let codec = source.codecName.lowercased()
         let profile = source.profile.lowercased()
         let tag = source.codecTag.lowercased()
         switch expected {
         case .hevc10:
-            let tagOkay = container == .mkv || ["hvc1", "hev1", ""].contains(tag)
-            guard codec == "hevc", (profile.contains("main 10") || format == "p010le" || format == "yuv420p10le"), tagOkay,
+            guard codec == "hevc", profile.contains("main 10"), tag == "hvc1" || container == .mkv,
                   ["yuv420p10le", "p010le"].contains(format) else {
-                return "HEVC 10 位输出验收失败：\(codec)/\(profile)/\(tag)/\(format)"
+                return "HEVC 10 位输出验收失败：编码器、Main10、hvc1 或像素格式不符合要求"
             }
         case .prores422, .prores422HQ:
             let profileMatches = expected == .prores422
@@ -507,13 +506,11 @@ extension MediaProcessor {
         case .automatic, .hevc, .h264:
             return nil
         }
-        if preservesHDR {
-            guard let expectedColor,
-                  source.color.effectiveMatrix == expectedColor.effectiveMatrix,
-                  source.color.effectivePrimaries == expectedColor.effectivePrimaries,
-                  source.color.effectiveTransfer == expectedColor.effectiveTransfer,
-                  source.color.effectiveRange == expectedColor.effectiveRange else {
-                return "视频 HDR 颜色标记验收失败：成品必须保留来源的矩阵、色域、亮度曲线和范围"
+        if let keptColor {
+            let kept = keptColor.keptTags(isProRes: expected != .hevc10)
+            guard source.color.matrix == kept.matrix, source.color.primaries == kept.primaries, source.color.transfer == kept.transfer,
+                  (source.color.range ?? "tv") == kept.range else {
+                return "HDR 颜色标记验收失败：应为 \(kept.matrix)/\(kept.primaries)/\(kept.transfer)/\(kept.range)（实际 \(source.color.matrix ?? "无")/\(source.color.primaries ?? "无")/\(source.color.transfer ?? "无")/\(source.color.range ?? "无")）"
             }
             return nil
         }

@@ -31,6 +31,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         modelDirectory: URL,
         seed: Int,
         colorAlignment: GenerativeColorAlignment,
+        imageColorSpace: ImageColorSpace = .source,
         progress: @escaping ProgressHandler,
         checkCancellation: @escaping CancellationCheck
     ) async throws {
@@ -41,6 +42,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
                 modelDirectory: modelDirectory,
                 seed: seed,
                 colorAlignment: colorAlignment,
+                imageColorSpace: imageColorSpace,
                 progress: progress,
                 checkCancellation: checkCancellation
             )
@@ -53,6 +55,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         modelDirectory: URL,
         seed: Int,
         colorAlignment: GenerativeColorAlignment,
+        imageColorSpace: ImageColorSpace,
         progress: @escaping ProgressHandler,
         checkCancellation: @escaping CancellationCheck
     ) throws {
@@ -79,7 +82,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         guard let canvas = Self.workingCanvas(sourceWidth: source.width, sourceHeight: source.height) else {
             throw ProcessorError.invalidMedia(Self.oversizedCanvasMessage)
         }
-        let colorSpace = Self.workingColorSpace(for: source)
+        let colorSpace = Self.workingColorSpace(for: source, preference: imageColorSpace)
         // Core Image renders straight into the working space, so resampled
         // tiles keep wide-gamut colours.
         let ciContext = CIContext(options: [.cacheIntermediates: false, .outputColorSpace: colorSpace])
@@ -165,7 +168,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
             }
             generatedImage = resized
         }
-        try Self.writePNG(generatedImage, to: output, sourceURL: input)
+        try Self.writePNG(generatedImage, to: output)
         progress(ProgressUpdate(fraction: 0.98, stage: "校验生成式输出", detail: "检查 4x 尺寸与文件完整性"))
         guard let verification = CGImageSourceCreateWithURL(output as CFURL, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(verification, 0, nil) as? [CFString: Any],
@@ -560,7 +563,12 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
     /// indexed and HDR (extended-range or PQ/HLG) sources use sRGB or
     /// Display P3, which 8-bit tiles can represent.
     public static func workingColorSpace(for image: CGImage) -> CGColorSpace {
+        workingColorSpace(for: image, preference: .source)
+    }
+
+    public static func workingColorSpace(for image: CGImage, preference: ImageColorSpace) -> CGColorSpace {
         let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard preference == .source else { return srgb }
         guard let space = image.colorSpace, space.model == .rgb else { return srgb }
         if CGColorSpaceUsesITUR_2100TF(space) || CGColorSpaceUsesExtendedRange(space) {
             return CGColorSpace(name: CGColorSpace.displayP3) ?? srgb
@@ -642,7 +650,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         return context.createCGImage(transformed, from: CGRect(x: 0, y: 0, width: width, height: height))
     }
 
-    private static func writePNG(_ image: CGImage, to output: URL, sourceURL: URL) throws {
+    private static func writePNG(_ image: CGImage, to output: URL) throws {
         guard let destination = CGImageDestinationCreateWithURL(
             output as CFURL,
             UTType.png.identifier as CFString,
@@ -651,15 +659,8 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         ) else {
             throw ProcessorError.invalidMedia("无法创建 PNG 输出")
         }
-        var properties: [CFString: Any] = [:]
-        if let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
-           let sourceProperties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
-            properties = sourceProperties
-        }
-        properties[kCGImagePropertyOrientation] = 1
-        properties[kCGImagePropertyPixelWidth] = image.width
-        properties[kCGImagePropertyPixelHeight] = image.height
-        CGImageDestinationAddImage(destination, image, properties as CFDictionary)
+        // The encoder adds the shooting information the user wants to keep.
+        CGImageDestinationAddImage(destination, image, [kCGImagePropertyOrientation: 1] as CFDictionary)
         guard CGImageDestinationFinalize(destination) else {
             throw ProcessorError.invalidMedia("PNG 写入失败")
         }

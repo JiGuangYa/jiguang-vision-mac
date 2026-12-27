@@ -99,6 +99,16 @@ public enum ImageQualityAuditor {
     public static func analyze(input: URL, output: URL) throws -> ImageQualityMetrics {
         let inputImage = try orientedThumbnail(at: input)
         let outputImage = try orientedThumbnail(at: output)
+        // Compare both images in the source's working RGB space. Drawing a P3
+        // source and an untagged engine output into separate implicit spaces
+        // makes the audit report a false colour shift.
+        let comparisonSpace: CGColorSpace
+        if let sourceSpace = inputImage.colorSpace, sourceSpace.model == .rgb,
+           sourceSpace.isWideGamutRGB {
+            comparisonSpace = sourceSpace
+        } else {
+            comparisonSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        }
         let aspect = Double(inputImage.width) / Double(max(1, inputImage.height))
         let sampleWidth: Int
         let sampleHeight: Int
@@ -109,8 +119,8 @@ public enum ImageQualityAuditor {
             sampleHeight = sampleMaximum
             sampleWidth = max(16, Int((Double(sampleMaximum) * aspect).rounded()))
         }
-        let inputPixels = try sampledPixels(from: inputImage, width: sampleWidth, height: sampleHeight)
-        let outputPixels = try sampledPixels(from: outputImage, width: sampleWidth, height: sampleHeight)
+        let inputPixels = try sampledPixels(from: inputImage, width: sampleWidth, height: sampleHeight, colorSpace: comparisonSpace)
+        let outputPixels = try sampledPixels(from: outputImage, width: sampleWidth, height: sampleHeight, colorSpace: comparisonSpace)
         let count = sampleWidth * sampleHeight
 
         var inputLuma = [Double]()
@@ -276,7 +286,10 @@ public enum ImageQualityAuditor {
         return colorSpace.name != CGColorSpace.sRGB && !CFEqual(colorSpace, srgb)
     }
 
-    public static func writeOrientationNormalizedPNG(from sourceURL: URL, to destinationURL: URL) throws {
+    public static func writeOrientationNormalizedPNG(
+        from sourceURL: URL, to destinationURL: URL,
+        colorSpace: CGColorSpace? = nil
+    ) throws {
         guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let rawWidth = properties[kCGImagePropertyPixelWidth] as? NSNumber,
@@ -298,15 +311,21 @@ public enum ImageQualityAuditor {
               ) else {
             throw ImageQualityAuditError.cannotCreateSample
         }
-        guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+        let workingSpace = colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)
+        guard let workingSpace,
               let context = CGContext(
                 data: nil, width: image.width, height: image.height,
-                bitsPerComponent: 8, bytesPerRow: 0, space: srgb,
+                bitsPerComponent: 8, bytesPerRow: 0, space: workingSpace,
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
               ) else { throw ImageQualityAuditError.cannotCreateSample }
         context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         guard let normalized = context.makeImage() else { throw ImageQualityAuditError.cannotCreateSample }
         var outputProperties = properties
+        ImageMetadata.removeOrientationValues(&outputProperties)
+        // Intermediate normalized pixels are never the metadata source for the
+        // final encoder. Drop location here so it cannot be reintroduced by a
+        // codec that merges metadata from the staged PNG.
+        ImageMetadata.removeLocationValues(&outputProperties)
         outputProperties.removeValue(forKey: kCGImagePropertyProfileName)
         outputProperties[kCGImagePropertyOrientation] = 1
         outputProperties[kCGImagePropertyPixelWidth] = image.width
@@ -333,9 +352,10 @@ public enum ImageQualityAuditor {
         return image
     }
 
-    private static func sampledPixels(from image: CGImage, width: Int, height: Int) throws -> [UInt8] {
+    private static func sampledPixels(from image: CGImage, width: Int, height: Int, colorSpace: CGColorSpace? = nil) throws -> [UInt8] {
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+        let colorSpace = colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)
+        guard let colorSpace,
               let context = CGContext(
                 data: &pixels,
                 width: width,
@@ -348,7 +368,10 @@ public enum ImageQualityAuditor {
             throw ImageQualityAuditError.cannotCreateSample
         }
         context.interpolationQuality = .high
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let drawable = image.bitsPerComponent == 8
+            ? ImageMetadata.retaggedImage(image, as: colorSpace)
+            : (image.copy(colorSpace: colorSpace) ?? image)
+        context.draw(drawable, in: CGRect(x: 0, y: 0, width: width, height: height))
         return pixels
     }
 

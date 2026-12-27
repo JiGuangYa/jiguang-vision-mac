@@ -141,7 +141,7 @@ private struct InspectorForm: View {
             Picker("输出格式", selection: $model.options.imageOutputFormat) {
                 ForEach(ImageOutputFormat.allCases) { format in
                     Text(format.title).tag(format)
-                        .disabled([.avif, .jpegXL].contains(format) && !format.isAvailable)
+                        .disabled([.avif, .jpegXL, .tiff].contains(format) && !format.isAvailable)
                 }
             }
             .accessibilityIdentifier("settings.imageOutputFormat")
@@ -163,6 +163,23 @@ private struct InspectorForm: View {
                 Text("含透明像素的图片会自动改存 PNG")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Picker("色彩空间", selection: $model.options.imageColorSpace) {
+                ForEach(ImageColorSpace.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .help("跟随原图会保留兼容的广色域 ICC；sRGB 适合旧软件")
+            .accessibilityIdentifier("settings.imageColorSpace")
+            Toggle(isOn: $model.options.preserveMetadata) {
+                Text("保留拍摄信息")
+                Text("包括拍摄时间、相机镜头、曝光、版权、关键词和评级。")
+            }
+            .accessibilityIdentifier("settings.preserveMetadata")
+            Toggle(isOn: $model.options.preserveLocation) {
+                Text("包含位置")
+                Text("写入 GPS 以及城市、国家等位置字段。")
+            }
+            .disabled(!model.options.preserveMetadata)
+            .accessibilityIdentifier("settings.preserveLocation")
             if !animations.isEmpty { animatedImageRows }
         }
     }
@@ -708,8 +725,31 @@ private struct InspectorForm: View {
             .pickerStyle(.menu)
             .accessibilityIdentifier("settings.hdrInput")
             if model.options.videoInputHandling.hdr == .keep {
-                Text("保留 HDR 只用于系统补帧，并需要 HEVC 10 位或 ProRes。自动编码会选择 HEVC 10 位。")
+                Text("HDR 和广色域视频用系统引擎补帧时保留原来的颜色，成品为 HEVC 10 位（自动）或 ProRes。普通视频不受影响。")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            Picker("素材降噪", selection: $model.options.videoInputHandling.denoise) {
+                ForEach(VideoDenoiseLevel.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.menu)
+            .accessibilityLabel("素材降噪")
+            .accessibilityIdentifier("settings.videoDenoise")
+            Toggle("去压缩方块", isOn: $model.options.videoInputHandling.deblock)
+                .accessibilityLabel("去压缩方块")
+                .accessibilityIdentifier("settings.videoDeblock")
+            Toggle("去色带", isOn: $model.options.videoInputHandling.deband)
+                .accessibilityLabel("去色带")
+                .accessibilityIdentifier("settings.videoDeband")
+            if model.mode.performsInterpolation {
+                Toggle("动画先去掉重复画面", isOn: $model.options.interpolationSettings.deduplicateAnimationFrames)
+                    .disabled(model.options.interpolationSettings.engine != .system)
+                    .help("只对系统补帧引擎生效，先合并短重复画面再在关键画面之间补帧")
+                    .accessibilityLabel("动画先去掉重复画面")
+                    .accessibilityIdentifier("settings.videoDedupe")
+                if model.options.interpolationSettings.engine != .system {
+                    Text("当前不是系统补帧引擎，动画去重复帧设置会被忽略。命令行明确写入 --dedupe 并选择 RIFE 时会拒绝。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             VideoInputConversionView(
                 input: model.browsingURL,
@@ -717,7 +757,7 @@ private struct InspectorForm: View {
                 containerSettings: model.options.videoContainerSettings,
                 videoCodec: model.options.videoCodec,
                 mode: model.mode,
-                interpolationEngine: model.options.interpolationSettings.engine,
+                interpolationSettings: model.options.interpolationSettings,
                 slowMotion: model.mode.performsInterpolation && model.options.interpolationSettings.isSlowMotion,
                 cutsRange: model.browsingURL.map { model.options.videoRange(for: $0) != nil } ?? false,
                 onContainer: { detectedContainer = $0 }

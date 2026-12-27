@@ -1,563 +1,666 @@
+import Accelerate
 import CoreMedia
 import CoreVideo
 import Darwin
 import Foundation
 import VideoToolbox
 
-/// A bounded decoder → VideoToolbox → encoder stream. Only the current and
-/// next source pictures, plus one destination picture, are retained.
-final class DirectSystemInterpolationPipeline: @unchecked Sendable {
-    private let processor: MediaProcessor
+// System interpolation without pictures on disk: FFmpeg decodes into a pipe,
+// VideoToolbox works in memory, and a second FFmpeg encodes from a pipe. Both
+// pipes carry 16-bit RGB, so 10-bit and HDR values survive.
+//
+// Which picture goes where is decided exactly as in the way through PNG files
+// (`SystemFrameRateConversionRunner`). A part of the video starts with the last
+// picture of the part before it, so parts meet without a gap and need nothing
+// from each other.
 
-    init(processor: MediaProcessor) { self.processor = processor }
+/// One decoded picture: 16-bit RGBA as it came through the pipe.
+private final class PipePicture: @unchecked Sendable {
+    let bytes: UnsafeMutableRawBufferPointer
+    init(byteCount: Int) { bytes = .allocate(byteCount: byteCount, alignment: 64) }
+    deinit { bytes.deallocate() }
+}
 
+package final class DirectInterpolationPipeline: Sendable {
     struct Result: Sendable {
+        /// Pictures that belong to this part, without the one before it.
         let sourceFrameCount: Int
         let outputFrameCount: Int
         let cutCount: Int
-        let trailingSceneSignature: InterpolationSceneSignature?
+        let trailingSceneSignature: InterpolationSceneSignature
     }
 
-    func run(
-        input: URL,
-        ffmpeg: URL,
-        ffprobe: URL? = nil,
-        encoder: MediaProcessor.VideoEncoder,
-        probe: MediaProbe,
-        chunk: VideoChunkFrameRange,
-        expectedSourceCount: Int? = nil,
-        output: URL,
-        targetFPS: Double,
-        interpolationFPS: Double? = nil,
-        fieldOrder: VideoFieldOrder?,
-        preserveHDR: Bool,
-        hasFollowingChunk: Bool = false,
-        progress: @escaping @Sendable (ProgressUpdate) -> Void
-    ) async throws -> Result {
-        guard #available(macOS 15.4, *), SystemInterpolationEngineAvailability.isSupported else {
-            throw ProcessorError.invalidOptions(SystemInterpolationEngineAvailability.unavailableReason)
+    /// One part of the video, counted on the timeline that is processed.
+    struct Part: Sendable {
+        let firstFrame: Int
+        /// The picture before `firstFrame` comes first out of the decoder.
+        let hasLeadingFrame: Bool
+        let isLast: Bool
+        let expectedFrameCount: Int
+        var decodedFirstFrame: Int { hasLeadingFrame ? firstFrame - 1 : firstFrame }
+    }
+
+    /// Everything known about one source picture.
+    private struct Source: Sendable {
+        let picture: PipePicture
+        let buffer: UncheckedBuffer
+        let signature: InterpolationSceneSignature
+    }
+    private struct UncheckedBuffer: @unchecked Sendable { let value: CVPixelBuffer }
+
+    private let processor: MediaProcessor
+    private let width: Int
+    private let height: Int
+    private let sceneCurve: [Float]
+    private let pool: UncheckedPool
+    private struct UncheckedPool: @unchecked Sendable { let value: CVPixelBufferPool }
+
+    init(processor: MediaProcessor, width: Int, height: Int, dynamicRange: VideoDynamicRange) throws {
+        guard width > 0, height > 0, width <= 8192, height <= 4320 else {
+            throw ProcessorError.invalidMedia("系统补帧尺寸上限为 8192×4320")
         }
-        let width = probe.width
-        let height = probe.height
-        guard width > 0, height > 0 else { throw ProcessorError.invalidMedia("系统补帧尺寸无效") }
-        let expected = expectedSourceCount ?? chunk.frameCount ?? probe.frameCount
-        let decoderArguments = MediaProcessor.directRawExtractionArguments(
-            input: input, chunk: chunk, probe: probe, fieldOrder: fieldOrder, preserveHDR: preserveHDR,
-            includeFollowingFrame: hasFollowingChunk
-        )
-        let masteringParameters = preserveHDR && probe.source.color.dynamicRange == .pq
-            ? await processor.hdrX265Parameters(input: input, ffprobe: ffprobe)
-            : nil
-        let encodeArguments = MediaProcessor.directRawEncodingArguments(
-            width: width, height: height, fps: targetFPS, encoder: encoder,
-            source: probe.source, preserveHDR: preserveHDR, output: output,
-            x265Parameters: masteringParameters
-        )
-        let pair = try DirectBinaryProcessPair(decoder: (ffmpeg, decoderArguments), encoder: (ffmpeg, encodeArguments))
-        defer { pair.stop() }
-        try pair.start()
-        return try await withTaskCancellationHandler(operation: {
-            try await runFrames(
-                pair: pair, expectedSourceCount: expected, sourceFrameRate: probe.fps,
-                        targetFrameRate: interpolationFPS ?? targetFPS, width: width, height: height,
-                chunkFirstFrame: chunk.firstFrame, hasFollowingChunk: hasFollowingChunk, onProgress: progress
-            )
-        }, onCancel: { pair.stop() })
-    }
-
-    @available(macOS 15.4, *)
-    private func runFrames(
-        pair: DirectBinaryProcessPair,
-        expectedSourceCount: Int,
-        sourceFrameRate: Double,
-        targetFrameRate: Double,
-        width: Int,
-        height: Int,
-        chunkFirstFrame: Int,
-        hasFollowingChunk: Bool,
-        onProgress: @escaping @Sendable (ProgressUpdate) -> Void
-    ) async throws -> Result {
-        let bytesPerFrame = width * height * 8
-        guard bytesPerFrame > 0 else { throw ProcessorError.invalidMedia("系统补帧帧尺寸无效") }
-        let plan = InterpolationTimelinePlan(
-            sourceFrameCount: expectedSourceCount + (hasFollowingChunk ? 1 : 0),
-            sourceFrameRate: sourceFrameRate,
-            targetFrameRate: targetFrameRate,
-            chunkFrameCount: hasFollowingChunk ? expectedSourceCount : nil
-        )
-        guard let plan else { throw ProcessorError.outputValidationFailed("无法建立系统补帧时间计划") }
-        let configuration = VTFrameRateConversionConfiguration(
-            frameWidth: width, frameHeight: height, usePrecomputedFlow: false,
-            qualityPrioritization: .normal, revision: VTFrameRateConversionConfiguration.defaultRevision
-        )
-        guard let configuration else { throw ProcessorError.invalidOptions("系统补帧无法建立此尺寸的处理会话") }
-        var pixelPool: CVPixelBufferPool?
-        let poolAttributes: [CFString: Any] = [kCVPixelBufferPoolMinimumBufferCountKey: 3]
-        let pixelAttributes: [CFString: Any] = [
+        self.processor = processor
+        self.width = width
+        self.height = height
+        sceneCurve = Self.sceneCurve(for: dynamicRange)
+        var pool: CVPixelBufferPool?
+        CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, [
             kCVPixelBufferIOSurfacePropertiesKey: [:] as NSDictionary,
             kCVPixelBufferMetalCompatibilityKey: true,
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_64RGBAHalf,
             kCVPixelBufferWidthKey: width,
             kCVPixelBufferHeightKey: height,
-        ]
-        CVPixelBufferPoolCreate(kCFAllocatorDefault, poolAttributes as CFDictionary, pixelAttributes as CFDictionary, &pixelPool)
-        let processor = VTFrameProcessor()
-        do { try processor.startSession(configuration: configuration) }
-        catch { throw ProcessorError.outputValidationFailed("系统补帧会话启动失败：\(error.localizedDescription)") }
-        defer { processor.endSession() }
-
-        var current = try await pair.readFrameAsync(byteCount: bytesPerFrame)
-        guard !current.isEmpty else { throw ProcessorError.noFrames }
-        var sourceCount = 1
-        var currentIndex = 0
-        var next: Data?
-        var cutPairs = Set<Int>()
-        var trailingSceneSignature: InterpolationSceneSignature?
-        var outputCount = 0
-        var lastPairLeft: Int?
-        var lastPairRight: Int?
-        var leftBuffer: CVPixelBuffer?
-        var rightBuffer: CVPixelBuffer?
-        var leftBufferIndex = -1
-        var rightBufferIndex = -1
-        let total = plan.outputFrameCount
-
-        func readNext() async throws -> Data {
-            let data = try await pair.readFrameAsync(byteCount: bytesPerFrame)
-            guard data.count == bytesPerFrame else {
-                throw ProcessorError.outputValidationFailed("系统补帧解码器少给一帧：应为 \(bytesPerFrame) 字节，实际为 \(data.count)")
-            }
-            sourceCount += 1
-            let previousSignature = rawSceneSignature(current, width: width, height: height)
-            let currentSignature = rawSceneSignature(data, width: width, height: height)
-            if MediaProcessor.isInterpolationSceneCut(previousSignature, currentSignature) { cutPairs.insert(currentIndex) }
-            trailingSceneSignature = currentSignature
-            return data
-        }
-
-        for outputIndex in plan.outputStart..<plan.outputEnd {
-            try processorCheckCancellation()
-            let position = plan.sourcePosition(forOutputIndex: outputIndex)
-            let left = max(0, position.left)
-            while currentIndex < left {
-                guard let nextData = next else { throw ProcessorError.outputValidationFailed("系统补帧源帧顺序中断") }
-                current = nextData
-                currentIndex += 1
-                next = nil
-            }
-            let phase = Float(position.phaseNumerator) / Float(position.phaseDenominator)
-            let frame: Data
-            if position.phaseNumerator == 0 || left >= expectedSourceCount - 1 || cutPairs.contains(left) {
-                frame = current
-                lastPairLeft = nil
-                lastPairRight = nil
-            } else {
-                if next == nil { next = try await readNext() }
-                guard let right = next else { throw ProcessorError.outputValidationFailed("系统补帧缺少后一帧") }
-                if leftBufferIndex != currentIndex {
-                    if rightBufferIndex == currentIndex {
-                        leftBuffer = rightBuffer
-                    } else {
-                        leftBuffer = makeBuffer(from: current, width: width, height: height, pool: pixelPool)
-                    }
-                    leftBufferIndex = currentIndex
-                    rightBuffer = nil
-                    rightBufferIndex = -1
-                }
-                if rightBufferIndex != currentIndex + 1 {
-                    rightBuffer = makeBuffer(from: right, width: width, height: height, pool: pixelPool)
-                    rightBufferIndex = currentIndex + 1
-                }
-                guard let leftBuffer, let rightBuffer else { throw ProcessorError.outputValidationFailed("系统补帧无法缓存 RGhA 源帧") }
-                let submission: VTFrameRateConversionParameters.SubmissionMode
-                if let lastPairLeft, let lastPairRight, lastPairLeft == left, lastPairRight == left + 1 {
-                    submission = .sequentialReferencesUnchanged
-                } else if let lastPairLeft, let lastPairRight, lastPairLeft + 1 == left, lastPairRight + 1 == left + 1 {
-                    submission = .sequential
-                } else {
-                    submission = .random
-                }
-                frame = try await convert(
-                    leftBuffer: leftBuffer, rightBuffer: rightBuffer, phase: phase,
-                    sourceTime: FrameRateRational.from(sourceFrameRate)!.time(ofFrame: left),
-                    nextTime: FrameRateRational.from(sourceFrameRate)!.time(ofFrame: left + 1),
-                    destinationTime: FrameRateRational.from(targetFrameRate)!.time(ofFrame: outputIndex),
-                    width: width, height: height, configuration: configuration,
-                    processor: processor, submissionMode: submission, pool: pixelPool
-                )
-                lastPairLeft = left
-                lastPairRight = left + 1
-            }
-            try await pair.writeFrameAsync(frame)
-            outputCount += 1
-            let percent = Double(outputCount) / Double(max(1, total))
-            onProgress(ProgressUpdate(
-                fraction: 0.2 + percent * 0.65,
-                stage: "系统补帧直连",
-                detail: "保留内存帧 · \(Int((percent * 100).rounded()))% · 已生成 \(outputCount)/\(total) 帧"
-            ))
-        }
-        // The decoder must have produced exactly the planned source pictures.
-        let expectedDecodedCount = expectedSourceCount + (hasFollowingChunk ? 1 : 0)
-        while sourceCount < expectedDecodedCount {
-            _ = try await readNext()
-        }
-        pair.finishInput()
-        try await pair.waitForChildrenAsync()
-        guard sourceCount == expectedDecodedCount else { throw ProcessorError.outputValidationFailed("系统补帧源帧数不完整") }
-        if trailingSceneSignature == nil { trailingSceneSignature = rawSceneSignature(current, width: width, height: height) }
-        return Result(sourceFrameCount: expectedSourceCount, outputFrameCount: outputCount, cutCount: cutPairs.count, trailingSceneSignature: trailingSceneSignature)
+        ] as [CFString: Any] as CFDictionary, &pool)
+        guard let pool else { throw ProcessorError.outputValidationFailed("系统补帧无法分配画面内存") }
+        self.pool = UncheckedPool(value: pool)
     }
 
-    private func processorCheckCancellation() throws { try processor.checkCancellation() }
+    func run(
+        ffmpeg: URL, decoderArguments: [String], encoderArguments: [String],
+        part: Part, sourceFrameRate: Double, targetFrameRate: Double,
+        progress: @escaping @Sendable (_ completed: Int, _ total: Int) -> Void
+    ) async throws -> Result {
+        guard #available(macOS 15.4, *), SystemInterpolationEngineAvailability.isSupported else {
+            throw ProcessorError.invalidOptions(SystemInterpolationEngineAvailability.unavailableReason)
+        }
+        let pipes = DirectPipePair(ffmpeg: ffmpeg, decoderArguments: decoderArguments, encoderArguments: encoderArguments) { [processor] in
+            processor.isCancellationRequested
+        }
+        do {
+            try pipes.start()
+            let result = try await withTaskCancellationHandler {
+                try await interpolate(pipes: pipes, part: part, sourceFrameRate: sourceFrameRate, targetFrameRate: targetFrameRate, progress: progress)
+            } onCancel: {
+                pipes.stop()
+            }
+            await pipes.close()
+            return result
+        } catch {
+            pipes.stop()
+            await pipes.close()
+            if processor.isCancellationRequested || Task.isCancelled { throw ProcessorError.cancelled }
+            throw error
+        }
+    }
 
     @available(macOS 15.4, *)
+    private func interpolate(
+        pipes: DirectPipePair, part: Part, sourceFrameRate: Double, targetFrameRate: Double,
+        progress: @Sendable (Int, Int) -> Void
+    ) async throws -> Result {
+        // How many pictures the last part has is known only at its end. Until
+        // then any total beyond it gives the same positions.
+        let decodedFirst = part.decodedFirstFrame
+        func timeline(total: Int) throws -> InterpolationTimelinePlan {
+            guard let plan = InterpolationTimelinePlan(
+                sourceFrameCount: total, sourceFrameRate: sourceFrameRate, targetFrameRate: targetFrameRate, chunkFirstFrame: decodedFirst
+            ) else { throw ProcessorError.outputValidationFailed("无法建立系统补帧时间计划") }
+            return plan
+        }
+        let plan = try timeline(total: part.firstFrame + part.expectedFrameCount + 1_000)
+        let expectedOutputCount = max(1, try timeline(total: part.firstFrame + max(1, part.expectedFrameCount)).outputFrameCount)
+        guard let configuration = VTFrameRateConversionConfiguration(
+            frameWidth: width, frameHeight: height, usePrecomputedFlow: false,
+            qualityPrioritization: .normal, revision: VTFrameRateConversionConfiguration.defaultRevision
+        ) else { throw ProcessorError.invalidOptions("系统补帧无法建立此尺寸的处理会话") }
+        let session = VTFrameProcessor()
+        do { try session.startSession(configuration: configuration) }
+        catch { throw ProcessorError.outputValidationFailed("系统补帧会话启动失败：\(error.localizedDescription)") }
+        defer { session.endSession() }
+
+        // One picture is read ahead and one group is written while the engine
+        // works. Neither can run further, so memory stays bounded.
+        var writing: Task<Void, Error>?
+        var reading: Task<Source?, Error>?
+        func read() -> Task<Source?, Error> { Task { try await self.nextSource(from: pipes) } }
+        func write(_ make: @escaping @Sendable () throws -> [PipePicture]) async throws {
+            try await writing?.value
+            writing = Task { try await pipes.write(make) }
+        }
+
+        do {
+            guard var current = try await read().value else { throw try await pipes.decoderFailure() ?? ProcessorError.noFrames }
+            var position = decodedFirst
+            var output = plan.outputStart
+            var cutCount = 0
+            var previousPair: Int?
+            reading = read()
+            while let following = try await reading?.value {
+                try processor.checkCancellation()
+                reading = read()
+                let isCut = MediaProcessor.isInterpolationSceneCut(current.signature, following.signature)
+                if isCut { cutCount += 1 }
+                var repeats = 0
+                var between: [(index: Int, phase: Float)] = []
+                while true {
+                    let place = plan.sourcePosition(forOutputIndex: output)
+                    guard place.left == position else { break }
+                    if isCut || place.phaseNumerator == 0 { repeats += 1 }
+                    else { between.append((output, Float(place.phaseNumerator) / Float(place.phaseDenominator))) }
+                    output += 1
+                }
+                if repeats > 0 {
+                    let pictures = Array(repeating: current.picture, count: repeats)
+                    try await write { pictures }
+                }
+                if isCut { previousPair = nil }
+                if !between.isEmpty {
+                    let made = try await convert(
+                        from: current, to: following, phases: between.map(\.phase),
+                        times: (plan.sourceRate.time(ofFrame: position), plan.sourceRate.time(ofFrame: position + 1)),
+                        destinationTimes: between.map { plan.targetRate.time(ofFrame: $0.index) },
+                        continues: previousPair == position - 1, session: session
+                    )
+                    previousPair = position
+                    try await write { try made.map { try self.picture(from: $0.value) } }
+                }
+                progress(min(output - plan.outputStart, expectedOutputCount), expectedOutputCount)
+                current = following
+                position += 1
+            }
+            if let failure = try await pipes.decoderFailure() { throw failure }
+            let sourceFrameCount = position + 1 - part.firstFrame
+            guard sourceFrameCount > 0 else { throw ProcessorError.noFrames }
+            if part.isLast {
+                // The last picture stays up until the end, as in the other way.
+                let end = try timeline(total: position + 1).outputEnd
+                if output < end {
+                    let pictures = Array(repeating: current.picture, count: end - output)
+                    try await write { pictures }
+                    output = end
+                }
+            }
+            try await writing?.value
+            writing = nil
+            try await pipes.finishEncoding()
+            return Result(
+                sourceFrameCount: sourceFrameCount, outputFrameCount: output - plan.outputStart,
+                cutCount: cutCount, trailingSceneSignature: current.signature
+            )
+        } catch {
+            pipes.stop()
+            _ = await reading?.result
+            _ = await writing?.result
+            throw error
+        }
+    }
+
+    private func nextSource(from pipes: DirectPipePair) async throws -> Source? {
+        try await pipes.read(byteCount: width * height * 8) { [self] picture in
+            Source(picture: picture, buffer: UncheckedBuffer(value: try halfFloatBuffer(from: picture)), signature: sceneSignature(of: picture))
+        }
+    }
+
+    /// Everything between the same two pictures goes in one request.
+    @available(macOS 15.4, *)
     private func convert(
-        leftBuffer: CVPixelBuffer, rightBuffer: CVPixelBuffer, phase: Float, sourceTime: CMTime, nextTime: CMTime,
-        destinationTime: CMTime, width: Int, height: Int,
-        configuration: VTFrameRateConversionConfiguration, processor: VTFrameProcessor,
-        submissionMode: VTFrameRateConversionParameters.SubmissionMode, pool: CVPixelBufferPool?
-    ) async throws -> Data {
-        guard let destination = makeBuffer(width: width, height: height, pool: pool),
-              let sourceFrame = VTFrameProcessorFrame(buffer: leftBuffer, presentationTimeStamp: sourceTime),
-              let nextFrame = VTFrameProcessorFrame(buffer: rightBuffer, presentationTimeStamp: nextTime),
-              let destinationFrame = VTFrameProcessorFrame(buffer: destination, presentationTimeStamp: destinationTime),
+        from current: Source, to following: Source, phases: [Float], times: (CMTime, CMTime), destinationTimes: [CMTime],
+        continues: Bool, session: VTFrameProcessor
+    ) async throws -> [UncheckedBuffer] {
+        let buffers = try destinationTimes.map { _ in UncheckedBuffer(value: try makeBuffer()) }
+        let destinations = zip(buffers, destinationTimes).compactMap { VTFrameProcessorFrame(buffer: $0.value, presentationTimeStamp: $1) }
+        guard destinations.count == buffers.count,
+              let source = VTFrameProcessorFrame(buffer: current.buffer.value, presentationTimeStamp: times.0),
+              let next = VTFrameProcessorFrame(buffer: following.buffer.value, presentationTimeStamp: times.1),
               let parameters = VTFrameRateConversionParameters(
-                sourceFrame: sourceFrame, nextFrame: nextFrame, opticalFlow: nil,
-                interpolationPhase: [phase], submissionMode: submissionMode,
-                destinationFrames: [destinationFrame]
+                sourceFrame: source, nextFrame: next, opticalFlow: nil, interpolationPhase: phases,
+                submissionMode: continues ? .sequential : .random, destinationFrames: destinations
               ) else { throw ProcessorError.outputValidationFailed("系统补帧无法创建 RGhA 帧") }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            processor.process(parameters: parameters) { _, error in
+            session.process(parameters: parameters) { _, error in
                 if let error { continuation.resume(throwing: ProcessorError.outputValidationFailed("系统补帧失败：\(error.localizedDescription)")) }
                 else { continuation.resume() }
             }
         }
-        return rawData(from: destination, width: width, height: height)
+        return buffers
     }
 
-    @available(macOS 15.4, *)
-    private func makeBuffer(from data: Data, width: Int, height: Int, pool: CVPixelBufferPool?) -> CVPixelBuffer? {
-        guard let buffer = makeBuffer(width: width, height: height, pool: pool) else { return nil }
+    // MARK: Pixels
+
+    private func makeBuffer() throws -> CVPixelBuffer {
+        var buffer: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool.value, &buffer) == kCVReturnSuccess, let buffer else {
+            throw ProcessorError.outputValidationFailed("系统补帧无法分配画面内存")
+        }
+        return buffer
+    }
+
+    private static let stripHeight = 16
+
+    /// Calls `body` for strips that fit the processor's cache, with room for
+    /// one strip of floats.
+    private func forEachStrip(_ body: (_ firstRow: Int, _ rows: Int, _ floats: inout vImage_Buffer) -> Bool) throws {
+        let rowBytes = width * 4 * MemoryLayout<Float>.stride
+        let scratch = UnsafeMutableRawPointer.allocate(byteCount: rowBytes * Self.stripHeight, alignment: 64)
+        defer { scratch.deallocate() }
+        for row in stride(from: 0, to: height, by: Self.stripHeight) {
+            let rows = min(Self.stripHeight, height - row)
+            var floats = vImage_Buffer(data: scratch, height: vImagePixelCount(rows), width: vImagePixelCount(width * 4), rowBytes: rowBytes)
+            guard body(row, rows, &floats) else { throw ProcessorError.outputValidationFailed("系统补帧无法转换画面格式") }
+        }
+    }
+
+    private func strip(_ base: UnsafeMutableRawPointer, rowBytes: Int, row: Int, rows: Int) -> vImage_Buffer {
+        vImage_Buffer(data: base + row * rowBytes, height: vImagePixelCount(rows), width: vImagePixelCount(width * 4), rowBytes: rowBytes)
+    }
+
+    private func halfFloatBuffer(from picture: PipePicture) throws -> CVPixelBuffer {
+        let buffer = try makeBuffer()
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
-        guard let address = CVPixelBufferGetBaseAddress(buffer) else { return nil }
-        let rowWords = CVPixelBufferGetBytesPerRow(buffer) / MemoryLayout<UInt16>.stride
-        data.withUnsafeBytes { raw in
-            let source = raw.bindMemory(to: UInt16.self)
-            for y in 0..<height {
-                let words = address.advanced(by: y * CVPixelBufferGetBytesPerRow(buffer)).bindMemory(to: UInt16.self, capacity: rowWords)
-                for x in 0..<(width * 4) {
-                    words[x] = Float16(Float(source[y * width * 4 + x]) / 65535).bitPattern
-                }
-            }
+        guard let address = CVPixelBufferGetBaseAddress(buffer), let source = picture.bytes.baseAddress else {
+            throw ProcessorError.outputValidationFailed("系统补帧无法读写画面内存")
+        }
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        let flags = vImage_Flags(kvImageDoNotTile)
+        try forEachStrip { row, rows, floats in
+            var integers = strip(source, rowBytes: width * 8, row: row, rows: rows)
+            var halves = strip(address, rowBytes: rowBytes, row: row, rows: rows)
+            return vImageConvert_16UToF(&integers, &floats, 0, 1 / 65_535, flags) == kvImageNoError
+                && vImageConvert_PlanarFtoPlanar16F(&floats, &halves, flags) == kvImageNoError
         }
         return buffer
     }
 
-    @available(macOS 15.4, *)
-    private func makeBuffer(width: Int, height: Int, pool: CVPixelBufferPool?) -> CVPixelBuffer? {
-        if let pool {
-            var buffer: CVPixelBuffer?
-            guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer) == kCVReturnSuccess else { return nil }
-            return buffer
-        }
-        var buffer: CVPixelBuffer?
-        let attributes: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as NSDictionary, kCVPixelBufferMetalCompatibilityKey: true]
-        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_64RGBAHalf, attributes as CFDictionary, &buffer) == kCVReturnSuccess else { return nil }
-        return buffer
-    }
-
-    @available(macOS 15.4, *)
-    private func rawData(from buffer: CVPixelBuffer, width: Int, height: Int) -> Data {
+    private func picture(from buffer: CVPixelBuffer) throws -> PipePicture {
+        let picture = PipePicture(byteCount: width * height * 8)
         CVPixelBufferLockBaseAddress(buffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        var result = Data(count: width * height * 8)
-        guard let address = CVPixelBufferGetBaseAddress(buffer) else { return result }
-        let rowWords = CVPixelBufferGetBytesPerRow(buffer) / MemoryLayout<UInt16>.stride
-        result.withUnsafeMutableBytes { raw in
-            let destination = raw.bindMemory(to: UInt16.self)
-            for y in 0..<height {
-                let source = address.advanced(by: y * CVPixelBufferGetBytesPerRow(buffer)).bindMemory(to: UInt16.self, capacity: rowWords)
-                for x in 0..<(width * 4) {
-                    let value = min(1, max(0, Float(Float16(bitPattern: source[x]))))
-                    destination[y * width * 4 + x] = UInt16((value * 65535).rounded())
-                }
-            }
+        guard let address = CVPixelBufferGetBaseAddress(buffer), let target = picture.bytes.baseAddress else {
+            throw ProcessorError.outputValidationFailed("系统补帧无法读写画面内存")
         }
-        return result
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        let flags = vImage_Flags(kvImageDoNotTile)
+        try forEachStrip { row, rows, floats in
+            var halves = strip(address, rowBytes: rowBytes, row: row, rows: rows)
+            var integers = strip(target, rowBytes: width * 8, row: row, rows: rows)
+            return vImageConvert_Planar16FtoPlanarF(&halves, &floats, flags) == kvImageNoError
+                && vImageConvert_FTo16U(&floats, &integers, 0, 1 / 65_535, flags) == kvImageNoError
+        }
+        return picture
     }
 
-    private func rawSceneSignature(_ data: Data, width: Int, height: Int) -> InterpolationSceneSignature {
-        let sampleWidth = 32, sampleHeight = 32, bins = 8
-        var rgb: [Double] = []; rgb.reserveCapacity(sampleWidth * sampleHeight * 3)
+    // MARK: Scene cuts
+
+    /// Cuts are judged by the same thresholds as in the way through files,
+    /// where the picture is SDR. This maps a stored value to about the value
+    /// it would have there, up to reference white.
+    package static func sceneCurve(for range: VideoDynamicRange) -> [Float] {
+        (0..<1024).map { step in
+            let value = Double(step) / 1023
+            switch range {
+            case .sdr: return Float(value)
+            case .hlg: return Float(min(1, value / 0.75))
+            case .pq, .dolbyVisionOnly:
+                let power = pow(value, 1 / 78.84375)
+                let nits = 10_000 * pow(max(0, power - 0.8359375) / (18.8515625 - 18.6875 * power), 1 / 0.1593017578125)
+                return Float(pow(min(1, nits / VideoColorTraits.referenceWhiteNits), 1 / 2.2))
+            }
+        }
+    }
+
+    /// The counterpart of `MediaProcessor.interpolationSceneSignature`: 32×32
+    /// averages, here of up to 8×8 points each.
+    private func sceneSignature(of picture: PipePicture) -> InterpolationSceneSignature {
+        Self.sceneSignature(of: UnsafeRawBufferPointer(picture.bytes).bindMemory(to: UInt16.self), width: width, height: height, curve: sceneCurve)
+    }
+
+    package static func sceneSignature(of pixels: UnsafeBufferPointer<UInt16>, width: Int, height: Int, curve: [Float]) -> InterpolationSceneSignature {
+        let side = 32, bins = 8
+        func points(_ cell: Int, _ length: Int) -> [Int] {
+            let start = cell * length / side, end = max(start + 1, (cell + 1) * length / side), count = min(8, end - start)
+            return (0..<count).map { min(length - 1, start + (2 * $0 + 1) * (end - start) / (2 * count)) }
+        }
+        let columns = (0..<side).map { points($0, width) }, rows = (0..<side).map { points($0, height) }
+        var rgb: [Double] = []
+        rgb.reserveCapacity(side * side * 3)
         var histogram = [Double](repeating: 0, count: bins * 3)
-        data.withUnsafeBytes { raw in
-            let pixels = raw.bindMemory(to: UInt16.self)
-            for y in 0..<sampleHeight {
-                let sourceY = min(height - 1, y * height / sampleHeight)
-                for x in 0..<sampleWidth {
-                    let sourceX = min(width - 1, x * width / sampleWidth)
-                    let base = (sourceY * width + sourceX) * 4
-                    for channel in 0..<3 {
-                        let value = Double(pixels[base + channel]) / 65535
-                        rgb.append(value)
-                        histogram[channel * bins + min(bins - 1, Int(value * Double(bins)))] += 1
+        for row in rows {
+            for column in columns {
+                var sum = (Float(0), Float(0), Float(0))
+                for y in row {
+                    for x in column {
+                        let at = (y * width + x) * 4
+                        sum.0 += curve[Int(pixels[at] >> 6)]
+                        sum.1 += curve[Int(pixels[at + 1] >> 6)]
+                        sum.2 += curve[Int(pixels[at + 2] >> 6)]
                     }
+                }
+                for (channel, total) in [sum.0, sum.1, sum.2].enumerated() {
+                    let value = Double(total) / Double(row.count * column.count)
+                    rgb.append(value)
+                    histogram[channel * bins + min(bins - 1, Int(value * Double(bins)))] += 1 / Double(side * side)
                 }
             }
         }
-        let normalization = Double(sampleWidth * sampleHeight)
-        histogram = histogram.map { $0 / normalization }
         return InterpolationSceneSignature(rgb: rgb, histogram: histogram)
     }
 }
 
-final class DirectBinaryProcessPair: @unchecked Sendable {
-    private let decoder: Process
-    private let encoder: Process
-    private let decoderOutput: Pipe
-    private let encoderInput: Pipe
-    private let decoderErrorPipe: Pipe
-    private let encoderErrorPipe: Pipe
-    private let decoderError: LockedBinaryOutput
-    private let encoderError: LockedBinaryOutput
+// MARK: - The two FFmpeg processes
+
+private final class DirectPipePair: @unchecked Sendable {
+    /// One FFmpeg with the text it wrote about its problems.
+    private final class Child: @unchecked Sendable {
+        let process = Process()
+        let name: String
+        private let errors = Pipe()
+        private let exited = DispatchGroup()
+        private let saidEverything = DispatchGroup()
+        private let lock = NSLock()
+        private var text = Data()
+        private var started = false
+
+        init(name: String, executable: URL, arguments: [String]) {
+            self.name = name
+            process.executableURL = executable
+            process.arguments = arguments
+            process.standardError = errors
+            process.terminationHandler = { [exited] _ in exited.leave() }
+        }
+
+        func start() throws {
+            exited.enter()
+            do { try process.run() } catch { exited.leave(); throw error }
+            lock.withLock { started = true }
+            saidEverything.enter()
+            errors.fileHandleForReading.readabilityHandler = { [weak self, saidEverything] handle in
+                let data = handle.availableData
+                guard !data.isEmpty else { handle.readabilityHandler = nil; saidEverything.leave(); return }
+                self?.append(data)
+            }
+        }
+
+        private func append(_ data: Data) {
+            lock.withLock {
+                text.append(data)
+                if text.count > 2 * ProcessRunner.maximumDiagnosticOutputBytes { text = Data(text.suffix(ProcessRunner.maximumDiagnosticOutputBytes)) }
+            }
+        }
+
+        func waitForExit(milliseconds: Int) -> Bool { exited.wait(timeout: .now() + .milliseconds(milliseconds)) == .success }
+
+        /// Asks the process to end, and makes it end if it does not listen.
+        func stop() {
+            guard lock.withLock({ started }), process.isRunning else { return }
+            process.terminate()
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2) { [self] in
+                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            }
+        }
+
+        /// Call after the process has ended. nil when it succeeded.
+        var failure: ProcessorError? {
+            guard process.terminationStatus != 0 || process.terminationReason != .exit else { return nil }
+            _ = saidEverything.wait(timeout: .now() + 2)
+            return .processFailed(command: name, code: process.terminationStatus, output: String(decoding: lock.withLock { text }, as: UTF8.self))
+        }
+    }
+
+    private let decoder: Child
+    private let encoder: Child
+    private let pictures = Pipe()
+    private let results = Pipe()
+    private let isCancelled: @Sendable () -> Bool
+    private let readQueue = DispatchQueue(label: "com.jiguang.vision.direct.read", qos: .userInitiated)
+    private let writeQueue = DispatchQueue(label: "com.jiguang.vision.direct.write", qos: .userInitiated)
     private let lock = NSLock()
-    private let ioQueue = DispatchQueue(label: "com.jiguang.vision.direct-pipe", qos: .userInitiated)
-    private var encoderDidExit = false
-    private var decoderDidExit = false
     private var stopped = false
 
-    init(decoder: (URL, [String]), encoder: (URL, [String])) throws {
-        self.decoder = Process(); self.encoder = Process()
-        self.decoderOutput = Pipe(); self.encoderInput = Pipe()
-        self.decoderErrorPipe = Pipe(); self.encoderErrorPipe = Pipe()
-        self.decoderError = LockedBinaryOutput(); self.encoderError = LockedBinaryOutput()
-        self.decoder.executableURL = decoder.0; self.decoder.arguments = decoder.1
-        self.encoder.executableURL = encoder.0; self.encoder.arguments = encoder.1
-        self.decoder.standardOutput = decoderOutput
-        self.encoder.standardInput = encoderInput
-        self.decoder.standardError = decoderErrorPipe; self.encoder.standardError = encoderErrorPipe
-        self.decoderErrorPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
-            guard let data = try? h.read(upToCount: 65_536), !data.isEmpty else { h.readabilityHandler = nil; return }
-            self?.decoderError.append(data)
-        }
-        self.encoderErrorPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
-            guard let data = try? h.read(upToCount: 65_536), !data.isEmpty else { h.readabilityHandler = nil; return }
-            self?.encoderError.append(data)
-        }
-        self.decoder.standardInput = FileHandle.nullDevice
-        self.encoder.standardOutput = FileHandle.nullDevice
-        self.encoder.environment = ProcessInfo.processInfo.environment
-        self.decoder.environment = ProcessInfo.processInfo.environment
-        self.encoder.terminationHandler = { [weak self] _ in
-            self?.lock.lock(); self?.encoderDidExit = true; self?.lock.unlock()
-        }
-        self.decoder.terminationHandler = { [weak self] _ in
-            self?.lock.lock(); self?.decoderDidExit = true; self?.lock.unlock()
-        }
+    init(ffmpeg: URL, decoderArguments: [String], encoderArguments: [String], isCancelled: @escaping @Sendable () -> Bool) {
+        decoder = Child(name: "FFmpeg（解码）", executable: ffmpeg, arguments: decoderArguments)
+        encoder = Child(name: "FFmpeg（编码）", executable: ffmpeg, arguments: encoderArguments)
+        self.isCancelled = isCancelled
+        decoder.process.standardInput = FileHandle.nullDevice
+        decoder.process.standardOutput = pictures
+        encoder.process.standardInput = results
+        encoder.process.standardOutput = FileHandle.nullDevice
     }
 
     func start() throws {
-        try encoder.run()
-        // Keep only the parent's write end. Retaining the read end here would
-        // make a dead encoder look writable forever and defeat SIGPIPE/EPIPE.
-        try? encoderInput.fileHandleForReading.close()
-        try decoder.run()
-        try? decoderOutput.fileHandleForWriting.close()
-        _ = fcntl(encoderInput.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-        let flags = fcntl(encoderInput.fileHandleForWriting.fileDescriptor, F_GETFL, 0)
-        _ = fcntl(encoderInput.fileHandleForWriting.fileDescriptor, F_SETFL, flags | O_NONBLOCK)
+        // A dead encoder must show up as an error, not as a signal.
+        let descriptor = results.fileHandleForWriting.fileDescriptor
+        _ = fcntl(descriptor, F_SETNOSIGPIPE, 1)
+        try encoder.start()
+        try? results.fileHandleForReading.close()
+        _ = fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL, 0) | O_NONBLOCK)
+        try decoder.start()
+        try? pictures.fileHandleForWriting.close()
     }
 
-    func readFrame(byteCount: Int) throws -> Data {
-        var data = Data()
-        let fd = decoderOutput.fileHandleForReading.fileDescriptor
-        while data.count < byteCount {
-            lock.lock(); let pairStopped = stopped; lock.unlock()
-            if pairStopped { throw ProcessorError.cancelled }
-            var descriptor = pollfd(fd: fd, events: Int16(POLLIN | POLLHUP), revents: 0)
-            let ready = Darwin.poll(&descriptor, 1, 100)
-            if ready < 0 { throw ProcessorError.processFailed(command: "ffmpeg raw decoder", code: errno, output: decoderError.value) }
-            if ready == 0 { continue }
-            var bytes = [UInt8](repeating: 0, count: min(65_536, byteCount - data.count))
-            let count = bytes.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
-            if count > 0 { data.append(contentsOf: bytes.prefix(count)) }
-            else if count == 0 { break }
-            else if errno != EAGAIN && errno != EINTR { break }
-        }
-        return data
-    }
-
-    func readFrameAsync(byteCount: Int) async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
-            ioQueue.async {
-                do { continuation.resume(returning: try self.readFrame(byteCount: byteCount)) }
-                catch { continuation.resume(throwing: error) }
-            }
-        }
-    }
-
-    func writeFrame(_ data: Data) throws {
-        let fd = encoderInput.fileHandleForWriting.fileDescriptor
-        var offset = 0
-        try data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            while offset < raw.count {
-                lock.lock(); let pairStopped = stopped; lock.unlock()
-                if pairStopped { throw ProcessorError.cancelled }
-                let count = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
-                if count > 0 { offset += count; continue }
-                if errno == EINTR { continue }
-                if errno == EAGAIN || errno == EWOULDBLOCK {
-                    var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                    _ = Darwin.poll(&descriptor, 1, 100)
-                    if descriptor.revents & Int16(POLLERR | POLLHUP | POLLNVAL) != 0 {
-                        throw ProcessorError.processFailed(command: "ffmpeg raw encoder", code: EPIPE, output: encoderError.value)
-                    }
-                    continue
-                }
-                throw ProcessorError.processFailed(command: "ffmpeg raw encoder", code: terminationCode(of: encoder), output: encoderError.value)
-            }
-        }
-        if !encoder.isRunning, terminationCode(of: encoder) != 0 {
-            throw ProcessorError.processFailed(command: "ffmpeg raw encoder", code: terminationCode(of: encoder), output: encoderError.value)
-        }
-    }
-
-    func writeFrameAsync(_ data: Data) async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            ioQueue.async {
-                do { try self.writeFrame(data); continuation.resume() }
-                catch { continuation.resume(throwing: error) }
-            }
-        }
-    }
-
-    func finishInput() { try? encoderInput.fileHandleForWriting.close() }
-
-    func waitForChildren() throws {
-        decoder.waitUntilExit(); encoder.waitUntilExit()
-        if terminationCode(of: decoder) != 0 {
-            throw ProcessorError.processFailed(command: "ffmpeg raw decoder", code: terminationCode(of: decoder), output: decoderError.value)
-        }
-        if terminationCode(of: encoder) != 0 {
-            throw ProcessorError.processFailed(command: "ffmpeg raw encoder", code: terminationCode(of: encoder), output: encoderError.value)
-        }
-    }
-
-    func waitForChildrenAsync() async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            ioQueue.async {
-                do { try self.waitForChildren(); continuation.resume() }
-                catch { continuation.resume(throwing: error) }
-            }
-        }
-    }
-
-    private func terminationCode(of process: Process) -> Int32 {
-        guard !process.isRunning else { return -1 }
-        process.waitUntilExit()
-        return process.terminationStatus
-    }
-
+    /// Safe from any thread. The pipes stay open until `close`, so no thread
+    /// can meet a descriptor that already belongs to something else.
     func stop() {
-        lock.lock(); if stopped { lock.unlock(); return }; stopped = true; lock.unlock()
-        try? encoderInput.fileHandleForWriting.close()
-        try? decoderOutput.fileHandleForReading.close()
-        lock.lock(); let decoderExited = decoderDidExit; let encoderExited = encoderDidExit; lock.unlock()
-        if !decoderExited, decoder.isRunning { decoder.terminate(); decoder.waitUntilExit() }
-        if !encoderExited, encoder.isRunning { encoder.terminate(); encoder.waitUntilExit() }
+        lock.withLock { stopped = true }
+        decoder.stop()
+        encoder.stop()
+    }
+
+    /// Returns after both processes have ended.
+    func close() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            writeQueue.async { [self] in
+                try? results.fileHandleForWriting.close()
+                try? pictures.fileHandleForReading.close()
+                while !decoder.waitForExit(milliseconds: 1_000) || !encoder.waitForExit(milliseconds: 1_000) {}
+                continuation.resume()
+            }
+        }
+    }
+
+    private func check() throws {
+        if lock.withLock({ stopped }) || isCancelled() { throw ProcessorError.cancelled }
+    }
+
+    private func perform<T: Sendable>(on queue: DispatchQueue, _ body: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { continuation.resume(with: Swift.Result { try autoreleasepool { try body() } }) }
+        }
+    }
+
+    /// Waits until the descriptor is ready or its other end is gone.
+    private func wait(for descriptor: Int32, events: Int32) throws {
+        while true {
+            try check()
+            var entry = pollfd(fd: descriptor, events: Int16(events), revents: 0)
+            let ready = poll(&entry, 1, 100)
+            if ready > 0 { return }
+            if ready < 0, errno != EINTR { throw ProcessorError.outputValidationFailed("画面管道出错：\(String(cString: strerror(errno)))") }
+        }
+    }
+
+    /// The next picture, or nil at the end.
+    func read<T: Sendable>(byteCount: Int, _ use: @escaping @Sendable (PipePicture) throws -> T) async throws -> T? {
+        try await perform(on: readQueue) { [self] in
+            let picture = PipePicture(byteCount: byteCount), descriptor = pictures.fileHandleForReading.fileDescriptor
+            var filled = 0
+            while filled < byteCount {
+                try wait(for: descriptor, events: POLLIN)
+                let count = Darwin.read(descriptor, picture.bytes.baseAddress! + filled, byteCount - filled)
+                if count > 0 { filled += count }
+                else if count == 0 { break }
+                else if errno != EINTR, errno != EAGAIN { throw ProcessorError.outputValidationFailed("画面管道出错：\(String(cString: strerror(errno)))") }
+            }
+            guard filled > 0 else { return nil }
+            guard filled == byteCount else {
+                if let failure = try waitForDecoder() { throw failure }
+                throw ProcessorError.outputValidationFailed("解码器给出的最后一张画面不完整")
+            }
+            return try use(picture)
+        }
+    }
+
+    func write(_ make: @escaping @Sendable () throws -> [PipePicture]) async throws {
+        try await perform(on: writeQueue) { [self] in
+            let descriptor = results.fileHandleForWriting.fileDescriptor
+            for picture in try make() {
+                var written = 0
+                while written < picture.bytes.count {
+                    try wait(for: descriptor, events: POLLOUT)
+                    let count = Darwin.write(descriptor, picture.bytes.baseAddress! + written, picture.bytes.count - written)
+                    if count > 0 { written += count; continue }
+                    if errno == EINTR || errno == EAGAIN { continue }
+                    // It closed its end: what it said about that comes first.
+                    if encoder.waitForExit(milliseconds: 5_000), let failure = encoder.failure { throw failure }
+                    throw ProcessorError.outputValidationFailed("编码器提前结束")
+                }
+            }
+        }
+    }
+
+    private func waitForDecoder() throws -> ProcessorError? {
+        while !decoder.waitForExit(milliseconds: 100) { try check() }
+        return decoder.failure
+    }
+
+    /// Call after the last picture. Why the decoder ended, if it had a reason.
+    func decoderFailure() async throws -> ProcessorError? {
+        try await perform(on: readQueue) { [self] in try waitForDecoder() }
+    }
+
+    func finishEncoding() async throws {
+        try await perform(on: writeQueue) { [self] in
+            try results.fileHandleForWriting.close()
+            while !encoder.waitForExit(milliseconds: 100) { try check() }
+            if let failure = encoder.failure { throw failure }
+        }
     }
 }
 
-private final class LockedBinaryOutput: @unchecked Sendable {
-    private let lock = NSLock(); private var data = Data()
-    func append(_ value: Data) { guard !value.isEmpty else { return }; lock.lock(); data.append(value); lock.unlock() }
-    var value: String { lock.lock(); defer { lock.unlock() }; return String(decoding: data.suffix(1_048_576), as: UTF8.self) }
-}
+// MARK: - FFmpeg arguments
 
 extension MediaProcessor {
-    func hdrX265Parameters(input: URL, ffprobe: URL?) async -> String? {
-        guard let ffprobe, let text = try? await runner.run(
+    var isCancellationRequested: Bool { cancellationLock.withLock { cancellationRequested } }
+
+    /// What an HDR10 file says about the display it was made on, as x265 takes it.
+    func hdr10Parameters(of input: URL, streamOrdinal: Int, ffprobe: URL) async throws -> String? {
+        let text = try await runner.run(
             executable: ffprobe,
-            arguments: ["-v", "error", "-select_streams", "v:0", "-show_frames", "-read_intervals", "%+#1", "-of", "json", input.path],
+            arguments: ["-v", "error", "-select_streams", "v:\(streamOrdinal)", "-show_frames", "-show_streams", "-read_intervals", "%+#1", "-of", "json", input.path],
             maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
             separatesStandardError: true
-        ), let data = text.data(using: .utf8),
-        let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-        let frames = object["frames"] as? [[String: Any]],
-        let sideData = frames.first?["side_data_list"] as? [[String: Any]] else { return nil }
-        func scaled(_ value: Any?, denominator: Int64) -> String? {
-            guard let value = value as? String else { return nil }
-            let parts = value.split(separator: "/")
-            guard let numerator = Int64(parts.first ?? ""),
-                  let sourceDenominator = parts.count > 1 ? Int64(parts[1]) : 1,
-                  sourceDenominator != 0 else { return nil }
-            let scaled = (Double(numerator) / Double(sourceDenominator) * Double(denominator)).rounded()
-            guard let result = Int64(exactly: scaled) else { return nil }
-            return String(result)
-        }
-        guard let master = sideData.first(where: { ($0["side_data_type"] as? String) == "Mastering display metadata" }),
-              let redX = scaled(master["red_x"], denominator: 50_000), let redY = scaled(master["red_y"], denominator: 50_000),
-              let greenX = scaled(master["green_x"], denominator: 50_000), let greenY = scaled(master["green_y"], denominator: 50_000),
-              let blueX = scaled(master["blue_x"], denominator: 50_000), let blueY = scaled(master["blue_y"], denominator: 50_000),
-              let whiteX = scaled(master["white_point_x"], denominator: 50_000), let whiteY = scaled(master["white_point_y"], denominator: 50_000),
-              let minL = scaled(master["min_luminance"], denominator: 10_000), let maxL = scaled(master["max_luminance"], denominator: 10_000) else { return nil }
-        let light = sideData.first(where: { ($0["side_data_type"] as? String) == "Content light level metadata" })
-        let maxContent = light?["max_content"] as? Int
-        let maxAverage = light?["max_average"] as? Int
-        var result = "master-display=G(\(greenX),\(greenY))B(\(blueX),\(blueY))R(\(redX),\(redY))WP(\(whiteX),\(whiteY))L(\(maxL),\(minL))"
-        if let maxContent, let maxAverage { result += ":max-cll=\(maxContent),\(maxAverage)" }
-        return result
+        )
+        let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+        return Self.hdr10Parameters(sideData: ["frames", "streams"].flatMap { key in
+            ((object?[key] as? [[String: Any]])?.first?["side_data_list"] as? [[String: Any]]) ?? []
+        })
     }
 
-    static func directRawExtractionArguments(input: URL, chunk: VideoChunkFrameRange, probe: MediaProbe, fieldOrder: VideoFieldOrder?, preserveHDR: Bool, includeFollowingFrame: Bool = false) -> [String] {
-        let turnsExplicitly = fieldOrder != nil && probe.source.orientation.filter != nil
-        var arguments = ["-hide_banner", "-loglevel", "warning", "-nostats", "-y", "-copyts"] + (turnsExplicitly ? ["-noautorotate"] : [])
-        var filters: [String] = []
-        if let fieldOrder { filters.append("bwdif=mode=send_frame:parity=\(fieldOrder.rawValue):deint=all") }
-        let map = "0:v:\(probe.source.streamOrdinal)"
-        var frameLimit: [String] = []
-        if let timeline = probe.source.timeline {
-            if chunk.firstFrame > 0 {
-                let seek = timeline.seekTime(beforeFrame: chunk.firstFrame) - probe.containerStartTime
-                if seek > 0 { arguments += ["-ss", decimalArgument(seek)] }
+    package static func hdr10Parameters(sideData: [[String: Any]]) -> String? {
+        var result: [String] = []
+        if let master = sideData.first(where: { $0["red_x"] != nil }) {
+            func units(_ key: String, per one: Double) -> String? {
+                let parts = ((master[key] as? String) ?? "").split(separator: "/").compactMap { Double($0) }
+                guard let value = parts.first, parts.count < 3, parts.count == 1 || parts[1] > 0 else { return nil }
+                let scaled = (value / (parts.count == 2 ? parts[1] : 1) * one).rounded()
+                return scaled >= 0 && scaled <= Double(UInt32.max) ? String(Int(scaled)) : nil
             }
-            filters.append("setpts=PTS-\(decimalArgument(timeline.timestamps[0]))/TB")
-            filters.append("fps=\(frameRateArgument(timeline.frameRate)):start_time=\(decimalArgument(Double(chunk.firstFrame) / timeline.frameRate)):round=near")
-            let count = chunk.frameCount ?? max(1, timeline.frameCount - chunk.firstFrame)
-            frameLimit = ["-frames:v", String(count + (includeFollowingFrame ? 1 : 0))]
-        } else {
-            if chunk.firstFrame > 0 {
-                let seek = videoChunkBoundaryTime(beforeFrame: chunk.firstFrame, fps: probe.fps, videoStartTime: probe.videoStartTime) - videoChunkSeekPreroll - probe.containerStartTime
-                if seek > 0 { arguments += ["-ss", decimalArgument(seek)] }
-                let endFrame = chunk.firstFrame + (chunk.frameCount ?? probe.frameCount) + (includeFollowingFrame ? 1 : 0)
-                filters.append("trim=start=\(decimalArgument(videoChunkBoundaryTime(beforeFrame: chunk.firstFrame, fps: probe.fps, videoStartTime: probe.videoStartTime))):end=\(decimalArgument(videoChunkBoundaryTime(beforeFrame: endFrame, fps: probe.fps, videoStartTime: probe.videoStartTime)))")
-            } else if let count = chunk.frameCount {
-                let endFrame = count + (includeFollowingFrame ? 1 : 0)
-                filters.append("trim=end=\(decimalArgument(videoChunkBoundaryTime(beforeFrame: endFrame, fps: probe.fps, videoStartTime: probe.videoStartTime)))")
+            let points = ["green", "blue", "red", "white_point"].compactMap { name -> String? in
+                guard let x = units(name + "_x", per: 50_000), let y = units(name + "_y", per: 50_000) else { return nil }
+                return "(\(x),\(y))"
+            }
+            if points.count == 4, let brightest = units("max_luminance", per: 10_000), let darkest = units("min_luminance", per: 10_000) {
+                result.append("master-display=G\(points[0])B\(points[1])R\(points[2])WP\(points[3])L(\(brightest),\(darkest))")
             }
         }
-        arguments += ["-i", input.path, "-map", map]
-        if !preserveHDR, let color = probe.source.color.extractionFilter { filters.append(color) }
-        if turnsExplicitly, let turn = probe.source.orientation.filter { filters.append(turn) }
-        filters.append("format=rgba64le")
-        if !filters.isEmpty { arguments += ["-vf", filters.joined(separator: ",")] }
-        return arguments + frameLimit + ["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgba64le", "pipe:1"]
+        if let light = sideData.first(where: { $0["max_content"] != nil }),
+           let content = (light["max_content"] as? NSNumber)?.intValue, let average = (light["max_average"] as? NSNumber)?.intValue,
+           (0...65_535).contains(content), (0...65_535).contains(average), content > 0 || average > 0 {
+            result.append("max-cll=\(content),\(average)")
+        }
+        return result.isEmpty ? nil : result.joined(separator: ":")
     }
 
-    static func directRawEncodingArguments(width: Int, height: Int, fps: Double, encoder: VideoEncoder, source: VideoSourceTraits, preserveHDR: Bool, output: URL, x265Parameters: String? = nil) -> [String] {
-        let matrix = preserveHDR ? source.color.effectiveMatrix : "bt709"
-        let range = preserveHDR ? source.color.effectiveRange : "tv"
-        let primaries = preserveHDR ? source.color.effectivePrimaries : "bt709"
-        let transfer = preserveHDR
-            ? (source.color.transfer ?? (source.color.primaries == "bt2020" && source.color.bitDepth > 8 ? "bt2020-10" : source.color.effectiveTransfer))
-            : "bt709"
-        let scaleMatrix = (matrix == "bt2020nc" || matrix == "bt2020c") ? "bt2020" : matrix
-        let shape = source.hasSquarePixels ? "" : ",setsar=\(source.pixelAspectWidth)/\(source.pixelAspectHeight)"
-        let filter = "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=\(scaleMatrix):out_range=\(range),format=\(encoder.pixelFormat)\(shape),setparams=range=\(range):color_primaries=\(primaries):color_trc=\(transfer):colorspace=\(matrix)"
-        let metadata = x265Parameters.map { ["-x265-params", $0] } ?? []
-        return ["-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y", "-f", "rawvideo", "-pix_fmt", "rgba64le", "-s", "\(width)x\(height)", "-framerate", frameRateArgument(fps), "-i", "pipe:0", "-an", "-vf", filter] + encoder.arguments + metadata + ["-pix_fmt", encoder.pixelFormat] + (encoder.isProRes ? [] : ["-movflags", "+faststart"]) + ["-color_range", range, "-color_primaries", primaries, "-color_trc", transfer, "-colorspace", matrix, output.path]
+    /// The same pictures as `videoChunkExtractionArguments`, as 16-bit RGB on
+    /// standard output. Converted sources take their usual 8-bit step, so the
+    /// result does not depend on the way.
+    package static func rawExtractionArguments(
+        input: URL, chunk: VideoChunkFrameRange, probe: MediaProbe, fieldOrder: VideoFieldOrder?, handling: VideoInputHandling
+    ) -> [String] {
+        let source = videoExtractionSource(input: input, chunk: chunk, probe: probe, fieldOrder: fieldOrder, handling: handling)
+        let layout = handling.keepsColor(of: probe.source.color)
+            ? "scale=flags=bicubic+accurate_rnd+full_chroma_int,format=rgba64le" : "format=rgb24,format=rgba64le"
+        return ["-hide_banner", "-loglevel", "warning", "-nostats", "-y"] + source.input
+            + ["-vf", (source.filters + [layout]).joined(separator: ",")] + source.frameLimit
+            + ["-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"]
+    }
+
+    static func rawEncodingArguments(
+        width: Int, height: Int, fps: Double, encoder: VideoEncoder, source: VideoSourceTraits, keepsColor: Bool,
+        hdr10Parameters: String?, output: URL
+    ) -> [String] {
+        var filter = videoEncodeFilter(resize: nil, source: source, pixelFormat: encoder.pixelFormat)
+        if keepsColor {
+            let tags = source.color.keptTags(isProRes: encoder.isProRes)
+            let matrix = tags.matrix.hasPrefix("bt2020") ? "bt2020" : tags.matrix
+            let shape = source.hasSquarePixels ? "" : "setsar=\(source.pixelAspectWidth)/\(source.pixelAspectHeight),"
+            filter = "scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=bicubic+accurate_rnd+full_chroma_inp:out_color_matrix=\(matrix):out_range=\(tags.range),"
+                + "format=\(encoder.pixelFormat),\(shape)setparams=range=\(tags.range):color_primaries=\(tags.primaries):color_trc=\(tags.transfer):colorspace=\(tags.matrix)"
+        }
+        let keepsHDR10 = keepsColor && encoder.backend == .hevc10Software
+        return [
+            "-hide_banner", "-loglevel", "warning", "-nostats", "-y",
+            "-f", "rawvideo", "-pixel_format", "rgba64le", "-video_size", "\(width)x\(height)", "-framerate", frameRateArgument(fps), "-i", "pipe:0",
+            "-an", "-vf", filter,
+        ] + encoder.arguments + (keepsHDR10 ? hdr10Parameters.map { ["-x265-params", $0] } ?? [] : [])
+            + ["-pix_fmt", encoder.pixelFormat] + (encoder.isProRes ? [] : ["-movflags", "+faststart"]) + [output.path]
+    }
+}
+
+extension VideoColorTraits {
+    /// HDR or a wide gamut: what `--hdr keep` is about.
+    package var isHDROrWideGamut: Bool {
+        dynamicRange.isHDR || ["bt2020", "smpte431", "smpte432"].contains(effectivePrimaries)
+    }
+
+    /// The colour description of a finished video that keeps its colours.
+    /// ProRes always stores limited range.
+    func keptTags(isProRes: Bool) -> (matrix: String, primaries: String, transfer: String, range: String) {
+        (effectiveMatrix, effectivePrimaries, dynamicRange == .pq ? "smpte2084" : transfer ?? (mayBeUnmarkedHDR ? "bt2020-10" : effectiveTransfer),
+         isProRes ? "tv" : effectiveRange)
+    }
+}
+
+extension VideoInputHandling {
+    package func keepsColor(of color: VideoColorTraits) -> Bool { hdr == .keep && color.isHDROrWideGamut }
+
+    /// Why this source cannot keep its colours with these settings. Ordinary
+    /// videos are not affected by the setting.
+    package func keepRejection(of color: VideoColorTraits, mode: TaskMode, options: ProcessingOptions) -> String? {
+        guard keepsColor(of: color) else { return nil }
+        let otherwise = "，或把“HDR 视频”改为“转换为 SDR”"
+        guard mode == .videoInterpolate else {
+            return "保留 HDR 目前只支持单独的视频补帧，AI 放大的结果只能是 SDR。请把处理方式改为“视频补帧”并选择系统引擎\(otherwise)。"
+        }
+        guard options.interpolationSettings.engine == .system else {
+            return "保留 HDR 需要系统补帧引擎。请把“补帧引擎”改为系统引擎\(otherwise)。"
+        }
+        guard !options.interpolationSettings.deduplicateAnimationFrames else {
+            return "保留 HDR 时不能先去掉重复画面。请关闭“动画先去掉重复画面”\(otherwise)。"
+        }
+        guard [.automatic, .hevc10, .prores422, .prores422HQ].contains(options.videoCodec) else {
+            return "保留 HDR 需要 HEVC 10 位（hevc10）或 ProRes。请更改“视频编码”\(otherwise)。"
+        }
+        return nil
     }
 }

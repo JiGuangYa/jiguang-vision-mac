@@ -67,6 +67,7 @@ public struct DiagnosticProcessingSummary: Sendable, Equatable {
     public let interpolationEngine: InterpolationEngine
     public let interpolationTarget: InterpolationTargetRate
     public let slowMotionFactor: Int
+    public let deduplicateAnimationFrames: Bool
     public let model: UpscaleModel
     public let customModelName: String?
     public let tileSize: Int
@@ -76,10 +77,15 @@ public struct DiagnosticProcessingSummary: Sendable, Equatable {
     public let videoCodec: VideoCodec
     public let videoQuality: VideoQuality
     public let preserveMetadata: Bool
+    public let preserveLocation: Bool
+    public let imageColorSpace: ImageColorSpace
     public let videoContainer: VideoOutputContainer
     public let preserveSubtitles: Bool
     public let generativeSeed: Int
     public let generativeColorAlignment: GenerativeColorAlignment
+    public let videoDenoise: VideoDenoiseLevel
+    public let videoDeblock: Bool
+    public let videoDeband: Bool
 
     fileprivate init(options: ProcessingOptions) {
         imageOutputSizing = options.imageOutputSizing.diagnosticSummary
@@ -91,6 +97,7 @@ public struct DiagnosticProcessingSummary: Sendable, Equatable {
         interpolationEngine = options.interpolationSettings.engine
         interpolationTarget = options.interpolationSettings.target
         slowMotionFactor = options.interpolationSettings.slowMotionFactor
+        deduplicateAnimationFrames = options.interpolationSettings.deduplicateAnimationFrames
         model = options.model
         customModelName = options.customModelName
         tileSize = options.tileSize
@@ -100,10 +107,15 @@ public struct DiagnosticProcessingSummary: Sendable, Equatable {
         videoCodec = options.videoCodec
         videoQuality = options.videoQuality
         preserveMetadata = options.preserveMetadata
+        preserveLocation = options.preserveLocation
+        imageColorSpace = options.imageColorSpace
         videoContainer = options.videoContainerSettings.container
         preserveSubtitles = options.videoContainerSettings.preserveSubtitles
         generativeSeed = options.generativeSeed
         generativeColorAlignment = options.generativeColorAlignment
+        videoDenoise = options.videoInputHandling.denoise
+        videoDeblock = options.videoInputHandling.deblock
+        videoDeband = options.videoInputHandling.deband
     }
 }
 
@@ -300,6 +312,7 @@ public enum DiagnosticPrivacy {
         补帧引擎：\(options.interpolationEngine.title)
         目标帧率：\(options.interpolationTarget.title)
         慢动作：\(options.slowMotionFactor > 1 ? "\(options.slowMotionFactor)x" : "关闭")
+        动画去重复帧：\(options.deduplicateAnimationFrames ? "开启" : "关闭")
         超分模型：\(options.customModelName.map { "\($0)（当前模型）" } ?? options.model.title)
         显存分块：\(tile)
         输出位置：\(outputLocation)
@@ -308,8 +321,11 @@ public enum DiagnosticPrivacy {
         视频编码：\(options.videoCodec.title)
         视频质量：\(options.videoQuality.title)
         保留元数据：\(options.preserveMetadata ? "是" : "否")
+        图片位置：\(options.preserveLocation ? "包含" : "不包含")
+        图片色彩空间：\(options.imageColorSpace.title)
         生成式随机种子：\(options.generativeSeed)
         生成式校色：\(options.generativeColorAlignment.title)
+        素材清理：降噪 \(options.videoDenoise.title)，去方块 \(options.videoDeblock ? "开启" : "关闭")，去色带 \(options.videoDeband ? "开启" : "关闭")
 
         工具链（仅状态与来源类别）
         ----------------------------------------
