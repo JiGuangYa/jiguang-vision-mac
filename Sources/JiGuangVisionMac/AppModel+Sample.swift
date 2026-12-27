@@ -28,7 +28,8 @@ extension AppModel {
         options.setVideoRange(VideoRange(start: start, end: start + Self.sampleSeconds), for: input)
         options.outputNaming.suffix = "-试做"
         if options.outputNaming.preserveFolderStructure { options.outputNaming.folderRoots = folderRoots }
-        let sampleOptions = options.processingOptions(for: [input])
+        var sampleOptions = options.processingOptions(for: [input])
+        sampleOptions.resumeVideoSegments = false
 
         isProcessing = true
         isPaused = false

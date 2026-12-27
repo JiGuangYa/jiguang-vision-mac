@@ -132,6 +132,7 @@ public enum VideoDynamicRange: String, Equatable, Sendable {
 /// The colour description of a video stream. Missing, reserved and unknown
 /// tags are `nil`; the effective values below fill them in.
 public struct VideoColorTraits: Equatable, Sendable {
+    public let pixelFormat: String
     public let isRGB: Bool
     public let bitDepth: Int
     public let matrix: String?
@@ -157,6 +158,7 @@ public struct VideoColorTraits: Equatable, Sendable {
             return value
         }
         let format = pixelFormat.lowercased()
+        self.pixelFormat = format
         isRGB = ["rgb", "bgr", "gbr", "argb", "abgr", "0rgb", "0bgr", "x2rgb", "x2bgr"].contains(where: format.hasPrefix)
         self.bitDepth = max(bitDepth, Self.bitDepth(ofPixelFormat: format))
         self.matrix = known(matrix, in: ["bt709", "fcc", "bt470bg", "smpte170m", "smpte240m", "bt2020nc", "bt2020c"])
@@ -388,6 +390,13 @@ public struct VideoSourceTraits: Equatable, Sendable {
     public var isFlaggedInterlaced: Bool
     public var color: VideoColorTraits
     public var timeline: VariableFrameTimeline?
+    /// Codec identity used by the finished-video audit. These values are
+    /// descriptive metadata and do not change frame conversion.
+    public var codecName: String
+    public var codecTag: String
+    public var profile: String
+    /// Source SMPTE timecode, when the file contains one.
+    public var timecode: String?
     /// Streams a finished video never carries, in the words the user reads.
     public var omittedStreams: [String]
 
@@ -395,7 +404,8 @@ public struct VideoSourceTraits: Equatable, Sendable {
         streamOrdinal: Int = 0, orientation: VideoOrientation = .upright,
         pixelAspectWidth: Int = 1, pixelAspectHeight: Int = 1, isFlaggedInterlaced: Bool = false,
         color: VideoColorTraits = .standard, timeline: VariableFrameTimeline? = nil,
-        omittedStreams: [String] = []
+        timecode: String? = nil, omittedStreams: [String] = [],
+        codecName: String = "", codecTag: String = "", profile: String = ""
     ) {
         self.streamOrdinal = streamOrdinal
         self.orientation = orientation
@@ -404,6 +414,10 @@ public struct VideoSourceTraits: Equatable, Sendable {
         self.isFlaggedInterlaced = isFlaggedInterlaced
         self.color = color
         self.timeline = timeline
+        self.codecName = codecName
+        self.codecTag = codecTag
+        self.profile = profile
+        self.timecode = timecode
         self.omittedStreams = omittedStreams
     }
 
@@ -412,15 +426,15 @@ public struct VideoSourceTraits: Equatable, Sendable {
 
     /// Cover art, timecode and further pictures. Other data tracks, which
     /// every phone clip has, mean nothing to the user.
-    package static func omittedStreams(in streams: [[String: Any]]) -> [String] {
+    package static func omittedStreams(in streams: [[String: Any]], includeCover: Bool = true, includeTimecode: Bool = true) -> [String] {
         func isCover(_ stream: [String: Any]) -> Bool {
             ((stream["disposition"] as? [String: Any])?["attached_pic"] as? NSNumber)?.intValue == 1
         }
         let pictures = streams.filter { $0["codec_type"] as? String == "video" }
         let further = pictures.count { !isCover($0) } - 1
         let hasTimecode = streams.contains { $0["codec_tag_string"] as? String == "tmcd" }
-        return (pictures.contains(where: isCover) ? ["封面图"] : []) + (further > 0 ? ["另外 \(further) 条视频轨"] : [])
-            + (hasTimecode ? ["时间码轨"] : [])
+        return (includeCover && pictures.contains(where: isCover) ? ["封面图"] : []) + (further > 0 ? ["另外 \(further) 条视频轨"] : [])
+            + (includeTimecode && hasTimecode ? ["时间码轨"] : [])
     }
 
     package static func pixelAspect(_ text: String?, swapped: Bool) -> (width: Int, height: Int) {

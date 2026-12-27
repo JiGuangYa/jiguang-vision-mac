@@ -43,6 +43,7 @@ public struct EnginePreviewComparison: Identifiable, Sendable {
     public let faithfulURL: URL
     public let generativeURL: URL
     public let faithfulModel: UpscaleModel
+    public let faithfulModelTitle: String
     public let seed: Int
     public let colorAlignment: GenerativeColorAlignment
     public let workingDirectory: URL
@@ -54,6 +55,7 @@ public struct EnginePreviewComparison: Identifiable, Sendable {
         faithfulURL: URL,
         generativeURL: URL,
         faithfulModel: UpscaleModel,
+        faithfulModelTitle: String? = nil,
         seed: Int,
         colorAlignment: GenerativeColorAlignment,
         workingDirectory: URL
@@ -64,6 +66,7 @@ public struct EnginePreviewComparison: Identifiable, Sendable {
         self.faithfulURL = faithfulURL
         self.generativeURL = generativeURL
         self.faithfulModel = faithfulModel
+        self.faithfulModelTitle = faithfulModelTitle ?? faithfulModel.title
         self.seed = seed
         self.colorAlignment = colorAlignment
         self.workingDirectory = workingDirectory
@@ -145,6 +148,7 @@ public enum EnginePreviewComparisonGenerator {
     public static func generate(
         input: URL,
         faithfulModel: UpscaleModel,
+        faithfulCustomModelName: String? = nil,
         seed: Int,
         colorAlignment: GenerativeColorAlignment,
         processor: MediaProcessor,
@@ -165,7 +169,8 @@ public enum EnginePreviewComparisonGenerator {
             try FileManager.default.createDirectory(at: faithfulDirectory, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: generativeDirectory, withIntermediateDirectories: true)
 
-            progress("生成忠实超分：\(faithfulModel.title)")
+            let faithfulTitle = faithfulCustomModelName.map { "\($0)（自定义模型）" } ?? faithfulModel.title
+            progress("生成忠实超分：\(faithfulTitle)")
             let faithful = try await processor.process(
                 inputs: [crop.url],
                 mode: .imageUpscale,
@@ -173,6 +178,7 @@ public enum EnginePreviewComparisonGenerator {
                     imageEngine: .faithful,
                     scale: 4,
                     model: faithfulModel,
+                    customModelName: faithfulCustomModelName,
                     tileSize: 0,
                     outputDirectory: faithfulDirectory,
                     useTTA: false
@@ -205,6 +211,7 @@ public enum EnginePreviewComparisonGenerator {
                 faithfulURL: faithfulURL,
                 generativeURL: generativeURL,
                 faithfulModel: faithfulModel,
+                faithfulModelTitle: faithfulTitle,
                 seed: seed,
                 colorAlignment: colorAlignment,
                 workingDirectory: root

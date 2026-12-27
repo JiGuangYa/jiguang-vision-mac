@@ -149,10 +149,10 @@ struct EnginePreviewComparisonSheet: View {
         )
         imageCard(
             title: "忠实超分",
-            subtitle: comparison.faithfulModel.title,
+            subtitle: comparison.faithfulModelTitle,
             url: comparison.faithfulURL,
             imageAccessibilityLabel: "忠实超分预览图",
-            imageAccessibilityValue: "\(comparison.faithfulModel.title)，同一局部的 4 倍忠实超分结果"
+            imageAccessibilityValue: "\(comparison.faithfulModelTitle)，同一局部的 4 倍忠实超分结果"
         )
         imageCard(
             title: "生成式重绘",

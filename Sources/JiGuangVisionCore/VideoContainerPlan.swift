@@ -5,6 +5,7 @@ import Foundation
 public enum VideoOutputContainer: String, CaseIterable, Codable, Identifiable, Sendable {
     case auto
     case mp4
+    case mov
     case mkv
 
     public var id: String { rawValue }
@@ -12,12 +13,14 @@ public enum VideoOutputContainer: String, CaseIterable, Codable, Identifiable, S
         switch self {
         case .auto: "自动（推荐）"
         case .mp4: "MP4"
+        case .mov: "MOV"
         case .mkv: "MKV"
         }
     }
     public var fileExtension: String {
         switch self {
         case .auto, .mp4: "mp4"
+        case .mov: "mov"
         case .mkv: "mkv"
         }
     }
@@ -132,13 +135,16 @@ public enum VideoContainerPlan {
         settings: VideoContainerSettings,
         subtitles: [VideoSubtitleTrack],
         attachments: [VideoAttachmentInfo],
-        slowMotion: Bool = false
+        slowMotion: Bool = false,
+        codec: VideoCodec = .automatic
     ) -> VideoOutputContainer {
-        if slowMotion, settings.container == .auto { return .mp4 }
+        if slowMotion, settings.container == .auto, codec != .prores422, codec != .prores422HQ { return .mp4 }
         switch settings.container {
         case .mp4: return .mp4
+        case .mov: return .mov
         case .mkv: return .mkv
         case .auto:
+            if codec == .prores422 || codec == .prores422HQ { return .mov }
             guard settings.preserveSubtitles, !subtitles.isEmpty else { return .mp4 }
             return subtitles.contains(where: { $0.requiresMatroska }) || attachments.contains(where: \.isFont) ? .mkv : .mp4
         }
@@ -148,8 +154,10 @@ public enum VideoContainerPlan {
         settings: VideoContainerSettings,
         subtitles: [VideoSubtitleTrack],
         attachments: [VideoAttachmentInfo],
-        slowMotion: Bool = false
+        slowMotion: Bool = false,
+        codec: VideoCodec = .automatic
     ) -> String? {
+        if settings.container == .auto, !slowMotion, (codec == .prores422 || codec == .prores422HQ) { return "ProRes 自动选择 MOV" }
         guard settings.container == .auto, settings.preserveSubtitles, !slowMotion else { return nil }
         guard !subtitles.isEmpty else { return nil }
         if attachments.contains(where: \.isFont) { return "检测到字幕字体附件，自动选择 MKV 以保留附件" }
@@ -162,11 +170,11 @@ public enum VideoContainerPlan {
     public static func subtitleConversionNotice(_ track: VideoSubtitleTrack, container: VideoOutputContainer) -> String {
         let label = track.displayName
         switch container {
-        case .mp4:
+        case .mp4, .mov:
             if ["ass", "ssa"].contains(track.codec.lowercased()) {
-                return "\(label) 无法在 MP4 中安全保留 ASS 样式，已略过"
+                return "\(label) 无法在 \(container.title) 中安全保留 ASS 样式，已略过"
             }
-            if !track.isMP4Text { return "\(label) 无法放入 MP4，已略过" }
+            if !track.isMP4Text { return "\(label) 无法放入 \(container.title)，已略过" }
             return "\(label) 转换为 mov_text，保留语言、标题、默认和强制标记"
         case .mkv:
             if track.isMKVSupported, outputCodec(of: track, container: .mkv) != track.codec.lowercased() { return "\(label) 转换为 SRT，保留时间与轨道标记" }
@@ -181,16 +189,17 @@ public enum VideoContainerPlan {
         subtitles: [VideoSubtitleTrack],
         attachments: [VideoAttachmentInfo],
         videoHasClosedCaptions: Bool,
-        slowMotion: Bool = false
+        slowMotion: Bool = false,
+        codec: VideoCodec = .automatic
     ) -> [String] {
         guard settings.preserveSubtitles else {
             return subtitles.isEmpty ? [] : ["已关闭字幕保留，成品不带原有的 \(subtitles.count) 条字幕"]
         }
-        let selected = selectedContainer(settings: settings, subtitles: subtitles, attachments: attachments, slowMotion: slowMotion)
+        let selected = selectedContainer(settings: settings, subtitles: subtitles, attachments: attachments, slowMotion: slowMotion, codec: codec)
         var messages = slowMotion ? [] : subtitles.map { subtitleConversionNotice($0, container: selected) }
-        if let reason = reason(settings: settings, subtitles: subtitles, attachments: attachments, slowMotion: slowMotion) { messages.insert(reason, at: 0) }
+        if let reason = reason(settings: settings, subtitles: subtitles, attachments: attachments, slowMotion: slowMotion, codec: codec) { messages.insert(reason, at: 0) }
         let fontCount = attachments.filter(\.isFont).count
-        if selected == .mp4, fontCount > 0, !slowMotion { messages.append("\(fontCount) 个字体附件无法放入 MP4，已略过") }
+        if selected != .mkv, fontCount > 0, !slowMotion { messages.append("\(fontCount) 个字体附件无法放入 \(selected.title)，已略过") }
         if selected == .mkv {
             messages.append(settings.container == .auto
                 ? "自动选择 MKV。访达快速查看和 QuickTime 不能直接播放 MKV"
@@ -207,24 +216,44 @@ public enum VideoContainerPlan {
         container: VideoOutputContainer,
         tracks: [VideoSubtitleTrack],
         attachments: [VideoAttachmentInfo],
-        input: Int = 1
+        input: Int = 1,
+        coverArts: [VideoCoverArtInfo] = [],
+        coverInput: Int? = nil
     ) -> [String] {
-        let tracks = mappableTracks(for: container, tracks: tracks)
+        let tracks = mappableTracks(for: container == .mov ? .mp4 : container, tracks: tracks)
         let fonts = container == .mkv ? attachments.filter(\.isFont) : []
         var result = (tracks.map(\.streamIndex) + fonts.map(\.streamIndex)).flatMap { ["-map", "\(input):\($0)"] }
+        if container == .mp4 || container == .mov {
+            let coverInput = coverInput ?? input
+            result += coverArts.enumerated().flatMap { index, cover in
+                let selector = cover.sourceURL == nil
+                    ? "\(coverInput):\(cover.streamIndex)"
+                    : "\(coverInput + index):v:0"
+                return ["-map", selector]
+            }
+            for index in coverArts.indices { result += ["-c:v:\(index + 1)", "copy", "-disposition:v:\(index + 1)", "attached_pic"] }
+        } else {
+            for cover in coverArts {
+                if let sourceURL = cover.sourceURL {
+                    result += ["-attach", sourceURL.path, "-metadata:s:t", "filename=\(cover.filename)", "-metadata:s:t", "mimetype=\(cover.mimeType)"]
+                }
+            }
+        }
         for (index, track) in tracks.enumerated() {
             let codec = outputCodec(of: track, container: container)
             result += ["-c:s:\(index)", codec == track.codec.lowercased() && container == .mkv ? "copy" : codec]
-            if container == .mp4 { result += ["-metadata:s:s:\(index)", "language=\(mp4LanguageCode(track.language))"] }
-            if let title = track.title { result += ["-metadata:s:s:\(index)", "\(container == .mp4 ? "handler_name" : "title")=\(title)"] }
+            if container == .mp4 || container == .mov { result += ["-metadata:s:s:\(index)", "language=\(mp4LanguageCode(track.language))"] }
+            if let title = track.title { result += ["-metadata:s:s:\(index)", "\(container == .mp4 || container == .mov ? "handler_name" : "title")=\(title)"] }
             let disposition = (track.isDefault ? ["default"] : []) + (track.isForced ? ["forced"] : [])
             result += ["-disposition:s:\(index)", disposition.isEmpty ? "0" : disposition.joined(separator: "+")]
         }
+        let attachmentIndexOffset = container == .mkv ? coverArts.count : 0
         for (index, font) in fonts.enumerated() {
             // Matroska refuses an attachment without a name or type.
-            result += ["-c:t:\(index)", "copy",
-                       "-metadata:s:t:\(index)", "filename=\(font.filename.flatMap { $0.isEmpty ? nil : $0 } ?? "attachment-\(index + 1)")",
-                       "-metadata:s:t:\(index)", "mimetype=\(font.mimeType.flatMap { $0.isEmpty ? nil : $0 } ?? "application/octet-stream")"]
+            let outputIndex = index + attachmentIndexOffset
+            result += ["-c:t:\(outputIndex)", "copy",
+                       "-metadata:s:t:\(outputIndex)", "filename=\(font.filename.flatMap { $0.isEmpty ? nil : $0 } ?? "attachment-\(index + 1)")",
+                       "-metadata:s:t:\(outputIndex)", "mimetype=\(font.mimeType.flatMap { $0.isEmpty ? nil : $0 } ?? "application/octet-stream")"]
         }
         return result
     }

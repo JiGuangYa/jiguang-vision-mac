@@ -141,6 +141,9 @@ public enum VideoCodec: String, CaseIterable, Codable, Identifiable, Sendable {
     case automatic
     case hevc
     case h264
+    case hevc10
+    case prores422
+    case prores422HQ = "prores422hq"
 
     public var id: String { rawValue }
 
@@ -149,6 +152,9 @@ public enum VideoCodec: String, CaseIterable, Codable, Identifiable, Sendable {
         case .automatic: return "自动（推荐）"
         case .hevc: return "HEVC / H.265"
         case .h264: return "H.264（兼容优先）"
+        case .hevc10: return "HEVC 10 位（渐变更平滑）"
+        case .prores422: return "ProRes 422（剪辑用）"
+        case .prores422HQ: return "ProRes 422 HQ（剪辑用，文件很大）"
         }
     }
 }
@@ -263,6 +269,11 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     /// one Codable value so adding options does not alter old records.
     public var interpolationSettings: InterpolationSettings
     public var model: UpscaleModel
+    /// Name of a model imported into the private custom-models registry.
+    /// Nil preserves the built-in model selected by `model`.
+    public var customModelName: String?
+    /// Per-task resolved model snapshot. This is intentionally not persisted.
+    var resolvedCurrentModelStorage: CurrentUpscaleModel?
     public var tileSize: Int
     public var outputDirectory: URL?
     public var chunkStorageLimitGB: Double
@@ -281,6 +292,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     public var videoInputHandling: VideoInputHandling
     /// The part of each video to process, by file. Image tasks ignore them.
     public var videoRangeSelections: [VideoRangeSelection]
+    /// Keep encoded video segments after an interruption so a later identical run can resume.
+    public var resumeVideoSegments: Bool
 
     public init(
         imageEngine: ImageProcessingEngine = .faithful,
@@ -291,6 +304,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         interpolationFactor: Int = 2,
         interpolationSettings: InterpolationSettings = InterpolationSettings(),
         model: UpscaleModel = .general,
+        customModelName: String? = nil,
         tileSize: Int = 0,
         outputDirectory: URL? = nil,
         chunkStorageLimitGB: Double = 6,
@@ -307,7 +321,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         outputNaming: OutputNaming = OutputNaming(),
         videoInputHandling: VideoInputHandling = VideoInputHandling(),
         videoRangeSelections: [VideoRangeSelection] = [],
-        animatedImageFormat: AnimatedImage.Format? = nil
+        animatedImageFormat: AnimatedImage.Format? = nil,
+        resumeVideoSegments: Bool = false
     ) {
         self.imageEngine = imageEngine
         self.imageOutputSizing = imageOutputSizing
@@ -317,6 +332,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.interpolationFactor = interpolationFactor
         self.interpolationSettings = interpolationSettings
         self.model = model
+        self.customModelName = customModelName
+        self.resolvedCurrentModelStorage = nil
         self.tileSize = tileSize
         self.outputDirectory = outputDirectory
         self.chunkStorageLimitGB = chunkStorageLimitGB
@@ -334,6 +351,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.videoInputHandling = videoInputHandling
         self.videoRangeSelections = videoRangeSelections
         self.animatedImageFormat = animatedImageFormat
+        self.resumeVideoSegments = resumeVideoSegments
     }
 
     public func validationIssue(
@@ -360,6 +378,9 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         if mode == .imageUpscale, imageOutputFormat == .jpegXL, !availableImageFormats.contains(.jpegXL) {
             return "JPEG XL 需要 macOS 14 或更新版本，请改选 HEIC 或 PNG"
         }
+        if !mode.expectsImages, (videoCodec == .prores422 || videoCodec == .prores422HQ), videoContainerSettings.container == .mp4 {
+            return "ProRes 成品不能使用 MP4 容器，请改用 MOV 或 MKV"
+        }
         if mode == .imageUpscale && imageEngine == .faithful {
             guard imageAIStrength.isFinite, (0...1).contains(imageAIStrength) else {
                 return "AI 增强强度必须在 0%–100% 之间"
@@ -381,8 +402,13 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
             // the user's faithful-upscale settings.
             return nil
         }
-        if mode.performsUpscale && ![2, 3, 4].contains(scale) {
-            return "超分倍率必须是 2x、3x 或 4x"
+        if mode.performsUpscale {
+            let nativeScale = currentModel.inferenceScale(for: scale)
+            let allowsOne = currentModel.isCustom && nativeScale == 1
+            let allowedScales = allowsOne ? [1, 2, 3, 4] : [2, 3, 4]
+            if !allowedScales.contains(scale) {
+                return allowsOne ? "1× 只对原生 1× 自定义模型开放" : "超分倍率必须是 2x、3x 或 4x"
+            }
         }
         if mode.performsInterpolation && ![2, 4].contains(interpolationFactor) {
             return "补帧倍率必须是 2x 或 4x"
@@ -401,9 +427,9 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         mode == .imageUpscale && imageEngine == .generative
     }
 
-    enum CodingKeys: String, CodingKey, CaseIterable {
+    public enum CodingKeys: String, CodingKey, CaseIterable {
         case imageOutputSizing, imageOutputFormat, imageOutputQuality, animatedImageFormat
-        case imageEngine, scale, interpolationFactor, interpolationSettings, model, tileSize, outputDirectory
+        case imageEngine, scale, interpolationFactor, interpolationSettings, model, customModelName, tileSize, outputDirectory
         case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata, videoContainerSettings
         case generativeSeed, generativeColorAlignment
         case imageAIStrength, protectImageText, imageProtectionSelections, outputNaming
@@ -421,6 +447,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         interpolationFactor = try values.decodeIfPresent(Int.self, forKey: .interpolationFactor) ?? 2
         interpolationSettings = try values.decodeIfPresent(InterpolationSettings.self, forKey: .interpolationSettings) ?? InterpolationSettings()
         model = try values.decodeIfPresent(UpscaleModel.self, forKey: .model) ?? .general
+        customModelName = try values.decodeIfPresent(String.self, forKey: .customModelName)
         tileSize = try values.decodeIfPresent(Int.self, forKey: .tileSize) ?? 0
         outputDirectory = try values.decodeIfPresent(URL.self, forKey: .outputDirectory)
         chunkStorageLimitGB = try values.decodeIfPresent(Double.self, forKey: .chunkStorageLimitGB) ?? 6
@@ -439,6 +466,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         videoInputHandling = try values.decodeIfPresent(VideoInputHandling.self, forKey: .videoInputHandling) ?? VideoInputHandling()
         videoRangeSelections = (try values.decodeIfPresent([VideoRangeSelection].self, forKey: .videoRangeSelections) ?? [])
             .suffix(Self.maximumVideoRangeSelections)
+        resumeVideoSegments = false
     }
 
     public func requiresPhotoFidelityProcessing(for input: URL) -> Bool {
@@ -455,6 +483,10 @@ public struct ToolchainStatus: Sendable {
     public let rife: URL?
     public let rifeModel: URL?
     public let generativeModels: URL?
+    /// Registry snapshot captured during tool discovery. UI status methods use
+    /// this snapshot and never rescan model files during SwiftUI refreshes.
+    public let customModels: [CustomModelRecord]
+    public let customModelFilesAvailable: [String: Bool]
 
     public init(
         ffmpeg: URL?,
@@ -463,7 +495,9 @@ public struct ToolchainStatus: Sendable {
         realESRGANModels: URL?,
         rife: URL?,
         rifeModel: URL?,
-        generativeModels: URL? = nil
+        generativeModels: URL? = nil,
+        customModels: [CustomModelRecord] = [],
+        customModelFilesAvailable: [String: Bool] = [:]
     ) {
         self.ffmpeg = ffmpeg
         self.ffprobe = ffprobe
@@ -472,6 +506,21 @@ public struct ToolchainStatus: Sendable {
         self.rife = rife
         self.rifeModel = rifeModel
         self.generativeModels = generativeModels
+        self.customModels = customModels
+        self.customModelFilesAvailable = customModelFilesAvailable
+    }
+
+    public func modelDirectory(for options: ProcessingOptions) -> URL? {
+        if let customName = options.customModelName, !customName.isEmpty {
+            if let snapshot = options.resolvedCurrentModel,
+               case .custom(let record) = snapshot.source {
+                return CustomModelStore().directory(for: record)
+            }
+            guard let record = customModels.first(where: { $0.name == customName || $0.id == customName }),
+                  customModelFilesAvailable[record.name] != false else { return nil }
+            return CustomModelStore().directory(for: record)
+        }
+        return realESRGANModels
     }
 
     public var imageReady: Bool { ffmpeg != nil && realESRGAN != nil && realESRGANModels != nil }
@@ -495,12 +544,18 @@ public struct ToolchainStatus: Sendable {
             return ffmpeg != nil && ffprobe != nil && rife != nil && rifeModel != nil
         }
         if mode == .videoEnhance {
-            let base = ffmpeg != nil && ffprobe != nil && realESRGAN != nil && realESRGANModels != nil
+            let base = ffmpeg != nil && ffprobe != nil && realESRGAN != nil
+                && modelDirectory(for: options) != nil
             if !base { return false }
             if options.interpolationSettings.engine == .system { return SystemInterpolationEngineAvailability.isSupported }
             return rife != nil && rifeModel != nil
         }
-        return isReady(for: mode)
+        let modelReady = modelDirectory(for: options) != nil
+        switch mode {
+        case .imageUpscale: return ffmpeg != nil && realESRGAN != nil && modelReady
+        case .videoUpscale: return ffmpeg != nil && ffprobe != nil && realESRGAN != nil && modelReady
+        default: return isReady(for: mode)
+        }
     }
 
     public func missingSummary(for mode: TaskMode, options: ProcessingOptions) -> String {
@@ -509,12 +564,16 @@ public struct ToolchainStatus: Sendable {
         }
         var names: [String] = []
         if ffmpeg == nil { names.append("FFmpeg") }
+        if let customName = options.customModelName, !customName.isEmpty,
+           modelDirectory(for: options) == nil {
+            names.append("自定义模型“\(customName)”（缺失或文件不完整）")
+        }
         switch mode {
         case .imageUpscale:
-            if realESRGAN == nil || realESRGANModels == nil { names.append("Real-ESRGAN") }
+            if realESRGAN == nil || modelDirectory(for: options) == nil { names.append("Real-ESRGAN") }
         case .videoUpscale:
             if ffprobe == nil { names.append("FFprobe") }
-            if realESRGAN == nil || realESRGANModels == nil { names.append("Real-ESRGAN") }
+            if realESRGAN == nil || modelDirectory(for: options) == nil { names.append("Real-ESRGAN") }
         case .videoInterpolate:
             if ffprobe == nil { names.append("FFprobe") }
             if options.interpolationSettings.engine == .system {
@@ -522,7 +581,7 @@ public struct ToolchainStatus: Sendable {
             } else if rife == nil || rifeModel == nil { names.append("RIFE") }
         case .videoEnhance:
             if ffprobe == nil { names.append("FFprobe") }
-            if realESRGAN == nil || realESRGANModels == nil { names.append("Real-ESRGAN") }
+            if realESRGAN == nil || modelDirectory(for: options) == nil { names.append("Real-ESRGAN") }
             if options.interpolationSettings.engine == .system {
                 if !SystemInterpolationEngineAvailability.isSupported { names.append(SystemInterpolationEngineAvailability.unavailableReason) }
             } else if rife == nil || rifeModel == nil { names.append("RIFE") }
@@ -537,6 +596,26 @@ public struct ToolchainStatus: Sendable {
         if realESRGAN == nil || realESRGANModels == nil { names.append("Real-ESRGAN") }
         if rife == nil || rifeModel == nil { names.append("RIFE") }
         return names.isEmpty ? "环境已准备完成" : "缺少：" + names.joined(separator: "、")
+    }
+}
+
+public struct VideoCoverArtInfo: Codable, Sendable, Equatable {
+    public let streamIndex: Int
+    public let mimeType: String
+    public let filename: String
+    public let isAttachment: Bool
+    public var sourceURL: URL?
+
+    public var fileExtension: String {
+        switch mimeType.lowercased() {
+        case "image/png": "png"
+        case "image/webp": "webp"
+        default: "jpg"
+        }
+    }
+
+    public init(streamIndex: Int, mimeType: String = "image/jpeg", filename: String = "cover.jpg", isAttachment: Bool = false, sourceURL: URL? = nil) {
+        self.streamIndex = streamIndex; self.mimeType = mimeType; self.filename = filename; self.isAttachment = isAttachment; self.sourceURL = sourceURL
     }
 }
 
@@ -559,6 +638,7 @@ public struct MediaProbe: Sendable, Equatable {
     public let audioStreamCodecs: [String]
     public let subtitleTracks: [VideoSubtitleTrack]
     public let attachments: [VideoAttachmentInfo]
+    public let coverArts: [VideoCoverArtInfo]
     public let chapterCount: Int
     public let videoHasClosedCaptions: Bool
     /// Orientation, pixel shape, fields, colour and timing of the video
@@ -582,6 +662,7 @@ public struct MediaProbe: Sendable, Equatable {
         audioStreamCodecs: [String] = [],
         subtitleTracks: [VideoSubtitleTrack] = [],
         attachments: [VideoAttachmentInfo] = [],
+        coverArts: [VideoCoverArtInfo] = [],
         chapterCount: Int = 0,
         videoHasClosedCaptions: Bool = false,
         estimatedAudioDurationIndices: Set<Int> = [],
@@ -602,6 +683,7 @@ public struct MediaProbe: Sendable, Equatable {
         self.audioStreamCodecs = audioStreamCodecs
         self.subtitleTracks = subtitleTracks
         self.attachments = attachments
+        self.coverArts = coverArts
         self.chapterCount = chapterCount
         self.videoHasClosedCaptions = videoHasClosedCaptions
         self.source = source
@@ -767,7 +849,7 @@ public enum ProcessorError: LocalizedError {
             return "工具执行失败（退出码 \(code)）\n\(command)\n\(tail)"
         case .cancelled: return "任务已取消"
         case .insufficientSpace(let required, let available):
-            return String(format: "临时空间不足：当前分段约需 %.1f GB，可用 %.1f GB。请选择空间更充足的输出磁盘。", required, available)
+            return String(format: "临时空间不足：当前分段约需 %.1f GB，可用 %.1f GB。可续做任务中已经完成的分段会保留，请选择空间更充足的输出磁盘后继续。", required, available)
         case .noFrames: return "没有从视频中提取到可处理的画面"
         case .invalidOptions(let detail): return "处理参数无效：\(detail)"
         case .outputValidationFailed(let detail): return "输出文件校验失败：\(detail)"

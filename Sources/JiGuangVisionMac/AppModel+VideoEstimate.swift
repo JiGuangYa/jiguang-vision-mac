@@ -42,7 +42,7 @@ extension AppModel {
     /// Whether to suggest the fast model: the selected one is at least twice
     /// as slow and the queue would take ten minutes or more.
     var suggestsFastVideoModel: Bool {
-        guard options.model != .anime, let estimate = videoUpscaleEstimate,
+        guard options.customModelName == nil, options.model != .anime, let estimate = videoUpscaleEstimate,
               let fast = estimate.fastModelSeconds else { return false }
         return estimate.seconds >= 600 && fast * 2 <= estimate.seconds
     }

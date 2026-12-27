@@ -53,6 +53,7 @@ extension AppModel {
         }
         guard isReadyForProcessing, !inputs.isEmpty else { return false }
         cancelCompletionAction()
+        let selectedMode = mode
         let resumedSession = restoredSessionPendingTakeover.flatMap { restored in
             interruptedSession?.identifier == restored.identifier ? restored : nil
         }
@@ -82,7 +83,9 @@ extension AppModel {
             do {
                 isCleaningRecoveryArtifacts = true
                 defer { isCleaningRecoveryArtifacts = false }
-                let cleanupFailures = try await recoveryStoreWork { try $0.prepareSessionForResume(resumedSession) }
+                let cleanupFailures = try await recoveryStoreWork {
+                    try $0.prepareSessionForResume(resumedSession, preserveVideoCheckpoints: !selectedMode.expectsImages)
+                }
                 guard cleanupFailures.isEmpty else {
                     reportRecoveryWorkDirectoryCleanupFailure(
                         cleanupFailures,
@@ -102,10 +105,23 @@ extension AppModel {
         let existingOutputs = resumedSession == nil
             ? (preservingCompletedOutputs ? completedOutputs.filter { !sampleOutputs.contains($0) } : [])
             : completedOutputs
-        let selectedMode = mode
         var recipe = options
         if recipe.outputNaming.preserveFolderStructure { recipe.outputNaming.folderRoots = folderRoots }
-        let executionOptions = recipe.processingOptions(for: inputs)
+        var executionRecipe = recipe
+        executionRecipe.resumeVideoSegments = !selectedMode.expectsImages
+        var executionOptions = executionRecipe.processingOptions(for: inputs)
+        // A task that does not enlarge anything with it must not stop because
+        // the chosen model is gone.
+        if selectedMode.performsUpscale, !recipe.usesGenerativeImageEngine(for: selectedMode) {
+            do {
+                executionOptions.resolvedCurrentModel = try recipe.resolvedModelForTask()
+            } catch {
+                alertMessage = error.localizedDescription
+                return false
+            }
+        }
+        let executionSizing = executionOptions.imageOutputSizing
+        let executionScale = executionOptions.scale
         activeProcessingSession = PendingProcessingSession(
             identifier: resumedSession?.identifier ?? UUID(),
             startedAt: resumedSession?.startedAt ?? Date(),
@@ -217,10 +233,10 @@ extension AppModel {
                                 ?? ComparisonImagePipeline.pixelSize(at: completion.input)
                             let region = source.map {
                                 ImageTargetPlan.plan(sourceWidth: $0.width, sourceHeight: $0.height,
-                                    sizing: executionOptions.imageOutputSizing, scale: executionOptions.scale).normalizedSourceRegion
+                                    sizing: executionSizing, scale: executionScale).normalizedSourceRegion
                             } ?? CGRect(x: 0, y: 0, width: 1, height: 1)
                             return ImageResult(input: completion.input, output: completion.output,
-                                sizing: executionOptions.imageOutputSizing, sourceRegion: region, completedAt: Date(),
+                                sizing: executionSizing, sourceRegion: region, completedAt: Date(),
                                 sourceSize: source, outputSize: ComparisonImagePipeline.pixelSize(at: completion.output))
                         }
                     }.value
