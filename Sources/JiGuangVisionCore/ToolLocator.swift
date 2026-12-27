@@ -56,6 +56,18 @@ public enum ToolLocator {
             candidates.append(cwd.appendingPathComponent("vendor/models/vosr-coreml", isDirectory: true))
         }
 
+        let customStore = CustomModelStore(environment: environment)
+        let customRecords = (try? customStore.list()) ?? []
+        let customAvailability = Dictionary(customRecords.map { record in
+            let directory = customStore.directory(for: record)
+            let param = directory.appendingPathComponent("\(record.name).param")
+            let bin = directory.appendingPathComponent("\(record.name).bin")
+            let available = FileManager.default.fileExists(atPath: param.path)
+                && FileManager.default.fileExists(atPath: bin.path)
+                && ((try? FileManager.default.attributesOfItem(atPath: param.path)[.size] as? NSNumber)?.int64Value == record.paramBytes)
+                && ((try? FileManager.default.attributesOfItem(atPath: bin.path)[.size] as? NSNumber)?.int64Value == record.binBytes)
+            return (record.name, available)
+        }, uniquingKeysWith: { first, _ in first })
         return ToolchainStatus(
             ffmpeg: executable(at: toolsRoot?.appendingPathComponent("ffmpeg")) ?? findExecutable(named: "ffmpeg", in: paths),
             ffprobe: executable(at: toolsRoot?.appendingPathComponent("ffprobe")) ?? findExecutable(named: "ffprobe", in: paths),
@@ -63,7 +75,9 @@ public enum ToolLocator {
             realESRGANModels: directory(at: modelRoot?.appendingPathComponent("realesrgan")),
             rife: executable(at: toolsRoot?.appendingPathComponent("rife-ncnn-vulkan")),
             rifeModel: directory(at: modelRoot?.appendingPathComponent("rife-v4.6")),
-            generativeModels: candidates.first(where: generativeModelsAreComplete)
+            generativeModels: candidates.first(where: generativeModelsAreComplete),
+            customModels: customRecords,
+            customModelFilesAvailable: customAvailability
         )
     }
 

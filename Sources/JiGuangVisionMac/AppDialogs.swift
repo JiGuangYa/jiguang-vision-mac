@@ -44,6 +44,7 @@ protocol AppDialogPresenting {
     func choose(_ dialog: AppDialog) -> Int
     /// The chosen items, or none when the panel was cancelled.
     func chooseItems(_ panel: AppOpenPanel) -> [URL]
+    func chooseText(_ dialog: AppDialog, initialValue: String) -> String?
     func chooseSaveLocation(_ panel: AppSavePanel) -> URL?
 }
 
@@ -76,6 +77,26 @@ struct AppKitDialogs: AppDialogPresenting {
         panel.canCreateDirectories = request.canCreateDirectories
         if !request.allowedContentTypes.isEmpty { panel.allowedContentTypes = request.allowedContentTypes }
         return panel.runModal() == .OK ? panel.urls : []
+    }
+
+    func chooseText(_ dialog: AppDialog, initialValue: String) -> String? {
+        let alert = NSAlert()
+        switch dialog.style {
+        case .informational: alert.alertStyle = .informational
+        case .warning: alert.alertStyle = .warning
+        case .critical: alert.alertStyle = .critical
+        }
+        alert.messageText = dialog.message
+        alert.informativeText = dialog.detail
+        let field = NSTextField(string: initialValue)
+        field.frame = NSRect(x: 0, y: 0, width: 280, height: 24)
+        alert.accessoryView = field
+        for title in dialog.buttons { alert.addButton(withTitle: title) }
+        if let escape = dialog.escapeButton, alert.buttons.indices.contains(escape) {
+            alert.buttons[escape].keyEquivalent = "\u{1b}"
+        }
+        return alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue == 0
+            ? field.stringValue : nil
     }
 
     func chooseSaveLocation(_ request: AppSavePanel) -> URL? {

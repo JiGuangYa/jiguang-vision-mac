@@ -69,6 +69,7 @@ extension AppModel {
         let generation = previewGeneration
         live.previewStage = "准备双引擎局部对比"
         let faithfulModel = options.model
+        let faithfulCustomModelName = options.customModelName
         let seed = options.generativeSeed
         let colorAlignment = options.generativeColorAlignment
         previewTask = Task { [weak self] in
@@ -87,6 +88,7 @@ extension AppModel {
                 let comparison = try await EnginePreviewComparisonGenerator.generate(
                     input: input,
                     faithfulModel: faithfulModel,
+                    faithfulCustomModelName: faithfulCustomModelName,
                     seed: seed,
                     colorAlignment: colorAlignment,
                     processor: previewProcessor

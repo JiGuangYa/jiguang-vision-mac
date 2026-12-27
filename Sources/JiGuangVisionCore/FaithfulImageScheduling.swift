@@ -150,7 +150,7 @@ extension MediaProcessor {
         let jobs = Self.faithfulImageSchedulingJobs(
             inputs: candidates,
             outputDirectories: candidates.map { options.outputNaming.outputDirectory(for: $0, override: options.outputDirectory) },
-            scale: max(options.model.inferenceScale(for: options.scale), options.scale)
+            scale: max(options.currentModel.inferenceScale(for: options.scale), options.scale)
         )
         let wave = Self.faithfulImageExecutionWaves(jobs: jobs, maximumConcurrentTasks: taskLimit).first ?? []
         return Array(candidates.prefix(wave.last?.inputRange.upperBound ?? 1))
@@ -173,7 +173,7 @@ extension MediaProcessor {
         recoveryCheckpointHandler: RecoveryCheckpointHandler?,
         progress: @escaping ProgressHandler
     ) async throws -> BatchProcessingReport {
-        let inferenceScale = options.model.inferenceScale(for: options.scale)
+        let inferenceScale = options.currentModel.inferenceScale(for: options.scale)
         let outputDirectories = inputs.map { options.outputNaming.outputDirectory(for: $0, override: options.outputDirectory) }
         let jobs = Self.faithfulImageSchedulingJobs(
             inputs: inputs,
@@ -639,7 +639,7 @@ extension MediaProcessor {
             let finalBytes = imageBytes(width: plan.finalWidth, height: plan.finalHeight)
             var needsSeparateStagedOutput = true
             if options.imageAIStrength > 0, let requestedScale = plan.requestedScale {
-                let inferenceScale = options.model.inferenceScale(for: requestedScale)
+                let inferenceScale = options.currentModel.inferenceScale(for: requestedScale)
                 addBytes(imageBytes(width: width, height: height, scale: inferenceScale))
                 needsSeparateStagedOutput = width * inferenceScale != plan.finalWidth || height * inferenceScale != plan.finalHeight
             }

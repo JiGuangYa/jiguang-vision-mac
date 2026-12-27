@@ -8,6 +8,7 @@ extension AppModel {
     func applyModelRecommendation() {
         guard !isAnalyzingRecommendation, !isLoadingWorkspacePreview, allowTaskConfigurationEditing(),
               let recommendation = modelRecommendation,
+              options.customModelName == nil,
               options.model != recommendation.recommendedModel else { return }
         previousModelBeforeRecommendation = options.model
         isChangingModelFromRecommendation = true

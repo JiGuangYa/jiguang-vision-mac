@@ -710,7 +710,7 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     /// cleared. Parents are compared both as recorded and with symlinks in
     /// existing ancestors resolved, because grouped image jobs create their
     /// work directory under the resolved output folder.
-    private func cleanupWorkDirectories(in sessions: [PendingProcessingSession]) -> [URL] {
+    private func cleanupWorkDirectories(in sessions: [PendingProcessingSession], preservingVideoCheckpoints: Bool = false) -> [URL] {
         var allowedParents = Set<String>()
         for session in sessions {
             let outputParents = [session.options.outputDirectory].compactMap { $0 }
@@ -725,6 +725,9 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             }
         }
 
+        let preservedInputs: Set<String> = preservingVideoCheckpoints
+            ? Set(sessions.flatMap { $0.remainingInputs.map { $0.standardizedFileURL.path } })
+            : []
         let manager = FileManager.default
         var failures: [URL] = []
         var visited = Set<String>()
@@ -738,6 +741,16 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             guard isKnownKind,
                   allowedParents.contains(parent.path)
                     || allowedParents.contains(canonicalDirectoryURL(parent).path) else { continue }
+            if preservingVideoCheckpoints, name.hasPrefix(".jgv-video-") {
+                let checkpointURL = VideoSegmentCheckpointStore.fileURL(in: normalized)
+                if let data = try? Data(contentsOf: checkpointURL),
+                   let checkpoint = try? JSONDecoder().decode(VideoSegmentCheckpoint.self, from: data),
+                   preservedInputs.contains(checkpoint.signature.input.path) {
+                    continue
+                }
+                // Old or malformed video folders have no resumable proof and
+                // fall through to the normal deletion path.
+            }
             do {
                 _ = try manager.attributesOfItem(atPath: normalized.path)
             } catch {
@@ -841,7 +854,8 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     @discardableResult
     public func prepareSessionForResume(
         _ session: PendingProcessingSession,
-        mountedVolumeURLs: [URL]? = nil
+        mountedVolumeURLs: [URL]? = nil,
+        preserveVideoCheckpoints: Bool = false
     ) throws -> [URL] {
         try withExclusiveAccess {
             guard let actual = try baselineIdentifierUnlocked() else {
@@ -865,7 +879,7 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             guard unavailableVolumes.isEmpty else {
                 throw ProcessingSessionStoreError.unmountedVolumes(unavailableVolumes.map(\.path))
             }
-            return cleanupWorkDirectories(in: scopes)
+            return cleanupWorkDirectories(in: scopes, preservingVideoCheckpoints: preserveVideoCheckpoints)
         }
     }
 

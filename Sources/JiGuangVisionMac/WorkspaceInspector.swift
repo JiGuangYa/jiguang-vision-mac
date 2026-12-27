@@ -282,16 +282,61 @@ private struct InspectorForm: View {
                     }
                 }
                 if showsModel {
-                    Picker(selection: $model.options.model) {
-                        ForEach(UpscaleModel.allCases) { Text($0.title).tag($0) }
+                    Picker(selection: Binding(
+                        get: { model.options.customModelName.map { "custom:\($0)" } ?? "builtin:\(model.options.model.rawValue)" },
+                        set: { selection in
+                            guard model.allowTaskConfigurationEditing() else { return }
+                            if selection.hasPrefix("custom:") {
+                                let name = String(selection.dropFirst("custom:".count))
+                                model.options.customModelName = name
+                                if let record = model.customModels.first(where: { $0.name == name }),
+                                   record.nativeScale != 1, model.options.scale == 1 {
+                                    model.options.scale = 2
+                                }
+                            } else if selection.hasPrefix("builtin:"),
+                                      let builtin = UpscaleModel(rawValue: String(selection.dropFirst("builtin:".count))) {
+                                model.options.model = builtin
+                                model.options.customModelName = nil
+                                if model.options.scale == 1 { model.options.scale = 2 }
+                            }
+                        }
+                    )) {
+                        ForEach(UpscaleModel.allCases) { builtin in
+                            Text(builtin.title).tag("builtin:\(builtin.rawValue)")
+                        }
+                        Divider()
+                        ForEach(model.customModels) { record in
+                            Text(record.title).tag("custom:\(record.name)")
+                        }
+                        if let name = model.options.customModelName, !model.customModels.contains(where: { $0.name == name }) {
+                            Text("\(name)（找不到，请重新导入）").tag("custom:\(name)")
+                        }
                     } label: {
                         Text("超分模型")
-                        Text(model.options.model.summary)
                     }
                     .pickerStyle(.menu)
-                    .help("真实照片选照片模型；漫画、AI 插画选“动漫插画（细节）”；动画视频选“动漫视频（快速）”")
                     .accessibilityLabel("超分模型")
                     .accessibilityIdentifier("settings.upscaleModel")
+                    Text(model.options.currentModel.summary).font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button("导入模型…", action: model.chooseAndImportCustomModels)
+                            .accessibilityIdentifier("settings.importCustomModel")
+                        if !model.customModels.isEmpty {
+                            Button("管理模型…") { model.isManagingCustomModels.toggle() }
+                                .accessibilityIdentifier("settings.manageCustomModels")
+                        }
+                    }
+                    if model.isManagingCustomModels {
+                        customModelManagementList
+                    }
+                    if model.isImportingCustomModels {
+                        ProgressView(value: model.customModelImportProgress)
+                        HStack {
+                            Text(model.customModelImportDetail).font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("取消", action: model.cancelCustomModelImport)
+                        }
+                    }
                     if !model.mode.expectsImages { videoEstimateRows }
                 }
                 if showsEngine && !model.selectedFiles.isEmpty {
@@ -299,6 +344,30 @@ private struct InspectorForm: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private var customModelManagementList: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(model.customModels) { record in
+                VStack(alignment: .leading, spacing: 4) {
+                    LabeledContent {
+                        Text(ByteCountFormatter.string(fromByteCount: record.totalBytes, countStyle: .file))
+                    } label: {
+                        Text(record.title)
+                        Text("导入于 \(record.importedAt.formatted(date: .abbreviated, time: .shortened))")
+                    }
+                    HStack {
+                        Button("重命名") { model.renameCustomModel(record) }
+                        Button("在访达中显示") { model.revealCustomModel(record) }
+                        Button("删除", role: .destructive) { model.removeCustomModel(record) }
+                    }
+                }
+                .padding(.vertical, 3)
+                Divider()
+            }
+        }
+        .accessibilityIdentifier("settings.customModelManagementList")
     }
 
     /// Expected AI upscaling time for the queued videos, with a one-click
@@ -412,6 +481,9 @@ private struct InspectorForm: View {
             } else {
                 if !faithfulImage || model.options.imageOutputSizing == .scale {
                     Picker("放大倍率", selection: $model.options.scale) {
+                        if model.options.currentModel.isCustom && model.options.currentModel.inferenceScale == 1 {
+                            Text("1x").tag(1)
+                        }
                         Text("2x").tag(2)
                         Text("3x").tag(3)
                         Text("4x").tag(4)
@@ -624,11 +696,24 @@ private struct InspectorForm: View {
             }
             .pickerStyle(.menu)
             .accessibilityIdentifier("settings.videoCodec")
+            if (model.options.videoCodec == .prores422 || model.options.videoCodec == .prores422HQ), model.options.videoContainerSettings.container == .auto {
+                Text("ProRes 将自动使用 MOV 容器。需要 MKV 时可以手动选择 MKV。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Picker("视频质量", selection: $model.options.videoQuality) {
                 ForEach(VideoQuality.allCases) { Text($0.title).tag($0) }
             }
             .pickerStyle(.segmented)
+            .disabled(model.options.videoCodec == .prores422 || model.options.videoCodec == .prores422HQ)
+            .help(model.options.videoCodec == .prores422 || model.options.videoCodec == .prores422HQ ? "ProRes 使用固定的 Apple/标准码率档位，视频质量设置不起作用" : "视频质量同时影响视频硬件质量和不兼容音轨的 AAC 码率")
             .accessibilityIdentifier("settings.videoQuality")
+            if model.options.videoCodec == .hevc10 {
+                Text("AI 推理仍是 8 位画面，HEVC 10 位只减少压缩造成的渐变断层，不会增加原片没有的细节。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if model.options.videoCodec == .prores422 || model.options.videoCodec == .prores422HQ {
+                Text("ProRes 以 10 位 4:2:2 输出，适合剪辑。AI 推理仍是 8 位画面，10 位编码不会增加原片没有的细节。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Picker("隔行视频", selection: $model.options.videoInputHandling.deinterlace) {
                 ForEach(VideoInputHandling.Deinterlace.allCases) { Text($0.title).tag($0) }
             }
@@ -643,6 +728,7 @@ private struct InspectorForm: View {
                 input: model.browsingURL,
                 handling: model.options.videoInputHandling,
                 containerSettings: model.options.videoContainerSettings,
+                videoCodec: model.options.videoCodec,
                 slowMotion: model.mode.performsInterpolation && model.options.interpolationSettings.isSlowMotion,
                 cutsRange: model.browsingURL.map { model.options.videoRange(for: $0) != nil } ?? false,
                 onContainer: { detectedContainer = $0 }

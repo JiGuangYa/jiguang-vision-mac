@@ -15,6 +15,7 @@ struct VideoInputConversionView: View {
     let input: URL?
     let handling: VideoInputHandling
     var containerSettings: VideoContainerSettings = VideoContainerSettings()
+    var videoCodec: VideoCodec = .automatic
     var slowMotion: Bool = false
     var cutsRange: Bool = false
     var onContainer: (DetectedContainer) -> Void = { _ in }
@@ -23,6 +24,7 @@ struct VideoInputConversionView: View {
         let input: URL?
         let handling: VideoInputHandling
         let containerSettings: VideoContainerSettings
+        let videoCodec: VideoCodec
         let slowMotion: Bool
         let cutsRange: Bool
     }
@@ -56,7 +58,7 @@ struct VideoInputConversionView: View {
                 EmptyView()
             }
         }
-        .task(id: Request(input: input, handling: handling, containerSettings: containerSettings, slowMotion: slowMotion, cutsRange: cutsRange)) { await refresh() }
+        .task(id: Request(input: input, handling: handling, containerSettings: containerSettings, videoCodec: videoCodec, slowMotion: slowMotion, cutsRange: cutsRange)) { await refresh() }
     }
 
     private func refresh() async {
@@ -74,7 +76,7 @@ struct VideoInputConversionView: View {
             onContainer(.found(VideoContainerPlan.selectedContainer(
                 settings: containerSettings,
                 subtitles: inspection.probe.subtitleTracks.filter { !cutsRange || MediaProcessor.canCutSubtitle($0) },
-                attachments: inspection.probe.attachments, slowMotion: slowMotion
+                attachments: inspection.probe.attachments, slowMotion: slowMotion, codec: videoCodec
             )))
             finding = .conversions(inspection.conversions)
         } catch ProcessorError.invalidMedia(let reason) {
