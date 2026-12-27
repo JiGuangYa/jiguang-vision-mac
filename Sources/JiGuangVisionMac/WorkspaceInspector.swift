@@ -724,6 +724,10 @@ private struct InspectorForm: View {
             }
             .pickerStyle(.menu)
             .accessibilityIdentifier("settings.hdrInput")
+            if model.options.videoInputHandling.hdr == .keep {
+                Text("HDR 和广色域视频用系统引擎补帧时保留原来的颜色，成品为 HEVC 10 位（自动）或 ProRes。普通视频不受影响。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Picker("素材降噪", selection: $model.options.videoInputHandling.denoise) {
                 ForEach(VideoDenoiseLevel.allCases) { Text($0.title).tag($0) }
             }
@@ -752,6 +756,8 @@ private struct InspectorForm: View {
                 handling: model.options.videoInputHandling,
                 containerSettings: model.options.videoContainerSettings,
                 videoCodec: model.options.videoCodec,
+                mode: model.mode,
+                interpolationSettings: model.options.interpolationSettings,
                 slowMotion: model.mode.performsInterpolation && model.options.interpolationSettings.isSlowMotion,
                 cutsRange: model.browsingURL.map { model.options.videoRange(for: $0) != nil } ?? false,
                 onContainer: { detectedContainer = $0 }

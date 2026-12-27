@@ -22,11 +22,13 @@ public struct VideoInputHandling: Codable, Sendable, Equatable {
 
     public enum HDR: String, Codable, CaseIterable, Identifiable, Sendable {
         case convertToSDR
+        case keep
         case stop
         public var id: String { rawValue }
         public var title: String {
             switch self {
             case .convertToSDR: "转换为 SDR"
+            case .keep: "保留 HDR（系统补帧）"
             case .stop: "停止处理该视频"
             }
         }
@@ -269,13 +271,26 @@ public struct VideoColorTraits: Equatable, Sendable {
     /// 203 nits is the HDR reference white of ITU-R BT.2408.
     static let referenceWhiteNits = 203.0
 
+    /// Names the source's colours on every frame, also where the file did not.
+    var tagFilter: String {
+        "setparams=color_primaries=\(effectivePrimaries):color_trc=\(effectiveTransfer)"
+            + ":colorspace=\(isRGB ? "gbr" : effectiveMatrix):range=\(effectiveRange)"
+    }
+
+    package var keptTitle: String {
+        switch dynamicRange {
+        case .pq, .dolbyVisionOnly: "HDR（PQ）"
+        case .hlg: "HDR（HLG）"
+        case .sdr: "广色域"
+        }
+    }
+
     package var extractionFilter: String? {
         guard needsConversion else {
             // FFmpeg decodes untagged video as Rec.601 whatever its size.
             return matrix == nil && !isRGB ? "setparams=colorspace=\(effectiveMatrix)" : nil
         }
-        let source = "setparams=color_primaries=\(effectivePrimaries):color_trc=\(effectiveTransfer)"
-            + ":colorspace=\(isRGB ? "gbr" : effectiveMatrix):range=\(effectiveRange)"
+        let source = tagFilter
         let target = "matrix=gbr:primaries=bt709:range=pc"
         guard dynamicRange == .pq || dynamicRange == .hlg else {
             return "\(source),zscale=filter=bicubic:\(target):transfer=bt709:dither=error_diffusion,format=gbrp"
@@ -421,6 +436,8 @@ public struct VideoSourceTraits: Equatable, Sendable {
     public var codecName: String
     public var codecTag: String
     public var profile: String
+    /// The picture also carries Dolby Vision's per-scene instructions.
+    public var hasDolbyVision = false
     /// Source SMPTE timecode, when the file contains one.
     public var timecode: String?
     /// Streams a finished video never carries, in the words the user reads.
@@ -470,7 +487,7 @@ public struct VideoSourceTraits: Equatable, Sendable {
     }
 
     /// What the user is told, before and during processing.
-    public func conversionSummaries(fieldOrder: VideoFieldOrder?) -> [String] {
+    public func conversionSummaries(fieldOrder: VideoFieldOrder?, handling: VideoInputHandling = VideoInputHandling()) -> [String] {
         var result: [String] = []
         switch orientation {
         case .upright: break
@@ -483,7 +500,10 @@ public struct VideoSourceTraits: Equatable, Sendable {
         if !hasSquarePixels { result.append("像素比例 \(pixelAspectWidth):\(pixelAspectHeight) → 成品保持相同显示比例") }
         if fieldOrder != nil { result.append("隔行 → 逐行") }
         if let timeline { result.append("可变帧率 → \(String(format: "%.4g", timeline.frameRate)) fps") }
-        if let summary = color.conversionSummary { result.append(summary) }
+        if handling.keepsColor(of: color) {
+            result.append("\(color.keptTitle) → 保留，成品为 10 位")
+            if hasDolbyVision { result.append("杜比视界的动态元数据不保留，成品只有兼容的 HDR 画面") }
+        } else if let summary = color.conversionSummary { result.append(summary) }
         if !omittedStreams.isEmpty { result.append("成品不带原有的\(omittedStreams.joined(separator: "、"))") }
         return result
     }
@@ -584,7 +604,8 @@ extension MediaProcessor {
         handling: VideoInputHandling,
         containerSettings: VideoContainerSettings = VideoContainerSettings(),
         slowMotion: Bool = false,
-        cutsRange: Bool = false
+        cutsRange: Bool = false,
+        planned: (mode: TaskMode, options: ProcessingOptions)? = nil
     ) async throws -> VideoInputInspection {
         let tools = ToolLocator.discover()
         guard let ffprobe = tools.ffprobe, let ffmpeg = tools.ffmpeg else {
@@ -592,11 +613,14 @@ extension MediaProcessor {
         }
         let probe = try await probe(input, ffprobe: ffprobe)
         if let issue = handling.rejection(of: probe.source) { throw ProcessorError.invalidMedia(issue) }
+        if let planned, let issue = handling.keepRejection(of: probe.source.color, mode: planned.mode, options: planned.options) {
+            throw ProcessorError.invalidMedia(issue)
+        }
         let fieldOrder = handling.deinterlace == .automatic
             ? try await detectedFieldOrder(input, probe: probe, ffmpeg: ffmpeg) : nil
         let keepsSubtitles = containerSettings.preserveSubtitles && !slowMotion
         return VideoInputInspection(
-            conversions: probe.source.conversionSummaries(fieldOrder: fieldOrder)
+            conversions: probe.source.conversionSummaries(fieldOrder: fieldOrder, handling: handling)
             + (handling.cleanupSummary().map { [$0] } ?? [])
             + (cutsRange && keepsSubtitles ? Self.uncutSubtitleNotices(probe.subtitleTracks) : [])
             + VideoContainerPlan.preflightMessages(

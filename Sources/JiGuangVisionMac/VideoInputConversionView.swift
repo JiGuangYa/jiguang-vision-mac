@@ -16,6 +16,8 @@ struct VideoInputConversionView: View {
     let handling: VideoInputHandling
     var containerSettings: VideoContainerSettings = VideoContainerSettings()
     var videoCodec: VideoCodec = .automatic
+    var mode: TaskMode = .videoUpscale
+    var interpolationSettings = InterpolationSettings()
     var slowMotion: Bool = false
     var cutsRange: Bool = false
     var onContainer: (DetectedContainer) -> Void = { _ in }
@@ -25,6 +27,8 @@ struct VideoInputConversionView: View {
         let handling: VideoInputHandling
         let containerSettings: VideoContainerSettings
         let videoCodec: VideoCodec
+        let mode: TaskMode
+        let interpolationSettings: InterpolationSettings
         let slowMotion: Bool
         let cutsRange: Bool
     }
@@ -58,7 +62,7 @@ struct VideoInputConversionView: View {
                 EmptyView()
             }
         }
-        .task(id: Request(input: input, handling: handling, containerSettings: containerSettings, videoCodec: videoCodec, slowMotion: slowMotion, cutsRange: cutsRange)) { await refresh() }
+        .task(id: Request(input: input, handling: handling, containerSettings: containerSettings, videoCodec: videoCodec, mode: mode, interpolationSettings: interpolationSettings, slowMotion: slowMotion, cutsRange: cutsRange)) { await refresh() }
     }
 
     private func refresh() async {
@@ -69,8 +73,12 @@ struct VideoInputConversionView: View {
         try? await Task.sleep(for: .milliseconds(500))
         guard !Task.isCancelled else { return }
         do {
+            var options = ProcessingOptions()
+            options.videoCodec = videoCodec
+            options.interpolationSettings = interpolationSettings
             let inspection = try await MediaProcessor().videoInputInspection(
-                for: input, handling: handling, containerSettings: containerSettings, slowMotion: slowMotion, cutsRange: cutsRange
+                for: input, handling: handling, containerSettings: containerSettings, slowMotion: slowMotion, cutsRange: cutsRange,
+                planned: (mode, options)
             )
             guard !Task.isCancelled else { return }
             onContainer(.found(VideoContainerPlan.selectedContainer(

@@ -219,7 +219,7 @@ extension MediaProcessor {
         let pixelAspect = VideoSourceTraits.pixelAspect(
             video["sample_aspect_ratio"] as? String, swapped: orientation.swapsDimensions
         )
-        let source = VideoSourceTraits(
+        var source = VideoSourceTraits(
             streamOrdinal: streamOrdinal,
             orientation: orientation,
             pixelAspectWidth: pixelAspect.width,
@@ -243,6 +243,7 @@ extension MediaProcessor {
             codecTag: (video["codec_tag_string"] as? String) ?? "",
             profile: (video["profile"] as? String) ?? ""
         )
+        source.hasDolbyVision = sideData.contains { $0["dv_profile"] != nil }
         return MediaProbe(
             width: width,
             height: height,
@@ -310,7 +311,7 @@ extension MediaProcessor {
     /// `VideoSourceTraits` and converted during frame extraction.
     public static func videoInputRejection(lacksViewableBaseLayer: Bool, subtitleStreamCount: Int) -> String? {
         if lacksViewableBaseLayer {
-            return "检测到 Dolby Vision Profile 5 视频。它没有可以单独观看的基础画面，直接处理会得到错误的颜色。请先导出 HDR10、HLG 或 SDR 副本后再处理。"
+            return "检测到杜比视界（Dolby Vision）Profile 5 视频。它没有可以单独观看的基础画面，直接处理会得到错误的颜色。请先导出 HDR10、HLG 或 SDR 副本后再处理。"
         }
         return nil
     }
