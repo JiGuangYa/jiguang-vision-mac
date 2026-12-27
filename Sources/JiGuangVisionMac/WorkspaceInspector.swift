@@ -707,11 +707,17 @@ private struct InspectorForm: View {
             }
             .pickerStyle(.menu)
             .accessibilityIdentifier("settings.hdrInput")
+            if model.options.videoInputHandling.hdr == .keep {
+                Text("保留 HDR 只用于系统补帧，并需要 HEVC 10 位或 ProRes。自动编码会选择 HEVC 10 位。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             VideoInputConversionView(
                 input: model.browsingURL,
                 handling: model.options.videoInputHandling,
                 containerSettings: model.options.videoContainerSettings,
                 videoCodec: model.options.videoCodec,
+                mode: model.mode,
+                interpolationEngine: model.options.interpolationSettings.engine,
                 slowMotion: model.mode.performsInterpolation && model.options.interpolationSettings.isSlowMotion,
                 cutsRange: model.browsingURL.map { model.options.videoRange(for: $0) != nil } ?? false,
                 onContainer: { detectedContainer = $0 }

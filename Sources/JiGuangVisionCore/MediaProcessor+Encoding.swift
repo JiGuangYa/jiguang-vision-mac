@@ -153,7 +153,8 @@ extension MediaProcessor {
         quality: VideoQuality,
         selections: EncoderSelectionCache,
         fallbackHandler: EncoderFallbackHandler?,
-        progress: @escaping ProgressHandler
+        progress: @escaping ProgressHandler,
+        preferSoftwareHDR: Bool = false
     ) async throws -> VideoEncoder {
         let testOutput = workRoot.appendingPathComponent("encoder-test.mov")
         let targetSize = Self.evenEncoderSize(width: width, height: height)
@@ -181,7 +182,7 @@ extension MediaProcessor {
         case .h264:
             candidates = [.h264VideoToolbox, .h264Software]
         case .hevc10:
-            candidates = [.hevc10VideoToolbox, .hevc10Software]
+            candidates = preferSoftwareHDR ? [.hevc10Software, .hevc10VideoToolbox] : [.hevc10VideoToolbox, .hevc10Software]
         case .prores422:
             candidates = [.proresVideoToolbox, .proresSoftware]
         case .prores422HQ:

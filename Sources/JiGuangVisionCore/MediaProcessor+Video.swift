@@ -493,6 +493,11 @@ extension MediaProcessor {
             throw ProcessorError.invalidMedia("分辨率、帧率或时长无效")
         }
         if let issue = options.videoInputHandling.rejection(of: wholeProbe.source) { throw ProcessorError.invalidMedia(issue) }
+        if let issue = options.videoInputHandling.keepRejection(mode: mode, codec: options.videoCodec, engine: options.interpolationSettings.engine) {
+            throw ProcessorError.invalidOptions(issue)
+        }
+        let effectiveVideoCodec: VideoCodec = options.videoInputHandling.hdr == .keep && options.videoCodec == .automatic
+            ? .hevc10 : options.videoCodec
         let slowMotion = mode.performsInterpolation && options.interpolationSettings.isSlowMotion
         let preserveSubtitles = options.videoContainerSettings.preserveSubtitles && !slowMotion
         // With a range, everything below works on `probe` as if the source
@@ -518,7 +523,7 @@ extension MediaProcessor {
             subtitles: probe.subtitleTracks,
             attachments: probe.attachments,
             slowMotion: slowMotion,
-            codec: options.videoCodec
+            codec: effectiveVideoCodec
         )
         var subtitleTracksForMux = options.videoContainerSettings.preserveSubtitles
             ? VideoContainerPlan.mappableTracks(for: outputContainer, tracks: probe.subtitleTracks)
@@ -532,7 +537,7 @@ extension MediaProcessor {
             attachments: probe.attachments,
             videoHasClosedCaptions: probe.videoHasClosedCaptions,
             slowMotion: slowMotion,
-            codec: options.videoCodec
+            codec: effectiveVideoCodec
         ) {
             progress(ProgressUpdate(fraction: 0.003, stage: "字幕轨道", detail: message, kind: .log))
         }
@@ -650,11 +655,15 @@ extension MediaProcessor {
             width: probe.width * outputScale,
             height: probe.height * outputScale,
             workRoot: initialWorkRoot,
-            requestedCodec: options.videoCodec,
+            requestedCodec: effectiveVideoCodec,
             quality: options.videoQuality,
             selections: encoderSelections,
             fallbackHandler: encoderFallbackHandler,
-            progress: progress
+            progress: progress,
+            preferSoftwareHDR: options.videoInputHandling.hdr == .keep
+                && (wholeProbe.source.color.dynamicRange.isHDR
+                    || wholeProbe.source.color.bitDepth > 8
+                    || wholeProbe.source.color.effectivePrimaries != "bt709")
         )
 
         let signature = options.resumeVideoSegments ? try VideoSegmentTaskSignature.make(
@@ -724,7 +733,10 @@ extension MediaProcessor {
             workRoot.appendingPathComponent(String(format: "context_%05d.png", chunkIndex))
         }
         var precedingInterpolationSceneSignature: InterpolationSceneSignature?
-
+        let directInterpolationEnabled = mode == .videoInterpolate
+            && options.interpolationSettings.engine == .system
+            && (options.videoInputHandling.hdr == .keep
+                || (!probe.source.color.dynamicRange.isHDR && !encoder.isProRes))
         // Recheck every recorded segment with ffprobe before trusting it. A
         // truncated file or a record written after an interrupted rename makes
         // that segment and all later segments start over.
@@ -740,7 +752,7 @@ extension MediaProcessor {
                         let context = workRoot.appendingPathComponent(contextRelativePath)
                         guard FileManager.default.fileExists(atPath: context.path),
                               record.contextSHA256 == (try? VideoSegmentTaskSignature.fingerprint(of: context).headTailSHA256) else { break }
-                    } else if record.index + 1 < plan.chunkCount {
+                    } else if record.index + 1 < plan.chunkCount && !directInterpolationEnabled {
                         break
                     }
                 }
@@ -841,6 +853,49 @@ extension MediaProcessor {
                     detail: String(format: "%.1f–%.1f 秒", startTime, endTime)
                 ))
 
+                var sourceCount = 0
+                var processedFrames = sourceFrames
+                var processedFrameCount = 0
+                var encodeResizeFilter: String?
+                var pendingContextTemporary: URL?
+                var pendingContextRelativePath: String?
+                var chunkTrailingSceneSignature: InterpolationSceneSignature?
+                var directTemporarySegmentURL: URL?
+                let useDirectChunk = directInterpolationEnabled
+                if useDirectChunk {
+                    let temporarySegmentURL = segmentsDirectory.appendingPathComponent(".segment_\(String(format: "%05d", chunkIndex))-\(UUID().uuidString).tmp.\(encoder.segmentExtension)")
+                    currentTemporarySegmentURL = temporarySegmentURL
+                    progress(ProgressUpdate(fraction: chunkBase, stage: "系统补帧直连 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)", detail: "解码 → VideoToolbox → 编码，保留内存帧"))
+                    if options.videoInputHandling.hdr == .keep, chunkIndex == 0 {
+                        let rangeTitle = switch probe.source.color.dynamicRange {
+                        case .pq: "PQ"
+                        case .hlg: "HLG"
+                        case .dolbyVisionOnly: "杜比视界基础画面"
+                        case .sdr: "广色域 SDR"
+                        }
+                        progress(ProgressUpdate(fraction: chunkBase + 0.001, stage: "HDR 视频", detail: "保留 HDR：\(rangeTitle) · \(max(10, probe.source.color.bitDepth)) 位", kind: .log))
+                        if probe.source.profile.localizedCaseInsensitiveContains("dolby") {
+                            progress(ProgressUpdate(fraction: chunkBase + 0.002, stage: "HDR 视频", detail: "杜比视界动态元数据不保留，仅保留兼容的基础画面", kind: .log))
+                        }
+                    }
+                    let directResult = try await DirectSystemInterpolationPipeline(processor: self).run(
+                        input: input, ffmpeg: ffmpeg, ffprobe: ffprobe, encoder: encoder, probe: probe,
+                        chunk: sourceChunk, expectedSourceCount: expectedSourceCount, output: temporarySegmentURL, targetFPS: targetFPS,
+                        interpolationFPS: slowMotion ? generationFPS : nil,
+                        fieldOrder: fieldOrder, preserveHDR: options.videoInputHandling.hdr == .keep,
+                        hasFollowingChunk: chunkIndex + 1 < plan.chunkCount,
+                        progress: progress
+                    )
+                    sourceCount = directResult.sourceFrameCount
+                    processedFrameCount = directResult.outputFrameCount
+                    chunkTrailingSceneSignature = directResult.trailingSceneSignature
+                    directTemporarySegmentURL = temporarySegmentURL
+                    currentTemporaryContextURL = nil
+                    encodeResizeFilter = nil
+                    try? FileManager.default.removeItem(at: sourceFrames)
+                }
+
+                if !useDirectChunk {
                 _ = try await runner.run(
                     executable: ffmpeg,
                     arguments: Self.videoChunkExtractionArguments(
@@ -859,7 +914,7 @@ extension MediaProcessor {
                         progress: progress
                     )
                 )
-                let sourceCount = countFrames(in: sourceFrames)
+                sourceCount = countFrames(in: sourceFrames)
                 guard sourceCount > 0 else { throw ProcessorError.noFrames }
                 if let issue = Self.videoChunkExtractionIssue(
                     chunk: sourceChunk,
@@ -872,9 +927,6 @@ extension MediaProcessor {
                 extractedSourceFrames += sourceCount
 
                 var sceneCutPairPositions: [Int] = []
-                var pendingContextTemporary: URL?
-                var pendingContextRelativePath: String?
-                var chunkTrailingSceneSignature: InterpolationSceneSignature?
                 let sceneAnalysisHadLeadingContext = precedingInterpolationSceneSignature != nil
                 if interpolationEnabled {
                     let analysis = try interpolationSceneCutPairPositions(
@@ -887,9 +939,8 @@ extension MediaProcessor {
                     chunkTrailingSceneSignature = analysis.trailingSignature
                 }
 
-                var processedFrames = sourceFrames
-                var processedFrameCount = sourceCount
-                var encodeResizeFilter: String?
+                processedFrames = sourceFrames
+                processedFrameCount = sourceCount
                 if mode.performsUpscale {
                     guard let realESRGAN = tools.realESRGAN, let realESRGANModels = tools.modelDirectory(for: options) else { throw ProcessorError.missingTools("缺少 Real-ESRGAN") }
                     let inferenceScale = options.currentModel.inferenceScale(for: options.scale)
@@ -1148,16 +1199,18 @@ extension MediaProcessor {
                     }
                 }
 
+                }
                 let outputFrameCount = processedFrameCount
                 guard outputFrameCount > 0 else { throw ProcessorError.noFrames }
                 let segmentURL = segmentsDirectory.appendingPathComponent(segmentName(chunkIndex))
-                let temporarySegmentURL = segmentsDirectory.appendingPathComponent(".segment_\(String(format: "%05d", chunkIndex))-\(UUID().uuidString).tmp.\(encoder.segmentExtension)")
+                let temporarySegmentURL = directTemporarySegmentURL ?? segmentsDirectory.appendingPathComponent(".segment_\(String(format: "%05d", chunkIndex))-\(UUID().uuidString).tmp.\(encoder.segmentExtension)")
                 currentTemporarySegmentURL = temporarySegmentURL
                 progress(ProgressUpdate(
                     fraction: chunkBase + chunkSpan * 0.82,
                     stage: "编码视频 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
                     detail: encoder.title
                 ))
+                if directTemporarySegmentURL == nil {
                 _ = try await runner.run(
                     executable: ffmpeg,
                     arguments: encodeArguments(
@@ -1173,6 +1226,7 @@ extension MediaProcessor {
                         progress: progress
                     )
                 )
+                }
                 let encodedProbe = try await self.probe(temporarySegmentURL, ffprobe: ffprobe)
                 guard !encodedProbe.frameCountIsReported || encodedProbe.frameCount == outputFrameCount else {
                     throw ProcessorError.outputValidationFailed("视频分段帧数不完整：应为 \(outputFrameCount)，实际为 \(encodedProbe.frameCount)")
@@ -1446,7 +1500,8 @@ extension MediaProcessor {
                     expectedChapterCount: preserveOutputMetadata && !slowMotion ? (companion?.probe ?? probe).chapterCount : 0,
                     expectedAttachmentCount: outputContainer == .mkv ? attachmentsForMux.count : 0,
                     expectedCoverCount: outputContainer == .mov ? 0 : coverArtsForMux.count,
-                    expectedVideoCodec: options.videoCodec,
+                    expectedVideoCodec: effectiveVideoCodec,
+                    preservesHDR: options.videoInputHandling.hdr == .keep,
                     expectedTimecode: outputTimecode,
                     preservesSubtitles: preserveSubtitles,
                     expectedVideoDuration: slowMotion || window != nil ? outputDuration : (probe.hasAudio ? probe.duration : outputDuration),

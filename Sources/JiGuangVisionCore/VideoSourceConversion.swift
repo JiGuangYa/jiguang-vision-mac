@@ -22,11 +22,13 @@ public struct VideoInputHandling: Codable, Sendable, Equatable {
 
     public enum HDR: String, Codable, CaseIterable, Identifiable, Sendable {
         case convertToSDR
+        case keep
         case stop
         public var id: String { rawValue }
         public var title: String {
             switch self {
             case .convertToSDR: "转换为 SDR"
+            case .keep: "保留 HDR（仅系统补帧）"
             case .stop: "停止处理该视频"
             }
         }
@@ -47,6 +49,20 @@ public struct VideoInputHandling: Codable, Sendable, Equatable {
         }
         guard source.color.dynamicRange.isHDR else { return nil }
         return "这是 HDR 视频，成品只能是 SDR，已按设置停止处理。要继续，请把“HDR 视频”改为“转换为 SDR”。"
+    }
+
+    package func keepRejection(mode: TaskMode, codec: VideoCodec, engine: InterpolationEngine? = nil) -> String? {
+        guard hdr == .keep else { return nil }
+        guard mode == .videoInterpolate else {
+            return "保留 HDR 只支持系统补帧。请把处理方式改为“视频补帧”，并选择系统引擎。"
+        }
+        guard engine == nil || engine == .system else {
+            return "保留 HDR 只支持系统补帧。请把“补帧引擎”改为系统引擎。"
+        }
+        guard codec == .automatic || codec == .hevc10 || codec == .prores422 || codec == .prores422HQ else {
+            return "保留 HDR 需要 HEVC 10 位（hevc10）或 ProRes。请把“视频编码”改为 HEVC 10 位或 ProRes。"
+        }
+        return nil
     }
 
     private enum CodingKeys: String, CodingKey { case deinterlace, hdr }

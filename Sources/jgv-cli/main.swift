@@ -595,10 +595,14 @@ struct JiGuangVisionCLI {
                 }
                 options.videoInputHandling.deinterlace = value == "auto" ? .automatic : .off
             case "--hdr":
-                guard !mode.expectsImages, ["sdr", "stop"].contains(value) else {
-                    throw CLIError("--hdr 必须是 sdr 或 stop，且只用于视频")
+                guard !mode.expectsImages, ["sdr", "keep", "stop"].contains(value) else {
+                    throw CLIError("--hdr 必须是 sdr、keep 或 stop，且只用于视频")
                 }
-                options.videoInputHandling.hdr = value == "sdr" ? .convertToSDR : .stop
+                options.videoInputHandling.hdr = switch value {
+                case "sdr": .convertToSDR
+                case "keep": .keep
+                default: .stop
+                }
             case "--output": options.outputDirectory = URL(fileURLWithPath: value, isDirectory: true)
             case "--chunk-gb": options.chunkStorageLimitGB = try decimal(value, for: flag, in: 1...64)
             case "--codec":
@@ -707,7 +711,7 @@ struct JiGuangVisionCLI {
           --no-subtitles（视频：不保留字幕与字体附件）
           --start 时间 --end 时间（视频：只处理这一段，从第一帧画面算起；写秒数或 [时:]分:秒，可只写一个）
           --deinterlace auto|off（隔行视频，默认 auto）
-          --hdr sdr|stop（HDR 视频转换为 SDR 或停止，默认 sdr）
+          --hdr sdr|keep|stop（HDR 视频转换为 SDR、保留 HDR 或停止，默认 sdr）
           --strip-metadata（仅用于视频，图片任务暂不支持）
         """)
     }
