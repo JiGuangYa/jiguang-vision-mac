@@ -4,17 +4,32 @@ import Foundation
 /// Models that always infer at 4x share a key whatever the requested scale.
 public struct AIUpscaleCostKey: Hashable, Sendable {
     public let model: UpscaleModel
+    public let customModelName: String?
     public let inferenceScale: Int
     public let usesTTA: Bool
 
     public init(model: UpscaleModel, requestedScale: Int, usesTTA: Bool) {
         self.model = model
+        self.customModelName = nil
         self.inferenceScale = model.inferenceScale(for: requestedScale)
         self.usesTTA = usesTTA
     }
 
+    public init(currentModel: CurrentUpscaleModel, requestedScale: Int, usesTTA: Bool) {
+        switch currentModel.source {
+        case .builtin(let model):
+            self.model = model
+            self.customModelName = nil
+        case .custom(let record):
+            self.model = .general
+            self.customModelName = record.name
+        }
+        self.inferenceScale = currentModel.inferenceScale(for: requestedScale)
+        self.usesTTA = usesTTA
+    }
+
     public var storageKey: String {
-        "\(model.rawValue)-x\(inferenceScale)\(usesTTA ? "-tta" : "")"
+        "\(customModelName ?? model.rawValue)-x\(inferenceScale)\(usesTTA ? "-tta" : "")"
     }
 }
 
@@ -115,13 +130,13 @@ public enum VideoUpscaleEstimate {
             guard !overflow else { return nil }
             frameCount = total
         }
-        let key = AIUpscaleCostKey(model: options.model, requestedScale: options.scale, usesTTA: options.useTTA)
+        let key = AIUpscaleCostKey(currentModel: options.currentModel, requestedScale: options.scale, usesTTA: options.useTTA)
         let measuredCost = measured(key)
         let cost = measuredCost ?? referenceSecondsPerInputMegapixel(for: key)
         let estimatedSeconds = seconds(for: usable, secondsPerInputMegapixel: cost)
         guard roundedMinutes(estimatedSeconds) != nil else { return nil }
         var fastSeconds: Double?
-        if options.model != .anime {
+        if !options.currentModel.isCustom && options.model != .anime {
             let fastKey = AIUpscaleCostKey(model: .anime, requestedScale: options.scale, usesTTA: options.useTTA)
             let fastCost = measured(fastKey) ?? referenceSecondsPerInputMegapixel(for: fastKey)
             let comparison = seconds(for: usable, secondsPerInputMegapixel: fastCost)

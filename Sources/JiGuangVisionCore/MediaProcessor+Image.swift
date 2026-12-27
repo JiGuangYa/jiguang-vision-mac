@@ -27,7 +27,7 @@ extension MediaProcessor {
     ) async throws -> BatchProcessingReport {
         assert(options.imageOutputSizing == .scale, "合并推理只支持按倍率输出")
         guard let realESRGAN = tools.realESRGAN,
-              let realESRGANModels = tools.realESRGANModels,
+              let realESRGANModels = tools.modelDirectory(for: options),
               let ffmpeg = tools.ffmpeg else {
             throw ProcessorError.missingTools(tools.missingSummary(for: .imageUpscale, options: options))
         }
@@ -49,7 +49,7 @@ extension MediaProcessor {
             try rethrowIfCancelled(error)
             return failedFaithfulImageBatch(inputs: inputs, error: error, progress: progress)
         }
-        let inferenceScale = options.model.inferenceScale(for: options.scale)
+        let inferenceScale = options.currentModel.inferenceScale(for: options.scale)
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-batch-\(UUID().uuidString)", isDirectory: true)
         let preparedDirectory = workRoot.appendingPathComponent("prepared", isDirectory: true)
         let isolatedDirectory = workRoot.appendingPathComponent("isolated", isDirectory: true)
@@ -181,7 +181,7 @@ extension MediaProcessor {
                 progress(ProgressUpdate(
                     fraction: 0.1,
                     stage: "AI 批量图片超分",
-                    detail: "一次加载 \(options.model.title) · \(groupedItems.count) 张 · \(options.scale)x"
+                    detail: "一次加载 \(options.currentModel.title) · \(groupedItems.count) 张 · \(options.scale)x"
                 ))
                 do {
                     try await runRealESRGAN(
@@ -589,7 +589,7 @@ extension MediaProcessor {
         progress: @escaping ProgressHandler
     ) async throws -> URL {
         guard let realESRGAN = tools.realESRGAN,
-              let realESRGANModels = tools.realESRGANModels,
+              let realESRGANModels = tools.modelDirectory(for: options),
               let ffmpeg = tools.ffmpeg else {
             throw ProcessorError.missingTools(tools.missingSummary(for: .imageUpscale, options: options))
         }
@@ -660,10 +660,10 @@ extension MediaProcessor {
         if options.imageOutputSizing != .scale {
             let resizeInput: URL
             if let requestedScale = plan.requestedScale {
-                let inferenceScale = options.model.inferenceScale(for: requestedScale)
+                let inferenceScale = options.currentModel.inferenceScale(for: requestedScale)
                 let inferenceOutput = workRoot.appendingPathComponent("native-\(inferenceScale)x.png")
                 progress(ProgressUpdate(fraction: 0.1, stage: "AI 图片超分",
-                    detail: "\(options.model.title) · 推理倍率 \(inferenceScale)x", kind: .log))
+                    detail: "\(options.currentModel.title) · 推理倍率 \(inferenceScale)x", kind: .log))
                 try await runRealESRGAN(executable: realESRGAN, input: preparedInput, output: inferenceOutput,
                     models: realESRGANModels, options: options, inferenceScale: inferenceScale,
                     start: 0.1, end: 0.9, stage: "AI 图片超分", progress: progress)
@@ -681,8 +681,8 @@ extension MediaProcessor {
                 try await resizeDisplayImage(resizeInput, to: stagedOutput, plan: plan, ffmpeg: ffmpeg, progress: progress)
             }
         } else {
-            progress(ProgressUpdate(fraction: 0.1, stage: options.imageAIStrength == 0 ? "原图插值" : "AI 图片超分", detail: "\(options.model.title) · \(options.scale)x"))
-            let inferenceScale = options.model.inferenceScale(for: options.scale)
+            progress(ProgressUpdate(fraction: 0.1, stage: options.imageAIStrength == 0 ? "原图插值" : "AI 图片超分", detail: "\(options.currentModel.title) · \(options.scale)x"))
+            let inferenceScale = options.currentModel.inferenceScale(for: options.scale)
             let inferenceOutput = inferenceScale == options.scale
                 ? stagedOutput
                 : workRoot.appendingPathComponent("native-\(inferenceScale)x.png")

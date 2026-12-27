@@ -210,7 +210,7 @@ extension MediaProcessor {
             ? "VOSR"
             : (mode == .videoInterpolate
                 ? (options.interpolationSettings.engine == .system ? "System" : "RIFE")
-                : options.model.rawValue)
+                : options.currentModel.name)
         let scaleText: String
         if options.usesGenerativeImageEngine(for: mode) {
             scaleText = "4"

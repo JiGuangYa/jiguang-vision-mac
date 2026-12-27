@@ -263,6 +263,11 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     /// one Codable value so adding options does not alter old records.
     public var interpolationSettings: InterpolationSettings
     public var model: UpscaleModel
+    /// Name of a model imported into the private custom-models registry.
+    /// Nil preserves the built-in model selected by `model`.
+    public var customModelName: String?
+    /// Per-task resolved model snapshot. This is intentionally not persisted.
+    var resolvedCurrentModelStorage: CurrentUpscaleModel?
     public var tileSize: Int
     public var outputDirectory: URL?
     public var chunkStorageLimitGB: Double
@@ -291,6 +296,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         interpolationFactor: Int = 2,
         interpolationSettings: InterpolationSettings = InterpolationSettings(),
         model: UpscaleModel = .general,
+        customModelName: String? = nil,
         tileSize: Int = 0,
         outputDirectory: URL? = nil,
         chunkStorageLimitGB: Double = 6,
@@ -317,6 +323,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.interpolationFactor = interpolationFactor
         self.interpolationSettings = interpolationSettings
         self.model = model
+        self.customModelName = customModelName
+        self.resolvedCurrentModelStorage = nil
         self.tileSize = tileSize
         self.outputDirectory = outputDirectory
         self.chunkStorageLimitGB = chunkStorageLimitGB
@@ -381,8 +389,13 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
             // the user's faithful-upscale settings.
             return nil
         }
-        if mode.performsUpscale && ![2, 3, 4].contains(scale) {
-            return "超分倍率必须是 2x、3x 或 4x"
+        if mode.performsUpscale {
+            let nativeScale = currentModel.inferenceScale(for: scale)
+            let allowsOne = currentModel.isCustom && nativeScale == 1
+            let allowedScales = allowsOne ? [1, 2, 3, 4] : [2, 3, 4]
+            if !allowedScales.contains(scale) {
+                return allowsOne ? "1× 只对原生 1× 自定义模型开放" : "超分倍率必须是 2x、3x 或 4x"
+            }
         }
         if mode.performsInterpolation && ![2, 4].contains(interpolationFactor) {
             return "补帧倍率必须是 2x 或 4x"
@@ -403,7 +416,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey, CaseIterable {
         case imageOutputSizing, imageOutputFormat, imageOutputQuality, animatedImageFormat
-        case imageEngine, scale, interpolationFactor, interpolationSettings, model, tileSize, outputDirectory
+        case imageEngine, scale, interpolationFactor, interpolationSettings, model, customModelName, tileSize, outputDirectory
         case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata, videoContainerSettings
         case generativeSeed, generativeColorAlignment
         case imageAIStrength, protectImageText, imageProtectionSelections, outputNaming
@@ -421,6 +434,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         interpolationFactor = try values.decodeIfPresent(Int.self, forKey: .interpolationFactor) ?? 2
         interpolationSettings = try values.decodeIfPresent(InterpolationSettings.self, forKey: .interpolationSettings) ?? InterpolationSettings()
         model = try values.decodeIfPresent(UpscaleModel.self, forKey: .model) ?? .general
+        customModelName = try values.decodeIfPresent(String.self, forKey: .customModelName)
         tileSize = try values.decodeIfPresent(Int.self, forKey: .tileSize) ?? 0
         outputDirectory = try values.decodeIfPresent(URL.self, forKey: .outputDirectory)
         chunkStorageLimitGB = try values.decodeIfPresent(Double.self, forKey: .chunkStorageLimitGB) ?? 6
@@ -455,6 +469,10 @@ public struct ToolchainStatus: Sendable {
     public let rife: URL?
     public let rifeModel: URL?
     public let generativeModels: URL?
+    /// Registry snapshot captured during tool discovery. UI status methods use
+    /// this snapshot and never rescan model files during SwiftUI refreshes.
+    public let customModels: [CustomModelRecord]
+    public let customModelFilesAvailable: [String: Bool]
 
     public init(
         ffmpeg: URL?,
@@ -463,7 +481,9 @@ public struct ToolchainStatus: Sendable {
         realESRGANModels: URL?,
         rife: URL?,
         rifeModel: URL?,
-        generativeModels: URL? = nil
+        generativeModels: URL? = nil,
+        customModels: [CustomModelRecord] = [],
+        customModelFilesAvailable: [String: Bool] = [:]
     ) {
         self.ffmpeg = ffmpeg
         self.ffprobe = ffprobe
@@ -472,6 +492,21 @@ public struct ToolchainStatus: Sendable {
         self.rife = rife
         self.rifeModel = rifeModel
         self.generativeModels = generativeModels
+        self.customModels = customModels
+        self.customModelFilesAvailable = customModelFilesAvailable
+    }
+
+    public func modelDirectory(for options: ProcessingOptions) -> URL? {
+        if let customName = options.customModelName, !customName.isEmpty {
+            if let snapshot = options.resolvedCurrentModel,
+               case .custom(let record) = snapshot.source {
+                return CustomModelStore().directory(for: record)
+            }
+            guard let record = customModels.first(where: { $0.name == customName || $0.id == customName }),
+                  customModelFilesAvailable[record.name] != false else { return nil }
+            return CustomModelStore().directory(for: record)
+        }
+        return realESRGANModels
     }
 
     public var imageReady: Bool { ffmpeg != nil && realESRGAN != nil && realESRGANModels != nil }
@@ -495,12 +530,18 @@ public struct ToolchainStatus: Sendable {
             return ffmpeg != nil && ffprobe != nil && rife != nil && rifeModel != nil
         }
         if mode == .videoEnhance {
-            let base = ffmpeg != nil && ffprobe != nil && realESRGAN != nil && realESRGANModels != nil
+            let base = ffmpeg != nil && ffprobe != nil && realESRGAN != nil
+                && modelDirectory(for: options) != nil
             if !base { return false }
             if options.interpolationSettings.engine == .system { return SystemInterpolationEngineAvailability.isSupported }
             return rife != nil && rifeModel != nil
         }
-        return isReady(for: mode)
+        let modelReady = modelDirectory(for: options) != nil
+        switch mode {
+        case .imageUpscale: return ffmpeg != nil && realESRGAN != nil && modelReady
+        case .videoUpscale: return ffmpeg != nil && ffprobe != nil && realESRGAN != nil && modelReady
+        default: return isReady(for: mode)
+        }
     }
 
     public func missingSummary(for mode: TaskMode, options: ProcessingOptions) -> String {
@@ -509,12 +550,16 @@ public struct ToolchainStatus: Sendable {
         }
         var names: [String] = []
         if ffmpeg == nil { names.append("FFmpeg") }
+        if let customName = options.customModelName, !customName.isEmpty,
+           modelDirectory(for: options) == nil {
+            names.append("自定义模型“\(customName)”（缺失或文件不完整）")
+        }
         switch mode {
         case .imageUpscale:
-            if realESRGAN == nil || realESRGANModels == nil { names.append("Real-ESRGAN") }
+            if realESRGAN == nil || modelDirectory(for: options) == nil { names.append("Real-ESRGAN") }
         case .videoUpscale:
             if ffprobe == nil { names.append("FFprobe") }
-            if realESRGAN == nil || realESRGANModels == nil { names.append("Real-ESRGAN") }
+            if realESRGAN == nil || modelDirectory(for: options) == nil { names.append("Real-ESRGAN") }
         case .videoInterpolate:
             if ffprobe == nil { names.append("FFprobe") }
             if options.interpolationSettings.engine == .system {
@@ -522,7 +567,7 @@ public struct ToolchainStatus: Sendable {
             } else if rife == nil || rifeModel == nil { names.append("RIFE") }
         case .videoEnhance:
             if ffprobe == nil { names.append("FFprobe") }
-            if realESRGAN == nil || realESRGANModels == nil { names.append("Real-ESRGAN") }
+            if realESRGAN == nil || modelDirectory(for: options) == nil { names.append("Real-ESRGAN") }
             if options.interpolationSettings.engine == .system {
                 if !SystemInterpolationEngineAvailability.isSupported { names.append(SystemInterpolationEngineAvailability.unavailableReason) }
             } else if rife == nil || rifeModel == nil { names.append("RIFE") }

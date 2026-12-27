@@ -655,8 +655,8 @@ extension MediaProcessor {
             var processedFrameCount = sourceCount
             var encodeResizeFilter: String?
             if mode.performsUpscale {
-                guard let realESRGAN = tools.realESRGAN, let realESRGANModels = tools.realESRGANModels else { throw ProcessorError.missingTools("缺少 Real-ESRGAN") }
-                let inferenceScale = options.model.inferenceScale(for: options.scale)
+                guard let realESRGAN = tools.realESRGAN, let realESRGANModels = tools.modelDirectory(for: options) else { throw ProcessorError.missingTools("缺少 Real-ESRGAN") }
+                let inferenceScale = options.currentModel.inferenceScale(for: options.scale)
                 // RIFE needs frames at the target size; otherwise the encoder
                 // resizes while reading, without another set of PNG frames.
                 let requiresResize = Self.resizesVideoFramesBeforeEncoding(
@@ -669,7 +669,7 @@ extension MediaProcessor {
                 progress(ProgressUpdate(
                     fraction: chunkBase + chunkSpan * 0.16,
                     stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                    detail: "\(options.model.title) · \(options.scale)x"
+                    detail: "\(options.currentModel.title) · \(options.scale)x"
                 ))
                 try await runRealESRGAN(
                     executable: realESRGAN,
@@ -683,7 +683,7 @@ extension MediaProcessor {
                     end: chunkBase + chunkSpan * (requiresResize ? 0.52 : (interpolationEnabled ? 0.58 : 0.78)),
                     stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
                     expectedItemCount: sourceCount,
-                    costKey: AIUpscaleCostKey(model: options.model, requestedScale: options.scale, usesTTA: options.useTTA),
+                    costKey: AIUpscaleCostKey(currentModel: options.currentModel, requestedScale: options.scale, usesTTA: options.useTTA),
                     inputMegapixels: Double(probe.width) * Double(probe.height) / 1_000_000,
                     progress: progress
                 )
@@ -1314,7 +1314,7 @@ extension MediaProcessor {
         outputDirectory: URL
     ) throws -> ChunkPlan {
         let basePixels = Double(probe.width) * Double(probe.height)
-        let inferenceScale = options.model.inferenceScale(for: options.scale)
+        let inferenceScale = options.currentModel.inferenceScale(for: options.scale)
         let upscaleMultiplier = mode.performsUpscale ? Double(options.scale * options.scale) : 1
         let inferenceMultiplier = mode.performsUpscale ? Double(inferenceScale * inferenceScale) : 1
         let interpolationEnabled = mode.performsInterpolation

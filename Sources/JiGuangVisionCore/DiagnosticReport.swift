@@ -68,6 +68,7 @@ public struct DiagnosticProcessingSummary: Sendable, Equatable {
     public let interpolationTarget: InterpolationTargetRate
     public let slowMotionFactor: Int
     public let model: UpscaleModel
+    public let customModelName: String?
     public let tileSize: Int
     public let usesCustomOutputDirectory: Bool
     public let chunkStorageLimitGB: Double
@@ -91,6 +92,7 @@ public struct DiagnosticProcessingSummary: Sendable, Equatable {
         interpolationTarget = options.interpolationSettings.target
         slowMotionFactor = options.interpolationSettings.slowMotionFactor
         model = options.model
+        customModelName = options.customModelName
         tileSize = options.tileSize
         usesCustomOutputDirectory = options.outputDirectory != nil
         chunkStorageLimitGB = options.chunkStorageLimitGB
@@ -298,7 +300,7 @@ public enum DiagnosticPrivacy {
         补帧引擎：\(options.interpolationEngine.title)
         目标帧率：\(options.interpolationTarget.title)
         慢动作：\(options.slowMotionFactor > 1 ? "\(options.slowMotionFactor)x" : "关闭")
-        超分模型：\(options.model.title)
+        超分模型：\(options.customModelName.map { "\($0)（当前模型）" } ?? options.model.title)
         显存分块：\(tile)
         输出位置：\(outputLocation)
         分段空间上限：\(String(format: "%.1f GB", options.chunkStorageLimitGB))
@@ -417,11 +419,12 @@ public enum DiagnosticPrivacy {
     ) -> [DiagnosticToolSummary] {
         let validatesSelectedUpscaleModel = mode.performsUpscale
             && !options.usesGenerativeImageEngine(for: mode)
-        let selectedUpscaleModelIsAvailable = status.realESRGANModels.map {
-            !validatesSelectedUpscaleModel || options.model.isAvailable(in: $0)
-        } ?? false
+        let selectedUpscaleModelIsAvailable = !validatesSelectedUpscaleModel
+            || status.modelDirectory(for: options).map { directory in
+                options.currentModel.isCustom || options.model.isAvailable(in: directory)
+            } ?? false
         let upscaleModelName = validatesSelectedUpscaleModel
-            ? "Real-ESRGAN 模型（当前选择：\(options.model.title)）"
+            ? "Real-ESRGAN 模型（当前选择：\(options.currentModel.title)）"
             : "Real-ESRGAN 模型"
         let tools: [(name: String, url: URL?, isAvailable: Bool)] = [
             ("FFmpeg", status.ffmpeg, status.ffmpeg != nil),

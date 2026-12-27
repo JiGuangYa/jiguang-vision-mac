@@ -53,6 +53,15 @@ final class AppModel: ObservableObject {
     @Published var options: ProcessingOptions {
         didSet {
             if !isRevertingFrozenConfiguration,
+               !isProcessing && !isTaskConfigurationFrozen,
+               options.customModelName != nil,
+               options.scale == 1,
+               customModels.first(where: { $0.name == options.customModelName })?.nativeScale != 1 {
+                // Assigning here does not run this observer again, so go on:
+                // the change still has to be saved and shown.
+                options.scale = 2
+            }
+            if !isRevertingFrozenConfiguration,
                options != oldValue,
                (isTaskConfigurationFrozen || isProcessing) {
                 isRevertingFrozenConfiguration = true
@@ -61,7 +70,7 @@ final class AppModel: ObservableObject {
                 alertMessage = "已暂停任务的处理设置已锁定。请直接继续，或先放弃剩余任务。"
                 return
             }
-            if oldValue.model != options.model && !isChangingModelFromRecommendation {
+            if (oldValue.model != options.model || oldValue.customModelName != options.customModelName) && !isChangingModelFromRecommendation {
                 recommendationWasApplied = false
                 previousModelBeforeRecommendation = nil
             }
@@ -73,7 +82,7 @@ final class AppModel: ObservableObject {
                oldValue.outputDirectory?.standardizedFileURL != options.outputDirectory?.standardizedFileURL {
                 applyChangedOutputDirectoryBoundary()
             }
-            if oldValue.model != options.model || oldValue.scale != options.scale || oldValue.useTTA != options.useTTA
+            if oldValue.model != options.model || oldValue.customModelName != options.customModelName || oldValue.scale != options.scale || oldValue.useTTA != options.useTTA
                 || oldValue.videoRangeSelections != options.videoRangeSelections {
                 refreshVideoUpscaleEstimate()
             }
@@ -142,6 +151,12 @@ final class AppModel: ObservableObject {
     @Published var isEditingImageProtection = false
     @Published var isCancellingPreview = false
     var previewGeneration = 0
+    @Published var customModels: [CustomModelRecord] = []
+    @Published var isManagingCustomModels = false
+    @Published var isImportingCustomModels = false
+    @Published var customModelImportProgress = 0.0
+    @Published var customModelImportDetail = ""
+    var customModelImportTask: Task<Void, Never>?
     @Published var isInstallingGenerativeModels = false
     @Published var isCancellingGenerativeModelInstall = false
     @Published var modelInstallProgress = 0.0
@@ -223,6 +238,7 @@ final class AppModel: ObservableObject {
         self.dialogs = dialogs
         let processInstanceLease = JiGuangInstanceLease.shared
         self.toolStatus = ToolLocator.discover()
+        self.customModels = (try? CustomModelStore().list()) ?? []
         let uiSmokeTestRoot = ProcessInfo.processInfo.environment["JGV_UI_SMOKE_TEST_ROOT"]
             .map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL }
         // Native UI tests must never install into the user's real model store.

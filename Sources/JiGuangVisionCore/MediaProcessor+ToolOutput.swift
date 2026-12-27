@@ -150,7 +150,7 @@ extension MediaProcessor {
             "-i", input.path,
             "-o", output.path,
             "-s", String(inferenceScale),
-            "-n", options.model.engineModelName(forInferenceScale: inferenceScale),
+            "-n", options.currentModel.engineModelName(forInferenceScale: inferenceScale),
             "-m", models.path,
             "-t", String(options.tileSize),
             "-g", "0",
@@ -171,6 +171,10 @@ extension MediaProcessor {
         let fatalMarkers = [
             "parse magic failed",
             "network graph not ready",
+            "load_model",
+            "modelbin",
+            "read float16_weights failed",
+            "failed to load",
             "find_blob_index_by_name data failed",
             "find_blob_index_by_name output failed",
         ]

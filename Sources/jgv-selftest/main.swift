@@ -105,6 +105,7 @@ struct SelfTest {
         await runQueueControlTests(into: &failures)
         runCompletionNotifierTests(into: &failures)
         runFastPhotoModelTests(into: &failures)
+        await runCustomModelTests(into: &failures)
         await runRealESRGANRetryTests(into: &failures)
         await runImageOutputFormatTests(into: &failures)
         await runAnimatedImageTests(into: &failures)

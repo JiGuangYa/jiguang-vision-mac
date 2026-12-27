@@ -60,6 +60,35 @@ struct JiGuangVisionCLI {
                 FileHandle.standardError.write(Data(("警告：模型虽已安装，但需要注意：\(warning)\n").utf8))
             }
 
+        case "models":
+            guard let subcommand = arguments.first else { throw CLIError("models 需要 list、import 或 remove") }
+            arguments.removeFirst()
+            let store = CustomModelStore()
+            switch subcommand {
+            case "list":
+                guard arguments.isEmpty else { throw CLIError("models list 不接受参数") }
+                for record in try store.list() {
+                    print("\(record.name)\t\(record.nativeScale)x\t\(record.totalBytes) bytes\t\(record.importedAt.ISO8601Format())\tSHA-256 param=\(record.paramSHA256) bin=\(record.binSHA256)")
+                }
+            case "import":
+                var replace = false
+                var paths: [URL] = []
+                for argument in arguments {
+                    if argument == "--replace" { replace = true } else { paths.append(URL(fileURLWithPath: argument)) }
+                }
+                guard !paths.isEmpty else { throw CLIError("models import 需要 .param、.bin 或模型文件夹") }
+                let records = try await store.importModels(from: paths, replace: replace) { update in
+                    print("[\(Int((update.fraction * 100).rounded()))%] \(update.detail)")
+                }
+                for record in records { print("已导入：\(record.name)（\(record.nativeScale)×）") }
+            case "remove":
+                guard arguments.count == 1 else { throw CLIError("models remove 需要一个模型名称") }
+                try store.remove(named: arguments[0])
+                print("已删除：\(arguments[0])")
+            default:
+                throw CLIError("未知 models 子命令：\(subcommand)")
+            }
+
         case "presets":
             let store = ProcessingPresetStore()
             let report = store.loadReport()
@@ -368,6 +397,17 @@ struct JiGuangVisionCLI {
             options = preset.options
             optionArguments.removeSubrange(presetIndex...presetIndex + 1)
         }
+        // Resolve custom model before --scale so 1× remains order-independent.
+        if let modelIndex = optionArguments.firstIndex(of: "--model"), modelIndex + 1 < optionArguments.count {
+            let modelValue = optionArguments[modelIndex + 1]
+            if modelValue.hasPrefix("custom:") {
+                let name = String(modelValue.dropFirst("custom:".count))
+                guard let record = try CustomModelStore().record(named: name) else {
+                    throw CLIError("缺少自定义模型：\(name)，请先运行 models import")
+                }
+                options.customModelName = record.name
+            }
+        }
         var displayTarget: DisplayTarget?
         var displayFit: DisplayFit?
         var explicitScale: Int?
@@ -474,7 +514,12 @@ struct JiGuangVisionCLI {
                 options.imageAIStrength = try decimal(value, for: flag, in: 0...1)
                 usedFaithfulOnlyOption = usedFaithfulOnlyOption ?? flag
             case "--scale":
-                let scale = try integer(value, for: flag, in: mode.performsUpscale ? 2...4 : 1...4)
+                let scale: Int
+                if mode.performsUpscale && options.customModelName == nil {
+                    scale = try integer(value, for: flag, in: 2...4)
+                } else {
+                    scale = try integer(value, for: flag, in: 1...4)
+                }
                 options.scale = scale
                 explicitScale = scale
             case "--engine":
@@ -515,8 +560,18 @@ struct JiGuangVisionCLI {
                 if !sawTargetFPS { options.interpolationSettings.target = .factor }
                 sawSlowMotion = true
             case "--model":
-                guard let model = UpscaleModel(rawValue: value) else { throw CLIError("未知模型：\(value)") }
-                options.model = model
+                if value.hasPrefix("custom:") {
+                    let name = String(value.dropFirst("custom:".count))
+                    guard !name.isEmpty else { throw CLIError("--model custom: 需要模型名称") }
+                    guard let record = try CustomModelStore().record(named: name) else {
+                        throw CLIError("缺少自定义模型：\(name)，请先运行 models import")
+                    }
+                    options.customModelName = record.name
+                } else {
+                    guard let model = UpscaleModel(rawValue: value) else { throw CLIError("未知模型：\(value)") }
+                    options.customModelName = nil
+                    options.model = model
+                }
                 usedFaithfulOnlyOption = usedFaithfulOnlyOption ?? flag
             case "--tile":
                 guard let tile = Int(value), tile == 0 || (32...32_768).contains(tile) else {
@@ -602,6 +657,9 @@ struct JiGuangVisionCLI {
           jgv-cli version
           jgv-cli check
           jgv-cli presets
+          jgv-cli models list
+          jgv-cli models import <.param/.bin/文件夹>… [--replace]
+          jgv-cli models remove <名称>
           jgv-cli install-generative-models <VOSR ZIP 或目录>
           jgv-cli probe <视频>
           jgv-cli recommend <图片或视频> [更多同类素材…]
@@ -610,7 +668,7 @@ struct JiGuangVisionCLI {
           jgv-cli audit-image <原图> <输出> --scale 1|2|3|4 [--engine faithful|generative]
           jgv-cli batch-image <图片或文件夹> [更多输入…] -- [图片处理选项]
           jgv-cli audit-video <原片> <输出> --scale 1|2|3|4 --expected-fps FPS [--expected-frames 数量]
-          jgv-cli image <图片> [--preset 名称或 JSON 文件] [--engine faithful|generative] [--scale 2|3|4] [--model 模型] [--output 目录]
+          jgv-cli image <图片> [--preset 名称或 JSON 文件] [--engine faithful|generative] [--scale 1|2|3|4] [--model 模型或 custom:名称] [--output 目录]
           图片尺寸：--fit-display WxH|4k|5k|6k [--display-fit fill|fit]，或 --long-edge/--short-edge/--width/--height 像素（与 --scale 互斥）
           输出：--name-template 模板 [--preserve-folders] [--preserve-dates]
           模板变量：{name} {model} {scale} {width} {height} {date} {time} {mode} {fps}；其他写法按原样保留
@@ -618,7 +676,7 @@ struct JiGuangVisionCLI {
           jgv-cli interpolate <视频> [--preset 名称或 JSON 文件] [--fps-factor 2|4 | --target-fps 60|120] [--interpolation-engine rife|system] [--slow-motion 2|4|8] [选项]
           jgv-cli enhance <视频> [--preset 名称或 JSON 文件] [--scale 2|3|4] [--fps-factor 2|4 | --target-fps 60|120] [--interpolation-engine rife|system] [--slow-motion 2|4|8] [选项]
 
-        模型：realesrgan-x4plus | realesrnet-x4plus | photo-fast | realesr-animevideov3 | realesrgan-x4plus-anime
+        模型：realesrgan-x4plus | realesrnet-x4plus | photo-fast | realesr-animevideov3 | realesrgan-x4plus-anime | custom:名称
         图片输出（image / batch-image）：
           --format png|heic|jpeg|avif|jpegxl（默认 png；AVIF 需要系统支持，JPEG XL 需要 macOS 14）
           --animated-format auto|gif|apng|webp（动图的输出格式，默认 auto 与原图相同）

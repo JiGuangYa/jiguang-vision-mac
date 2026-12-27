@@ -359,11 +359,28 @@ public final class MediaProcessor: @unchecked Sendable {
         guard tools.isReady(for: mode, options: options) else {
             throw ProcessorError.missingTools(tools.missingSummary(for: mode, options: options))
         }
-        if mode.performsUpscale,
-           !options.usesGenerativeImageEngine(for: mode),
-           let modelDirectory = tools.realESRGANModels,
-           !options.model.isAvailable(in: modelDirectory) {
-            throw ProcessorError.missingTools("缺少超分模型：\(options.model.title)")
+        if mode.performsUpscale, !options.usesGenerativeImageEngine(for: mode) {
+            guard let modelDirectory = tools.modelDirectory(for: options) else {
+                if let customName = options.customModelName, !customName.isEmpty {
+                    throw ProcessorError.missingTools("缺少自定义模型：\(customName)，请重新导入后再开始")
+                }
+                throw ProcessorError.missingTools("缺少 Real-ESRGAN 模型目录")
+            }
+            let selected: CurrentUpscaleModel
+            if let customName = options.customModelName, !customName.isEmpty {
+                do { _ = try CustomModelStore().validateIntegrity(named: customName) }
+                catch let error as CustomModelError { throw ProcessorError.missingTools(error.localizedDescription) }
+                selected = options.currentModel
+            } else {
+                selected = options.currentModel
+            }
+            guard selected.isCustom || options.model.isAvailable(in: modelDirectory) else {
+                throw ProcessorError.missingTools("缺少超分模型：\(selected.title)")
+            }
+            if selected.isCustom {
+                let filesOK = selected.requiredModelFilenames.allSatisfy { FileManager.default.fileExists(atPath: modelDirectory.appendingPathComponent($0).path) }
+                guard filesOK else { throw ProcessorError.missingTools("自定义模型“\(selected.title)”文件不完整，请重新导入") }
+            }
         }
         return tools
     }
