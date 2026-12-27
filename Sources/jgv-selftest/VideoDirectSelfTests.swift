@@ -35,6 +35,10 @@ func runVideoDirectTests(into failures: inout [String]) {
     SelfTest.check(MediaProcessor.videoCodecIssue(source: tagged, expected: .hevc10, container: .mp4, keptColor: color("bt2020", "smpte2084")) != nil
         && MediaProcessor.videoCodecIssue(source: tagged, expected: .hevc10, container: .mp4) != nil, "HDR 标记不符时验收失败", into: &failures)
 
+    tagged.color = color("bt2020", "bt709")
+    SelfTest.check(MediaProcessor.videoCodecIssue(source: tagged, expected: .hevc10, container: .mp4, keptColor: color("bt2020", "bt2020-10")) == nil
+        && MediaProcessor.videoCodecIssue(source: tagged, expected: .hevc10, container: .mp4, keptColor: hlg) != nil, "BT.2020 与 BT.709 的 SDR 曲线视为相同", into: &failures)
+
     let master: [String: Any] = [
         "red_x": "34000/50000", "red_y": "16000/50000", "green_x": "13250/50000", "green_y": "34500/50000", "blue_x": "7500/50000", "blue_y": "3000/50000",
         "white_point_x": "15635/50000", "white_point_y": "16450/50000", "min_luminance": "50/10000", "max_luminance": "10000000/10000",

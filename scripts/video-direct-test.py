@@ -35,7 +35,9 @@ def moving(path, transfer=None, frames=24, luma=None, full=False, master=False, 
 
 
 def main(path): return next(s for s in streams(path, "video") if not s["disposition"]["attached_pic"])
-def tags(path): v = main(path); return [v.get(t) or ("tv" if t == "color_range" else None) for t in TAGS]
+def tags(path):
+    """BT.2020 and BT.709 name the same SDR curve; VideoToolbox writes the older name for both."""
+    v = main(path); return [{"bt2020-10": "bt709"}.get(v.get(t), v.get(t)) or ("tv" if t == "color_range" else None) for t in TAGS]
 def raw(path, layout, filters=""): return subprocess.run([FFMPEG, "-v", "error", "-i", str(path), "-map", "0:v:0", *(["-vf", filters] if filters else []), "-fps_mode", "passthrough", "-pix_fmt", layout, "-f", "rawvideo", "-"], capture_output=True).stdout
 def psnr(a, b, pick="", plane="psnr_y"):
     """Worst luma difference between two files, picture by picture; `pick` chooses pictures of b."""

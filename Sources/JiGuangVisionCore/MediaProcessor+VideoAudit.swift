@@ -508,7 +508,10 @@ extension MediaProcessor {
         }
         if let keptColor {
             let kept = keptColor.keptTags(isProRes: expected != .hevc10)
-            guard source.color.matrix == kept.matrix, source.color.primaries == kept.primaries, source.color.transfer == kept.transfer,
+            // BT.2020 and BT.709 define the same SDR curve, and VideoToolbox
+            // writes the older name for both.
+            guard source.color.matrix == kept.matrix, source.color.primaries == kept.primaries,
+                  source.color.transfer != nil, source.color.effectiveTransfer == keptColor.effectiveTransfer,
                   (source.color.range ?? "tv") == kept.range else {
                 return "HDR 颜色标记验收失败：应为 \(kept.matrix)/\(kept.primaries)/\(kept.transfer)/\(kept.range)（实际 \(source.color.matrix ?? "无")/\(source.color.primaries ?? "无")/\(source.color.transfer ?? "无")/\(source.color.range ?? "无")）"
             }
