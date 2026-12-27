@@ -423,6 +423,7 @@ struct JiGuangVisionCLI {
         var sawTargetFPS = false
         var sawSlowMotion = false
         var sawFPSFactor = false
+        var sawDedupe = false
         var rangeStart: String?
         var rangeEnd: String?
         var index = 0
@@ -460,6 +461,19 @@ struct JiGuangVisionCLI {
             if flag == "--resume" {
                 guard !mode.expectsImages else { throw CLIError("--resume 仅用于视频") }
                 options.resumeVideoSegments = true
+                index += 1
+                continue
+            }
+            if flag == "--deblock" || flag == "--deband" || flag == "--dedupe" {
+                if flag == "--dedupe" {
+                    guard mode.performsInterpolation else { throw CLIError("--dedupe 仅支持视频补帧任务") }
+                    options.interpolationSettings.deduplicateAnimationFrames = true
+                    sawDedupe = true
+                } else {
+                    guard !mode.expectsImages else { throw CLIError("\(flag) 仅支持视频任务") }
+                    if flag == "--deblock" { options.videoInputHandling.deblock = true }
+                    else { options.videoInputHandling.deband = true }
+                }
                 index += 1
                 continue
             }
@@ -609,6 +623,11 @@ struct JiGuangVisionCLI {
                     throw CLIError("--hdr 必须是 sdr 或 stop，且只用于视频")
                 }
                 options.videoInputHandling.hdr = value == "sdr" ? .convertToSDR : .stop
+            case "--denoise":
+                guard !mode.expectsImages, let level = VideoDenoiseLevel(rawValue: value) else {
+                    throw CLIError("--denoise 必须是 off、light、medium 或 strong，且只用于视频")
+                }
+                options.videoInputHandling.denoise = level
             case "--output": options.outputDirectory = URL(fileURLWithPath: value, isDirectory: true)
             case "--chunk-gb": options.chunkStorageLimitGB = try decimal(value, for: flag, in: 1...64)
             case "--codec":
@@ -643,6 +662,9 @@ struct JiGuangVisionCLI {
         }
         if sawTargetFPS && sawFPSFactor { throw CLIError("--target-fps 不能与 --fps-factor 同时使用") }
         if sawTargetFPS && sawSlowMotion { throw CLIError("--target-fps 不能与 --slow-motion 同时使用") }
+        if sawDedupe, explicitInterpolationEngine == .rife {
+            throw CLIError("--dedupe 只支持系统补帧引擎，请改用 --interpolation-engine system")
+        }
         if let input { options.setVideoRange(try VideoRange.parse(start: rangeStart, end: rangeEnd), for: input) }
         // RIFE stays usable for exact 2x/4x targets; processing checks the ratio
         // once the source frame rate is known.
@@ -718,6 +740,9 @@ struct JiGuangVisionCLI {
           --start 时间 --end 时间（视频：只处理这一段，从第一帧画面算起；写秒数或 [时:]分:秒，可只写一个）
           --deinterlace auto|off（隔行视频，默认 auto）
           --hdr sdr|stop（HDR 视频转换为 SDR 或停止，默认 sdr）
+          --denoise off|light|medium|strong（素材清理，默认 off）
+          --deblock（去压缩方块） --deband（去色带）
+          --dedupe（系统补帧前合并短重复帧）
           --strip-metadata（图片或视频：不保留拍摄/媒体元数据）
           --keep-location（图片：在保留拍摄信息时包含 GPS 与城市国家字段）
           --color-space source|srgb（图片：跟随原图或兼容 sRGB）

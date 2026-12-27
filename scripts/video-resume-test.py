@@ -173,8 +173,9 @@ def _():
         except subprocess.TimeoutExpired: pass
         if process.poll() is not None: need(process.returncode == 0, process.said()[-400:]); done = 1; break
         os.killpg(process.pid, signal.SIGKILL); process.wait(); subprocess.run(["pkill", "-9", "-f", str(t.root)])
+        if any(not f.name.startswith(".") for f in out.iterdir()): done = 2; break  # hit the instant between the finished file and the end of the program
     if not done: finish(start(t, out, s, UPSCALE, "--resume"))
-    need(picture(product(out)) == list(range(2000)), "反复强杀后画面不对"); frames_ok(product(out), 2000); need(not left(out), f"留下 {left(out)}")
+    need(picture(product(out)) == list(range(2000)), "反复强杀后画面不对"); frames_ok(product(out), 2000); need(done == 2 or not left(out), f"留下 {left(out)}")
 
 
 @case("prores")

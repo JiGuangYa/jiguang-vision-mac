@@ -34,10 +34,22 @@ public struct VideoInputHandling: Codable, Sendable, Equatable {
 
     public var deinterlace: Deinterlace
     public var hdr: HDR
+    public var denoise: VideoDenoiseLevel
+    public var deblock: Bool
+    public var deband: Bool
 
-    public init(deinterlace: Deinterlace = .automatic, hdr: HDR = .convertToSDR) {
+    public init(
+        deinterlace: Deinterlace = .automatic,
+        hdr: HDR = .convertToSDR,
+        denoise: VideoDenoiseLevel = .off,
+        deblock: Bool = false,
+        deband: Bool = false
+    ) {
         self.deinterlace = deinterlace
         self.hdr = hdr
+        self.denoise = denoise
+        self.deblock = deblock
+        self.deband = deband
     }
 
     package func rejection(of source: VideoSourceTraits) -> String? {
@@ -49,12 +61,26 @@ public struct VideoInputHandling: Codable, Sendable, Equatable {
         return "这是 HDR 视频，成品只能是 SDR，已按设置停止处理。要继续，请把“HDR 视频”改为“转换为 SDR”。"
     }
 
-    private enum CodingKeys: String, CodingKey { case deinterlace, hdr }
+    /// A concise notice shown before processing starts. It is separate from
+    /// source conversions because cleaning is an explicit user choice.
+    public func cleanupSummary() -> String? {
+        guard denoise != .off || deblock || deband else { return nil }
+        var items: [String] = []
+        if denoise != .off { items.append("降噪（\(denoise.title)）") }
+        if deblock { items.append("去压缩方块") }
+        if deband { items.append("去色带") }
+        return "素材清理：" + items.joined(separator: "、")
+    }
+
+    private enum CodingKeys: String, CodingKey { case deinterlace, hdr, denoise, deblock, deband }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         deinterlace = try values.decodeIfPresent(Deinterlace.self, forKey: .deinterlace) ?? .automatic
         hdr = try values.decodeIfPresent(HDR.self, forKey: .hdr) ?? .convertToSDR
+        denoise = try values.decodeIfPresent(VideoDenoiseLevel.self, forKey: .denoise) ?? .off
+        deblock = try values.decodeIfPresent(Bool.self, forKey: .deblock) ?? false
+        deband = try values.decodeIfPresent(Bool.self, forKey: .deband) ?? false
     }
 }
 
@@ -461,6 +487,7 @@ public struct VideoSourceTraits: Equatable, Sendable {
         if !omittedStreams.isEmpty { result.append("成品不带原有的\(omittedStreams.joined(separator: "、"))") }
         return result
     }
+
 }
 
 public enum VideoFieldOrder: String, Equatable, Sendable {
@@ -570,6 +597,7 @@ extension MediaProcessor {
         let keepsSubtitles = containerSettings.preserveSubtitles && !slowMotion
         return VideoInputInspection(
             conversions: probe.source.conversionSummaries(fieldOrder: fieldOrder)
+            + (handling.cleanupSummary().map { [$0] } ?? [])
             + (cutsRange && keepsSubtitles ? Self.uncutSubtitleNotices(probe.subtitleTracks) : [])
             + VideoContainerPlan.preflightMessages(
                 settings: containerSettings,

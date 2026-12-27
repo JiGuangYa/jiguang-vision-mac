@@ -53,15 +53,30 @@ public struct InterpolationSettings: Codable, Equatable, Sendable {
     public var engine: InterpolationEngine
     public var target: InterpolationTargetRate
     public var slowMotionFactor: Int
+    /// Collapse short runs of duplicate animation frames before the system
+    /// engine creates intermediate pictures.  RIFE remains unchanged.
+    public var deduplicateAnimationFrames: Bool
 
     public init(
         engine: InterpolationEngine = .rife,
         target: InterpolationTargetRate = .factor,
-        slowMotionFactor: Int = 1
+        slowMotionFactor: Int = 1,
+        deduplicateAnimationFrames: Bool = false
     ) {
         self.engine = engine
         self.target = target
         self.slowMotionFactor = slowMotionFactor
+        self.deduplicateAnimationFrames = deduplicateAnimationFrames
+    }
+
+    private enum CodingKeys: String, CodingKey { case engine, target, slowMotionFactor, deduplicateAnimationFrames }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        engine = try values.decodeIfPresent(InterpolationEngine.self, forKey: .engine) ?? .rife
+        target = try values.decodeIfPresent(InterpolationTargetRate.self, forKey: .target) ?? .factor
+        slowMotionFactor = try values.decodeIfPresent(Int.self, forKey: .slowMotionFactor) ?? 1
+        deduplicateAnimationFrames = try values.decodeIfPresent(Bool.self, forKey: .deduplicateAnimationFrames) ?? false
     }
 
     public var isSlowMotion: Bool { slowMotionFactor > 1 }
@@ -94,6 +109,8 @@ public struct InterpolationSettings: Codable, Equatable, Sendable {
             if slowMotionFactor == 8, engine == .rife { return "RIFE 不支持 8x 慢动作，请改用系统引擎" }
             return nil
         }
+        // A value restored from a preset is ignored when RIFE is selected.
+        // The CLI separately rejects an explicit --dedupe request.
         if engine == .system, !SystemInterpolationEngineAvailability.isSupported {
             return SystemInterpolationEngineAvailability.unavailableReason
         }
@@ -249,7 +266,8 @@ final class SystemFrameRateConversionRunner: @unchecked Sendable {
         ownedFrameCount: Int? = nil,
         onFrame: ((Int, Int) -> Void)? = nil,
         protectedPairPositions: Set<Int> = [],
-        timelineFirstFrame: Int? = nil
+        timelineFirstFrame: Int? = nil,
+        animation: AnimationKeyframes? = nil
     ) async throws {
         guard #available(macOS 15.4, *) else {
             throw ProcessorError.invalidOptions(SystemInterpolationEngineAvailability.unavailableReason)
@@ -311,10 +329,65 @@ final class SystemFrameRateConversionRunner: @unchecked Sendable {
         var lastPairLeft: Int?
         var lastPairRight: Int?
         var batchedOutputIndices = Set<Int>()
+        let protectedKeyPairs = animation?.pairs(cutAt: Array(protectedPairPositions)) ?? []
         for outputIndex in plan.outputStart..<plan.outputEnd {
             try processor.checkCancellation()
             if batchedOutputIndices.remove(outputIndex) != nil { continue }
             let position = plan.sourcePosition(forOutputIndex: outputIndex)
+            if let animation {
+                func place(_ index: Int) -> (key: Int, phase: Float) {
+                    let position = plan.sourcePosition(forOutputIndex: index)
+                    return animation.place(
+                        numerator: Int64(position.left) * position.phaseDenominator + position.phaseNumerator,
+                        denominator: position.phaseDenominator
+                    )
+                }
+                func picture(_ key: Int) throws -> URL {
+                    try frame(numbered: animation.keyPositions[key] + (hasLeadingContext ? 0 : 1), in: input)
+                }
+                let (key, phase) = place(outputIndex)
+                let leftURL = try picture(key)
+                if phase == 0 || protectedKeyPairs.contains(key) {
+                    try processor.stageBatchInput(from: leftURL, to: output.appendingPathComponent(String(format: "%08d.png", outputNumber)))
+                    outputNumber += 1
+                    onFrame?(outputNumber - 1, plan.outputFrameCount)
+                    continue
+                }
+                let rightURL = try picture(key + 1)
+                if cachedRightURL == leftURL { cachedLeftBuffer = cachedRightBuffer; cachedLeftURL = leftURL }
+                if cachedLeftURL != leftURL {
+                    cachedLeftBuffer = try decodePixelBuffer(from: leftURL, width: width, height: height, pool: pixelPool)
+                    cachedLeftURL = leftURL
+                }
+                if cachedRightURL != rightURL {
+                    cachedRightBuffer = try decodePixelBuffer(from: rightURL, width: width, height: height, pool: pixelPool)
+                    cachedRightURL = rightURL
+                }
+                guard let cachedLeftBuffer, let cachedRightBuffer else {
+                    throw ProcessorError.outputValidationFailed("系统补帧无法读取关键画面")
+                }
+                // Everything between the same two pictures goes in one request.
+                var indices = [outputIndex], phases = [phase]
+                while let next = indices.last.map({ $0 + 1 }), next < plan.outputEnd {
+                    let following = place(next)
+                    guard following.key == key, following.phase > 0 else { break }
+                    indices.append(next)
+                    phases.append(following.phase)
+                    batchedOutputIndices.insert(next)
+                }
+                let first = outputNumber
+                outputNumber += indices.count
+                try await convertMultiple(
+                    sourceBuffer: cachedLeftBuffer, nextBuffer: cachedRightBuffer, phases: phases,
+                    destinations: indices.indices.map { output.appendingPathComponent(String(format: "%08d.png", first + $0)) },
+                    sourceTime: plan.sourceRate.time(ofFrame: animation.keyFrames[key]),
+                    nextTime: plan.sourceRate.time(ofFrame: animation.keyFrames[key + 1]),
+                    destinationTimes: indices.map { plan.targetRate.time(ofFrame: $0) },
+                    submissionMode: .random, configuration: configuration, processor: vt, pool: pixelPool,
+                    outputStartNumber: first, outputTotal: plan.outputFrameCount, onFrame: onFrame
+                )
+                continue
+            }
             let left = max(0, position.left)
             let phase = Float(position.phaseNumerator) / Float(position.phaseDenominator)
             let leftURL = try sourceURL(globalIndex: left, chunkFirstFrame: chunkFirstFrame, sourceFrameCount: sourceFrameCount, input: input, hasLeadingContext: hasLeadingContext)

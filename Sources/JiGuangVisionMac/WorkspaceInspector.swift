@@ -724,6 +724,29 @@ private struct InspectorForm: View {
             }
             .pickerStyle(.menu)
             .accessibilityIdentifier("settings.hdrInput")
+            Picker("素材降噪", selection: $model.options.videoInputHandling.denoise) {
+                ForEach(VideoDenoiseLevel.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.menu)
+            .accessibilityLabel("素材降噪")
+            .accessibilityIdentifier("settings.videoDenoise")
+            Toggle("去压缩方块", isOn: $model.options.videoInputHandling.deblock)
+                .accessibilityLabel("去压缩方块")
+                .accessibilityIdentifier("settings.videoDeblock")
+            Toggle("去色带", isOn: $model.options.videoInputHandling.deband)
+                .accessibilityLabel("去色带")
+                .accessibilityIdentifier("settings.videoDeband")
+            if model.mode.performsInterpolation {
+                Toggle("动画先去掉重复画面", isOn: $model.options.interpolationSettings.deduplicateAnimationFrames)
+                    .disabled(model.options.interpolationSettings.engine != .system)
+                    .help("只对系统补帧引擎生效，先合并短重复画面再在关键画面之间补帧")
+                    .accessibilityLabel("动画先去掉重复画面")
+                    .accessibilityIdentifier("settings.videoDedupe")
+                if model.options.interpolationSettings.engine != .system {
+                    Text("当前不是系统补帧引擎，动画去重复帧设置会被忽略。命令行明确写入 --dedupe 并选择 RIFE 时会拒绝。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             VideoInputConversionView(
                 input: model.browsingURL,
                 handling: model.options.videoInputHandling,

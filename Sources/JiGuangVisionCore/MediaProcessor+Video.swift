@@ -230,6 +230,7 @@ extension MediaProcessor {
         chunk: VideoChunkFrameRange,
         probe: MediaProbe,
         fieldOrder: VideoFieldOrder? = nil,
+        handling: VideoInputHandling = VideoInputHandling(),
         outputDirectory: URL
     ) -> [String] {
         let turnsExplicitly = fieldOrder != nil && probe.source.orientation.filter != nil
@@ -240,6 +241,7 @@ extension MediaProcessor {
             "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y", "-copyts",
         ] + (turnsExplicitly ? ["-noautorotate"] : [])
         var filters: [String] = []
+        let cleaningEnabled = handling.denoise != .off || handling.deblock || handling.deband
         if let fieldOrder { filters.append("bwdif=mode=send_frame:parity=\(fieldOrder.rawValue):deint=all") }
         let map = "0:v:\(probe.source.streamOrdinal)"
         var frameLimit: [String] = []
@@ -249,7 +251,8 @@ extension MediaProcessor {
             // output frame shows, which may lie far back in a still passage,
             // so splitting never changes a frame.
             if chunk.firstFrame > 0 {
-                let seek = timeline.seekTime(beforeFrame: chunk.firstFrame) - probe.containerStartTime
+                let cleanupPreroll = handling.denoise == .off && !handling.deblock && !handling.deband ? 0 : Self.videoCleanupSeekPreroll
+                let seek = timeline.seekTime(beforeFrame: chunk.firstFrame) - cleanupPreroll - probe.containerStartTime
                 if seek > 0 { arguments += ["-ss", decimalArgument(seek)] }
             }
             let rate = frameRateArgument(timeline.frameRate)
@@ -266,7 +269,8 @@ extension MediaProcessor {
         if probe.source.timeline == nil, chunk.firstFrame > 0 {
             let windowStart = boundary(beforeFrame: chunk.firstFrame)
             // Input -ss counts from the container start, not the video start.
-            let seek = windowStart - videoChunkSeekPreroll - probe.containerStartTime
+            let cleaningPreroll = handling.denoise == .off && !handling.deblock && !handling.deband ? Self.videoChunkSeekPreroll : Self.videoCleanupSeekPreroll
+            let seek = windowStart - cleaningPreroll - probe.containerStartTime
             if seek > 0 {
                 arguments += ["-ss", decimalArgument(seek)]
             }
@@ -278,8 +282,23 @@ extension MediaProcessor {
                 trimBounds.append("end=\(decimalArgument(boundary(beforeFrame: chunk.firstFrame + frameCount)))")
             }
         }
-        if !trimBounds.isEmpty { filters.append("trim=" + trimBounds.joined(separator: ":")) }
+        let trimFilter = trimBounds.isEmpty ? nil : "trim=" + trimBounds.joined(separator: ":")
+        if !cleaningEnabled, let trimFilter { filters.append(trimFilter) }
+        if cleaningEnabled {
+            // Filters operate in 10-bit YUV.  The existing colour conversion,
+            // when needed, follows this chain and finally emits the 8-bit RGB
+            // frames expected by the inference engine.
+            filters.append("format=yuv420p10le")
+            if let cleanup = VideoCleanupFilter.filter(
+                height: probe.height,
+                denoise: handling.denoise,
+                deblock: handling.deblock,
+                deband: handling.deband
+            ) { filters.append(cleanup) }
+        }
         if let color = probe.source.color.extractionFilter { filters.append(color) }
+        else if cleaningEnabled { filters.append("format=gbrp") }
+        if cleaningEnabled, let trimFilter { filters.append(trimFilter) }
         if turnsExplicitly, let turn = probe.source.orientation.filter { filters.append(turn) }
         if !filters.isEmpty { arguments += ["-vf", filters.joined(separator: ",")] }
         return arguments + frameLimit + [
@@ -724,6 +743,9 @@ extension MediaProcessor {
             workRoot.appendingPathComponent(String(format: "context_%05d.png", chunkIndex))
         }
         var precedingInterpolationSceneSignature: InterpolationSceneSignature?
+        // With repeated animation pictures removed, the context is the last
+        // key picture, which may lie a few pictures before the chunk.
+        var precedingAnimationKey: AnimationKeyframes.Handover?
 
         // Recheck every recorded segment with ffprobe before trusting it. A
         // truncated file or a record written after an interrupted rename makes
@@ -790,6 +812,7 @@ extension MediaProcessor {
                 totalOutputFrames = saved.records.prefix(validCount).reduce(0) { $0 + $1.frameCount }
                 extractedSourceFrames = saved.records.prefix(validCount).reduce(0) { partial, record in partial + (record.sourceFrameCount ?? 0) }
                 precedingInterpolationSceneSignature = saved.records.prefix(validCount).last?.trailingSceneSignature
+                precedingAnimationKey = saved.records.prefix(validCount).last?.animationKey
             } else {
                 extractedSourceFrames = saved.records.reduce(into: 0) { partial, record in
                     if let sourceFrameCount = record.sourceFrameCount {
@@ -800,6 +823,7 @@ extension MediaProcessor {
                     }
                 }
                 precedingInterpolationSceneSignature = saved.records.last?.trailingSceneSignature
+                precedingAnimationKey = saved.records.last?.animationKey
             }
             checkpoint = saved
         }
@@ -848,6 +872,7 @@ extension MediaProcessor {
                         chunk: sourceChunk,
                         probe: wholeProbe,
                         fieldOrder: fieldOrder,
+                        handling: options.videoInputHandling,
                         outputDirectory: sourceFrames
                     ),
                     maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
@@ -971,6 +996,7 @@ extension MediaProcessor {
                     }
                 }
 
+                var animationKey: AnimationKeyframes.Handover?
                 if interpolationEnabled {
                     let sourceFrameCount = processedFrameCount
                     let hasFollowingChunk = chunkIndex + 1 < plan.chunkCount
@@ -991,11 +1017,27 @@ extension MediaProcessor {
                         if let leadingContext {
                             try stageBatchInput(from: leadingContext, to: processedFrames.appendingPathComponent("00000000.png"))
                         }
-                        // From the context frame up to this chunk's last frame,
-                        // which the next chunk takes over as its own context.
-                        let ownedFrameCount = sourceFrameCount
-                            + (hasLeadingContext ? 1 : 0) - (hasFollowingChunk ? 1 : 0)
-                        let timelineFirstFrame = hasLeadingContext ? chunk.firstFrame - 1 : chunk.firstFrame
+                        // The context frame is the last one before this chunk, or
+                        // the last key picture if repeated pictures are removed.
+                        let timelineFirstFrame = hasLeadingContext ? precedingAnimationKey?.frame ?? chunk.firstFrame - 1 : chunk.firstFrame
+                        var animation: AnimationKeyframes?
+                        if options.interpolationSettings.deduplicateAnimationFrames {
+                            let frames = (hasLeadingContext ? [timelineFirstFrame] : []) + (0..<sourceFrameCount).map { chunk.firstFrame + $0 }
+                            animation = AnimationKeyframes(
+                                frames: frames,
+                                changed: try await changedPictures(in: processedFrames, count: frames.count, startNumber: hasLeadingContext ? 0 : 1, ffmpeg: ffmpeg),
+                                leadingRunStart: hasLeadingContext ? precedingAnimationKey?.runStart : nil
+                            )
+                            guard animation != nil else { throw ProcessorError.outputValidationFailed("无法建立动画关键画面时间轴") }
+                        }
+                        if let handover = animation?.handover, hasFollowingChunk, handover.frame > timelineFirstFrame, let trailingContextTemporary {
+                            animationKey = handover
+                            try? FileManager.default.removeItem(at: trailingContextTemporary)
+                            try stageBatchInput(from: frame(numbered: handover.frame - chunk.firstFrame + 1, in: processedFrames), to: trailingContextTemporary)
+                        }
+                        // Up to the frame that the next chunk takes over as its
+                        // own context.
+                        let ownedFrameCount = (hasFollowingChunk ? animationKey?.frame ?? chunk.firstFrame + sourceFrameCount - 1 : chunk.firstFrame + sourceFrameCount) - timelineFirstFrame
                         // The last chunk ends the video at the frames that exist,
                         // whatever count the container reported.
                         let extractedTotal = chunk.firstFrame + sourceFrameCount
@@ -1018,6 +1060,26 @@ extension MediaProcessor {
                             stage: "系统补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
                             detail: String(format: "%.3f → %.3f FPS", probe.fps, targetFPS)
                         ))
+                        let report: (Int, Int) -> Void = { completed, total in
+                            let percent = Double(completed) / Double(max(1, total))
+                            progress(ProgressUpdate(
+                                fraction: chunkBase + chunkSpan * (interpolationStart + (0.8 - interpolationStart) * percent),
+                                stage: "系统补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                                detail: "\(Int((percent * 100).rounded()))% · 已生成 \(completed)/\(total) 帧"
+                            ))
+                        }
+                        if let animation {
+                            let share = Double(animation.mergedCount) / Double(sourceFrameCount) * 100
+                            progress(ProgressUpdate(
+                                fraction: chunkBase + chunkSpan * interpolationStart,
+                                stage: "动画去重复帧",
+                                detail: animation.mergedCount > 0 ? "合并 \(animation.mergedCount) 张重复画面（\(Int(share.rounded()))%）" : "未识别到连续重复画面",
+                                kind: .log
+                            ))
+                        }
+                        // Without repeats this is the ordinary way, except when the
+                        // previous chunk handed over an earlier picture.
+                        let keyed = animation.flatMap { $0.mergedCount > 0 || timelineFirstFrame < chunk.firstFrame - 1 ? $0 : nil }
                         try await SystemFrameRateConversionRunner(processor: self).interpolate(
                             input: processedFrames,
                             output: interpolatedFrames,
@@ -1028,16 +1090,10 @@ extension MediaProcessor {
                             totalSourceFrameCount: sourceTotal,
                             hasLeadingContext: hasLeadingContext,
                             ownedFrameCount: ownedFrameCount,
-                            onFrame: { completed, total in
-                                let percent = Double(completed) / Double(max(1, total))
-                                progress(ProgressUpdate(
-                                    fraction: chunkBase + chunkSpan * (interpolationStart + (0.8 - interpolationStart) * percent),
-                                    stage: "系统补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                                    detail: "\(Int((percent * 100).rounded()))% · 已生成 \(completed)/\(total) 帧"
-                                ))
-                            },
+                            onFrame: report,
                             protectedPairPositions: Set(sceneCutPairPositions),
-                            timelineFirstFrame: timelineFirstFrame
+                            timelineFirstFrame: timelineFirstFrame,
+                            animation: keyed
                         )
                         let interpolatedCount = countFrames(in: interpolatedFrames)
                         guard interpolatedCount == timeline.outputFrameCount else {
@@ -1051,6 +1107,7 @@ extension MediaProcessor {
                                 kind: .log
                             ))
                         }
+                        precedingAnimationKey = animationKey
                         if processedFrames != sourceFrames { try? FileManager.default.removeItem(at: processedFrames) }
                         processedFrames = interpolatedFrames
                         processedFrameCount = interpolatedCount
@@ -1205,7 +1262,8 @@ extension MediaProcessor {
                         contextRelativePath: pendingContextRelativePath,
                         contextSHA256: committedContextSHA256,
                         trailingSceneSignature: chunkTrailingSceneSignature,
-                        encoderIdentifier: encoder.identifier
+                        encoderIdentifier: encoder.identifier,
+                        animationKey: animationKey
                     ))
                     try VideoSegmentCheckpointStore.save(saved, in: workRoot)
                     checkpoint = saved
@@ -1808,6 +1866,34 @@ extension MediaProcessor {
         return (pairStartPositions, trailingSignature)
     }
 
+    /// Positions of the pictures that differ from the one shown before them,
+    /// judged on 8×8 blocks so that coding noise does not count as a change.
+    /// The limits are strict: a slow pan, a fade or a small moving mouth must
+    /// not be taken for a repeat.
+    private func changedPictures(in directory: URL, count: Int, startNumber: Int, ffmpeg: URL) async throws -> Set<Int> {
+        let markers = directory.deletingLastPathComponent().appendingPathComponent(".changed-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: markers, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: markers) }
+        // One tiny file per picture that is kept, named after its position.
+        _ = try await runner.run(
+            executable: ffmpeg,
+            arguments: [
+                "-hide_banner", "-loglevel", "warning", "-nostats", "-y",
+                "-start_number", String(startNumber), "-i", Self.frameSequencePattern(in: directory),
+                "-vf", "mpdecimate=hi=128:lo=64:frac=0.1,scale=16:16",
+                "-fps_mode", "passthrough", "-frame_pts", "1",
+                markers.appendingPathComponent("%d.png").path,
+            ],
+            maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes
+        )
+        let kept = Set(try FileManager.default.contentsOfDirectory(at: markers, includingPropertiesForKeys: nil)
+            .compactMap { Int($0.deletingPathExtension().lastPathComponent) })
+        guard kept.contains(0), kept.allSatisfy({ (0..<count).contains($0) }) else {
+            throw ProcessorError.outputValidationFailed("重复画面分析结果异常：\(kept.count) 张，共 \(count) 张")
+        }
+        return kept
+    }
+
     func replaceInterpolationFramesAtSceneCuts(
         pairStartPositions: [Int],
         sourceFrames: URL,
@@ -1853,7 +1939,7 @@ extension MediaProcessor {
         let frame = directory.appendingPathComponent(String(format: "%08d.png", index))
         guard FileManager.default.fileExists(atPath: frame.path) else {
             throw ProcessorError.outputValidationFailed(
-                "RIFE 分段缺少边界源帧：\(frame.lastPathComponent)"
+                "系统补帧关键画面缺失：\(frame.lastPathComponent)"
             )
         }
         return frame
