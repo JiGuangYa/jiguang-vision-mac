@@ -53,6 +53,7 @@ extension AppModel {
         }
         guard isReadyForProcessing, !inputs.isEmpty else { return false }
         cancelCompletionAction()
+        let selectedMode = mode
         let resumedSession = restoredSessionPendingTakeover.flatMap { restored in
             interruptedSession?.identifier == restored.identifier ? restored : nil
         }
@@ -82,7 +83,9 @@ extension AppModel {
             do {
                 isCleaningRecoveryArtifacts = true
                 defer { isCleaningRecoveryArtifacts = false }
-                let cleanupFailures = try await recoveryStoreWork { try $0.prepareSessionForResume(resumedSession) }
+                let cleanupFailures = try await recoveryStoreWork {
+                    try $0.prepareSessionForResume(resumedSession, preserveVideoCheckpoints: !selectedMode.expectsImages)
+                }
                 guard cleanupFailures.isEmpty else {
                     reportRecoveryWorkDirectoryCleanupFailure(
                         cleanupFailures,
@@ -102,10 +105,11 @@ extension AppModel {
         let existingOutputs = resumedSession == nil
             ? (preservingCompletedOutputs ? completedOutputs.filter { !sampleOutputs.contains($0) } : [])
             : completedOutputs
-        let selectedMode = mode
         var recipe = options
         if recipe.outputNaming.preserveFolderStructure { recipe.outputNaming.folderRoots = folderRoots }
-        let executionOptions = recipe.processingOptions(for: inputs)
+        var executionRecipe = recipe
+        executionRecipe.resumeVideoSegments = !selectedMode.expectsImages
+        let executionOptions = executionRecipe.processingOptions(for: inputs)
         activeProcessingSession = PendingProcessingSession(
             identifier: resumedSession?.identifier ?? UUID(),
             startedAt: resumedSession?.startedAt ?? Date(),

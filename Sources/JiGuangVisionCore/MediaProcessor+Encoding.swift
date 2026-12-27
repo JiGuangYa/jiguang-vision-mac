@@ -30,6 +30,19 @@ extension MediaProcessor {
             }
         }
 
+        var identifier: String {
+            switch backend {
+            case .hevcVideoToolbox: return "hevc-videotoolbox-\(quality.rawValue)-aq\(usesSpatialAQ ? 1 : 0)"
+            case .h264VideoToolbox: return "h264-videotoolbox-\(quality.rawValue)-aq\(usesSpatialAQ ? 1 : 0)"
+            case .hevcSoftware: return "hevc-software-\(quality.rawValue)"
+            case .h264Software: return "h264-software-\(quality.rawValue)"
+            case .hevc10VideoToolbox: return "hevc10-videotoolbox-\(quality.rawValue)-aq\(usesSpatialAQ ? 1 : 0)"
+            case .hevc10Software: return "hevc10-software-\(quality.rawValue)"
+            case .proresVideoToolbox: return "\(requestedCodec.rawValue)-videotoolbox"
+            case .proresSoftware: return "\(requestedCodec.rawValue)-software"
+            }
+        }
+
         var title: String {
             switch backend {
             case .hevcVideoToolbox: return "Apple VideoToolbox · HEVC · \(quality.title)"
@@ -46,6 +59,8 @@ extension MediaProcessor {
         var isProRes: Bool {
             switch backend { case .proresVideoToolbox, .proresSoftware: return true; default: return false }
         }
+        /// ProRes does not go into MP4, not even for a part of the video.
+        var segmentExtension: String { isProRes ? "mov" : "mp4" }
         var pixelFormat: String {
             switch backend {
             case .hevc10VideoToolbox, .hevc10Software: return "yuv420p10le"

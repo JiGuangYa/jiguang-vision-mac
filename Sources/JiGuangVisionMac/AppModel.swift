@@ -148,6 +148,7 @@ final class AppModel: ObservableObject {
     @Published var modelInstallStage = ""
     @Published var modelInstallDetail = ""
     @Published var interruptedSession: PendingProcessingSession?
+    @Published var videoSegmentRecoverySummary: String?
     @Published var takeoverPreflightFailed = false
     @Published var recoveryPersistenceWarning: String?
     @Published var recoveryRecordCleanupWarning: String?
@@ -285,6 +286,7 @@ final class AppModel: ObservableObject {
             break
         case .session(let session):
             interruptedSession = session
+            videoSegmentRecoverySummary = readVideoSegmentRecoverySummary(for: session)
         case .corruptFilesArchived(let archive):
             alertMessage = """
             检测到上次任务的恢复记录已损坏，未自动继续，以免错误清理或覆盖文件。
