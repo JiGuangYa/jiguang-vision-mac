@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 
@@ -64,13 +65,61 @@ private final class RIFEFrameProgress: @unchecked Sendable {
     }
 }
 
-struct InterpolationSceneSignature {
-    let rgb: [Double]
-    let histogram: [Double]
+public struct InterpolationSceneSignature: Codable, Sendable, Equatable {
+    public let rgb: [Double]
+    public let histogram: [Double]
+
+    public init(rgb: [Double], histogram: [Double]) {
+        self.rgb = rgb
+        self.histogram = histogram
+    }
 }
 
 // The chunked video pipeline: frame extraction, AI upscaling, RIFE interpolation, encoding and muxing.
 extension MediaProcessor {
+
+    /// Decides whether a checkpoint is useful after an operation failed. The
+    /// segment itself can be retried after an interruption or an unavailable
+    /// volume. Deterministic media/validation failures are discarded so a
+    /// later run cannot get stuck replaying the same bad segment list.
+    public static func shouldRetainVideoCheckpoint(for error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let processorError = error as? ProcessorError {
+            switch processorError {
+            case .cancelled, .insufficientSpace:
+                return true
+            case .processFailed:
+                // The segments were checked one by one, so a tool that failed
+                // afterwards (subtitles, container, metadata) does not cost them.
+                return true
+            default:
+                return false
+            }
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSPOSIXErrorDomain {
+            switch nsError.code {
+            case Int(ENOSPC), Int(ENOENT), Int(ENOTDIR), Int(ENODEV), Int(ENXIO), Int(EIO):
+                return true
+            default:
+                break
+            }
+        }
+        if nsError.domain == NSCocoaErrorDomain {
+            switch nsError.code {
+            case CocoaError.Code.fileWriteOutOfSpace.rawValue,
+                 CocoaError.Code.fileNoSuchFile.rawValue,
+                 CocoaError.Code.fileReadNoSuchFile.rawValue:
+                return true
+            default:
+                break
+            }
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return shouldRetainVideoCheckpoint(for: underlying)
+        }
+        return false
+    }
     /// FFmpeg's image2 muxer and demuxer read every `%` in a sequence path as
     /// a pattern directive, so an output folder such as "50%off" broke frame
     /// extraction and encoding; `%%` is its literal percent sign.
@@ -468,19 +517,22 @@ extension MediaProcessor {
             settings: options.videoContainerSettings,
             subtitles: probe.subtitleTracks,
             attachments: probe.attachments,
-            slowMotion: slowMotion
+            slowMotion: slowMotion,
+            codec: options.videoCodec
         )
         var subtitleTracksForMux = options.videoContainerSettings.preserveSubtitles
             ? VideoContainerPlan.mappableTracks(for: outputContainer, tracks: probe.subtitleTracks)
             : []
         var attachmentsForMux = options.videoContainerSettings.preserveSubtitles && outputContainer == .mkv
             ? probe.attachments.filter(\.isFont) : []
+        var coverArtsForMux: [VideoCoverArtInfo] = options.preserveMetadata && outputContainer != .mov ? wholeProbe.coverArts : []
         for message in VideoContainerPlan.preflightMessages(
             settings: options.videoContainerSettings,
             subtitles: probe.subtitleTracks,
             attachments: probe.attachments,
             videoHasClosedCaptions: probe.videoHasClosedCaptions,
-            slowMotion: slowMotion
+            slowMotion: slowMotion,
+            codec: options.videoCodec
         ) {
             progress(ProgressUpdate(fraction: 0.003, stage: "字幕轨道", detail: message, kind: .log))
         }
@@ -528,17 +580,6 @@ extension MediaProcessor {
             interpolationSuffix: interpolationSuffix
         ) + options.outputNaming.suffix
         let output = uniqueOutputURL(directory: outputDirectory, baseName: options.outputNaming.isTemplateEnabled ? OutputNaming.sanitize(outputBase) : outputBase, extension: outputContainer.fileExtension)
-        let workRoot = outputDirectory.appendingPathComponent(".jgv-video-\(UUID().uuidString)", isDirectory: true)
-        let segmentsDirectory = workRoot.appendingPathComponent("segments", isDirectory: true)
-        let chunkDirectory = workRoot.appendingPathComponent("chunk", isDirectory: true)
-        try checkpointWorkingDirectory(
-            workRoot,
-            input: input,
-            handler: recoveryCheckpointHandler,
-            progress: progress
-        )
-        try FileManager.default.createDirectory(at: segmentsDirectory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: workRoot) }
 
         let fieldOrder = options.videoInputHandling.deinterlace == .automatic
             ? try await detectedFieldOrder(input, probe: wholeProbe, ffmpeg: ffmpeg) : nil
@@ -547,6 +588,7 @@ extension MediaProcessor {
         }
 
         let plan = try makeChunkPlan(probe: probe, mode: mode, options: options, outputDirectory: outputDirectory)
+        let segmentResumeEnabled = options.resumeVideoSegments && plan.chunkCount > 1
         progress(ProgressUpdate(
             fraction: 0.01,
             stage: "分析视频",
@@ -558,585 +600,928 @@ extension MediaProcessor {
             detail: String(format: "每段最多约 %.1f GB，完成一段即清理临时图片", plan.estimatedChunkGB),
             kind: .log
         ))
+        if options.videoCodec == .prores422 || options.videoCodec == .prores422HQ,
+           let estimateBytes = VideoOutputEstimate.bytes(codec: options.videoCodec, width: probe.width * (mode.performsUpscale ? options.scale : 1), height: probe.height * (mode.performsUpscale ? options.scale : 1), fps: targetFPS, duration: probe.duration) {
+            let estimate = Double(estimateBytes) / 1_000_000_000
+            let available = Double(availableSpace(at: outputDirectory))
+            progress(ProgressUpdate(fraction: 0.016, stage: "成品空间预检", detail: String(format: "预计成品约 %.1f GB，可用空间约 %.1f GB", estimate, available / 1_000_000_000), kind: .log))
+            if Double(estimateBytes) > available {
+                throw ProcessorError.insufficientSpace(requiredGB: estimate, availableGB: available / 1_000_000_000)
+            }
+        }
 
         let outputScale = mode.performsUpscale ? options.scale : 1
+        // Keep the encoder probe in the same recorded work directory as the
+        // rest of the job. A forced exit before encoder selection must be
+        // cleaned by the normal recovery sweep instead of leaking /tmp data.
+        let initialWorkRoot = outputDirectory.appendingPathComponent(".jgv-video-\(UUID().uuidString)", isDirectory: true)
+        try checkpointWorkingDirectory(
+            initialWorkRoot,
+            input: input,
+            handler: recoveryCheckpointHandler,
+            progress: progress
+        )
+        try FileManager.default.createDirectory(at: initialWorkRoot, withIntermediateDirectories: true)
+        var checkpoint: VideoSegmentCheckpoint?
+        var workRoot = initialWorkRoot
+        var segmentLock: AdvisoryFileLock?
+        var retainCheckpoint = false
+        var cleanupRoot = initialWorkRoot
+        defer {
+            if retainCheckpoint { try? FileManager.default.removeItem(at: workRoot.appendingPathComponent("chunk", isDirectory: true)) }
+            segmentLock?.release()
+            if !retainCheckpoint { try? FileManager.default.removeItem(at: cleanupRoot) }
+            if cleanupRoot.standardizedFileURL != initialWorkRoot.standardizedFileURL {
+                try? FileManager.default.removeItem(at: initialWorkRoot)
+            }
+        }
+        if options.resumeVideoSegments {
+            // The lock tells other runs that this directory is in use. The
+            // input marker lets the next --resume run recognize and remove it
+            // when this one is killed while it still tries out encoders.
+            segmentLock = try AdvisoryFileLock.acquire(at: VideoSegmentCheckpointStore.lockURL(in: initialWorkRoot), blocking: true)
+            try VideoSegmentCheckpointStore.writeInput(input, in: initialWorkRoot)
+        }
+        if options.preserveMetadata, outputContainer == .mov, !wholeProbe.coverArts.isEmpty {
+            progress(ProgressUpdate(fraction: 0.018, stage: "封面图", detail: "MOV 无法携带原有封面图，已略过", kind: .log))
+        }
         let encoder = try await selectEncoder(
             ffmpeg: ffmpeg,
             width: probe.width * outputScale,
             height: probe.height * outputScale,
-            workRoot: workRoot,
+            workRoot: initialWorkRoot,
             requestedCodec: options.videoCodec,
             quality: options.videoQuality,
             selections: encoderSelections,
             fallbackHandler: encoderFallbackHandler,
             progress: progress
         )
+
+        let signature = options.resumeVideoSegments ? try VideoSegmentTaskSignature.make(
+            input: input, mode: mode, options: options,
+            plan: (plan.framesPerChunk, plan.chunkCount, plan.sourceFrameEstimate), tools: tools,
+            encoderIdentifier: encoder.identifier,
+            rangeWindow: window.map { ($0.firstFrame, $0.frameCount, $0.reachesEnd) }
+        ) : nil
+        if segmentResumeEnabled, let signature,
+           let candidate = VideoSegmentCheckpointStore.discover(in: outputDirectory, matching: signature).first,
+           let acquired = try? AdvisoryFileLock.acquire(at: VideoSegmentCheckpointStore.lockURL(in: candidate.root), blocking: false) {
+            workRoot = candidate.root
+            cleanupRoot = workRoot
+            segmentLock?.release()
+            segmentLock = acquired
+            checkpoint = candidate.checkpoint
+            retainCheckpoint = true
+            // The adopted directory may have come from another process or a
+            // previous CLI run. Register it before doing any more work so a
+            // second forced exit still leaves a recoverable card.
+            try checkpointWorkingDirectory(
+                workRoot,
+                input: input,
+                handler: recoveryCheckpointHandler,
+                progress: progress
+            )
+            try? FileManager.default.removeItem(at: initialWorkRoot)
+            progress(ProgressUpdate(
+                fraction: 0.02 + 0.9 * Double(candidate.checkpoint.completedCount) / Double(plan.chunkCount),
+                stage: "接着上次的进度",
+                detail: "已完成 \(candidate.checkpoint.completedCount)/\(plan.chunkCount) 段"
+            ))
+        } else {
+            if segmentResumeEnabled, let signature {
+                checkpoint = VideoSegmentCheckpoint(signature: signature)
+                try VideoSegmentCheckpointStore.save(checkpoint!, in: workRoot)
+                retainCheckpoint = true
+            }
+        }
+        if let signature {
+            // Also after taking over earlier progress: a run that was killed
+            // before its first segment leaves a directory next to it.
+            VideoSegmentCheckpointStore.removeMismatched(
+                in: outputDirectory,
+                inputPath: input.standardizedFileURL.path,
+                matching: signature,
+                excluding: workRoot
+            )
+        }
+        if !coverArtsForMux.isEmpty {
+            coverArtsForMux = try await extractCoverArts(coverArtsForMux, from: input, to: workRoot, ffmpeg: ffmpeg, progress: progress)
+        }
+        let segmentsDirectory = workRoot.appendingPathComponent("segments", isDirectory: true)
+        func segmentName(_ index: Int) -> String {
+            String(format: "segment_%05d.", index) + encoder.segmentExtension
+        }
+        let chunkDirectory = workRoot.appendingPathComponent("chunk", isDirectory: true)
+        try FileManager.default.createDirectory(at: segmentsDirectory, withIntermediateDirectories: true)
+
         var segmentURLs: [URL] = []
         var totalOutputFrames = 0
         var extractedSourceFrames = 0
-        let interpolationContext = workRoot.appendingPathComponent("rife-leading-context.png")
+        var currentChunkIndex = 0
+        var currentTemporarySegmentURL: URL?
+        var currentTemporaryContextURL: URL?
+        func contextURL(for chunkIndex: Int) -> URL {
+            workRoot.appendingPathComponent(String(format: "context_%05d.png", chunkIndex))
+        }
         var precedingInterpolationSceneSignature: InterpolationSceneSignature?
 
-        for chunkIndex in 0..<plan.chunkCount {
-            try checkCancellation()
-            if FileManager.default.fileExists(atPath: chunkDirectory.path) {
-                try FileManager.default.removeItem(at: chunkDirectory)
-            }
-            let sourceFrames = chunkDirectory.appendingPathComponent("source", isDirectory: true)
-            let upscaledFrames = chunkDirectory.appendingPathComponent("upscaled", isDirectory: true)
-            let resizedFrames = chunkDirectory.appendingPathComponent("resized", isDirectory: true)
-            let interpolatedFrames = chunkDirectory.appendingPathComponent("interpolated", isDirectory: true)
-            try FileManager.default.createDirectory(at: sourceFrames, withIntermediateDirectories: true)
-
-            guard let chunk = Self.videoChunkFrameRange(
-                index: chunkIndex,
-                chunkCount: plan.chunkCount,
-                framesPerChunk: plan.framesPerChunk
-            ) else {
-                throw ProcessorError.outputValidationFailed("无法建立视频分段计划")
-            }
-            let sourceChunk = window?.sourceChunk(for: chunk) ?? chunk
-            let startTime = Double(sourceChunk.firstFrame) / probe.fps
-            let endTime = sourceChunk.frameCount.map { Double(sourceChunk.firstFrame + $0) / probe.fps }
-                ?? max(startTime, wholeProbe.duration)
-            let expectedSourceCount = sourceChunk.frameCount
-                ?? max(1, Int((plan.sourceFrameEstimate - Double(chunk.firstFrame)).rounded()))
-            let chunkBase = 0.02 + Double(chunkIndex) / Double(plan.chunkCount) * 0.9
-            let chunkSpan = 0.9 / Double(plan.chunkCount)
-            progress(ProgressUpdate(
-                fraction: chunkBase,
-                stage: "提取画面 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                detail: String(format: "%.1f–%.1f 秒", startTime, endTime)
-            ))
-
-            _ = try await runner.run(
-                executable: ffmpeg,
-                arguments: Self.videoChunkExtractionArguments(
-                    input: input,
-                    chunk: sourceChunk,
-                    probe: wholeProbe,
-                    fieldOrder: fieldOrder,
-                    outputDirectory: sourceFrames
-                ),
-                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                onOutput: ffmpegProgressForwarder(
-                    start: chunkBase,
-                    end: chunkBase + chunkSpan * 0.15,
-                    stage: "提取画面 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                    expectedFrameCount: expectedSourceCount,
-                    progress: progress
-                )
-            )
-            let sourceCount = countFrames(in: sourceFrames)
-            guard sourceCount > 0 else { throw ProcessorError.noFrames }
-            if let issue = Self.videoChunkExtractionIssue(
-                chunk: sourceChunk,
-                extractedFrameCount: sourceCount,
-                previouslyExtractedFrameCount: extractedSourceFrames,
-                reportedSourceFrameCount: probe.frameCountIsReported ? probe.frameCount : nil
-            ) {
-                throw ProcessorError.outputValidationFailed(issue)
-            }
-            extractedSourceFrames += sourceCount
-
-            var sceneCutPairPositions: [Int] = []
-            let sceneAnalysisHadLeadingContext = precedingInterpolationSceneSignature != nil
-            if interpolationEnabled {
-                let analysis = try interpolationSceneCutPairPositions(
-                    in: sourceFrames,
-                    frameCount: sourceCount,
-                    leadingSignature: precedingInterpolationSceneSignature
-                )
-                sceneCutPairPositions = analysis.pairStartPositions
-                precedingInterpolationSceneSignature = analysis.trailingSignature
-            }
-
-            var processedFrames = sourceFrames
-            var processedFrameCount = sourceCount
-            var encodeResizeFilter: String?
-            if mode.performsUpscale {
-                guard let realESRGAN = tools.realESRGAN, let realESRGANModels = tools.modelDirectory(for: options) else { throw ProcessorError.missingTools("缺少 Real-ESRGAN") }
-                let inferenceScale = options.currentModel.inferenceScale(for: options.scale)
-                // RIFE needs frames at the target size; otherwise the encoder
-                // resizes while reading, without another set of PNG frames.
-                let requiresResize = Self.resizesVideoFramesBeforeEncoding(
-                    mode: mode, inferenceScale: inferenceScale, requestedScale: options.scale
-                )
-                if inferenceScale != options.scale && !requiresResize {
-                    encodeResizeFilter = resizeFilter(from: inferenceScale, to: options.scale)
+        // Recheck every recorded segment with ffprobe before trusting it. A
+        // truncated file or a record written after an interrupted rename makes
+        // that segment and all later segments start over.
+        if var saved = checkpoint {
+            var candidates: [(record: VideoSegmentCheckpointRecord, url: URL)] = []
+            for record in saved.records {
+                guard record.index == candidates.count,
+                      record.relativePath == "segments/" + segmentName(record.index) else { break }
+                if interpolationEnabled {
+                    guard record.sourceFrameCount != nil,
+                          record.trailingSceneSignature != nil else { break }
+                    if let contextRelativePath = record.contextRelativePath {
+                        let context = workRoot.appendingPathComponent(contextRelativePath)
+                        guard FileManager.default.fileExists(atPath: context.path),
+                              record.contextSHA256 == (try? VideoSegmentTaskSignature.fingerprint(of: context).headTailSHA256) else { break }
+                    } else if record.index + 1 < plan.chunkCount {
+                        break
+                    }
                 }
-                try FileManager.default.createDirectory(at: upscaledFrames, withIntermediateDirectories: true)
+                guard record.encoderIdentifier == nil || record.encoderIdentifier == encoder.identifier else { break }
+                let segment = workRoot.appendingPathComponent(record.relativePath)
+                guard FileManager.default.fileExists(atPath: segment.path),
+                      VideoSegmentCheckpointStore.byteCount(of: segment) == record.byteCount else { break }
+                candidates.append((record, segment))
+            }
+
+            // Process a few ffprobe calls concurrently. This keeps startup
+            // bounded on small machines while avoiding one process launch per
+            // segment in series for very long videos.
+            var probeResults: [Int: (frameCount: Int, reported: Bool)] = [:]
+            let probeBatchSize = 4
+            var batchStart = 0
+            while batchStart < candidates.count {
+                let batch = candidates[batchStart ..< min(batchStart + probeBatchSize, candidates.count)]
+                await withTaskGroup(of: (Int, Int, Bool)?.self) { group in
+                    for candidate in batch {
+                        group.addTask {
+                            guard let segmentProbe = try? await self.probe(candidate.url, ffprobe: ffprobe) else { return nil }
+                            return (candidate.record.index, segmentProbe.frameCount, segmentProbe.frameCountIsReported)
+                        }
+                    }
+                    for await result in group {
+                        if let result {
+                            probeResults[result.0] = (result.1, result.2)
+                        }
+                    }
+                }
+                batchStart += probeBatchSize
+            }
+
+            var validCount = 0
+            for candidate in candidates {
+                guard let segmentProbe = probeResults[candidate.record.index],
+                      !segmentProbe.reported || segmentProbe.frameCount == candidate.record.frameCount else { break }
+                segmentURLs.append(candidate.url)
+                totalOutputFrames += candidate.record.frameCount
+                validCount += 1
+            }
+            if validCount != saved.records.count {
+                try VideoSegmentCheckpointStore.removeRecordsAndFiles(after: validCount, in: workRoot, checkpoint: &saved)
+                checkpoint = saved
+                segmentURLs = Array(segmentURLs.prefix(validCount))
+                totalOutputFrames = saved.records.prefix(validCount).reduce(0) { $0 + $1.frameCount }
+                extractedSourceFrames = saved.records.prefix(validCount).reduce(0) { partial, record in partial + (record.sourceFrameCount ?? 0) }
+                precedingInterpolationSceneSignature = saved.records.prefix(validCount).last?.trailingSceneSignature
+            } else {
+                extractedSourceFrames = saved.records.reduce(into: 0) { partial, record in
+                    if let sourceFrameCount = record.sourceFrameCount {
+                        partial += sourceFrameCount
+                    } else if let chunk = Self.videoChunkFrameRange(index: record.index, chunkCount: plan.chunkCount, framesPerChunk: plan.framesPerChunk) {
+                        let sourceChunk = window?.sourceChunk(for: chunk) ?? chunk
+                        partial += sourceChunk.frameCount ?? max(1, Int((plan.sourceFrameEstimate - Double(chunk.firstFrame)).rounded()))
+                    }
+                }
+                precedingInterpolationSceneSignature = saved.records.last?.trailingSceneSignature
+            }
+            checkpoint = saved
+        }
+
+        do {
+            for chunkIndex in 0..<plan.chunkCount {
+                currentChunkIndex = chunkIndex
+                try checkCancellation()
+                if chunkIndex < segmentURLs.count {
+                    continue
+                }
+                if FileManager.default.fileExists(atPath: chunkDirectory.path) {
+                    try FileManager.default.removeItem(at: chunkDirectory)
+                }
+                let sourceFrames = chunkDirectory.appendingPathComponent("source", isDirectory: true)
+                let upscaledFrames = chunkDirectory.appendingPathComponent("upscaled", isDirectory: true)
+                let resizedFrames = chunkDirectory.appendingPathComponent("resized", isDirectory: true)
+                let interpolatedFrames = chunkDirectory.appendingPathComponent("interpolated", isDirectory: true)
+                try FileManager.default.createDirectory(at: sourceFrames, withIntermediateDirectories: true)
+
+                guard let chunk = Self.videoChunkFrameRange(
+                    index: chunkIndex,
+                    chunkCount: plan.chunkCount,
+                    framesPerChunk: plan.framesPerChunk
+                ) else {
+                    throw ProcessorError.outputValidationFailed("无法建立视频分段计划")
+                }
+                let sourceChunk = window?.sourceChunk(for: chunk) ?? chunk
+                let startTime = Double(sourceChunk.firstFrame) / probe.fps
+                let endTime = sourceChunk.frameCount.map { Double(sourceChunk.firstFrame + $0) / probe.fps }
+                    ?? max(startTime, wholeProbe.duration)
+                let expectedSourceCount = sourceChunk.frameCount
+                    ?? max(1, Int((plan.sourceFrameEstimate - Double(chunk.firstFrame)).rounded()))
+                let chunkBase = 0.02 + Double(chunkIndex) / Double(plan.chunkCount) * 0.9
+                let chunkSpan = 0.9 / Double(plan.chunkCount)
                 progress(ProgressUpdate(
-                    fraction: chunkBase + chunkSpan * 0.16,
-                    stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                    detail: "\(options.currentModel.title) · \(options.scale)x"
+                    fraction: chunkBase,
+                    stage: "提取画面 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                    detail: String(format: "%.1f–%.1f 秒", startTime, endTime)
                 ))
-                try await runRealESRGAN(
-                    executable: realESRGAN,
-                    input: sourceFrames,
-                    output: upscaledFrames,
-                    outputIsDirectory: true,
-                    models: realESRGANModels,
-                    options: options,
-                    inferenceScale: inferenceScale,
-                    start: chunkBase + chunkSpan * 0.16,
-                    end: chunkBase + chunkSpan * (requiresResize ? 0.52 : (interpolationEnabled ? 0.58 : 0.78)),
-                    stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                    expectedItemCount: sourceCount,
-                    costKey: AIUpscaleCostKey(currentModel: options.currentModel, requestedScale: options.scale, usesTTA: options.useTTA),
-                    inputMegapixels: Double(probe.width) * Double(probe.height) / 1_000_000,
+
+                _ = try await runner.run(
+                    executable: ffmpeg,
+                    arguments: Self.videoChunkExtractionArguments(
+                        input: input,
+                        chunk: sourceChunk,
+                        probe: wholeProbe,
+                        fieldOrder: fieldOrder,
+                        outputDirectory: sourceFrames
+                    ),
+                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                    onOutput: ffmpegProgressForwarder(
+                        start: chunkBase,
+                        end: chunkBase + chunkSpan * 0.15,
+                        stage: "提取画面 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                        expectedFrameCount: expectedSourceCount,
+                        progress: progress
+                    )
+                )
+                let sourceCount = countFrames(in: sourceFrames)
+                guard sourceCount > 0 else { throw ProcessorError.noFrames }
+                if let issue = Self.videoChunkExtractionIssue(
+                    chunk: sourceChunk,
+                    extractedFrameCount: sourceCount,
+                    previouslyExtractedFrameCount: extractedSourceFrames,
+                    reportedSourceFrameCount: probe.frameCountIsReported ? probe.frameCount : nil
+                ) {
+                    throw ProcessorError.outputValidationFailed(issue)
+                }
+                extractedSourceFrames += sourceCount
+
+                var sceneCutPairPositions: [Int] = []
+                var pendingContextTemporary: URL?
+                var pendingContextRelativePath: String?
+                var chunkTrailingSceneSignature: InterpolationSceneSignature?
+                let sceneAnalysisHadLeadingContext = precedingInterpolationSceneSignature != nil
+                if interpolationEnabled {
+                    let analysis = try interpolationSceneCutPairPositions(
+                        in: sourceFrames,
+                        frameCount: sourceCount,
+                        leadingSignature: precedingInterpolationSceneSignature
+                    )
+                    sceneCutPairPositions = analysis.pairStartPositions
+                    precedingInterpolationSceneSignature = analysis.trailingSignature
+                    chunkTrailingSceneSignature = analysis.trailingSignature
+                }
+
+                var processedFrames = sourceFrames
+                var processedFrameCount = sourceCount
+                var encodeResizeFilter: String?
+                if mode.performsUpscale {
+                    guard let realESRGAN = tools.realESRGAN, let realESRGANModels = tools.modelDirectory(for: options) else { throw ProcessorError.missingTools("缺少 Real-ESRGAN") }
+                    let inferenceScale = options.currentModel.inferenceScale(for: options.scale)
+                    // RIFE needs frames at the target size; otherwise the encoder
+                    // resizes while reading, without another set of PNG frames.
+                    let requiresResize = Self.resizesVideoFramesBeforeEncoding(
+                        mode: mode, inferenceScale: inferenceScale, requestedScale: options.scale
+                    )
+                    if inferenceScale != options.scale && !requiresResize {
+                        encodeResizeFilter = resizeFilter(from: inferenceScale, to: options.scale)
+                    }
+                    try FileManager.default.createDirectory(at: upscaledFrames, withIntermediateDirectories: true)
+                    progress(ProgressUpdate(
+                        fraction: chunkBase + chunkSpan * 0.16,
+                        stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                        detail: "\(options.currentModel.title) · \(options.scale)x"
+                    ))
+                    try await runRealESRGAN(
+                        executable: realESRGAN,
+                        input: sourceFrames,
+                        output: upscaledFrames,
+                        outputIsDirectory: true,
+                        models: realESRGANModels,
+                        options: options,
+                        inferenceScale: inferenceScale,
+                        start: chunkBase + chunkSpan * 0.16,
+                        end: chunkBase + chunkSpan * (requiresResize ? 0.52 : (interpolationEnabled ? 0.58 : 0.78)),
+                        stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                        expectedItemCount: sourceCount,
+                        costKey: AIUpscaleCostKey(currentModel: options.currentModel, requestedScale: options.scale, usesTTA: options.useTTA),
+                        inputMegapixels: Double(probe.width) * Double(probe.height) / 1_000_000,
+                        progress: progress
+                    )
+                    let upscaledCount = countFrames(in: upscaledFrames)
+                    guard upscaledCount == sourceCount else {
+                        throw ProcessorError.outputValidationFailed(
+                            "AI 超分帧数不完整：应为 \(sourceCount)，实际为 \(upscaledCount)"
+                        )
+                    }
+                    processedFrames = upscaledFrames
+                    processedFrameCount = upscaledCount
+                    try? FileManager.default.removeItem(at: sourceFrames)
+
+                    if requiresResize {
+                        try checkCancellation()
+                        try FileManager.default.createDirectory(at: resizedFrames, withIntermediateDirectories: true)
+                        progress(ProgressUpdate(
+                            fraction: chunkBase + chunkSpan * 0.53,
+                            stage: "生成目标倍率 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                            detail: "原生 \(inferenceScale)x 推理 → 高质量 \(options.scale)x"
+                        ))
+                        _ = try await runner.run(
+                            executable: ffmpeg,
+                            arguments: [
+                                "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
+                                "-i", Self.frameSequencePattern(in: upscaledFrames),
+                                "-vf", resizeFilter(from: inferenceScale, to: options.scale),
+                                "-compression_level", String(Self.intermediatePNGCompressionLevel),
+                                Self.frameSequencePattern(in: resizedFrames),
+                            ],
+                            maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                            onOutput: ffmpegProgressForwarder(
+                                start: chunkBase + chunkSpan * 0.53,
+                                end: chunkBase + chunkSpan * 0.59,
+                                stage: "生成目标倍率 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                                expectedFrameCount: sourceCount,
+                                progress: progress
+                            )
+                        )
+                        let resizedCount = countFrames(in: resizedFrames)
+                        guard resizedCount == sourceCount else {
+                            throw ProcessorError.outputValidationFailed(
+                                "目标倍率帧数不完整：应为 \(sourceCount)，实际为 \(resizedCount)"
+                            )
+                        }
+                        try? FileManager.default.removeItem(at: upscaledFrames)
+                        processedFrames = resizedFrames
+                        processedFrameCount = resizedCount
+                    }
+                }
+
+                if interpolationEnabled {
+                    let sourceFrameCount = processedFrameCount
+                    let hasFollowingChunk = chunkIndex + 1 < plan.chunkCount
+                    let trailingSourceFrame = hasFollowingChunk
+                        ? try frame(numbered: sourceFrameCount, in: processedFrames)
+                        : nil
+                    let leadingContext = chunkIndex > 0 ? contextURL(for: chunkIndex - 1) : nil
+                    let hasLeadingContext = leadingContext.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+                    let trailingContext = hasFollowingChunk ? contextURL(for: chunkIndex) : nil
+                    let trailingContextTemporary = trailingContext.map { $0.deletingLastPathComponent().appendingPathComponent(".\($0.lastPathComponent).tmp-\(UUID().uuidString)") }
+                    pendingContextTemporary = trailingContextTemporary
+                currentTemporaryContextURL = trailingContextTemporary
+                    pendingContextRelativePath = trailingContext?.lastPathComponent
+                    if let trailingSourceFrame, let trailingContextTemporary {
+                        try stageBatchInput(from: trailingSourceFrame, to: trailingContextTemporary)
+                    }
+                    if options.interpolationSettings.engine == .system {
+                        if let leadingContext {
+                            try stageBatchInput(from: leadingContext, to: processedFrames.appendingPathComponent("00000000.png"))
+                        }
+                        // From the context frame up to this chunk's last frame,
+                        // which the next chunk takes over as its own context.
+                        let ownedFrameCount = sourceFrameCount
+                            + (hasLeadingContext ? 1 : 0) - (hasFollowingChunk ? 1 : 0)
+                        let timelineFirstFrame = hasLeadingContext ? chunk.firstFrame - 1 : chunk.firstFrame
+                        // The last chunk ends the video at the frames that exist,
+                        // whatever count the container reported.
+                        let extractedTotal = chunk.firstFrame + sourceFrameCount
+                        let sourceTotal = hasFollowingChunk
+                            ? max(probe.frameCountIsReported ? probe.frameCount : Int((probe.duration * probe.fps).rounded()), extractedTotal + 1)
+                            : extractedTotal
+                        guard let timeline = InterpolationTimelinePlan(
+                            sourceFrameCount: sourceTotal,
+                            sourceFrameRate: probe.fps,
+                            targetFrameRate: generationFPS,
+                            chunkFirstFrame: timelineFirstFrame,
+                            chunkFrameCount: ownedFrameCount
+                        ) else {
+                            throw ProcessorError.outputValidationFailed("无法建立系统补帧时间计划")
+                        }
+                        try FileManager.default.createDirectory(at: interpolatedFrames, withIntermediateDirectories: true)
+                        let interpolationStart = mode.performsUpscale ? 0.6 : 0.22
+                        progress(ProgressUpdate(
+                            fraction: chunkBase + chunkSpan * interpolationStart,
+                            stage: "系统补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                            detail: String(format: "%.3f → %.3f FPS", probe.fps, targetFPS)
+                        ))
+                        try await SystemFrameRateConversionRunner(processor: self).interpolate(
+                            input: processedFrames,
+                            output: interpolatedFrames,
+                            sourceFrameCount: sourceFrameCount,
+                            sourceFrameRate: probe.fps,
+                            targetFrameRate: generationFPS,
+                            chunkFirstFrame: chunk.firstFrame,
+                            totalSourceFrameCount: sourceTotal,
+                            hasLeadingContext: hasLeadingContext,
+                            ownedFrameCount: ownedFrameCount,
+                            onFrame: { completed, total in
+                                let percent = Double(completed) / Double(max(1, total))
+                                progress(ProgressUpdate(
+                                    fraction: chunkBase + chunkSpan * (interpolationStart + (0.8 - interpolationStart) * percent),
+                                    stage: "系统补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                                    detail: "\(Int((percent * 100).rounded()))% · 已生成 \(completed)/\(total) 帧"
+                                ))
+                            },
+                            protectedPairPositions: Set(sceneCutPairPositions),
+                            timelineFirstFrame: timelineFirstFrame
+                        )
+                        let interpolatedCount = countFrames(in: interpolatedFrames)
+                        guard interpolatedCount == timeline.outputFrameCount else {
+                            throw ProcessorError.outputValidationFailed("系统补帧数量不完整：应为 \(timeline.outputFrameCount)，实际为 \(interpolatedCount)")
+                        }
+                        if !sceneCutPairPositions.isEmpty {
+                            progress(ProgressUpdate(
+                                fraction: chunkBase + chunkSpan * 0.8,
+                                stage: "系统补帧切镜保护",
+                                detail: "识别 \(sceneCutPairPositions.count) 处硬切，生成时跳过跨镜中间帧",
+                                kind: .log
+                            ))
+                        }
+                        if processedFrames != sourceFrames { try? FileManager.default.removeItem(at: processedFrames) }
+                        processedFrames = interpolatedFrames
+                        processedFrameCount = interpolatedCount
+                    } else {
+                        guard let rife = tools.rife, let rifeModel = tools.rifeModel else { throw ProcessorError.missingTools("缺少 RIFE") }
+                        if hasLeadingContext, let leadingContext {
+                            let leadingFrame = processedFrames.appendingPathComponent("00000000.png")
+                            guard !FileManager.default.fileExists(atPath: leadingFrame.path) else {
+                                throw ProcessorError.outputValidationFailed(
+                                    "RIFE 分段上下文与现有帧编号冲突：\(leadingFrame.lastPathComponent)"
+                                )
+                            }
+                            try stageBatchInput(from: leadingContext, to: leadingFrame)
+                        }
+                        guard sceneAnalysisHadLeadingContext == hasLeadingContext else {
+                            throw ProcessorError.outputValidationFailed("切镜分析与 RIFE 分段上下文不一致")
+                        }
+                        guard let framePlan = Self.interpolationChunkFramePlan(
+                            sourceFrameCount: sourceFrameCount,
+                            interpolationFactor: rifeGenerationFactor,
+                            hasLeadingContext: hasLeadingContext,
+                            hasFollowingChunk: hasFollowingChunk
+                        ) else {
+                            throw ProcessorError.outputValidationFailed("无法建立 RIFE 分段连续性计划")
+                        }
+                        try FileManager.default.createDirectory(at: interpolatedFrames, withIntermediateDirectories: true)
+                        progress(ProgressUpdate(
+                            fraction: chunkBase + chunkSpan * (mode.performsUpscale ? 0.6 : 0.22),
+                            stage: "RIFE 补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                            detail: "\(rifeGenerationFactor)x 帧率"
+                        ))
+                        if hasLeadingContext || hasFollowingChunk {
+                            progress(ProgressUpdate(
+                                fraction: chunkBase + chunkSpan * (mode.performsUpscale ? 0.6 : 0.22),
+                                stage: "RIFE 分段连续性",
+                                detail: "保留相邻帧上下文，避免边界停顿或跳帧",
+                                kind: .log
+                            ))
+                        }
+                        _ = try await runner.run(
+                            executable: rife,
+                            arguments: Self.rifeArguments(
+                                input: processedFrames,
+                                output: interpolatedFrames,
+                                generatedFrameCount: framePlan.generatedFrameCount,
+                                model: rifeModel
+                            ),
+                            maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                            onOutput: rifeProgressForwarder(
+                                start: chunkBase + chunkSpan * (mode.performsUpscale ? 0.6 : 0.22),
+                                end: chunkBase + chunkSpan * 0.8,
+                                stage: "RIFE 补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                                generatedFrameCount: framePlan.generatedFrameCount,
+                                progress: progress
+                            )
+                        )
+                        let interpolatedCount = countFrames(in: interpolatedFrames)
+                        guard interpolatedCount == framePlan.generatedFrameCount else {
+                            throw ProcessorError.outputValidationFailed(
+                                "RIFE 补帧数量不完整：应为 \(framePlan.generatedFrameCount)，实际为 \(interpolatedCount)"
+                            )
+                        }
+                        if !sceneCutPairPositions.isEmpty {
+                            let protectedFrameCount = try replaceInterpolationFramesAtSceneCuts(
+                                pairStartPositions: sceneCutPairPositions,
+                                sourceFrames: processedFrames,
+                                outputFrames: interpolatedFrames,
+                                hasLeadingContext: hasLeadingContext,
+                                framePlan: framePlan,
+                                interpolationFactor: rifeGenerationFactor
+                            )
+                            progress(ProgressUpdate(
+                                fraction: chunkBase + chunkSpan * 0.8,
+                                stage: "RIFE 切镜保护",
+                                detail: "识别 \(sceneCutPairPositions.count) 处硬切，已替换 \(protectedFrameCount) 张跨镜中间帧",
+                                kind: .log
+                            ))
+                        }
+                        if framePlan.discardedTrailingFrameCount > 0 {
+                            try removeTrailingFrames(
+                                in: interpolatedFrames,
+                                generatedFrameCount: framePlan.generatedFrameCount,
+                                count: framePlan.discardedTrailingFrameCount
+                            )
+                        }
+                        let retainedFrameCount = countFrames(in: interpolatedFrames)
+                        guard retainedFrameCount == framePlan.retainedFrameCount else {
+                            throw ProcessorError.outputValidationFailed(
+                                "RIFE 分段边界裁剪异常：应保留 \(framePlan.retainedFrameCount)，实际为 \(retainedFrameCount)"
+                            )
+                        }
+                        if processedFrames != sourceFrames { try? FileManager.default.removeItem(at: processedFrames) }
+                        processedFrames = interpolatedFrames
+                        processedFrameCount = retainedFrameCount
+                    }
+                }
+
+                let outputFrameCount = processedFrameCount
+                guard outputFrameCount > 0 else { throw ProcessorError.noFrames }
+                let segmentURL = segmentsDirectory.appendingPathComponent(segmentName(chunkIndex))
+                let temporarySegmentURL = segmentsDirectory.appendingPathComponent(".segment_\(String(format: "%05d", chunkIndex))-\(UUID().uuidString).tmp.\(encoder.segmentExtension)")
+                currentTemporarySegmentURL = temporarySegmentURL
+                progress(ProgressUpdate(
+                    fraction: chunkBase + chunkSpan * 0.82,
+                    stage: "编码视频 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                    detail: encoder.title
+                ))
+                _ = try await runner.run(
+                    executable: ffmpeg,
+                    arguments: encodeArguments(
+                        frames: processedFrames, fps: targetFPS, encoder: encoder, resizeFilter: encodeResizeFilter,
+                        source: probe.source, output: temporarySegmentURL
+                    ),
+                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                    onOutput: ffmpegProgressForwarder(
+                        start: chunkBase + chunkSpan * 0.82,
+                        end: chunkBase + chunkSpan * 0.89,
+                        stage: "编码视频 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                        expectedFrameCount: outputFrameCount,
+                        progress: progress
+                    )
+                )
+                let encodedProbe = try await self.probe(temporarySegmentURL, ffprobe: ffprobe)
+                guard !encodedProbe.frameCountIsReported || encodedProbe.frameCount == outputFrameCount else {
+                    throw ProcessorError.outputValidationFailed("视频分段帧数不完整：应为 \(outputFrameCount)，实际为 \(encodedProbe.frameCount)")
+                }
+                guard let byteCount = VideoSegmentCheckpointStore.byteCount(of: temporarySegmentURL), byteCount > 0 else {
+                    throw ProcessorError.outputValidationFailed("视频分段为空：第 \(chunkIndex + 1) 段")
+                }
+                try DurableFileSystem.synchronize(temporarySegmentURL, level: .full)
+                if FileManager.default.fileExists(atPath: segmentURL.path) { try FileManager.default.removeItem(at: segmentURL) }
+                try DurableFileSystem.rename(temporarySegmentURL, to: segmentURL)
+                currentTemporarySegmentURL = nil
+                try DurableFileSystem.synchronizeDirectory(segmentsDirectory)
+                var committedContextSHA256: String?
+                if let pendingContextTemporary, let pendingContextRelativePath {
+                    let committedContext = workRoot.appendingPathComponent(pendingContextRelativePath)
+                    try DurableFileSystem.synchronize(pendingContextTemporary, level: .full)
+                    if FileManager.default.fileExists(atPath: committedContext.path) { try FileManager.default.removeItem(at: committedContext) }
+                    try DurableFileSystem.rename(pendingContextTemporary, to: committedContext)
+                currentTemporaryContextURL = nil
+                    try DurableFileSystem.synchronizeDirectory(workRoot)
+                    committedContextSHA256 = try VideoSegmentTaskSignature.fingerprint(of: committedContext).headTailSHA256
+                }
+                if var saved = checkpoint {
+                    try saved.append(VideoSegmentCheckpointRecord(
+                        index: chunkIndex,
+                        relativePath: "segments/" + segmentURL.lastPathComponent,
+                        frameCount: outputFrameCount,
+                        byteCount: byteCount,
+                        sourceFrameCount: sourceCount,
+                        contextRelativePath: pendingContextRelativePath,
+                        contextSHA256: committedContextSHA256,
+                        trailingSceneSignature: chunkTrailingSceneSignature,
+                        encoderIdentifier: encoder.identifier
+                    ))
+                    try VideoSegmentCheckpointStore.save(saved, in: workRoot)
+                    checkpoint = saved
+                }
+                totalOutputFrames += outputFrameCount
+                segmentURLs.append(segmentURL)
+                do {
+                    try FileManager.default.removeItem(at: chunkDirectory)
+                    progress(ProgressUpdate(
+                        fraction: chunkBase + chunkSpan * 0.9,
+                        stage: "临时空间保护",
+                        detail: "分段 \(chunkIndex + 1)/\(plan.chunkCount) 临时帧已释放",
+                        kind: .log
+                    ))
+                } catch {
+                    progress(ProgressUpdate(
+                        fraction: chunkBase + chunkSpan * 0.9,
+                        stage: "临时空间保护",
+                        detail: "分段 \(chunkIndex + 1)/\(plan.chunkCount) 无法立即清理，将在任务结束时重试：\(error.localizedDescription)",
+                        kind: .log
+                    ))
+                }
+            }
+        } catch let error as ProcessorError {
+            if case .outputValidationFailed = error, segmentResumeEnabled, var saved = checkpoint {
+                // Keep the already verified prefix. The failed chunk is the
+                // only one that needs another attempt, and any stale output
+                // or leading context for that chunk must not be trusted.
+                try? VideoSegmentCheckpointStore.removeRecordsAndFiles(
+                    after: currentChunkIndex,
+                    in: workRoot,
+                    checkpoint: &saved
+                )
+                try? FileManager.default.removeItem(
+                    at: segmentsDirectory.appendingPathComponent(segmentName(currentChunkIndex))
+                )
+                if let currentTemporarySegmentURL {
+                    try? FileManager.default.removeItem(at: currentTemporarySegmentURL)
+                }
+                if let currentTemporaryContextURL {
+                    try? FileManager.default.removeItem(at: currentTemporaryContextURL)
+                }
+                try? FileManager.default.removeItem(at: contextURL(for: currentChunkIndex))
+                checkpoint = saved
+                retainCheckpoint = true
+            } else {
+                retainCheckpoint = segmentResumeEnabled && Self.shouldRetainVideoCheckpoint(for: error)
+            }
+            if case .outputValidationFailed = error, segmentResumeEnabled, retainCheckpoint {
+                progress(ProgressUpdate(
+                    fraction: 0,
+                    stage: "分段校验失败",
+                    detail: "第 \(currentChunkIndex + 1) 段会重做，前面已完成的分段会保留",
+                    kind: .log
+                ))
+            }
+            throw error
+        } catch {
+            retainCheckpoint = segmentResumeEnabled && Self.shouldRetainVideoCheckpoint(for: error)
+            throw error
+        }
+        do {
+            try checkCancellation()
+            let outputDuration = Double(totalOutputFrames) / targetFPS
+            let preserveOutputMetadata = options.preserveMetadata
+            let outputTimecode: String? = {
+                guard preserveOutputMetadata, !slowMotion, let sourceTimecode = probe.source.timecode else { return nil }
+                let frameOffset = window?.firstFrame ?? 0
+                return VideoTimecode.convert(sourceTimecode, sourceFPS: probe.fps, targetFPS: targetFPS, frameOffset: frameOffset)
+            }()
+            if preserveOutputMetadata, probe.source.timecode != nil, slowMotion {
+                progress(ProgressUpdate(fraction: 0.91, stage: "时间码", detail: "慢动作不写入原片时间码", kind: .log))
+            } else if preserveOutputMetadata, !slowMotion, probe.source.timecode != nil, outputTimecode == nil {
+                progress(ProgressUpdate(fraction: 0.91, stage: "时间码", detail: "原片时间码无法按当前帧率换算，成品不写入", kind: .log))
+            }
+            // Slow motion keeps no sound, subtitles or chapters to cut.
+            var companion: VideoRangeCompanion?
+            if let window, !slowMotion {
+                companion = try await makeVideoRangeCompanion(
+                    input: input,
+                    probe: wholeProbe,
+                    window: window,
+                    duration: Double(extractedSourceFrames) / probe.fps,
+                    subtitleTracks: subtitleTracksForMux,
+                    attachments: attachmentsForMux,
+                    keepsChapters: preserveOutputMetadata,
+                    workRoot: workRoot,
+                    ffmpeg: ffmpeg,
+                    ffprobe: ffprobe,
                     progress: progress
                 )
-                let upscaledCount = countFrames(in: upscaledFrames)
-                guard upscaledCount == sourceCount else {
-                    throw ProcessorError.outputValidationFailed(
-                        "AI 超分帧数不完整：应为 \(sourceCount)，实际为 \(upscaledCount)"
-                    )
+                subtitleTracksForMux = companion?.probe.subtitleTracks ?? []
+                attachmentsForMux = companion?.probe.attachments ?? []
+            }
+            let needsMux = outputContainer == .mkv || (!slowMotion && probe.hasAudio) || preserveOutputMetadata || !coverArtsForMux.isEmpty || (preserveSubtitles && (!subtitleTracksForMux.isEmpty || !attachmentsForMux.isEmpty))
+            let videoStartOffset = Self.muxVideoStartOffset(for: probe, preservesSubtitles: preserveSubtitles && !subtitleTracksForMux.isEmpty)
+            let finalTemporary = workRoot.appendingPathComponent("final.\(outputContainer.fileExtension)")
+            let audioPlan = slowMotion ? [] : Self.audioMuxPlan(for: probe, bitrate: options.videoQuality.audioBitrate, container: outputContainer, videoCodec: options.videoCodec)
+            let muxStage = slowMotion && probe.hasAudio ? "移除原声并保留媒体信息" : (probe.hasAudio ? "合并原始音轨" : "保留媒体信息")
+            let muxDetail: String
+            if slowMotion && probe.hasAudio {
+                muxDetail = "慢动作不拉长原声，成品不带音轨"
+            } else if probe.hasAudio {
+                let copied = audioPlan.filter(\.copiesSource).count
+                let converted = audioPlan.count - copied
+                switch (copied, converted) {
+                case (_, 0): muxDetail = "原样保留全部 \(copied) 条兼容音轨"
+                case (0, _): muxDetail = "\(converted) 条音轨按需转换为 AAC"
+                default: muxDetail = "\(copied) 条兼容音轨原样保留，\(converted) 条转换为 AAC"
                 }
-                processedFrames = upscaledFrames
-                processedFrameCount = upscaledCount
-                try? FileManager.default.removeItem(at: sourceFrames)
+            } else {
+                muxDetail = "复制来源元数据与章节"
+            }
 
-                if requiresResize {
-                    try checkCancellation()
-                    try FileManager.default.createDirectory(at: resizedFrames, withIntermediateDirectories: true)
+            if segmentURLs.count == 1, let onlySegment = segmentURLs.first {
+                progress(ProgressUpdate(
+                    fraction: needsMux ? 0.96 : 0.98,
+                    stage: "准备视频成品",
+                    detail: "单分段直接复用，跳过无损合并",
+                    kind: .log
+                ))
+                if needsMux {
+                    progress(ProgressUpdate(fraction: 0.965, stage: muxStage, detail: muxDetail))
+                    _ = try await runner.run(
+                        executable: ffmpeg,
+                        arguments: videoMuxArguments(
+                            videoInputArguments: ["-i", onlySegment.path],
+                            originalInput: input,
+                            rangeCompanion: companion?.url,
+                            outputDuration: outputDuration,
+                            videoStartOffset: videoStartOffset,
+                            audioPlan: audioPlan,
+                            preserveMetadata: preserveOutputMetadata,
+                            preserveChapters: !slowMotion && (window == nil || companion != nil),
+                            preserveSubtitles: preserveSubtitles,
+                            outputContainer: outputContainer,
+                            outputFrameRate: targetFPS,
+                            videoCodec: options.videoCodec,
+                            subtitleTracks: subtitleTracksForMux,
+                            attachments: attachmentsForMux,
+                            coverArts: coverArtsForMux,
+                            coverInput: 1,
+                            timecode: outputTimecode,
+                            clearTimecode: slowMotion,
+                            includeAudio: !slowMotion && probe.hasAudio,
+                            output: finalTemporary
+                        ),
+                        maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                        onOutput: ffmpegProgressForwarder(
+                            start: 0.965,
+                            end: 0.98,
+                            stage: muxStage,
+                            expectedDuration: outputDuration + videoStartOffset,
+                            progress: progress
+                        )
+                    )
+                } else {
+                    try FileManager.default.moveItem(at: onlySegment, to: finalTemporary)
+                }
+            } else {
+                let manifest = segmentsDirectory.appendingPathComponent("segments.txt")
+                let manifestText = segmentURLs.map { "file '\($0.lastPathComponent)'" }.joined(separator: "\n") + "\n"
+                try manifestText.write(to: manifest, atomically: true, encoding: .utf8)
+                if needsMux {
+                    let combinedStage = probe.hasAudio ? "合并分段与原始音轨" : "合并分段并保留媒体信息"
                     progress(ProgressUpdate(
-                        fraction: chunkBase + chunkSpan * 0.53,
-                        stage: "生成目标倍率 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                        detail: "原生 \(inferenceScale)x 推理 → 高质量 \(options.scale)x"
+                        fraction: 0.93,
+                        stage: combinedStage,
+                        detail: "共 \(segmentURLs.count) 段 · \(muxDetail)"
                     ))
+                    _ = try await runner.run(
+                        executable: ffmpeg,
+                        arguments: videoMuxArguments(
+                            videoInputArguments: ["-f", "concat", "-safe", "0", "-i", manifest.path],
+                            originalInput: input,
+                            rangeCompanion: companion?.url,
+                            outputDuration: outputDuration,
+                            videoStartOffset: videoStartOffset,
+                            audioPlan: audioPlan,
+                            preserveMetadata: preserveOutputMetadata,
+                            preserveChapters: !slowMotion && (window == nil || companion != nil),
+                            preserveSubtitles: preserveSubtitles,
+                            outputContainer: outputContainer,
+                            outputFrameRate: targetFPS,
+                            videoCodec: options.videoCodec,
+                            subtitleTracks: subtitleTracksForMux,
+                            attachments: attachmentsForMux,
+                            coverArts: coverArtsForMux,
+                            coverInput: 1,
+                            timecode: outputTimecode,
+                            clearTimecode: slowMotion,
+                            includeAudio: !slowMotion && probe.hasAudio,
+                            output: finalTemporary
+                        ),
+                        currentDirectory: segmentsDirectory,
+                        maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                        onOutput: ffmpegProgressForwarder(
+                            start: 0.93,
+                            end: 0.98,
+                            stage: combinedStage,
+                            expectedDuration: outputDuration + videoStartOffset,
+                            progress: progress
+                        )
+                    )
+                } else {
+                    progress(ProgressUpdate(fraction: 0.93, stage: "合并视频分段", detail: "共 \(segmentURLs.count) 段"))
                     _ = try await runner.run(
                         executable: ffmpeg,
                         arguments: [
                             "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
-                            "-i", Self.frameSequencePattern(in: upscaledFrames),
-                            "-vf", resizeFilter(from: inferenceScale, to: options.scale),
-                            "-compression_level", String(Self.intermediatePNGCompressionLevel),
-                            Self.frameSequencePattern(in: resizedFrames),
+                            "-f", "concat", "-safe", "0", "-i", manifest.path,
+                            "-c", "copy", finalTemporary.path,
                         ],
+                        currentDirectory: segmentsDirectory,
                         maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                         onOutput: ffmpegProgressForwarder(
-                            start: chunkBase + chunkSpan * 0.53,
-                            end: chunkBase + chunkSpan * 0.59,
-                            stage: "生成目标倍率 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                            expectedFrameCount: sourceCount,
+                            start: 0.93,
+                            end: 0.98,
+                            stage: "合并视频分段",
+                            expectedDuration: outputDuration,
                             progress: progress
                         )
                     )
-                    let resizedCount = countFrames(in: resizedFrames)
-                    guard resizedCount == sourceCount else {
-                        throw ProcessorError.outputValidationFailed(
-                            "目标倍率帧数不完整：应为 \(sourceCount)，实际为 \(resizedCount)"
-                        )
-                    }
-                    try? FileManager.default.removeItem(at: upscaledFrames)
-                    processedFrames = resizedFrames
-                    processedFrameCount = resizedCount
                 }
             }
-
-            if interpolationEnabled {
-                let sourceFrameCount = processedFrameCount
-                let hasFollowingChunk = chunkIndex + 1 < plan.chunkCount
-                let trailingSourceFrame = hasFollowingChunk
-                    ? try frame(numbered: sourceFrameCount, in: processedFrames)
-                    : nil
-                let hasLeadingContext = FileManager.default.fileExists(atPath: interpolationContext.path)
-                if options.interpolationSettings.engine == .system {
-                    if hasLeadingContext {
-                        try stageBatchInput(from: interpolationContext, to: processedFrames.appendingPathComponent("00000000.png"))
-                        try FileManager.default.removeItem(at: interpolationContext)
-                    }
-                    if let trailingSourceFrame {
-                        try stageBatchInput(from: trailingSourceFrame, to: interpolationContext)
-                    }
-                    // From the context frame up to this chunk's last frame,
-                    // which the next chunk takes over as its own context.
-                    let ownedFrameCount = sourceFrameCount
-                        + (hasLeadingContext ? 1 : 0) - (hasFollowingChunk ? 1 : 0)
-                    let timelineFirstFrame = hasLeadingContext ? chunk.firstFrame - 1 : chunk.firstFrame
-                    // The last chunk ends the video at the frames that exist,
-                    // whatever count the container reported.
-                    let extractedTotal = chunk.firstFrame + sourceFrameCount
-                    let sourceTotal = hasFollowingChunk
-                        ? max(probe.frameCountIsReported ? probe.frameCount : Int((probe.duration * probe.fps).rounded()), extractedTotal + 1)
-                        : extractedTotal
-                    guard let timeline = InterpolationTimelinePlan(
-                        sourceFrameCount: sourceTotal,
-                        sourceFrameRate: probe.fps,
-                        targetFrameRate: generationFPS,
-                        chunkFirstFrame: timelineFirstFrame,
-                        chunkFrameCount: ownedFrameCount
-                    ) else {
-                        throw ProcessorError.outputValidationFailed("无法建立系统补帧时间计划")
-                    }
-                    try FileManager.default.createDirectory(at: interpolatedFrames, withIntermediateDirectories: true)
-                    let interpolationStart = mode.performsUpscale ? 0.6 : 0.22
-                    progress(ProgressUpdate(
-                        fraction: chunkBase + chunkSpan * interpolationStart,
-                        stage: "系统补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                        detail: String(format: "%.3f → %.3f FPS", probe.fps, targetFPS)
-                    ))
-                    try await SystemFrameRateConversionRunner(processor: self).interpolate(
-                        input: processedFrames,
-                        output: interpolatedFrames,
-                        sourceFrameCount: sourceFrameCount,
-                        sourceFrameRate: probe.fps,
-                        targetFrameRate: generationFPS,
-                        chunkFirstFrame: chunk.firstFrame,
-                        totalSourceFrameCount: sourceTotal,
-                        hasLeadingContext: hasLeadingContext,
-                        ownedFrameCount: ownedFrameCount,
-                        onFrame: { completed, total in
-                            let percent = Double(completed) / Double(max(1, total))
-                            progress(ProgressUpdate(
-                                fraction: chunkBase + chunkSpan * (interpolationStart + (0.8 - interpolationStart) * percent),
-                                stage: "系统补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                                detail: "\(Int((percent * 100).rounded()))% · 已生成 \(completed)/\(total) 帧"
-                            ))
-                        },
-                        protectedPairPositions: Set(sceneCutPairPositions),
-                        timelineFirstFrame: timelineFirstFrame
-                    )
-                    let interpolatedCount = countFrames(in: interpolatedFrames)
-                    guard interpolatedCount == timeline.outputFrameCount else {
-                        throw ProcessorError.outputValidationFailed("系统补帧数量不完整：应为 \(timeline.outputFrameCount)，实际为 \(interpolatedCount)")
-                    }
-                    if !sceneCutPairPositions.isEmpty {
-                        progress(ProgressUpdate(
-                            fraction: chunkBase + chunkSpan * 0.8,
-                            stage: "系统补帧切镜保护",
-                            detail: "识别 \(sceneCutPairPositions.count) 处硬切，生成时跳过跨镜中间帧",
-                            kind: .log
-                        ))
-                    }
-                    if processedFrames != sourceFrames { try? FileManager.default.removeItem(at: processedFrames) }
-                    processedFrames = interpolatedFrames
-                    processedFrameCount = interpolatedCount
-                } else {
-                    guard let rife = tools.rife, let rifeModel = tools.rifeModel else { throw ProcessorError.missingTools("缺少 RIFE") }
-                    if hasLeadingContext {
-                        let leadingFrame = processedFrames.appendingPathComponent("00000000.png")
-                        guard !FileManager.default.fileExists(atPath: leadingFrame.path) else {
-                            throw ProcessorError.outputValidationFailed(
-                                "RIFE 分段上下文与现有帧编号冲突：\(leadingFrame.lastPathComponent)"
-                            )
-                        }
-                        try stageBatchInput(from: interpolationContext, to: leadingFrame)
-                        try FileManager.default.removeItem(at: interpolationContext)
-                    }
-                    if let trailingSourceFrame {
-                        try stageBatchInput(from: trailingSourceFrame, to: interpolationContext)
-                    }
-                    guard sceneAnalysisHadLeadingContext == hasLeadingContext else {
-                        throw ProcessorError.outputValidationFailed("切镜分析与 RIFE 分段上下文不一致")
-                    }
-                    guard let framePlan = Self.interpolationChunkFramePlan(
-                        sourceFrameCount: sourceFrameCount,
-                        interpolationFactor: rifeGenerationFactor,
-                        hasLeadingContext: hasLeadingContext,
-                        hasFollowingChunk: hasFollowingChunk
-                    ) else {
-                        throw ProcessorError.outputValidationFailed("无法建立 RIFE 分段连续性计划")
-                    }
-                    try FileManager.default.createDirectory(at: interpolatedFrames, withIntermediateDirectories: true)
-                    progress(ProgressUpdate(
-                        fraction: chunkBase + chunkSpan * (mode.performsUpscale ? 0.6 : 0.22),
-                        stage: "RIFE 补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                        detail: "\(rifeGenerationFactor)x 帧率"
-                    ))
-                    if hasLeadingContext || hasFollowingChunk {
-                        progress(ProgressUpdate(
-                            fraction: chunkBase + chunkSpan * (mode.performsUpscale ? 0.6 : 0.22),
-                            stage: "RIFE 分段连续性",
-                            detail: "保留相邻帧上下文，避免边界停顿或跳帧",
-                            kind: .log
-                        ))
-                    }
-                    _ = try await runner.run(
-                        executable: rife,
-                        arguments: Self.rifeArguments(
-                            input: processedFrames,
-                            output: interpolatedFrames,
-                            generatedFrameCount: framePlan.generatedFrameCount,
-                            model: rifeModel
-                        ),
-                        maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                        onOutput: rifeProgressForwarder(
-                            start: chunkBase + chunkSpan * (mode.performsUpscale ? 0.6 : 0.22),
-                            end: chunkBase + chunkSpan * 0.8,
-                            stage: "RIFE 补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                            generatedFrameCount: framePlan.generatedFrameCount,
-                            progress: progress
-                        )
-                    )
-                    let interpolatedCount = countFrames(in: interpolatedFrames)
-                    guard interpolatedCount == framePlan.generatedFrameCount else {
-                        throw ProcessorError.outputValidationFailed(
-                            "RIFE 补帧数量不完整：应为 \(framePlan.generatedFrameCount)，实际为 \(interpolatedCount)"
-                        )
-                    }
-                    if !sceneCutPairPositions.isEmpty {
-                        let protectedFrameCount = try replaceInterpolationFramesAtSceneCuts(
-                            pairStartPositions: sceneCutPairPositions,
-                            sourceFrames: processedFrames,
-                            outputFrames: interpolatedFrames,
-                            hasLeadingContext: hasLeadingContext,
-                            framePlan: framePlan,
-                            interpolationFactor: rifeGenerationFactor
-                        )
-                        progress(ProgressUpdate(
-                            fraction: chunkBase + chunkSpan * 0.8,
-                            stage: "RIFE 切镜保护",
-                            detail: "识别 \(sceneCutPairPositions.count) 处硬切，已替换 \(protectedFrameCount) 张跨镜中间帧",
-                            kind: .log
-                        ))
-                    }
-                    if framePlan.discardedTrailingFrameCount > 0 {
-                        try removeTrailingFrames(
-                            in: interpolatedFrames,
-                            generatedFrameCount: framePlan.generatedFrameCount,
-                            count: framePlan.discardedTrailingFrameCount
-                        )
-                    }
-                    let retainedFrameCount = countFrames(in: interpolatedFrames)
-                    guard retainedFrameCount == framePlan.retainedFrameCount else {
-                        throw ProcessorError.outputValidationFailed(
-                            "RIFE 分段边界裁剪异常：应保留 \(framePlan.retainedFrameCount)，实际为 \(retainedFrameCount)"
-                        )
-                    }
-                    if processedFrames != sourceFrames { try? FileManager.default.removeItem(at: processedFrames) }
-                    processedFrames = interpolatedFrames
-                    processedFrameCount = retainedFrameCount
-                }
-            }
-
-            let outputFrameCount = processedFrameCount
-            guard outputFrameCount > 0 else { throw ProcessorError.noFrames }
-            totalOutputFrames += outputFrameCount
-            let segmentURL = segmentsDirectory.appendingPathComponent(String(format: "segment_%05d.mp4", chunkIndex))
-            progress(ProgressUpdate(
-                fraction: chunkBase + chunkSpan * 0.82,
-                stage: "编码视频 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                detail: encoder.title
-            ))
-            _ = try await runner.run(
-                executable: ffmpeg,
-                arguments: encodeArguments(
-                    frames: processedFrames, fps: targetFPS, encoder: encoder, resizeFilter: encodeResizeFilter,
-                    source: probe.source, output: segmentURL
-                ),
-                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                onOutput: ffmpegProgressForwarder(
-                    start: chunkBase + chunkSpan * 0.82,
-                    end: chunkBase + chunkSpan * 0.89,
-                    stage: "编码视频 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                    expectedFrameCount: outputFrameCount,
-                    progress: progress
-                )
-            )
-            segmentURLs.append(segmentURL)
+            progress(ProgressUpdate(fraction: 0.985, stage: "校验输出", detail: "检查分辨率、帧数、音画时序、黑帧和冻结"))
             do {
-                try FileManager.default.removeItem(at: chunkDirectory)
-                progress(ProgressUpdate(
-                    fraction: chunkBase + chunkSpan * 0.9,
-                    stage: "临时空间保护",
-                    detail: "分段 \(chunkIndex + 1)/\(plan.chunkCount) 临时帧已释放",
-                    kind: .log
-                ))
+                try await validateVideoOutput(
+                    finalTemporary,
+                    input: companion?.url ?? input,
+                    inputProbe: companion?.probe ?? probe,
+                    expectedScale: outputScale,
+                    expectedFPS: targetFPS,
+                    expectedFrameCount: totalOutputFrames,
+                    slowMotionFactor: slowMotion ? options.interpolationSettings.slowMotionFactor : 1,
+                    outputContainer: outputContainer,
+                    expectedSubtitleTracks: preserveSubtitles ? subtitleTracksForMux : [],
+                    expectedChapterCount: preserveOutputMetadata && !slowMotion ? (companion?.probe ?? probe).chapterCount : 0,
+                    expectedAttachmentCount: outputContainer == .mkv ? attachmentsForMux.count : 0,
+                    expectedCoverCount: outputContainer == .mov ? 0 : coverArtsForMux.count,
+                    expectedVideoCodec: options.videoCodec,
+                    expectedTimecode: outputTimecode,
+                    preservesSubtitles: preserveSubtitles,
+                    expectedVideoDuration: slowMotion || window != nil ? outputDuration : (probe.hasAudio ? probe.duration : outputDuration),
+                    rangePictures: window.map {
+                        VideoRangePictures(
+                            source: input,
+                            seek: rangeStartTime($0, in: wholeProbe) - wholeProbe.containerStartTime,
+                            start: Double($0.firstFrame) / wholeProbe.fps
+                        )
+                    },
+                    ffmpeg: ffmpeg,
+                    ffprobe: ffprobe
+                )
+            } catch let error as ProcessorError {
+                retainCheckpoint = segmentResumeEnabled && Self.shouldRetainVideoCheckpoint(for: error)
+                throw error
             } catch {
+                retainCheckpoint = segmentResumeEnabled && Self.shouldRetainVideoCheckpoint(for: error)
+                throw error
+            }
+            let committedOutput = try commitValidatedOutput(
+                stagedOutput: finalTemporary,
+                preferredDestination: output,
+                input: input,
+                recoveryCheckpointHandler: recoveryCheckpointHandler
+            )
+            retainCheckpoint = false
+            applyPreservedFileDates(output: committedOutput, input: input, options: options, progress: progress)
+            progress(ProgressUpdate(
+                fraction: 1,
+                stage: "已完成",
+                detail: committedOutput.path,
+                kind: .completedFile,
+                input: input
+            ))
+            return committedOutput
+        } catch {
+            retainCheckpoint = segmentResumeEnabled && Self.shouldRetainVideoCheckpoint(for: error)
+            if segmentResumeEnabled, !retainCheckpoint {
                 progress(ProgressUpdate(
-                    fraction: chunkBase + chunkSpan * 0.9,
-                    stage: "临时空间保护",
-                    detail: "分段 \(chunkIndex + 1)/\(plan.chunkCount) 无法立即清理，将在任务结束时重试：\(error.localizedDescription)",
+                    fraction: 0,
+                    stage: "续做进度已清理",
+                    detail: "成品没有通过验收。请重新运行任务，程序会从头重做分段",
                     kind: .log
                 ))
             }
+            throw error
         }
+    }
 
-        try checkCancellation()
-        let outputDuration = Double(totalOutputFrames) / targetFPS
-        let preserveOutputMetadata = options.preserveMetadata
-        // Slow motion keeps no sound, subtitles or chapters to cut.
-        var companion: VideoRangeCompanion?
-        if let window, !slowMotion {
-            companion = try await makeVideoRangeCompanion(
-                input: input,
-                probe: wholeProbe,
-                window: window,
-                duration: Double(extractedSourceFrames) / probe.fps,
-                subtitleTracks: subtitleTracksForMux,
-                attachments: attachmentsForMux,
-                keepsChapters: preserveOutputMetadata,
-                workRoot: workRoot,
-                ffmpeg: ffmpeg,
-                ffprobe: ffprobe,
-                progress: progress
-            )
-            subtitleTracksForMux = companion?.probe.subtitleTracks ?? []
-            attachmentsForMux = companion?.probe.attachments ?? []
-        }
-        let needsMux = outputContainer == .mkv || (!slowMotion && probe.hasAudio) || preserveOutputMetadata || (preserveSubtitles && (!subtitleTracksForMux.isEmpty || !attachmentsForMux.isEmpty))
-        let videoStartOffset = Self.muxVideoStartOffset(for: probe, preservesSubtitles: preserveSubtitles && !subtitleTracksForMux.isEmpty)
-        let finalTemporary = workRoot.appendingPathComponent("final.\(outputContainer.fileExtension)")
-        let audioPlan = slowMotion ? [] : Self.audioMuxPlan(for: probe, bitrate: options.videoQuality.audioBitrate, container: outputContainer)
-        let muxStage = slowMotion && probe.hasAudio ? "移除原声并保留媒体信息" : (probe.hasAudio ? "合并原始音轨" : "保留媒体信息")
-        let muxDetail: String
-        if slowMotion && probe.hasAudio {
-            muxDetail = "慢动作不拉长原声，成品不带音轨"
-        } else if probe.hasAudio {
-            let copied = audioPlan.filter(\.copiesSource).count
-            let converted = audioPlan.count - copied
-            switch (copied, converted) {
-            case (_, 0): muxDetail = "原样保留全部 \(copied) 条兼容音轨"
-            case (0, _): muxDetail = "\(converted) 条音轨按需转换为 AAC"
-            default: muxDetail = "\(copied) 条兼容音轨原样保留，\(converted) 条转换为 AAC"
+    /// Writes each cover picture to its own file. A cover that cannot be read
+    /// is left out and reported; it is not worth the whole video.
+    private func extractCoverArts(
+        _ covers: [VideoCoverArtInfo], from input: URL, to directory: URL, ffmpeg: URL,
+        progress: @escaping ProgressHandler
+    ) async throws -> [VideoCoverArtInfo] {
+        var extracted: [VideoCoverArtInfo] = []
+        for (index, cover) in covers.enumerated() {
+            // The name in the source file is not ours to build a path from.
+            let path = directory.appendingPathComponent("cover-\(index).\(cover.fileExtension)")
+            let arguments = cover.isAttachment
+                ? ["-hide_banner", "-loglevel", "error", "-y", "-dump_attachment:\(cover.streamIndex)", path.path, "-i", input.path]
+                : ["-hide_banner", "-loglevel", "error", "-y", "-i", input.path, "-map", "0:\(cover.streamIndex)", "-frames:v", "1", "-c", "copy", "-f", "image2", "-update", "1", path.path]
+            do {
+                _ = try await runner.run(executable: ffmpeg, arguments: arguments, maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes)
+            } catch ProcessorError.processFailed {}
+            guard let size = try? path.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 else {
+                progress(ProgressUpdate(fraction: 0.004, stage: "封面图", detail: "第 \(index + 1) 张封面图无法读取，已略过", kind: .log))
+                continue
             }
-        } else {
-            muxDetail = "复制来源元数据与章节"
+            var updated = cover
+            updated.sourceURL = path
+            extracted.append(updated)
         }
-
-        if segmentURLs.count == 1, let onlySegment = segmentURLs.first {
-            progress(ProgressUpdate(
-                fraction: needsMux ? 0.96 : 0.98,
-                stage: "准备视频成品",
-                detail: "单分段直接复用，跳过无损合并",
-                kind: .log
-            ))
-            if needsMux {
-                progress(ProgressUpdate(fraction: 0.965, stage: muxStage, detail: muxDetail))
-                _ = try await runner.run(
-                    executable: ffmpeg,
-                    arguments: videoMuxArguments(
-                        videoInputArguments: ["-i", onlySegment.path],
-                        originalInput: input,
-                        rangeCompanion: companion?.url,
-                        outputDuration: outputDuration,
-                        videoStartOffset: videoStartOffset,
-                        audioPlan: audioPlan,
-                        preserveMetadata: preserveOutputMetadata,
-                        preserveChapters: !slowMotion && (window == nil || companion != nil),
-                        preserveSubtitles: preserveSubtitles,
-                        outputContainer: outputContainer,
-                        outputFrameRate: targetFPS,
-                        subtitleTracks: subtitleTracksForMux,
-                        attachments: attachmentsForMux,
-                        includeAudio: !slowMotion && probe.hasAudio,
-                        output: finalTemporary
-                    ),
-                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                    onOutput: ffmpegProgressForwarder(
-                        start: 0.965,
-                        end: 0.98,
-                        stage: muxStage,
-                        expectedDuration: outputDuration + videoStartOffset,
-                        progress: progress
-                    )
-                )
-            } else {
-                try FileManager.default.moveItem(at: onlySegment, to: finalTemporary)
-            }
-        } else {
-            let manifest = segmentsDirectory.appendingPathComponent("segments.txt")
-            let manifestText = segmentURLs.map { "file '\($0.lastPathComponent)'" }.joined(separator: "\n") + "\n"
-            try manifestText.write(to: manifest, atomically: true, encoding: .utf8)
-            if needsMux {
-                let combinedStage = probe.hasAudio ? "合并分段与原始音轨" : "合并分段并保留媒体信息"
-                progress(ProgressUpdate(
-                    fraction: 0.93,
-                    stage: combinedStage,
-                    detail: "共 \(segmentURLs.count) 段 · \(muxDetail)"
-                ))
-                _ = try await runner.run(
-                    executable: ffmpeg,
-                    arguments: videoMuxArguments(
-                        videoInputArguments: ["-f", "concat", "-safe", "0", "-i", manifest.path],
-                        originalInput: input,
-                        rangeCompanion: companion?.url,
-                        outputDuration: outputDuration,
-                        videoStartOffset: videoStartOffset,
-                        audioPlan: audioPlan,
-                        preserveMetadata: preserveOutputMetadata,
-                        preserveChapters: !slowMotion && (window == nil || companion != nil),
-                        preserveSubtitles: preserveSubtitles,
-                        outputContainer: outputContainer,
-                        outputFrameRate: targetFPS,
-                        subtitleTracks: subtitleTracksForMux,
-                        attachments: attachmentsForMux,
-                        includeAudio: !slowMotion && probe.hasAudio,
-                        output: finalTemporary
-                    ),
-                    currentDirectory: segmentsDirectory,
-                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                    onOutput: ffmpegProgressForwarder(
-                        start: 0.93,
-                        end: 0.98,
-                        stage: combinedStage,
-                        expectedDuration: outputDuration + videoStartOffset,
-                        progress: progress
-                    )
-                )
-            } else {
-                progress(ProgressUpdate(fraction: 0.93, stage: "合并视频分段", detail: "共 \(segmentURLs.count) 段"))
-                _ = try await runner.run(
-                    executable: ffmpeg,
-                    arguments: [
-                        "-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y",
-                        "-f", "concat", "-safe", "0", "-i", manifest.path,
-                        "-c", "copy", finalTemporary.path,
-                    ],
-                    currentDirectory: segmentsDirectory,
-                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                    onOutput: ffmpegProgressForwarder(
-                        start: 0.93,
-                        end: 0.98,
-                        stage: "合并视频分段",
-                        expectedDuration: outputDuration,
-                        progress: progress
-                    )
-                )
-            }
-        }
-        progress(ProgressUpdate(fraction: 0.985, stage: "校验输出", detail: "检查分辨率、帧数、音画时序、黑帧和冻结"))
-        try await validateVideoOutput(
-            finalTemporary,
-            input: companion?.url ?? input,
-            inputProbe: companion?.probe ?? probe,
-            expectedScale: outputScale,
-            expectedFPS: targetFPS,
-            expectedFrameCount: totalOutputFrames,
-            slowMotionFactor: slowMotion ? options.interpolationSettings.slowMotionFactor : 1,
-            outputContainer: outputContainer,
-            expectedSubtitleTracks: preserveSubtitles ? subtitleTracksForMux : [],
-            expectedChapterCount: preserveOutputMetadata && !slowMotion ? (companion?.probe ?? probe).chapterCount : 0,
-            expectedAttachmentCount: preserveSubtitles && outputContainer == .mkv ? attachmentsForMux.count : 0,
-            preservesSubtitles: preserveSubtitles,
-            expectedVideoDuration: slowMotion || window != nil ? outputDuration : (probe.hasAudio ? probe.duration : outputDuration),
-            rangePictures: window.map {
-                VideoRangePictures(
-                    source: input,
-                    seek: rangeStartTime($0, in: wholeProbe) - wholeProbe.containerStartTime,
-                    start: Double($0.firstFrame) / wholeProbe.fps
-                )
-            },
-            ffmpeg: ffmpeg,
-            ffprobe: ffprobe
-        )
-        let committedOutput = try commitValidatedOutput(
-            stagedOutput: finalTemporary,
-            preferredDestination: output,
-            input: input,
-            recoveryCheckpointHandler: recoveryCheckpointHandler
-        )
-        applyPreservedFileDates(output: committedOutput, input: input, options: options, progress: progress)
-        progress(ProgressUpdate(
-            fraction: 1,
-            stage: "已完成",
-            detail: committedOutput.path,
-            kind: .completedFile,
-            input: input
-        ))
-        return committedOutput
+        return extracted
     }
 
     /// rife-ncnn-vulkan prints no percentages and, without `-v`, nothing per
@@ -1255,8 +1640,13 @@ extension MediaProcessor {
         preserveSubtitles: Bool = true,
         outputContainer: VideoOutputContainer = .mp4,
         outputFrameRate: Double? = nil,
+        videoCodec: VideoCodec = .automatic,
         subtitleTracks: [VideoSubtitleTrack] = [],
         attachments: [VideoAttachmentInfo] = [],
+        coverArts: [VideoCoverArtInfo] = [],
+        coverInput: Int? = nil,
+        timecode: String? = nil,
+        clearTimecode: Bool = false,
         includeAudio: Bool = true,
         output: URL
     ) -> [String] {
@@ -1270,6 +1660,15 @@ extension MediaProcessor {
         arguments += videoInputArguments + ["-i", originalInput.path]
         if let rangeCompanion { arguments += ["-i", rangeCompanion.path] }
         let streams = rangeCompanion == nil ? 1 : 2
+        // `streams` is the index of the original or range-companion input.
+        // Cover files are appended after that input, so their first index is
+        // one higher.
+        let coverInputBase = streams + 1
+        if outputContainer == .mp4 || outputContainer == .mov {
+            for cover in coverArts {
+                if let sourceURL = cover.sourceURL { arguments += ["-i", sourceURL.path] }
+            }
+        }
         arguments += ["-map", "0:v:0"]
         if includeAudio { arguments += ["-map", "\(streams):a?"] }
         arguments += [
@@ -1282,17 +1681,25 @@ extension MediaProcessor {
             arguments += ["-r", Self.frameRateArgument(outputFrameRate)]
         }
         if outputContainer == .mp4 { arguments += ["-movflags", "+faststart"] }
+        if outputContainer == .mov { arguments += ["-avoid_negative_ts", "disabled"] }
         for (index, item) in audioPlan.enumerated() {
-            arguments += ["-c:a:\(index)", item.copiesSource ? "copy" : item.outputCodec]
-            if !item.copiesSource {
+            let outputAudioCodec = (videoCodec == .prores422 || videoCodec == .prores422HQ) && !item.copiesSource ? "pcm_s24le" : (item.copiesSource ? "copy" : item.outputCodec)
+            arguments += ["-c:a:\(index)", outputAudioCodec]
+            if !item.copiesSource && outputAudioCodec != "pcm_s24le" {
                 arguments += ["-b:a:\(index)", item.bitrate]
             }
         }
-        if preserveSubtitles {
-            arguments += VideoContainerPlan.muxArguments(container: outputContainer, tracks: subtitleTracks, attachments: attachments, input: streams)
+        if preserveSubtitles || !coverArts.isEmpty {
+            arguments += VideoContainerPlan.muxArguments(container: outputContainer, tracks: preserveSubtitles ? subtitleTracks : [], attachments: preserveSubtitles ? attachments : [], input: streams, coverArts: coverArts, coverInput: coverArts.contains(where: { $0.sourceURL != nil }) ? coverInputBase : coverInput)
         }
         if preserveMetadata {
             arguments += ["-map_metadata", "1", "-map_chapters", preserveChapters ? String(streams) : "-1"]
+            if let timecode {
+                arguments += ["-metadata:s:v:0", "timecode=\(timecode)"]
+                if outputContainer == .mkv { arguments += ["-metadata", "timecode=\(timecode)"] }
+            } else if clearTimecode {
+                arguments += ["-metadata:s:v:0", "timecode=", "-metadata", "timecode="]
+            }
         } else {
             arguments += ["-map_chapters", "-1"]
         }

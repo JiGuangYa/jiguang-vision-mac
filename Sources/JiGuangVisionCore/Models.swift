@@ -141,6 +141,9 @@ public enum VideoCodec: String, CaseIterable, Codable, Identifiable, Sendable {
     case automatic
     case hevc
     case h264
+    case hevc10
+    case prores422
+    case prores422HQ = "prores422hq"
 
     public var id: String { rawValue }
 
@@ -149,6 +152,9 @@ public enum VideoCodec: String, CaseIterable, Codable, Identifiable, Sendable {
         case .automatic: return "自动（推荐）"
         case .hevc: return "HEVC / H.265"
         case .h264: return "H.264（兼容优先）"
+        case .hevc10: return "HEVC 10 位（渐变更平滑）"
+        case .prores422: return "ProRes 422（剪辑用）"
+        case .prores422HQ: return "ProRes 422 HQ（剪辑用，文件很大）"
         }
     }
 }
@@ -286,6 +292,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     public var videoInputHandling: VideoInputHandling
     /// The part of each video to process, by file. Image tasks ignore them.
     public var videoRangeSelections: [VideoRangeSelection]
+    /// Keep encoded video segments after an interruption so a later identical run can resume.
+    public var resumeVideoSegments: Bool
 
     public init(
         imageEngine: ImageProcessingEngine = .faithful,
@@ -313,7 +321,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         outputNaming: OutputNaming = OutputNaming(),
         videoInputHandling: VideoInputHandling = VideoInputHandling(),
         videoRangeSelections: [VideoRangeSelection] = [],
-        animatedImageFormat: AnimatedImage.Format? = nil
+        animatedImageFormat: AnimatedImage.Format? = nil,
+        resumeVideoSegments: Bool = false
     ) {
         self.imageEngine = imageEngine
         self.imageOutputSizing = imageOutputSizing
@@ -342,6 +351,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.videoInputHandling = videoInputHandling
         self.videoRangeSelections = videoRangeSelections
         self.animatedImageFormat = animatedImageFormat
+        self.resumeVideoSegments = resumeVideoSegments
     }
 
     public func validationIssue(
@@ -367,6 +377,9 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         }
         if mode == .imageUpscale, imageOutputFormat == .jpegXL, !availableImageFormats.contains(.jpegXL) {
             return "JPEG XL 需要 macOS 14 或更新版本，请改选 HEIC 或 PNG"
+        }
+        if !mode.expectsImages, (videoCodec == .prores422 || videoCodec == .prores422HQ), videoContainerSettings.container == .mp4 {
+            return "ProRes 成品不能使用 MP4 容器，请改用 MOV 或 MKV"
         }
         if mode == .imageUpscale && imageEngine == .faithful {
             guard imageAIStrength.isFinite, (0...1).contains(imageAIStrength) else {
@@ -414,7 +427,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         mode == .imageUpscale && imageEngine == .generative
     }
 
-    enum CodingKeys: String, CodingKey, CaseIterable {
+    public enum CodingKeys: String, CodingKey, CaseIterable {
         case imageOutputSizing, imageOutputFormat, imageOutputQuality, animatedImageFormat
         case imageEngine, scale, interpolationFactor, interpolationSettings, model, customModelName, tileSize, outputDirectory
         case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata, videoContainerSettings
@@ -453,6 +466,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         videoInputHandling = try values.decodeIfPresent(VideoInputHandling.self, forKey: .videoInputHandling) ?? VideoInputHandling()
         videoRangeSelections = (try values.decodeIfPresent([VideoRangeSelection].self, forKey: .videoRangeSelections) ?? [])
             .suffix(Self.maximumVideoRangeSelections)
+        resumeVideoSegments = false
     }
 
     public func requiresPhotoFidelityProcessing(for input: URL) -> Bool {
@@ -585,6 +599,26 @@ public struct ToolchainStatus: Sendable {
     }
 }
 
+public struct VideoCoverArtInfo: Codable, Sendable, Equatable {
+    public let streamIndex: Int
+    public let mimeType: String
+    public let filename: String
+    public let isAttachment: Bool
+    public var sourceURL: URL?
+
+    public var fileExtension: String {
+        switch mimeType.lowercased() {
+        case "image/png": "png"
+        case "image/webp": "webp"
+        default: "jpg"
+        }
+    }
+
+    public init(streamIndex: Int, mimeType: String = "image/jpeg", filename: String = "cover.jpg", isAttachment: Bool = false, sourceURL: URL? = nil) {
+        self.streamIndex = streamIndex; self.mimeType = mimeType; self.filename = filename; self.isAttachment = isAttachment; self.sourceURL = sourceURL
+    }
+}
+
 public struct MediaProbe: Sendable, Equatable {
     public let width: Int
     public let height: Int
@@ -604,6 +638,7 @@ public struct MediaProbe: Sendable, Equatable {
     public let audioStreamCodecs: [String]
     public let subtitleTracks: [VideoSubtitleTrack]
     public let attachments: [VideoAttachmentInfo]
+    public let coverArts: [VideoCoverArtInfo]
     public let chapterCount: Int
     public let videoHasClosedCaptions: Bool
     /// Orientation, pixel shape, fields, colour and timing of the video
@@ -627,6 +662,7 @@ public struct MediaProbe: Sendable, Equatable {
         audioStreamCodecs: [String] = [],
         subtitleTracks: [VideoSubtitleTrack] = [],
         attachments: [VideoAttachmentInfo] = [],
+        coverArts: [VideoCoverArtInfo] = [],
         chapterCount: Int = 0,
         videoHasClosedCaptions: Bool = false,
         estimatedAudioDurationIndices: Set<Int> = [],
@@ -647,6 +683,7 @@ public struct MediaProbe: Sendable, Equatable {
         self.audioStreamCodecs = audioStreamCodecs
         self.subtitleTracks = subtitleTracks
         self.attachments = attachments
+        self.coverArts = coverArts
         self.chapterCount = chapterCount
         self.videoHasClosedCaptions = videoHasClosedCaptions
         self.source = source
@@ -812,7 +849,7 @@ public enum ProcessorError: LocalizedError {
             return "工具执行失败（退出码 \(code)）\n\(command)\n\(tail)"
         case .cancelled: return "任务已取消"
         case .insufficientSpace(let required, let available):
-            return String(format: "临时空间不足：当前分段约需 %.1f GB，可用 %.1f GB。请选择空间更充足的输出磁盘。", required, available)
+            return String(format: "临时空间不足：当前分段约需 %.1f GB，可用 %.1f GB。可续做任务中已经完成的分段会保留，请选择空间更充足的输出磁盘后继续。", required, available)
         case .noFrames: return "没有从视频中提取到可处理的画面"
         case .invalidOptions(let detail): return "处理参数无效：\(detail)"
         case .outputValidationFailed(let detail): return "输出文件校验失败：\(detail)"

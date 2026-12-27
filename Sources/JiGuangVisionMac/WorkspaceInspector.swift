@@ -679,11 +679,24 @@ private struct InspectorForm: View {
             }
             .pickerStyle(.menu)
             .accessibilityIdentifier("settings.videoCodec")
+            if (model.options.videoCodec == .prores422 || model.options.videoCodec == .prores422HQ), model.options.videoContainerSettings.container == .auto {
+                Text("ProRes 将自动使用 MOV 容器。需要 MKV 时可以手动选择 MKV。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Picker("视频质量", selection: $model.options.videoQuality) {
                 ForEach(VideoQuality.allCases) { Text($0.title).tag($0) }
             }
             .pickerStyle(.segmented)
+            .disabled(model.options.videoCodec == .prores422 || model.options.videoCodec == .prores422HQ)
+            .help(model.options.videoCodec == .prores422 || model.options.videoCodec == .prores422HQ ? "ProRes 使用固定的 Apple/标准码率档位，视频质量设置不起作用" : "视频质量同时影响视频硬件质量和不兼容音轨的 AAC 码率")
             .accessibilityIdentifier("settings.videoQuality")
+            if model.options.videoCodec == .hevc10 {
+                Text("AI 推理仍是 8 位画面，HEVC 10 位只减少压缩造成的渐变断层，不会增加原片没有的细节。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if model.options.videoCodec == .prores422 || model.options.videoCodec == .prores422HQ {
+                Text("ProRes 以 10 位 4:2:2 输出，适合剪辑。AI 推理仍是 8 位画面，10 位编码不会增加原片没有的细节。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Picker("隔行视频", selection: $model.options.videoInputHandling.deinterlace) {
                 ForEach(VideoInputHandling.Deinterlace.allCases) { Text($0.title).tag($0) }
             }
@@ -698,6 +711,7 @@ private struct InspectorForm: View {
                 input: model.browsingURL,
                 handling: model.options.videoInputHandling,
                 containerSettings: model.options.videoContainerSettings,
+                videoCodec: model.options.videoCodec,
                 slowMotion: model.mode.performsInterpolation && model.options.interpolationSettings.isSlowMotion,
                 cutsRange: model.browsingURL.map { model.options.videoRange(for: $0) != nil } ?? false,
                 onContainer: { detectedContainer = $0 }

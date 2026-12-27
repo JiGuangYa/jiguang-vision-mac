@@ -498,7 +498,15 @@ public final class MediaProcessor: @unchecked Sendable {
             // A synchronous preview cannot probe all subtitle tracks. Explicit
             // MKV is exact, while auto keeps the legacy MP4 preview until the
             // input analysis selects a container.
-            ext = options.videoContainerSettings.container == .mkv ? "mkv" : "mp4"
+            if options.videoContainerSettings.container == .mkv {
+                ext = "mkv"
+            } else if options.videoContainerSettings.container == .mov
+                        || ((options.videoCodec == .prores422 || options.videoCodec == .prores422HQ)
+                            && options.videoContainerSettings.container == .auto) {
+                ext = "mov"
+            } else {
+                ext = "mp4"
+            }
         }
         return directory.appendingPathComponent(base).appendingPathExtension(ext)
     }

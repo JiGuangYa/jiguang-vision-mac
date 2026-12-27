@@ -132,6 +132,13 @@ public struct CurrentUpscaleModel: Sendable, Equatable {
         case .custom(let record): return ["\(record.name).param", "\(record.name).bin"]
         }
     }
+    /// Says which network made a picture, down to the contents of its files.
+    var taskIdentifier: String {
+        switch source {
+        case .builtin(let model): return model.rawValue
+        case .custom(let record): return "custom:\(record.name):\(record.paramSHA256):\(record.binSHA256)"
+        }
+    }
     public var isCustom: Bool {
         if case .custom = source { return true }
         return false

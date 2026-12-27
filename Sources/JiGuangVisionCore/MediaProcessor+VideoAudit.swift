@@ -57,6 +57,7 @@ extension MediaProcessor {
             expectedSubtitleTracks: nil,
             expectedChapterCount: nil,
             expectedAttachmentCount: nil,
+            expectedTimecode: nil,
             ffmpeg: ffmpeg,
             ffprobe: ffprobe
         )
@@ -74,6 +75,9 @@ extension MediaProcessor {
         expectedSubtitleTracks: [VideoSubtitleTrack]? = nil,
         expectedChapterCount: Int? = nil,
         expectedAttachmentCount: Int? = nil,
+        expectedCoverCount: Int? = nil,
+        expectedVideoCodec: VideoCodec = .automatic,
+        expectedTimecode: String? = nil,
         preservesSubtitles: Bool = true,
         expectedVideoDuration: Double? = nil,
         rangePictures: VideoRangePictures? = nil,
@@ -90,6 +94,14 @@ extension MediaProcessor {
         }
         guard result.source.orientation == .upright else {
             throw ProcessorError.outputValidationFailed("成品仍带有旋转标记，播放时画面会再转一次")
+        }
+        if let codecIssue = Self.videoCodecIssue(source: result.source, expected: expectedVideoCodec, container: outputContainer) {
+            throw ProcessorError.outputValidationFailed(codecIssue)
+        }
+        if let expectedTimecode {
+            guard result.source.timecode == expectedTimecode else {
+                throw ProcessorError.outputValidationFailed("时间码应为 \(expectedTimecode)，实际为 \(result.source.timecode ?? "无")")
+            }
         }
         guard abs(result.source.pixelAspect / inputProbe.source.pixelAspect - 1) <= 0.01 else {
             throw ProcessorError.outputValidationFailed(
@@ -151,12 +163,17 @@ extension MediaProcessor {
         if let expectedChapterCount, expectedChapterCount > 0 {
             try await auditChapterTimes(input: input, output: output, expectedCount: expectedChapterCount, ffprobe: ffprobe)
         }
+        if let expectedCoverCount, result.coverArts.count != expectedCoverCount {
+            throw ProcessorError.outputValidationFailed(
+                "封面图数量应为 \(expectedCoverCount)，实际为 \(result.coverArts.count)"
+            )
+        }
         if let expectedAttachmentCount, result.attachments.count != expectedAttachmentCount {
             throw ProcessorError.outputValidationFailed(
                 "字体附件数量应为 \(expectedAttachmentCount)，实际为 \(result.attachments.count)"
             )
         }
-        if !slowMotion, let codecIssue = Self.audioCodecIssue(input: inputProbe, output: result, container: outputContainer) {
+        if !slowMotion, let codecIssue = Self.audioCodecIssue(input: inputProbe, output: result, container: outputContainer, videoCodec: expectedVideoCodec) {
             throw ProcessorError.outputValidationFailed(codecIssue)
         }
         if let mkvFrameAudit, mkvFrameAudit.frameCount != expectedFrameCount {
@@ -251,7 +268,7 @@ extension MediaProcessor {
         let outputOrigin = try await firstPacketTime(output, selector: "v:0") ?? 0
         for (index, track) in tracks.enumerated() {
             guard let sourceRaw = try await bounds(input, ordinal: track.ordinal, skipEmptyPackets: track.codec.lowercased() == "mov_text") else { continue }
-            guard let outputRaw = try await bounds(output, ordinal: index, skipEmptyPackets: output.pathExtension.lowercased() == "mp4") else {
+            guard let outputRaw = try await bounds(output, ordinal: index, skipEmptyPackets: ["mp4", "mov"].contains(output.pathExtension.lowercased())) else {
                 throw ProcessorError.outputValidationFailed("第 \(index + 1) 条字幕包缺失")
             }
             let source = (sourceRaw.0 - inputOrigin, sourceRaw.1 - inputOrigin)
@@ -422,10 +439,15 @@ extension MediaProcessor {
     /// Conservative QuickTime/MP4 allowlist. Codecs outside this set are
     /// transcoded independently so one incompatible track does not force a
     /// lossy re-encode of every other track.
-    public static func audioMuxPlan(for input: MediaProbe, bitrate: String, container: VideoOutputContainer = .mp4) -> [AudioMuxItem] {
-        let copyableCodecs: Set<String> = container == .mkv
-            ? ["aac", "alac", "ac3", "eac3", "mp3", "flac", "opus", "vorbis", "dts", "truehd", "pcm_s16le", "pcm_s24le", "pcm_s32le"]
-            : ["aac", "alac", "ac3", "eac3", "mp3"]
+    public static func audioMuxPlan(for input: MediaProbe, bitrate: String, container: VideoOutputContainer = .mp4, videoCodec: VideoCodec = .automatic) -> [AudioMuxItem] {
+        let copyableCodecs: Set<String> = switch container {
+        case .mkv:
+            ["aac", "alac", "ac3", "eac3", "mp3", "flac", "opus", "vorbis", "dts", "truehd", "pcm_s16le", "pcm_s24le", "pcm_s32le"]
+        case .mov:
+            ["aac", "alac", "ac3", "eac3", "mp3", "pcm_s16le", "pcm_s24le", "pcm_s32le"]
+        case .mp4, .auto:
+            ["aac", "alac", "ac3", "eac3", "mp3"]
+        }
         return (0..<input.audioStreamCount).map { index in
             let source = input.audioStreamCodecs.indices.contains(index)
                 ? input.audioStreamCodecs[index].lowercased()
@@ -433,15 +455,15 @@ extension MediaProcessor {
             let copiesSource = copyableCodecs.contains(source)
             return AudioMuxItem(
                 sourceCodec: source,
-                outputCodec: copiesSource ? source : "aac",
+                outputCodec: copiesSource ? source : ((videoCodec == .prores422 || videoCodec == .prores422HQ) ? "pcm_s24le" : "aac"),
                 copiesSource: copiesSource,
                 bitrate: bitrate
             )
         }
     }
 
-    public static func audioCodecIssue(input: MediaProbe, output: MediaProbe, container: VideoOutputContainer = .mp4) -> String? {
-        let expected = audioMuxPlan(for: input, bitrate: "", container: container).map(\.outputCodec)
+    public static func audioCodecIssue(input: MediaProbe, output: MediaProbe, container: VideoOutputContainer = .mp4, videoCodec: VideoCodec = .automatic) -> String? {
+        let expected = audioMuxPlan(for: input, bitrate: "", container: container, videoCodec: videoCodec).map(\.outputCodec)
         guard expected.count == output.audioStreamCount else {
             return "音轨数量不一致，无法验证编码格式"
         }
@@ -452,6 +474,40 @@ extension MediaProcessor {
             if actualCodec != expectedCodec {
                 return "第 \(index + 1) 条音轨编码应为 \(expectedCodec)，实际为 \(actualCodec.isEmpty ? "未知" : actualCodec)"
             }
+        }
+        return nil
+    }
+
+    /// Checks the stream identity that the selected new codec promises. The
+    /// legacy automatic, HEVC and H.264 paths keep their existing acceptance
+    /// rules, while 10-bit and ProRes outputs fail closed on profile, format,
+    /// tag or colour metadata drift.
+    public static func videoCodecIssue(source: VideoSourceTraits, expected: VideoCodec, container: VideoOutputContainer) -> String? {
+        let format = source.color.pixelFormat.lowercased()
+        let codec = source.codecName.lowercased()
+        let profile = source.profile.lowercased()
+        let tag = source.codecTag.lowercased()
+        switch expected {
+        case .hevc10:
+            guard codec == "hevc", profile.contains("main 10"), tag == "hvc1",
+                  ["yuv420p10le", "p010le"].contains(format) else {
+                return "HEVC 10 位输出验收失败：编码器、Main10、hvc1 或像素格式不符合要求"
+            }
+        case .prores422, .prores422HQ:
+            let profileMatches = expected == .prores422
+                ? (profile.contains("standard") || profile.contains("422"))
+                : (profile.contains("hq") || profile.contains("422 hq"))
+            let expectedTag = expected == .prores422 ? "apcn" : "apch"
+            guard codec == "prores", profileMatches, format == "yuv422p10le",
+                  container == .mkv || tag == expectedTag else {
+                return "ProRes 输出验收失败：编码器、profile、标签或 10 位 4:2:2 像素格式不符合要求"
+            }
+        case .automatic, .hevc, .h264:
+            return nil
+        }
+        guard source.color.matrix == "bt709", source.color.primaries == "bt709",
+              source.color.transfer == "bt709", (source.color.range == nil || source.color.range == "tv") else {
+            return "视频颜色标记验收失败：应为 BT.709、有限范围（实际 \(source.color.matrix ?? "无")/\(source.color.primaries ?? "无")/\(source.color.transfer ?? "无")/\(source.color.range ?? "无")）"
         }
         return nil
     }

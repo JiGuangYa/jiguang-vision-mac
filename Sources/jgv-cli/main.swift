@@ -18,7 +18,11 @@ struct JiGuangVisionCLI {
             // installer ignores cancellation once its commit has begun; its
             // own errors then describe the real model state (for example a
             // rollback that did not finish) and are printed as they are.
-            FileHandle.standardError.write(Data("已取消：外部工具已停止，未完成的临时文件已清理。\n".utf8))
+            let keepsSegments = ProcessInfo.processInfo.arguments.contains("--resume")
+            let message = keepsSegments
+                ? "已取消：外部工具已停止，已完成的视频分段已保留，下次带 --resume 可接着做。\n"
+                : "已取消：外部工具已停止，未完成的临时文件已清理。\n"
+            FileHandle.standardError.write(Data(message.utf8))
             exit(130)
         } catch let error as CLIError {
             FileHandle.standardError.write(Data(("错误：\(error.localizedDescription)\n").utf8))
@@ -453,6 +457,12 @@ struct JiGuangVisionCLI {
                 index += 2
                 continue
             }
+            if flag == "--resume" {
+                guard !mode.expectsImages else { throw CLIError("--resume 仅用于视频") }
+                options.resumeVideoSegments = true
+                index += 1
+                continue
+            }
             if flag == "--strip-metadata" {
                 guard !mode.expectsImages else { throw imageMetadataError }
                 options.preserveMetadata = false
@@ -599,7 +609,7 @@ struct JiGuangVisionCLI {
                 options.videoQuality = quality
             case "--container":
                 guard !mode.expectsImages, let container = VideoOutputContainer(rawValue: value) else {
-                    throw CLIError("--container 仅支持视频，值为 auto|mp4|mkv")
+                    throw CLIError("--container 仅支持视频，值为 auto|mp4|mov|mkv")
                 }
                 options.videoContainerSettings.container = container
             case "--start", "--end":
@@ -689,10 +699,11 @@ struct JiGuangVisionCLI {
           --seed 0...999999
           --color-alignment adaptive|none
           --chunk-gb 1...64
+          --resume（视频：保留并复用已编码分段）
           --tta
-          --codec automatic|hevc|h264
+          --codec automatic|hevc|h264|hevc10|prores422|prores422hq
           --video-quality compact|balanced|high
-          --container auto|mp4|mkv（默认 auto）
+          --container auto|mp4|mov|mkv（默认 auto）
           --no-subtitles（视频：不保留字幕与字体附件）
           --start 时间 --end 时间（视频：只处理这一段，从第一帧画面算起；写秒数或 [时:]分:秒，可只写一个）
           --deinterlace auto|off（隔行视频，默认 auto）
