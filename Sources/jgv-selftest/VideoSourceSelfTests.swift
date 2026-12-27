@@ -7,6 +7,54 @@ extension SelfTest {
         runVariableFrameRateTests(into: &failures)
         runVideoColorTests(into: &failures)
         runVideoExtractionTests(into: &failures)
+        runVideoDedupePlanningTests(into: &failures)
+    }
+
+    /// Splitting a video must not move anything: every doubled picture lies
+    /// between the same two drawings, equally far along, as without parts.
+    private static func runVideoDedupePlanningTests(into failures: inout [String]) {
+        /// `drawings` numbers the drawing that every frame shows.
+        func places(_ drawings: [Int], splitAt borders: [Int]) -> [String]? {
+            var handover: AnimationKeyframes.Handover?
+            var result: [String] = []
+            for (part, (start, end)) in zip([0] + borders, borders + [drawings.count]).enumerated() {
+                let first = handover?.frame ?? 0
+                let frames = (part > 0 ? [first] : []) + Array(start..<end)
+                let changed = Set(frames.indices.filter { $0 == 0 || drawings[frames[$0]] != drawings[frames[$0 - 1]] })
+                guard let keys = AnimationKeyframes(frames: frames, changed: changed, leadingRunStart: handover?.runStart) else { return nil }
+                handover = keys.handover
+                let last = end == drawings.count ? end : keys.handover.frame
+                for output in (first * 5)..<(last * 5) where output % 2 == 0 {
+                    let (key, phase) = keys.place(numerator: Int64(output), denominator: 5)
+                    let here = drawings[keys.keyFrames[key]]
+                    let next = key + 1 < keys.keyFrames.count ? drawings[keys.keyFrames[key + 1]] : here
+                    // Between two equal pictures the way along does not matter.
+                    result.append(here == next || phase == 0 ? "\(here)" : "\(here)→\(next) \(Int((phase * 1000).rounded()))")
+                }
+            }
+            return result
+        }
+        func onTwos(_ count: Int, shift: Int) -> [Int] { (0..<count).map { ($0 + shift) / 2 } }
+        func pause(_ length: Int, from start: Int) -> [Int] {
+            (0..<80).map { $0 < start ? $0 / 2 : $0 < start + length ? 1000 : 1001 + ($0 - start - length) / 2 }
+        }
+        var cases: [(String, [Int])] = [
+            ("一组画面从分段处开始", onTwos(80, shift: 0)), ("一组画面被分段切开", onTwos(80, shift: 1)),
+            ("三张一组", (0..<80).map { $0 / 3 }), ("三张一组，错开一张", (0..<80).map { ($0 + 1) / 3 }),
+            ("四张一组", (0..<80).map { ($0 + 2) / 4 }), ("没有重复", Array(0..<80)), ("整段静止", Array(repeating: 7, count: 80)),
+        ]
+        for start in [30, 34, 36, 38, 39] { cases.append(("停顿 \(start) 起", pause(9, from: start))) }
+        for (name, drawings) in cases {
+            let whole = places(drawings, splitAt: [])
+            check(whole != nil && places(drawings, splitAt: [40]) == whole && places(drawings, splitAt: [25, 51]) == whole,
+                  "动画去重复帧：\(name)，分段与不分段结果相同", into: &failures)
+        }
+        let twos = AnimationKeyframes(frames: Array(0..<20), changed: Set(stride(from: 0, to: 20, by: 2)), leadingRunStart: nil)
+        check(twos?.keyFrames == Array(stride(from: 0, to: 20, by: 2)) && twos?.mergedCount == 10
+              && twos?.place(numerator: 3, denominator: 1).phase == 0.5
+              && twos?.pairs(cutAt: [7]) == [3], "动画去重复帧：关键画面、相位与切镜位置", into: &failures)
+        let rare = AnimationKeyframes(frames: Array(0..<40), changed: Set(0..<40).subtracting([9]), leadingRunStart: nil)
+        check(rare?.mergedCount == 0 && rare?.keyFrames.count == 40, "动画去重复帧：偶尔一次重复不合并", into: &failures)
     }
 
     private static func runOrientationTests(into failures: inout [String]) {

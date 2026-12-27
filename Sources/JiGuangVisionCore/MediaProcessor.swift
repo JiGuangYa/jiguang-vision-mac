@@ -23,6 +23,9 @@ public final class MediaProcessor: @unchecked Sendable {
     /// arrive before the window. Indexed containers already seek to a
     /// keyframe, so this adds decoding only where keyframes are dense.
     static let videoChunkSeekPreroll: Double = 3
+    /// Temporal denoisers need a little more history than the ordinary seek
+    /// guard. This is used only when a cleaning filter is enabled.
+    static let videoCleanupSeekPreroll: Double = 5
 
     let runner: ProcessRunner
     let generativeProcessor: GenerativeImageProcessor
