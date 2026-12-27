@@ -141,6 +141,9 @@ public enum VideoCodec: String, CaseIterable, Codable, Identifiable, Sendable {
     case automatic
     case hevc
     case h264
+    case hevc10
+    case prores422
+    case prores422HQ = "prores422hq"
 
     public var id: String { rawValue }
 
@@ -149,6 +152,9 @@ public enum VideoCodec: String, CaseIterable, Codable, Identifiable, Sendable {
         case .automatic: return "自动（推荐）"
         case .hevc: return "HEVC / H.265"
         case .h264: return "H.264（兼容优先）"
+        case .hevc10: return "HEVC 10 位（渐变更平滑）"
+        case .prores422: return "ProRes 422（剪辑用）"
+        case .prores422HQ: return "ProRes 422 HQ（剪辑用，文件很大）"
         }
     }
 }
@@ -360,6 +366,9 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         if mode == .imageUpscale, imageOutputFormat == .jpegXL, !availableImageFormats.contains(.jpegXL) {
             return "JPEG XL 需要 macOS 14 或更新版本，请改选 HEIC 或 PNG"
         }
+        if !mode.expectsImages, (videoCodec == .prores422 || videoCodec == .prores422HQ), videoContainerSettings.container == .mp4 {
+            return "ProRes 成品不能使用 MP4 容器，请改用 MOV 或 MKV"
+        }
         if mode == .imageUpscale && imageEngine == .faithful {
             guard imageAIStrength.isFinite, (0...1).contains(imageAIStrength) else {
                 return "AI 增强强度必须在 0%–100% 之间"
@@ -540,6 +549,26 @@ public struct ToolchainStatus: Sendable {
     }
 }
 
+public struct VideoCoverArtInfo: Codable, Sendable, Equatable {
+    public let streamIndex: Int
+    public let mimeType: String
+    public let filename: String
+    public let isAttachment: Bool
+    public var sourceURL: URL?
+
+    public var fileExtension: String {
+        switch mimeType.lowercased() {
+        case "image/png": "png"
+        case "image/webp": "webp"
+        default: "jpg"
+        }
+    }
+
+    public init(streamIndex: Int, mimeType: String = "image/jpeg", filename: String = "cover.jpg", isAttachment: Bool = false, sourceURL: URL? = nil) {
+        self.streamIndex = streamIndex; self.mimeType = mimeType; self.filename = filename; self.isAttachment = isAttachment; self.sourceURL = sourceURL
+    }
+}
+
 public struct MediaProbe: Sendable, Equatable {
     public let width: Int
     public let height: Int
@@ -559,6 +588,7 @@ public struct MediaProbe: Sendable, Equatable {
     public let audioStreamCodecs: [String]
     public let subtitleTracks: [VideoSubtitleTrack]
     public let attachments: [VideoAttachmentInfo]
+    public let coverArts: [VideoCoverArtInfo]
     public let chapterCount: Int
     public let videoHasClosedCaptions: Bool
     /// Orientation, pixel shape, fields, colour and timing of the video
@@ -582,6 +612,7 @@ public struct MediaProbe: Sendable, Equatable {
         audioStreamCodecs: [String] = [],
         subtitleTracks: [VideoSubtitleTrack] = [],
         attachments: [VideoAttachmentInfo] = [],
+        coverArts: [VideoCoverArtInfo] = [],
         chapterCount: Int = 0,
         videoHasClosedCaptions: Bool = false,
         estimatedAudioDurationIndices: Set<Int> = [],
@@ -602,6 +633,7 @@ public struct MediaProbe: Sendable, Equatable {
         self.audioStreamCodecs = audioStreamCodecs
         self.subtitleTracks = subtitleTracks
         self.attachments = attachments
+        self.coverArts = coverArts
         self.chapterCount = chapterCount
         self.videoHasClosedCaptions = videoHasClosedCaptions
         self.source = source

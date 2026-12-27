@@ -468,19 +468,22 @@ extension MediaProcessor {
             settings: options.videoContainerSettings,
             subtitles: probe.subtitleTracks,
             attachments: probe.attachments,
-            slowMotion: slowMotion
+            slowMotion: slowMotion,
+            codec: options.videoCodec
         )
         var subtitleTracksForMux = options.videoContainerSettings.preserveSubtitles
             ? VideoContainerPlan.mappableTracks(for: outputContainer, tracks: probe.subtitleTracks)
             : []
         var attachmentsForMux = options.videoContainerSettings.preserveSubtitles && outputContainer == .mkv
             ? probe.attachments.filter(\.isFont) : []
+        var coverArtsForMux: [VideoCoverArtInfo] = options.preserveMetadata && outputContainer != .mov ? wholeProbe.coverArts : []
         for message in VideoContainerPlan.preflightMessages(
             settings: options.videoContainerSettings,
             subtitles: probe.subtitleTracks,
             attachments: probe.attachments,
             videoHasClosedCaptions: probe.videoHasClosedCaptions,
-            slowMotion: slowMotion
+            slowMotion: slowMotion,
+            codec: options.videoCodec
         ) {
             progress(ProgressUpdate(fraction: 0.003, stage: "字幕轨道", detail: message, kind: .log))
         }
@@ -538,7 +541,13 @@ extension MediaProcessor {
             progress: progress
         )
         try FileManager.default.createDirectory(at: segmentsDirectory, withIntermediateDirectories: true)
+        if options.preserveMetadata, outputContainer == .mov, !wholeProbe.coverArts.isEmpty {
+            progress(ProgressUpdate(fraction: 0.004, stage: "封面图", detail: "MOV 无法携带原有封面图，已略过", kind: .log))
+        }
         defer { try? FileManager.default.removeItem(at: workRoot) }
+        if !coverArtsForMux.isEmpty {
+            coverArtsForMux = try await extractCoverArts(coverArtsForMux, from: input, to: workRoot, ffmpeg: ffmpeg, progress: progress)
+        }
 
         let fieldOrder = options.videoInputHandling.deinterlace == .automatic
             ? try await detectedFieldOrder(input, probe: wholeProbe, ffmpeg: ffmpeg) : nil
@@ -558,6 +567,15 @@ extension MediaProcessor {
             detail: String(format: "每段最多约 %.1f GB，完成一段即清理临时图片", plan.estimatedChunkGB),
             kind: .log
         ))
+        if options.videoCodec == .prores422 || options.videoCodec == .prores422HQ,
+           let estimateBytes = VideoOutputEstimate.bytes(codec: options.videoCodec, width: probe.width * (mode.performsUpscale ? options.scale : 1), height: probe.height * (mode.performsUpscale ? options.scale : 1), fps: targetFPS, duration: probe.duration) {
+            let estimate = Double(estimateBytes) / 1_000_000_000
+            let available = Double(availableSpace(at: outputDirectory))
+            progress(ProgressUpdate(fraction: 0.016, stage: "成品空间预检", detail: String(format: "预计成品约 %.1f GB，可用空间约 %.1f GB", estimate, available / 1_000_000_000), kind: .log))
+            if Double(estimateBytes) > available {
+                throw ProcessorError.insufficientSpace(requiredGB: estimate, availableGB: available / 1_000_000_000)
+            }
+        }
 
         let outputScale = mode.performsUpscale ? options.scale : 1
         let encoder = try await selectEncoder(
@@ -914,7 +932,7 @@ extension MediaProcessor {
             let outputFrameCount = processedFrameCount
             guard outputFrameCount > 0 else { throw ProcessorError.noFrames }
             totalOutputFrames += outputFrameCount
-            let segmentURL = segmentsDirectory.appendingPathComponent(String(format: "segment_%05d.mp4", chunkIndex))
+            let segmentURL = segmentsDirectory.appendingPathComponent(String(format: "segment_%05d.%@", chunkIndex, encoder.isProRes ? "mov" : "mp4"))
             progress(ProgressUpdate(
                 fraction: chunkBase + chunkSpan * 0.82,
                 stage: "编码视频 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
@@ -957,6 +975,16 @@ extension MediaProcessor {
         try checkCancellation()
         let outputDuration = Double(totalOutputFrames) / targetFPS
         let preserveOutputMetadata = options.preserveMetadata
+        let outputTimecode: String? = {
+            guard preserveOutputMetadata, !slowMotion, let sourceTimecode = probe.source.timecode else { return nil }
+            let frameOffset = window?.firstFrame ?? 0
+            return VideoTimecode.convert(sourceTimecode, sourceFPS: probe.fps, targetFPS: targetFPS, frameOffset: frameOffset)
+        }()
+        if preserveOutputMetadata, probe.source.timecode != nil, slowMotion {
+            progress(ProgressUpdate(fraction: 0.91, stage: "时间码", detail: "慢动作不写入原片时间码", kind: .log))
+        } else if preserveOutputMetadata, !slowMotion, probe.source.timecode != nil, outputTimecode == nil {
+            progress(ProgressUpdate(fraction: 0.91, stage: "时间码", detail: "原片时间码无法按当前帧率换算，成品不写入", kind: .log))
+        }
         // Slow motion keeps no sound, subtitles or chapters to cut.
         var companion: VideoRangeCompanion?
         if let window, !slowMotion {
@@ -976,10 +1004,10 @@ extension MediaProcessor {
             subtitleTracksForMux = companion?.probe.subtitleTracks ?? []
             attachmentsForMux = companion?.probe.attachments ?? []
         }
-        let needsMux = outputContainer == .mkv || (!slowMotion && probe.hasAudio) || preserveOutputMetadata || (preserveSubtitles && (!subtitleTracksForMux.isEmpty || !attachmentsForMux.isEmpty))
+        let needsMux = outputContainer == .mkv || (!slowMotion && probe.hasAudio) || preserveOutputMetadata || !coverArtsForMux.isEmpty || (preserveSubtitles && (!subtitleTracksForMux.isEmpty || !attachmentsForMux.isEmpty))
         let videoStartOffset = Self.muxVideoStartOffset(for: probe, preservesSubtitles: preserveSubtitles && !subtitleTracksForMux.isEmpty)
         let finalTemporary = workRoot.appendingPathComponent("final.\(outputContainer.fileExtension)")
-        let audioPlan = slowMotion ? [] : Self.audioMuxPlan(for: probe, bitrate: options.videoQuality.audioBitrate, container: outputContainer)
+        let audioPlan = slowMotion ? [] : Self.audioMuxPlan(for: probe, bitrate: options.videoQuality.audioBitrate, container: outputContainer, videoCodec: options.videoCodec)
         let muxStage = slowMotion && probe.hasAudio ? "移除原声并保留媒体信息" : (probe.hasAudio ? "合并原始音轨" : "保留媒体信息")
         let muxDetail: String
         if slowMotion && probe.hasAudio {
@@ -1019,8 +1047,13 @@ extension MediaProcessor {
                         preserveSubtitles: preserveSubtitles,
                         outputContainer: outputContainer,
                         outputFrameRate: targetFPS,
+                        videoCodec: options.videoCodec,
                         subtitleTracks: subtitleTracksForMux,
                         attachments: attachmentsForMux,
+                        coverArts: coverArtsForMux,
+                        coverInput: 1,
+                        timecode: outputTimecode,
+                        clearTimecode: slowMotion,
                         includeAudio: !slowMotion && probe.hasAudio,
                         output: finalTemporary
                     ),
@@ -1061,8 +1094,13 @@ extension MediaProcessor {
                         preserveSubtitles: preserveSubtitles,
                         outputContainer: outputContainer,
                         outputFrameRate: targetFPS,
+                        videoCodec: options.videoCodec,
                         subtitleTracks: subtitleTracksForMux,
                         attachments: attachmentsForMux,
+                        coverArts: coverArtsForMux,
+                        coverInput: 1,
+                        timecode: outputTimecode,
+                        clearTimecode: slowMotion,
                         includeAudio: !slowMotion && probe.hasAudio,
                         output: finalTemporary
                     ),
@@ -1109,7 +1147,10 @@ extension MediaProcessor {
             outputContainer: outputContainer,
             expectedSubtitleTracks: preserveSubtitles ? subtitleTracksForMux : [],
             expectedChapterCount: preserveOutputMetadata && !slowMotion ? (companion?.probe ?? probe).chapterCount : 0,
-            expectedAttachmentCount: preserveSubtitles && outputContainer == .mkv ? attachmentsForMux.count : 0,
+            expectedAttachmentCount: outputContainer == .mkv ? attachmentsForMux.count : 0,
+            expectedCoverCount: outputContainer == .mov ? 0 : coverArtsForMux.count,
+            expectedVideoCodec: options.videoCodec,
+            expectedTimecode: outputTimecode,
             preservesSubtitles: preserveSubtitles,
             expectedVideoDuration: slowMotion || window != nil ? outputDuration : (probe.hasAudio ? probe.duration : outputDuration),
             rangePictures: window.map {
@@ -1137,6 +1178,33 @@ extension MediaProcessor {
             input: input
         ))
         return committedOutput
+    }
+
+    /// Writes each cover picture to its own file. A cover that cannot be read
+    /// is left out and reported; it is not worth the whole video.
+    private func extractCoverArts(
+        _ covers: [VideoCoverArtInfo], from input: URL, to directory: URL, ffmpeg: URL,
+        progress: @escaping ProgressHandler
+    ) async throws -> [VideoCoverArtInfo] {
+        var extracted: [VideoCoverArtInfo] = []
+        for (index, cover) in covers.enumerated() {
+            // The name in the source file is not ours to build a path from.
+            let path = directory.appendingPathComponent("cover-\(index).\(cover.fileExtension)")
+            let arguments = cover.isAttachment
+                ? ["-hide_banner", "-loglevel", "error", "-y", "-dump_attachment:\(cover.streamIndex)", path.path, "-i", input.path]
+                : ["-hide_banner", "-loglevel", "error", "-y", "-i", input.path, "-map", "0:\(cover.streamIndex)", "-frames:v", "1", "-c", "copy", "-f", "image2", "-update", "1", path.path]
+            do {
+                _ = try await runner.run(executable: ffmpeg, arguments: arguments, maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes)
+            } catch ProcessorError.processFailed {}
+            guard let size = try? path.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 else {
+                progress(ProgressUpdate(fraction: 0.004, stage: "封面图", detail: "第 \(index + 1) 张封面图无法读取，已略过", kind: .log))
+                continue
+            }
+            var updated = cover
+            updated.sourceURL = path
+            extracted.append(updated)
+        }
+        return extracted
     }
 
     /// rife-ncnn-vulkan prints no percentages and, without `-v`, nothing per
@@ -1255,8 +1323,13 @@ extension MediaProcessor {
         preserveSubtitles: Bool = true,
         outputContainer: VideoOutputContainer = .mp4,
         outputFrameRate: Double? = nil,
+        videoCodec: VideoCodec = .automatic,
         subtitleTracks: [VideoSubtitleTrack] = [],
         attachments: [VideoAttachmentInfo] = [],
+        coverArts: [VideoCoverArtInfo] = [],
+        coverInput: Int? = nil,
+        timecode: String? = nil,
+        clearTimecode: Bool = false,
         includeAudio: Bool = true,
         output: URL
     ) -> [String] {
@@ -1270,6 +1343,15 @@ extension MediaProcessor {
         arguments += videoInputArguments + ["-i", originalInput.path]
         if let rangeCompanion { arguments += ["-i", rangeCompanion.path] }
         let streams = rangeCompanion == nil ? 1 : 2
+        // `streams` is the index of the original or range-companion input.
+        // Cover files are appended after that input, so their first index is
+        // one higher.
+        let coverInputBase = streams + 1
+        if outputContainer == .mp4 || outputContainer == .mov {
+            for cover in coverArts {
+                if let sourceURL = cover.sourceURL { arguments += ["-i", sourceURL.path] }
+            }
+        }
         arguments += ["-map", "0:v:0"]
         if includeAudio { arguments += ["-map", "\(streams):a?"] }
         arguments += [
@@ -1282,17 +1364,25 @@ extension MediaProcessor {
             arguments += ["-r", Self.frameRateArgument(outputFrameRate)]
         }
         if outputContainer == .mp4 { arguments += ["-movflags", "+faststart"] }
+        if outputContainer == .mov { arguments += ["-avoid_negative_ts", "disabled"] }
         for (index, item) in audioPlan.enumerated() {
-            arguments += ["-c:a:\(index)", item.copiesSource ? "copy" : item.outputCodec]
-            if !item.copiesSource {
+            let outputAudioCodec = (videoCodec == .prores422 || videoCodec == .prores422HQ) && !item.copiesSource ? "pcm_s24le" : (item.copiesSource ? "copy" : item.outputCodec)
+            arguments += ["-c:a:\(index)", outputAudioCodec]
+            if !item.copiesSource && outputAudioCodec != "pcm_s24le" {
                 arguments += ["-b:a:\(index)", item.bitrate]
             }
         }
-        if preserveSubtitles {
-            arguments += VideoContainerPlan.muxArguments(container: outputContainer, tracks: subtitleTracks, attachments: attachments, input: streams)
+        if preserveSubtitles || !coverArts.isEmpty {
+            arguments += VideoContainerPlan.muxArguments(container: outputContainer, tracks: preserveSubtitles ? subtitleTracks : [], attachments: preserveSubtitles ? attachments : [], input: streams, coverArts: coverArts, coverInput: coverArts.contains(where: { $0.sourceURL != nil }) ? coverInputBase : coverInput)
         }
         if preserveMetadata {
             arguments += ["-map_metadata", "1", "-map_chapters", preserveChapters ? String(streams) : "-1"]
+            if let timecode {
+                arguments += ["-metadata:s:v:0", "timecode=\(timecode)"]
+                if outputContainer == .mkv { arguments += ["-metadata", "timecode=\(timecode)"] }
+            } else if clearTimecode {
+                arguments += ["-metadata:s:v:0", "timecode=", "-metadata", "timecode="]
+            }
         } else {
             arguments += ["-map_chapters", "-1"]
         }

@@ -544,7 +544,7 @@ struct JiGuangVisionCLI {
                 options.videoQuality = quality
             case "--container":
                 guard !mode.expectsImages, let container = VideoOutputContainer(rawValue: value) else {
-                    throw CLIError("--container 仅支持视频，值为 auto|mp4|mkv")
+                    throw CLIError("--container 仅支持视频，值为 auto|mp4|mov|mkv")
                 }
                 options.videoContainerSettings.container = container
             case "--start", "--end":
@@ -632,9 +632,9 @@ struct JiGuangVisionCLI {
           --color-alignment adaptive|none
           --chunk-gb 1...64
           --tta
-          --codec automatic|hevc|h264
+          --codec automatic|hevc|h264|hevc10|prores422|prores422hq
           --video-quality compact|balanced|high
-          --container auto|mp4|mkv（默认 auto）
+          --container auto|mp4|mov|mkv（默认 auto）
           --no-subtitles（视频：不保留字幕与字体附件）
           --start 时间 --end 时间（视频：只处理这一段，从第一帧画面算起；写秒数或 [时:]分:秒，可只写一个）
           --deinterlace auto|off（隔行视频，默认 auto）

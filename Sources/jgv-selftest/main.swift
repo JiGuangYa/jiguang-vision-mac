@@ -101,6 +101,7 @@ struct SelfTest {
         await runPauseParentDeathSelfTest(into: &failures)
         runMediaTests(into: &failures)
         runVideoContainerTests(into: &failures)
+        runVideoProResTests(into: &failures)
         runQueueStateTests(into: &failures)
         await runQueueControlTests(into: &failures)
         runCompletionNotifierTests(into: &failures)

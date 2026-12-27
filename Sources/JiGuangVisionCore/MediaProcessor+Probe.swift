@@ -153,6 +153,29 @@ extension MediaProcessor {
                 mimeType: (tags?["mimetype"] as? String) ?? (tags?["mime_type"] as? String)
             )
         }
+        let attachedPictureCovers = streams.enumerated().filter {
+            ($0.element["codec_type"] as? String) == "video"
+                && numberInt(($0.element["disposition"] as? [String: Any])?["attached_pic"]) == 1
+        }.map { index, stream in
+            let codec = (stream["codec_name"] as? String)?.lowercased() ?? "mjpeg"
+            let ext = codec == "png" ? "png" : (codec == "webp" ? "webp" : "jpg")
+            let mime = codec == "png" ? "image/png" : (codec == "webp" ? "image/webp" : "image/jpeg")
+            let tags = stream["tags"] as? [String: Any]
+            return VideoCoverArtInfo(streamIndex: index, mimeType: mime, filename: (tags?["filename"] as? String) ?? "cover-\(index).\(ext)")
+        }
+        let attachmentCovers = attachmentEntries.compactMap { index, stream -> VideoCoverArtInfo? in
+            let tags = stream["tags"] as? [String: Any]
+            let mime = (tags?["mimetype"] as? String ?? tags?["mime_type"] as? String ?? "").lowercased()
+            guard mime.hasPrefix("image/") else { return nil }
+            let filename = (tags?["filename"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "cover-\(index)"
+            return VideoCoverArtInfo(streamIndex: index, mimeType: mime, filename: filename, isAttachment: true)
+        }
+        let coverArts = attachedPictureCovers + attachmentCovers
+        let sourceTimecode = ((video["tags"] as? [String: Any])?["timecode"] as? String)
+            ?? streams.first(where: { ($0["codec_tag_string"] as? String)?.lowercased() == "tmcd" })
+                .flatMap { ($0["tags"] as? [String: Any])?["timecode"] as? String }
+            ?? ((format?["tags"] as? [String: Any])?["timecode"] as? String)
+            ?? ((format?["tags"] as? [String: Any])?["TIMECODE"] as? String)
         let subtitleStreamCount = subtitleTracks.count
         let metadataReportsVFR = Self.isVariableFrameRate(
             averageFrameRate: averageFrameRate,
@@ -214,7 +237,11 @@ extension MediaProcessor {
                 peakNits: peakNits(in: sideData)
             ),
             timeline: timeline,
-            omittedStreams: VideoSourceTraits.omittedStreams(in: streams)
+            timecode: sourceTimecode,
+            omittedStreams: VideoSourceTraits.omittedStreams(in: streams, includeCover: false, includeTimecode: false),
+            codecName: (video["codec_name"] as? String) ?? "",
+            codecTag: (video["codec_tag_string"] as? String) ?? "",
+            profile: (video["profile"] as? String) ?? ""
         )
         return MediaProbe(
             width: width,
@@ -231,6 +258,7 @@ extension MediaProcessor {
             audioStreamCodecs: audioCodecs,
             subtitleTracks: subtitleTracks,
             attachments: attachments,
+            coverArts: coverArts,
             chapterCount: (json["chapters"] as? [[String: Any]])?.count ?? 0,
             videoHasClosedCaptions: numberInt(video["closed_captions"]) != 0,
             estimatedAudioDurationIndices: Set(reportedAudioDurations.indices.filter { reportedAudioDurations[$0] == nil }),
