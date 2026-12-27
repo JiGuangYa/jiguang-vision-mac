@@ -412,6 +412,11 @@ struct ContentView: View {
                         Text("剩余 \(session.remainingInputs.count) 个素材；已完成 \(session.completedOutputs.count) 个结果会保留，不会重复计算。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        if let segmentSummary = model.videoSegmentRecoverySummary {
+                            Text(segmentSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         Text(session.startedAt, style: .relative)
                             .font(.caption2)
                             .foregroundStyle(.secondary)

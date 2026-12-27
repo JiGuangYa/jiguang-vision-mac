@@ -113,6 +113,7 @@ struct SelfTest {
         runOutputNamingTests(into: &failures)
         await runComparisonTests(into: &failures)
         runVideoChunkTests(into: &failures)
+        runVideoSegmentCheckpointTests(into: &failures)
         runPreviewCropTests(into: &failures)
         runPhotoFidelityTests(into: &failures)
         await runGenerativeModelInstallerTests(into: &failures)

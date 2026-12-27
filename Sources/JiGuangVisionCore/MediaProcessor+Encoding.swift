@@ -25,6 +25,15 @@ extension MediaProcessor {
             }
         }
 
+        var identifier: String {
+            switch backend {
+            case .hevcVideoToolbox: return "hevc-videotoolbox-\(quality.rawValue)-aq\(usesSpatialAQ ? 1 : 0)"
+            case .h264VideoToolbox: return "h264-videotoolbox-\(quality.rawValue)-aq\(usesSpatialAQ ? 1 : 0)"
+            case .hevcSoftware: return "hevc-software-\(quality.rawValue)"
+            case .h264Software: return "h264-software-\(quality.rawValue)"
+            }
+        }
+
         var title: String {
             switch backend {
             case .hevcVideoToolbox: return "Apple VideoToolbox · HEVC · \(quality.title)"

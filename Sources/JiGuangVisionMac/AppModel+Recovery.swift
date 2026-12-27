@@ -9,6 +9,22 @@ extension AppModel {
         RecoveryCardAction.available(isPrepared: isTaskConfigurationLocked, preflightFailed: takeoverPreflightFailed)
     }
 
+    func readVideoSegmentRecoverySummary(for session: PendingProcessingSession) -> String? {
+        guard !session.mode.expectsImages else { return nil }
+        let inputPaths = Set(session.remainingInputs.map { $0.standardizedFileURL.path })
+        for directory in session.workDirectories {
+            let checkpointURL = VideoSegmentCheckpointStore.fileURL(in: directory)
+            guard let data = try? Data(contentsOf: checkpointURL),
+                  let checkpoint = try? JSONDecoder().decode(VideoSegmentCheckpoint.self, from: data),
+                  inputPaths.contains(checkpoint.signature.input.path), checkpoint.signature.chunkCount > 1 else { continue }
+            let completed = min(checkpoint.completedCount, checkpoint.signature.chunkCount)
+            let percent = Int((Double(completed) / Double(checkpoint.signature.chunkCount) * 100).rounded())
+            let name = session.remainingInputs.first { $0.standardizedFileURL.path == checkpoint.signature.input.path }?.lastPathComponent ?? "视频"
+            return "《\(name)》已完成 \(percent)%，会接着做"
+        }
+        return nil
+    }
+
     func reportTakeoverPreflightFailure(_ reason: String, path: URL, error: Error? = nil) {
         takeoverPreflightFailed = true
         let detail = error.map { "\n\($0.localizedDescription)" } ?? ""
@@ -130,6 +146,7 @@ extension AppModel {
         completedOutputs = outputs
         completedOutputPaths = Set(outputs.map { $0.standardizedFileURL.path })
         interruptedSession = preparedSession
+        videoSegmentRecoverySummary = readVideoSegmentRecoverySummary(for: preparedSession)
         restoredSessionPendingTakeover = preparedSession
         preservesRecoveredOutputsOnNextStart = !outputs.isEmpty
         failedItems.removeAll()
@@ -236,6 +253,7 @@ extension AppModel {
             return
         }
         interruptedSession = nil
+        videoSegmentRecoverySummary = nil
         restoredSessionPendingTakeover = nil
         takeoverPreflightFailed = false
         preservesRecoveredOutputsOnNextStart = false
@@ -333,6 +351,7 @@ extension AppModel {
 
         continuationSavePending = false
         interruptedSession = session
+        videoSegmentRecoverySummary = readVideoSegmentRecoverySummary(for: session)
         restoredSessionPendingTakeover = session
         selectedFiles = remaining
         retainFolderDiscoveryMarkersForCurrentQueue()

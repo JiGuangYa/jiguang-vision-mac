@@ -281,6 +281,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     public var videoInputHandling: VideoInputHandling
     /// The part of each video to process, by file. Image tasks ignore them.
     public var videoRangeSelections: [VideoRangeSelection]
+    /// Keep encoded video segments after an interruption so a later identical run can resume.
+    public var resumeVideoSegments: Bool
 
     public init(
         imageEngine: ImageProcessingEngine = .faithful,
@@ -307,7 +309,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         outputNaming: OutputNaming = OutputNaming(),
         videoInputHandling: VideoInputHandling = VideoInputHandling(),
         videoRangeSelections: [VideoRangeSelection] = [],
-        animatedImageFormat: AnimatedImage.Format? = nil
+        animatedImageFormat: AnimatedImage.Format? = nil,
+        resumeVideoSegments: Bool = false
     ) {
         self.imageEngine = imageEngine
         self.imageOutputSizing = imageOutputSizing
@@ -334,6 +337,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.videoInputHandling = videoInputHandling
         self.videoRangeSelections = videoRangeSelections
         self.animatedImageFormat = animatedImageFormat
+        self.resumeVideoSegments = resumeVideoSegments
     }
 
     public func validationIssue(
@@ -401,7 +405,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         mode == .imageUpscale && imageEngine == .generative
     }
 
-    enum CodingKeys: String, CodingKey, CaseIterable {
+    public enum CodingKeys: String, CodingKey, CaseIterable {
         case imageOutputSizing, imageOutputFormat, imageOutputQuality, animatedImageFormat
         case imageEngine, scale, interpolationFactor, interpolationSettings, model, tileSize, outputDirectory
         case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata, videoContainerSettings
@@ -439,6 +443,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         videoInputHandling = try values.decodeIfPresent(VideoInputHandling.self, forKey: .videoInputHandling) ?? VideoInputHandling()
         videoRangeSelections = (try values.decodeIfPresent([VideoRangeSelection].self, forKey: .videoRangeSelections) ?? [])
             .suffix(Self.maximumVideoRangeSelections)
+        resumeVideoSegments = false
     }
 
     public func requiresPhotoFidelityProcessing(for input: URL) -> Bool {
@@ -767,7 +772,7 @@ public enum ProcessorError: LocalizedError {
             return "工具执行失败（退出码 \(code)）\n\(command)\n\(tail)"
         case .cancelled: return "任务已取消"
         case .insufficientSpace(let required, let available):
-            return String(format: "临时空间不足：当前分段约需 %.1f GB，可用 %.1f GB。请选择空间更充足的输出磁盘。", required, available)
+            return String(format: "临时空间不足：当前分段约需 %.1f GB，可用 %.1f GB。可续做任务中已经完成的分段会保留，请选择空间更充足的输出磁盘后继续。", required, available)
         case .noFrames: return "没有从视频中提取到可处理的画面"
         case .invalidOptions(let detail): return "处理参数无效：\(detail)"
         case .outputValidationFailed(let detail): return "输出文件校验失败：\(detail)"
