@@ -75,6 +75,8 @@ public struct DiagnosticProcessingSummary: Sendable, Equatable {
     public let videoCodec: VideoCodec
     public let videoQuality: VideoQuality
     public let preserveMetadata: Bool
+    public let preserveLocation: Bool
+    public let imageColorSpace: ImageColorSpace
     public let videoContainer: VideoOutputContainer
     public let preserveSubtitles: Bool
     public let generativeSeed: Int
@@ -98,6 +100,8 @@ public struct DiagnosticProcessingSummary: Sendable, Equatable {
         videoCodec = options.videoCodec
         videoQuality = options.videoQuality
         preserveMetadata = options.preserveMetadata
+        preserveLocation = options.preserveLocation
+        imageColorSpace = options.imageColorSpace
         videoContainer = options.videoContainerSettings.container
         preserveSubtitles = options.videoContainerSettings.preserveSubtitles
         generativeSeed = options.generativeSeed
@@ -306,6 +310,8 @@ public enum DiagnosticPrivacy {
         视频编码：\(options.videoCodec.title)
         视频质量：\(options.videoQuality.title)
         保留元数据：\(options.preserveMetadata ? "是" : "否")
+        图片位置：\(options.preserveLocation ? "包含" : "不包含")
+        图片色彩空间：\(options.imageColorSpace.title)
         生成式随机种子：\(options.generativeSeed)
         生成式校色：\(options.generativeColorAlignment.title)
 

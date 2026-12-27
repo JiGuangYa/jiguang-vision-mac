@@ -141,7 +141,7 @@ private struct InspectorForm: View {
             Picker("输出格式", selection: $model.options.imageOutputFormat) {
                 ForEach(ImageOutputFormat.allCases) { format in
                     Text(format.title).tag(format)
-                        .disabled([.avif, .jpegXL].contains(format) && !format.isAvailable)
+                        .disabled([.avif, .jpegXL, .tiff].contains(format) && !format.isAvailable)
                 }
             }
             .accessibilityIdentifier("settings.imageOutputFormat")
@@ -163,6 +163,23 @@ private struct InspectorForm: View {
                 Text("含透明像素的图片会自动改存 PNG")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Picker("色彩空间", selection: $model.options.imageColorSpace) {
+                ForEach(ImageColorSpace.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .help("跟随原图会保留兼容的广色域 ICC；sRGB 适合旧软件")
+            .accessibilityIdentifier("settings.imageColorSpace")
+            Toggle(isOn: $model.options.preserveMetadata) {
+                Text("保留拍摄信息")
+                Text("包括拍摄时间、相机镜头、曝光、版权、关键词和评级。")
+            }
+            .accessibilityIdentifier("settings.preserveMetadata")
+            Toggle(isOn: $model.options.preserveLocation) {
+                Text("包含位置")
+                Text("写入 GPS 以及城市、国家等位置字段。")
+            }
+            .disabled(!model.options.preserveMetadata)
+            .accessibilityIdentifier("settings.preserveLocation")
             if !animations.isEmpty { animatedImageRows }
         }
     }

@@ -178,7 +178,7 @@ public enum VideoQuality: String, CaseIterable, Codable, Identifiable, Sendable 
 }
 
 public enum ImageOutputFormat: String, CaseIterable, Codable, Identifiable, Sendable {
-    case png, heic, jpeg, avif
+    case png, heic, jpeg, avif, tiff
     case jpegXL = "jpegxl"
 
     public var id: String { rawValue }
@@ -189,17 +189,25 @@ public enum ImageOutputFormat: String, CaseIterable, Codable, Identifiable, Send
         case .jpeg: "JPEG（兼容）"
         case .avif: "AVIF（高效）"
         case .jpegXL: "JPEG XL（高效）"
+        case .tiff: "TIFF（16 位，无损）"
         }
     }
     public var fileExtension: String {
         switch self {
         case .jpeg: "jpg"
         case .jpegXL: "jxl"
+        case .tiff: "tif"
         default: rawValue
         }
     }
-    public var typeIdentifier: String { self == .jpegXL ? "public.jpeg-xl" : "public.\(rawValue)" }
-    public var isLossy: Bool { self != .png }
+    public var typeIdentifier: String {
+        switch self {
+        case .jpegXL: return "public.jpeg-xl"
+        case .tiff: return "public.tiff"
+        default: return "public.\(rawValue)"
+        }
+    }
+    public var isLossy: Bool { ![.png, .tiff].contains(self) }
     public var supportsAlpha: Bool { self != .jpeg }
 
     /// The system writes every format but JPEG XL. FFmpeg writes that one, and
@@ -250,6 +258,14 @@ public enum ImageOutputQuality: String, CaseIterable, Codable, Identifiable, Sen
     }
 }
 
+public enum ImageColorSpace: String, CaseIterable, Codable, Identifiable, Sendable {
+    case source
+    case sRGB = "srgb"
+
+    public var id: String { rawValue }
+    public var title: String { self == .source ? "跟随原图" : "sRGB（兼容）" }
+}
+
 public struct ProcessingOptions: Codable, Sendable, Equatable {
     public var imageEngine: ImageProcessingEngine
     public var imageOutputSizing: ImageOutputSizing
@@ -270,6 +286,9 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     public var videoCodec: VideoCodec
     public var videoQuality: VideoQuality
     public var preserveMetadata: Bool
+    /// Image capture metadata is retained when enabled. Video metadata keeps its legacy behavior.
+    public var preserveLocation: Bool
+    public var imageColorSpace: ImageColorSpace
     public var videoContainerSettings: VideoContainerSettings
     public var generativeSeed: Int
     public var generativeColorAlignment: GenerativeColorAlignment
@@ -298,6 +317,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         videoCodec: VideoCodec = .automatic,
         videoQuality: VideoQuality = .balanced,
         preserveMetadata: Bool = true,
+        preserveLocation: Bool = false,
+        imageColorSpace: ImageColorSpace = .source,
         videoContainerSettings: VideoContainerSettings = VideoContainerSettings(),
         generativeSeed: Int = 42,
         generativeColorAlignment: GenerativeColorAlignment = .adaptive,
@@ -324,6 +345,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.videoCodec = videoCodec
         self.videoQuality = videoQuality
         self.preserveMetadata = preserveMetadata
+        self.preserveLocation = preserveLocation
+        self.imageColorSpace = imageColorSpace
         self.videoContainerSettings = videoContainerSettings
         self.generativeSeed = generativeSeed
         self.generativeColorAlignment = generativeColorAlignment
@@ -359,6 +382,9 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         }
         if mode == .imageUpscale, imageOutputFormat == .jpegXL, !availableImageFormats.contains(.jpegXL) {
             return "JPEG XL 需要 macOS 14 或更新版本，请改选 HEIC 或 PNG"
+        }
+        if mode == .imageUpscale, imageOutputFormat == .tiff, !availableImageFormats.contains(.tiff) {
+            return "此 Mac 不支持 TIFF 编码，请改选 PNG"
         }
         if mode == .imageUpscale && imageEngine == .faithful {
             guard imageAIStrength.isFinite, (0...1).contains(imageAIStrength) else {
@@ -404,7 +430,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey, CaseIterable {
         case imageOutputSizing, imageOutputFormat, imageOutputQuality, animatedImageFormat
         case imageEngine, scale, interpolationFactor, interpolationSettings, model, tileSize, outputDirectory
-        case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata, videoContainerSettings
+        case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata, preserveLocation, imageColorSpace, videoContainerSettings
         case generativeSeed, generativeColorAlignment
         case imageAIStrength, protectImageText, imageProtectionSelections, outputNaming
         case videoInputHandling, videoRangeSelections
@@ -428,6 +454,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         videoCodec = try values.decodeIfPresent(VideoCodec.self, forKey: .videoCodec) ?? .automatic
         videoQuality = try values.decodeIfPresent(VideoQuality.self, forKey: .videoQuality) ?? .balanced
         preserveMetadata = try values.decodeIfPresent(Bool.self, forKey: .preserveMetadata) ?? true
+        preserveLocation = try values.decodeIfPresent(Bool.self, forKey: .preserveLocation) ?? false
+        imageColorSpace = try values.decodeIfPresent(ImageColorSpace.self, forKey: .imageColorSpace) ?? .source
         videoContainerSettings = try values.decodeIfPresent(VideoContainerSettings.self, forKey: .videoContainerSettings) ?? VideoContainerSettings()
         generativeSeed = try values.decodeIfPresent(Int.self, forKey: .generativeSeed) ?? 42
         generativeColorAlignment = try values.decodeIfPresent(GenerativeColorAlignment.self, forKey: .generativeColorAlignment) ?? .adaptive

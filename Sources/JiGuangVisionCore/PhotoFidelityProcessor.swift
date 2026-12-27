@@ -159,9 +159,15 @@ public enum PhotoFidelityProcessor {
         let automatic = options.protectImageText ? try detectText(in: source, checkCancellation: checkCancellation) : []
         try checkCancellation()
         let ai = try orientedImage(at: aiOutput)
-        let result = try compose(source: source, ai: ai, strength: options.imageAIStrength,
-                                 rectangles: automatic + (manual?.rectangles ?? []),
-                                 checkCancellation: checkCancellation)
+        let result = try (options.imageOutputFormat == .tiff
+            ? compose16Bit(source: source, ai: ai, strength: options.imageAIStrength,
+                          rectangles: automatic + (manual?.rectangles ?? []),
+                          colorSpace: ImageMetadata.workingColorSpace(at: selectionInput, preference: options.imageColorSpace),
+                          checkCancellation: checkCancellation)
+            : compose(source: source, ai: ai, strength: options.imageAIStrength,
+                      rectangles: automatic + (manual?.rectangles ?? []),
+                      colorSpace: ImageMetadata.workingColorSpace(at: selectionInput, preference: options.imageColorSpace),
+                      checkCancellation: checkCancellation))
         try checkCancellation()
         guard let destination = CGImageDestinationCreateWithURL(output as CFURL, UTType.png.identifier as CFString, 1, nil) else {
             throw ProcessorError.invalidMedia("无法写入保真图片")
@@ -190,15 +196,19 @@ public enum PhotoFidelityProcessor {
     }
 
     public static func writeInterpolatedPNG(from input: URL, to output: URL, scale: Int,
+                                            bitsPerComponent: Int = 8,
+                                            colorSpace: CGColorSpace? = nil,
                                             checkCancellation: () throws -> Void = { try Task.checkCancellation() }) throws {
         guard (2...4).contains(scale) else { throw ProcessorError.invalidMedia("原图插值倍率必须为 2–4") }
         try checkCancellation()
         let image = try orientedImage(at: input)
         let width = image.width * scale, height = image.height * scale
         try validateSize(width: width, height: height)
-        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-                 space: space, bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue) else {
+        let space = colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)
+        guard [8, 16].contains(bitsPerComponent), let space,
+              let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: bitsPerComponent,
+                 bytesPerRow: width * 4 * (bitsPerComponent / 8), space: space,
+                 bitmapInfo: (bitsPerComponent == 16 ? CGBitmapInfo.byteOrder16Big.rawValue : CGBitmapInfo.byteOrder32Big.rawValue) | CGImageAlphaInfo.premultipliedLast.rawValue) else {
             throw ProcessorError.invalidMedia("无法分配原图插值画布")
         }
         canvas.interpolationQuality = .high
@@ -213,8 +223,75 @@ public enum PhotoFidelityProcessor {
         try checkCancellation()
     }
 
+    public static func compose16Bit(source: CGImage, ai: CGImage, strength: Double,
+                                     rectangles: [ImageProtectionRectangle],
+                                     colorSpace: CGColorSpace? = nil,
+                                     checkCancellation: () throws -> Void = { try Task.checkCancellation() }) throws -> CGImage {
+        guard strength.isFinite, (0...1).contains(strength), rectangles.allSatisfy(\.isValid) else {
+            throw ProcessorError.invalidMedia("无效的 AI 强度或文字保护框")
+        }
+        let width = ai.width, height = ai.height
+        try validateSize(width: width, height: height)
+        // CGContext exposes 16-bit samples in host-endian memory. The blend
+        // loop reads UInt16 directly, so use little-endian on Apple Silicon.
+        let format = CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        let workingSpace = colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)
+        guard let space = workingSpace,
+              let baseline = CGContext(data: nil, width: width, height: height, bitsPerComponent: 16,
+                                       bytesPerRow: width * 8, space: space, bitmapInfo: format),
+              let detail = CGContext(data: nil, width: width, height: height, bitsPerComponent: 16,
+                                     bytesPerRow: width * 8, space: space, bitmapInfo: format) else {
+            throw ProcessorError.invalidMedia("无法分配 16 位保真融合画布")
+        }
+        baseline.interpolationQuality = .high
+        detail.interpolationQuality = .high
+        let drawableSource = ImageMetadata.retaggedImage(source, as: space)
+        let drawableAI = ImageMetadata.retaggedImage(ai, as: space)
+        baseline.draw(drawableSource, in: CGRect(x: 0, y: 0, width: width, height: height))
+        detail.draw(drawableAI, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let baseData = baseline.data, let aiData = detail.data else { throw ProcessorError.invalidMedia("无法读取 16 位保真画布") }
+        let baseBytes = baseData.assumingMemoryBound(to: UInt16.self)
+        let aiBytes = aiData.assumingMemoryBound(to: UInt16.self)
+        var mask = [UInt16](repeating: 0, count: width * height)
+        for box in rectangles {
+            let x0 = max(0, Int(floor(box.x * Double(width)))), y0 = max(0, Int(floor(box.y * Double(height))))
+            let x1 = min(width, Int(ceil((box.x + box.width) * Double(width)))), y1 = min(height, Int(ceil((box.y + box.height) * Double(height))))
+            for y in max(0, y0 - 4)..<min(height, y1 + 4) {
+                try checkCancellation()
+                for x in max(0, x0 - 4)..<min(width, x1 + 4) {
+                    let distance = max(0, max(max(x0 - x, x - x1 + 1), max(y0 - y, y - y1 + 1)))
+                    mask[y * width + x] = max(mask[y * width + x], UInt16(max(0, 65_535 - distance * 13_107)))
+                }
+            }
+        }
+        let globalWeight = Int((strength * 4096).rounded())
+        let batchRows = 256
+        var batchStart = 0
+        while batchStart < height {
+            try checkCancellation()
+            let end = min(height, batchStart + batchRows)
+            for y in batchStart..<end {
+                for x in 0..<width {
+                    let pixel = y * width + x, offset = pixel * 4
+                    let weight = globalWeight * (65_535 - Int(mask[pixel])) / 65_535
+                    if weight == 0 { continue }
+                    let sourceAlpha = Int(baseBytes[offset + 3]), detailAlpha = Int(aiBytes[offset + 3])
+                    for channel in 0..<3 {
+                        let adjusted = detailAlpha == 0 ? sourceAlpha == 0 ? 0 : Int(baseBytes[offset + channel]) :
+                            min(sourceAlpha, (Int(aiBytes[offset + channel]) * sourceAlpha + detailAlpha / 2) / detailAlpha)
+                        baseBytes[offset + channel] = UInt16((Int(baseBytes[offset + channel]) * (4096 - weight) + adjusted * weight + 2048) / 4096)
+                    }
+                }
+            }
+            batchStart = end
+        }
+        guard let result = baseline.makeImage() else { throw ProcessorError.invalidMedia("无法生成 16 位保真结果") }
+        return result
+    }
+
     public static func compose(source: CGImage, ai: CGImage, strength: Double,
                                rectangles: [ImageProtectionRectangle],
+                               colorSpace: CGColorSpace? = nil,
                                checkCancellation: () throws -> Void = { try Task.checkCancellation() }) throws -> CGImage {
         guard strength.isFinite, (0...1).contains(strength), rectangles.allSatisfy(\.isValid) else {
             throw ProcessorError.invalidMedia("无效的 AI 强度或文字保护框")
@@ -222,7 +299,8 @@ public enum PhotoFidelityProcessor {
         let width = ai.width, height = ai.height
         try validateSize(width: width, height: height)
         let format = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
-        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+        let workingSpace = colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)
+        guard let space = workingSpace,
               let baseline = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                        bytesPerRow: width * 4, space: space, bitmapInfo: format),
               let detail = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
@@ -230,8 +308,10 @@ public enum PhotoFidelityProcessor {
             throw ProcessorError.invalidMedia("无法分配保真融合画布")
         }
         baseline.interpolationQuality = .high
-        baseline.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
-        detail.draw(ai, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let drawableSource = ImageMetadata.retaggedImage(source, as: space)
+        let drawableAI = ImageMetadata.retaggedImage(ai, as: space)
+        baseline.draw(drawableSource, in: CGRect(x: 0, y: 0, width: width, height: height))
+        detail.draw(drawableAI, in: CGRect(x: 0, y: 0, width: width, height: height))
         guard let baseData = baseline.data, let aiData = detail.data else { throw ProcessorError.invalidMedia("无法读取保真画布") }
         let baseBytes = baseData.assumingMemoryBound(to: UInt8.self)
         let aiBytes = aiData.assumingMemoryBound(to: UInt8.self)
