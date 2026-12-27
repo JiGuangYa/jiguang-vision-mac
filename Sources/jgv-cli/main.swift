@@ -3,7 +3,7 @@ import JiGuangVisionCore
 
 @main
 struct JiGuangVisionCLI {
-    private static let imageMetadataError = CLIError("图片任务暂不支持 --strip-metadata，该选项仅用于视频")
+    private static let imageMetadataError = CLIError("对比和检查命令不支持 --strip-metadata，该选项用于图片和视频任务")
 
     static func main() async {
         let work = Task { try await run() }
@@ -478,8 +478,13 @@ struct JiGuangVisionCLI {
                 continue
             }
             if flag == "--strip-metadata" {
-                guard !mode.expectsImages else { throw imageMetadataError }
                 options.preserveMetadata = false
+                index += 1
+                continue
+            }
+            if flag == "--keep-location" {
+                guard mode.expectsImages else { throw CLIError("--keep-location 仅支持图片任务") }
+                options.preserveLocation = true
                 index += 1
                 continue
             }
@@ -528,6 +533,11 @@ struct JiGuangVisionCLI {
                 guard mode == .imageUpscale else { throw CLIError("--quality 仅支持图片任务") }
                 guard let quality = ImageOutputQuality(rawValue: value) else { throw CLIError("未知图片质量：\(value)") }
                 options.imageOutputQuality = quality
+            case "--color-space":
+                guard mode == .imageUpscale, let colorSpace = ImageColorSpace(rawValue: value) else {
+                    throw CLIError("--color-space 仅支持图片任务，值为 source|srgb")
+                }
+                options.imageColorSpace = colorSpace
             case "--animated-format":
                 guard mode == .imageUpscale else { throw CLIError("--animated-format 仅支持图片任务") }
                 let format = AnimatedImage.Format(rawValue: value)
@@ -710,7 +720,7 @@ struct JiGuangVisionCLI {
 
         模型：realesrgan-x4plus | realesrnet-x4plus | photo-fast | realesr-animevideov3 | realesrgan-x4plus-anime | custom:名称
         图片输出（image / batch-image）：
-          --format png|heic|jpeg|avif|jpegxl（默认 png；AVIF 需要系统支持，JPEG XL 需要 macOS 14）
+          --format png|heic|jpeg|avif|tiff|jpegxl（默认 png；AVIF 需要系统支持，JPEG XL 需要 macOS 14）
           --animated-format auto|gif|apng|webp（动图的输出格式，默认 auto 与原图相同）
           --quality standard|high|maximum（有损输出质量，默认 high）
           含透明像素的图片选择 JPEG 时自动改存 PNG。
@@ -733,7 +743,9 @@ struct JiGuangVisionCLI {
           --denoise off|light|medium|strong（素材清理，默认 off）
           --deblock（去压缩方块） --deband（去色带）
           --dedupe（系统补帧前合并短重复帧）
-          --strip-metadata（仅用于视频，图片任务暂不支持）
+          --strip-metadata（图片或视频：不保留拍摄/媒体元数据）
+          --keep-location（图片：在保留拍摄信息时包含 GPS 与城市国家字段）
+          --color-space source|srgb（图片：跟随原图或兼容 sRGB）
         """)
     }
 

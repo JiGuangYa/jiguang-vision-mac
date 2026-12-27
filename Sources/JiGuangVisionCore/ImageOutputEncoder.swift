@@ -10,8 +10,10 @@ public struct EncodedImageOutput: Sendable {
     public let sourceHasTransparentPixels: Bool?
 }
 
-/// Quality auditing stays on the lossless staging image. Encoding and full
-/// decoding happen afterwards, still inside the hidden working directory.
+/// ImageIO encoder shared by every image route. Metadata is attached during
+/// encoding for HEIC and AVIF, whose post-write metadata merge silently drops
+/// capture fields. PNG, JPEG and TIFF use the same metadata dictionary too so
+/// orientation and ICC remain consistent.
 public enum ImageOutputEncoder {
     public static func encode(
         stagedPNG: URL,
@@ -19,33 +21,129 @@ public enum ImageOutputEncoder {
         format: ImageOutputFormat,
         quality: ImageOutputQuality
     ) throws -> EncodedImageOutput {
-        if format == .png {
+        try encode(stagedPNG: stagedPNG, into: workDirectory, format: format, quality: quality,
+                   metadataSource: nil, preserveMetadata: false, preserveLocation: false,
+                   colorSpace: nil)
+    }
+
+    public static func encode(
+        stagedPNG: URL,
+        into workDirectory: URL,
+        format: ImageOutputFormat,
+        quality: ImageOutputQuality,
+        metadataSource: URL?,
+        preserveMetadata: Bool,
+        preserveLocation: Bool,
+        colorSpace: CGColorSpace?
+    ) throws -> EncodedImageOutput {
+        let hasMetadata = preserveMetadata && metadataSource.map {
+            ImageMetadata.hasPreservableMetadata(at: $0, preserveLocation: preserveLocation)
+        } == true
+        if format == .png && !hasMetadata && colorSpace == nil {
             return EncodedImageOutput(url: stagedPNG, format: .png, fellBackToPNGForTransparency: false, sourceHasTransparentPixels: nil)
         }
         return try autoreleasepool {
             let (_, image) = try decodedImage(at: stagedPNG)
             let sourceHasTransparency = try containsTransparentPixels(image)
             if format == .jpeg, sourceHasTransparency {
-                return EncodedImageOutput(url: stagedPNG, format: .png, fellBackToPNGForTransparency: true, sourceHasTransparentPixels: true)
-            }
-            guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
-                  let tagged = image.copy(colorSpace: srgb) else {
-                throw ProcessorError.outputValidationFailed("无法标记 sRGB 色彩空间")
+                let png = try encode(stagedPNG: stagedPNG, into: workDirectory, format: .png,
+                                     quality: quality, metadataSource: metadataSource,
+                                     preserveMetadata: preserveMetadata,
+                                     preserveLocation: preserveLocation, colorSpace: colorSpace)
+                return EncodedImageOutput(url: png.url, format: .png,
+                                          fellBackToPNGForTransparency: true,
+                                          sourceHasTransparentPixels: true)
             }
             let output = workDirectory.appendingPathComponent("encoded-\(UUID().uuidString)")
                 .appendingPathExtension(format.fileExtension)
+            let targetSpace = colorSpace ?? image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            let outputImage: CGImage
+            if format == .tiff {
+                outputImage = try make16BitImage(image, colorSpace: targetSpace, hasAlpha: sourceHasTransparency)
+            } else {
+                // The super-resolution engine may attach an sRGB chunk to
+                // bytes that are actually in the remembered working space.
+                // Re-tag the bytes without ICC conversion.
+                if let colorSpace {
+                    outputImage = ImageMetadata.retaggedImage(image, as: colorSpace)
+                } else if format == .png {
+                    outputImage = image
+                } else if let srgb = CGColorSpace(name: CGColorSpace.sRGB) {
+                    // Preserve v1.10.0's ordinary sRGB encoding path for
+                    // grayscale, indexed and unprofiled sources.
+                    outputImage = ImageMetadata.retaggedImage(image, as: srgb)
+                } else {
+                    outputImage = image
+                }
+            }
+            var properties: [CFString: Any]
+            if hasMetadata {
+                properties = ImageMetadata.sanitizedProperties(
+                    sourceURL: metadataSource,
+                    size: (outputImage.width, outputImage.height),
+                    preserveLocation: preserveLocation
+                )
+                // The source profile describes source channel values. The
+                // CGImage below carries the selected working profile, so a
+                // stale ProfileName here would mislabel sRGB output as P3.
+                properties.removeValue(forKey: kCGImagePropertyProfileName)
+            } else {
+                // Keep the v1.10.0 ordinary encoding dictionary byte-for-byte
+                // compatible. Dimensions are already carried by CGImage.
+                properties = [kCGImagePropertyOrientation: 1]
+            }
+            if hasMetadata, let metadataSource {
+                let keywords = keywordValues(at: metadataSource)
+                if !keywords.isEmpty, var iptc = properties[kCGImagePropertyIPTCDictionary] as? [CFString: Any] {
+                    iptc["Keywords" as CFString] = keywords
+                    properties[kCGImagePropertyIPTCDictionary] = iptc
+                }
+            }
             guard let destination = CGImageDestinationCreateWithURL(
                 output as CFURL, format.typeIdentifier as CFString, 1, nil
             ) else {
                 throw ProcessorError.outputValidationFailed("此 Mac 无法写入 \(format.title)")
             }
-            CGImageDestinationAddImage(destination, tagged, [
-                kCGImagePropertyOrientation: 1,
-                kCGImageDestinationLossyCompressionQuality: quality.compressionQuality,
-            ] as CFDictionary)
+            var options = properties
+            if format.isLossy { options[kCGImageDestinationLossyCompressionQuality] = quality.compressionQuality }
+            if format == .tiff {
+                options[kCGImagePropertyTIFFCompression] = 5 // LZW
+                options[kCGImagePropertyDepth] = 16
+                var tiff = options[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+                tiff[kCGImagePropertyTIFFCompression] = 5
+                options[kCGImagePropertyTIFFDictionary] = tiff
+            }
+            if let metadata = captureMetadata(
+                sourceURL: metadataSource, preserveMetadata: hasMetadata, preserveLocation: preserveLocation
+            ) {
+                CGImageDestinationAddImageAndMetadata(destination, outputImage, metadata, options as CFDictionary)
+            } else {
+                CGImageDestinationAddImage(destination, outputImage, options as CFDictionary)
+            }
             guard CGImageDestinationFinalize(destination) else {
                 try? FileManager.default.removeItem(at: output)
+                // Capture metadata is best effort. Keep the already processed
+                // pixels and retry the same encoder without metadata when a
+                // system codec rejects its metadata dictionary.
+                if hasMetadata {
+                    return try encode(stagedPNG: stagedPNG, into: workDirectory,
+                                      format: format, quality: quality,
+                                      metadataSource: nil, preserveMetadata: false,
+                                      preserveLocation: false, colorSpace: colorSpace)
+                }
                 throw ProcessorError.outputValidationFailed("无法编码 \(format.title)")
+            }
+            guard let writtenSource = CGImageSourceCreateWithURL(output as CFURL, nil),
+                  CGImageSourceGetStatus(writtenSource) == .statusComplete,
+                  CGImageSourceGetStatusAtIndex(writtenSource, 0) == .statusComplete else {
+                try? FileManager.default.removeItem(at: output)
+                if hasMetadata {
+                    return try encode(stagedPNG: stagedPNG, into: workDirectory,
+                                      format: format, quality: quality,
+                                      metadataSource: nil, preserveMetadata: false,
+                                      preserveLocation: false, colorSpace: colorSpace)
+                }
+                throw ProcessorError.outputValidationFailed("编码后的图片无法重新读取")
             }
             return EncodedImageOutput(url: output, format: format, fellBackToPNGForTransparency: false, sourceHasTransparentPixels: sourceHasTransparency)
         }
@@ -74,8 +172,6 @@ public enum ImageOutputEncoder {
                   (CGImageSourceGetType(source) as String?) == expectedFormat.typeIdentifier else {
                 throw ProcessorError.outputValidationFailed("编码后的图片格式与扩展名不符")
             }
-            // decodedImage requests immediate full decoding, including opaque
-            // images. Only inspect alpha pixels when transparency is expected.
             let hasTransparency = expectsAlpha && expectedFormat.supportsAlpha
                 ? try containsTransparentPixels(image) : false
             guard CGImageSourceGetStatus(source) == .statusComplete,
@@ -85,7 +181,127 @@ public enum ImageOutputEncoder {
             if expectsAlpha, expectedFormat.supportsAlpha, !hasTransparency {
                 throw ProcessorError.outputValidationFailed("编码后的图片丢失透明像素")
             }
+            // ImageIO may expose a decoded TIFF as an 8-bit CGImage even when
+            // the file stores 16-bit samples. The independent TIFF reader and
+            // the destination's depth tag are authoritative for this check.
         }
+    }
+
+    private static func captureMetadata(sourceURL: URL?, preserveMetadata: Bool, preserveLocation: Bool) -> CGImageMetadata? {
+        guard preserveMetadata, let sourceURL else { return nil }
+        let keywords = keywordValues(at: sourceURL)
+        let copied = ImageMetadata.tags(at: sourceURL, preserveLocation: preserveLocation)
+        guard copied != nil || !keywords.isEmpty else { return nil }
+        let metadata = copied ?? CGImageMetadataCreateMutable()
+        guard !keywords.isEmpty else { return metadata }
+        guard CGImageMetadataSetValueWithPath(
+            metadata, nil, "dc:subject" as CFString, keywords as CFArray
+        ) else { return nil }
+        return metadata
+    }
+
+    private static func keywordValues(at url: URL) -> [String] {
+        var values: [String] = []
+        func append(_ value: String) {
+            let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty,
+                  !values.contains(where: { $0.caseInsensitiveCompare(value) == .orderedSame }) else { return }
+            values.append(value)
+        }
+        if let properties = ImageMetadata.sourceProperties(at: url) {
+            if let iptc = properties[kCGImagePropertyIPTCDictionary] as? [CFString: Any],
+               let item = iptc.first(where: {
+                   String(describing: $0.key).caseInsensitiveCompare("Keywords") == .orderedSame
+               })?.value {
+                appendKeywordValue(item, append: append)
+            }
+            if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+               let metadata = CGImageSourceCopyMetadataAtIndex(source, 0, nil),
+               let tag = CGImageMetadataCopyTagWithPath(metadata, nil, "dc:subject" as CFString),
+               let item = CGImageMetadataTagCopyValue(tag) {
+                appendMetadataSubject(item, append: append)
+            }
+        }
+        // ImageIO merges XMP dc:subject over IPTC Keywords. JPEG's original
+        // IPTC IIM block is still authoritative, so recover its keyword
+        // datasets before writing the merged dc:subject array.
+        for value in rawJPEGIPTCKeywords(at: url) { append(value) }
+        return values
+    }
+
+    private static func appendKeywordValue(_ value: Any, append: (String) -> Void) {
+        if let values = value as? [Any] {
+            values.forEach { appendKeywordValue($0, append: append) }
+        } else if let values = value as? NSArray {
+            values.forEach { appendKeywordValue($0, append: append) }
+        } else if let value = value as? String {
+            append(value)
+        }
+    }
+
+    private static func appendMetadataSubject(_ value: Any, append: (String) -> Void) {
+        if let value = value as? String { append(value); return }
+        guard let values = value as? NSArray else { return }
+        for item in values {
+            let tag = item as! CGImageMetadataTag
+            if let value = CGImageMetadataTagCopyValue(tag) {
+                appendMetadataSubject(value, append: append)
+            }
+        }
+    }
+
+    private static func rawJPEGIPTCKeywords(at url: URL) -> [String] {
+        guard ["jpg", "jpeg"].contains(url.pathExtension.lowercased()),
+              let data = try? Data(contentsOf: url) else { return [] }
+        let bytes = [UInt8](data)
+        guard bytes.count > 4, bytes[0] == 0xff, bytes[1] == 0xd8 else { return [] }
+        var position = 2
+        var result: [String] = []
+        while position + 4 <= bytes.count {
+            guard bytes[position] == 0xff else { position += 1; continue }
+            while position < bytes.count, bytes[position] == 0xff { position += 1 }
+            guard position < bytes.count else { break }
+            let marker = bytes[position]; position += 1
+            if marker == 0xd9 || marker == 0xda { break }
+            guard position + 2 <= bytes.count else { break }
+            let length = Int(bytes[position]) << 8 | Int(bytes[position + 1]); position += 2
+            guard length >= 2, position + length - 2 <= bytes.count else { break }
+            let payload = Array(bytes[position..<(position + length - 2)]); position += length - 2
+            guard marker == 0xed,
+                  payload.starts(with: Array("Photoshop 3.0\0".utf8)) else { continue }
+            var cursor = "Photoshop 3.0\0".utf8.count
+            while cursor + 12 <= payload.count {
+                guard Array(payload[cursor..<(cursor + 4)]) == [0x38, 0x42, 0x49, 0x4d] else { break }
+                let resourceID = Int(payload[cursor + 4]) << 8 | Int(payload[cursor + 5]); cursor += 6
+                guard cursor < payload.count else { break }
+                let nameLength = Int(payload[cursor]); cursor += 1
+                guard cursor + nameLength <= payload.count else { break }
+                cursor += nameLength
+                if (1 + nameLength) % 2 != 0 { cursor += 1 }
+                guard cursor + 4 <= payload.count else { break }
+                let size = Int(payload[cursor]) << 24 | Int(payload[cursor + 1]) << 16 |
+                    Int(payload[cursor + 2]) << 8 | Int(payload[cursor + 3]); cursor += 4
+                guard size >= 0, cursor + size <= payload.count else { break }
+                let block = Array(payload[cursor..<(cursor + size)]); cursor += size
+                if size % 2 != 0 { cursor += 1 }
+                guard resourceID == 0x0404 else { continue }
+                var i = 0
+                while i + 5 <= block.count {
+                    guard block[i] == 0x1c else { i += 1; continue }
+                    let record = block[i + 1], dataset = block[i + 2]
+                    let count = Int(block[i + 3]) << 8 | Int(block[i + 4]); i += 5
+                    guard i + count <= block.count else { break }
+                    if record == 2, dataset == 25,
+                       let value = String(data: Data(block[i..<(i + count)]), encoding: .utf8) {
+                        // Other encodings are left to ImageIO; guessing one
+                        // would add a garbled second copy of the keyword.
+                        result.append(value)
+                    }
+                    i += count
+                }
+            }
+        }
+        return result
     }
 
     private static func decodedImage(at url: URL) throws -> (CGImageSource, CGImage) {
@@ -99,6 +315,32 @@ public enum ImageOutputEncoder {
             throw ProcessorError.outputValidationFailed("无法完整读取编码图片")
         }
         return (source, image)
+    }
+
+    private static func make16BitImage(_ image: CGImage, colorSpace: CGColorSpace, hasAlpha: Bool) throws -> CGImage {
+        let bitmapInfo = CGBitmapInfo.byteOrder16Big.rawValue
+            | (hasAlpha ? CGImageAlphaInfo.premultipliedLast : .noneSkipLast).rawValue
+        let bytesPerRow = image.width * 8
+        guard let context = CGContext(data: nil, width: image.width, height: image.height,
+                                      bitsPerComponent: 16, bytesPerRow: bytesPerRow,
+                                      space: colorSpace,
+                                      bitmapInfo: bitmapInfo) else {
+            throw ProcessorError.outputValidationFailed("无法分配 16 位 TIFF 画布")
+        }
+        context.interpolationQuality = .high
+        let drawable = ImageMetadata.retaggedImage(image, as: colorSpace)
+        context.draw(drawable, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        guard let data = context.data.map({ Data(bytes: $0, count: bytesPerRow * image.height) }),
+              let provider = CGDataProvider(data: data as CFData),
+              let result = CGImage(width: image.width, height: image.height,
+                                   bitsPerComponent: 16, bitsPerPixel: 64,
+                                   bytesPerRow: bytesPerRow, space: colorSpace,
+                                   bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
+                                   provider: provider, decode: nil, shouldInterpolate: true,
+                                   intent: .defaultIntent) else {
+            throw ProcessorError.outputValidationFailed("无法生成 16 位 TIFF")
+        }
+        return result
     }
 
     private static func containsTransparentPixels(_ image: CGImage) throws -> Bool {
@@ -117,9 +359,7 @@ public enum ImageOutputEncoder {
         context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         let bytes = data.assumingMemoryBound(to: UInt8.self)
         for y in 0..<image.height {
-            for x in 0..<image.width where bytes[y * context.bytesPerRow + x * 4 + 3] < 255 {
-                return true
-            }
+            for x in 0..<image.width where bytes[y * context.bytesPerRow + x * 4 + 3] < 255 { return true }
         }
         return false
     }

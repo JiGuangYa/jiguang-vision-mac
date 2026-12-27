@@ -231,11 +231,10 @@ extension SelfTest {
         try run(["image", "missing.png", "--engine", "generative", "--seed", "abc"], expectingError: "--seed 必须")
         try run(["compare-engines", "missing.png", "--seed", "abc", "--seed", "42"], expectingError: "--seed 必须")
         for command in [
-            ["image", "missing.png"], ["image", "missing.png", "--engine", "generative"],
-            ["batch-image", "missing.png", "--"], ["compare", "missing.png"],
-            ["compare-engines", "missing.png"], ["audit-image", "missing.png", "output.png"],
+            ["compare", "missing.png"], ["compare-engines", "missing.png"],
+            ["audit-image", "missing.png", "output.png"],
         ] {
-            try run(command + ["--strip-metadata"], expectingError: "图片任务暂不支持 --strip-metadata")
+            try run(command + ["--strip-metadata"], expectingError: "对比和检查命令不支持 --strip-metadata")
         }
 
         let source = directory.appendingPathComponent("source.mp4")
