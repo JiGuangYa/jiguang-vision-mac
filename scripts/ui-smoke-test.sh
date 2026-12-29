@@ -602,6 +602,14 @@ func runSmokeTest(coreML: Bool) -> Int32 {
             print("测试进程退出码 \(process.terminationStatus)：\(log.suffix(1200))")
         }
     }
+    func requireNormalExit() throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while process.isRunning && ContinuousClock.now < deadline { pumpRunLoop(0.05) }
+        guard !process.isRunning, process.terminationReason == .exit, process.terminationStatus == 0 else {
+            throw SmokeFailure.message("隔离应用退出超时、异常退出或被强制终止")
+        }
+        print("\(coreML ? "Core ML" : "ncnn") 测试进程正常退出，退出码 0")
+    }
     let launchDeadline = Date().addingTimeInterval(15)
     var child: NSRunningApplication?
     while process.isRunning && Date() < launchDeadline {
@@ -1019,6 +1027,7 @@ func runSmokeTest(coreML: Bool) -> Int32 {
             try verifyCoreML()
             try verifyProbeCache()
             guard terminate(application) else { throw SmokeFailure.message("Core ML 测试实例无法退出") }
+            try requireNormalExit()
             return 0
         }
 
@@ -1817,6 +1826,7 @@ func runSmokeTest(coreML: Bool) -> Int32 {
         guard !(try recoveryResidue()).isEmpty else {
             throw SmokeFailure.message("处理期间退出没有保留剩余队列恢复点")
         }
+        try requireNormalExit()
     } catch {
         failure = String(describing: error)
         var rawWindows: CFTypeRef?
