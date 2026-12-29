@@ -57,9 +57,19 @@ package actor CoreMLUpscaleRunner {
     package static func prewarm(_ url: URL, delay: Duration = .seconds(2)) async throws {
         let runner = shared
         let state = memory.withLock { $0 }
-        guard !state.constrained else { throw CancellationError() }
-        try await Task.sleep(for: delay)
-        try await runner.prime(url, epoch: state.epoch)
+        let start = PhotoPerformance.now
+        PhotoPerformance.record("prewarmRequested", seconds: 0)
+        do {
+            guard !state.constrained else { throw CancellationError() }
+            try await Task.sleep(for: delay)
+            try await runner.prime(url, epoch: state.epoch)
+            PhotoPerformance.record("prewarmReady", since: start)
+        } catch {
+            let pressure = memory.withLock { $0.constrained || $0.epoch != state.epoch }
+            let reason = pressure ? "prewarmPressure" : (error is CancellationError ? "prewarmCancelled" : "prewarmFailed")
+            PhotoPerformance.record(reason, since: start)
+            throw error
+        }
     }
 
     // Transfer a freshly created network exactly once to the prediction
