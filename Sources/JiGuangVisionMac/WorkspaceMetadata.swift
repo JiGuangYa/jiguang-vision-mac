@@ -63,6 +63,18 @@ actor WorkspaceImageMetadata {
     private enum Picture { case still, animated(Animation) }
     private var pictures = SourceCache<Picture>(capacity: 512)
 
+    // Observe actual lookups in the isolated GUI test. Never log source names.
+    private let smokeCounts = ProcessInfo.processInfo.environment["JGV_UI_SMOKE_TEST_ROOT"]
+        .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).appendingPathComponent("image-cache-counts") }
+    private var reads = 0
+    private var hits = 0
+
+    private func recordLookup(hit: Bool) {
+        guard let smokeCounts else { return }
+        if hit { hits += 1 } else { reads += 1 }
+        try? Data("\(reads) \(hits)".utf8).write(to: smokeCounts, options: .atomic)
+    }
+
     func purge() { pictures.removeAll() }
 
     func animation(for url: URL, revision: WorkspaceSourceRevision? = nil) -> Animation? {
@@ -70,10 +82,12 @@ actor WorkspaceImageMetadata {
               let revision = revision ?? (try? WorkspaceSourceRevision(url)) else { return nil }
         let key = SourceKey(url: url, revision: revision)
         if let cached = pictures.value(for: key) {
+            recordLookup(hit: true)
             if case .animated(let animation) = cached { return animation }
             return nil
         }
         let animation = (try? AnimatedImage.read(url)).map { Animation(format: $0.format, frameCount: $0.frameCount) }
+        recordLookup(hit: false)
         guard (try? WorkspaceSourceRevision(url)) == revision else { return nil }
         pictures.insert(animation.map(Picture.animated) ?? .still, for: key)
         return animation
