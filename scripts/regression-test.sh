@@ -200,13 +200,13 @@ set +e
   "$test_dir/multi-folder-a/a-2.png" \
   "$test_dir/multi-folder-b/b-1.png" \
   "$test_dir/multi-folder-b/b-2.png" -- \
-  --scale 4 --model realesrgan-x4plus-anime \
+  --scale 3 --model realesrgan-x4plus-anime \
   >"$test_dir/multi-folder.log" 2>&1
 multi_folder_status=$?
 set -e
 assert_equal "$multi_folder_status" "2" "跨文件夹部分成功退出码"
 assert_equal \
-  "$(find "$test_dir/multi-folder-a/JiGuang Vision Output" "$test_dir/multi-folder-b/JiGuang Vision Output" -type f -name '*-AI-4x.png' | wc -l | tr -d ' ')" \
+  "$(find "$test_dir/multi-folder-a/JiGuang Vision Output" "$test_dir/multi-folder-b/JiGuang Vision Output" -type f -name '*-AI-3x.png' | wc -l | tr -d ' ')" \
   "4" \
   "跨文件夹分组失败隔离后的成功输出数"
 assert_equal \
@@ -472,12 +472,12 @@ rg -q "结构不一致" "$test_dir/qa-rotated.log" || fail "错位图片审计�
 
 "$cli" compare "$test_dir/input.png" --output "$test_dir/preview" >/dev/null
 preview_source="$(find "$test_dir/preview" -type f -name 'preview-source.png' -print -quit)"
-preview_count="$(find "$test_dir/preview" -type f -name '*-AI-4x.png' | wc -l | tr -d ' ')"
+preview_count="$(find "$test_dir/preview" -type f -name 'preview-*.png' ! -name 'preview-source.png' | wc -l | tr -d ' ')"
 assert_equal "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$preview_source")" "320x320" "智能预览裁切尺寸"
 assert_equal "$preview_count" "2" "智能预览双模型输出数量"
 while IFS= read -r preview_output; do
   assert_equal "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$preview_output")" "1280x1280" "智能预览 4x 尺寸"
-done < <(find "$test_dir/preview" -type f -name '*-AI-4x.png')
+done < <(find "$test_dir/preview" -type f -name 'preview-*.png' ! -name 'preview-source.png')
 
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i "testsrc2=size=64x48:rate=4:duration=1" \
