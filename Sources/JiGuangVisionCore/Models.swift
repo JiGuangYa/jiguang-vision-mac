@@ -430,7 +430,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         if mode == .imageUpscale, imageOutputFormat == .webp, !availableImageFormats.contains(.webp) {
             return "此 Mac 无法验证 WebP 成品，请改选 PNG"
         }
-        if mode == .imageUpscale, let issue = imageCompression.validationIssue(for: imageOutputFormat) {
+        if mode == .imageUpscale, let issue = imageCompressionIssue {
             return issue
         }
         if mode == .imageUpscale, imageOutputFormat == .jpegXL, !availableImageFormats.contains(.jpegXL) {

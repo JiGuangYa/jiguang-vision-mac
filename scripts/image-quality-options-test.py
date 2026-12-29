@@ -248,7 +248,11 @@ class Suite:
             source = next(f for f in sources if path.name.startswith(f.stem))
             png, _ = self.job("png", sources=[source])
             require(np.array_equal(self.pixels(path), self.pixels(png)), f"{path} 批量无损错误")
-        self.job("jpeg", "--quality", "62", sources=sources, expect={self.pic.stem: "jpeg", self.alpha.stem: "png"})
+        mixed, _ = self.job("jpeg", "--quality", "62", sources=sources, expect={self.pic.stem: "jpeg", self.alpha.stem: "png"})
+        for path in mixed:
+            source = next(f for f in sources if path.name.startswith(f.stem))
+            single, _ = self.job("jpeg", "--quality", "62", sources=[source], expect="jpeg" if source == self.pic else "png")
+            require(np.array_equal(self.pixels(path), self.pixels(single)), f"{path} 批量质量或透明回退不一致")
         for fmt in ("jpeg", "heic", "avif", "webp", "jpegxl"):
             small, _ = self.job(fmt, "--long-edge", "336", "--quality", "60")
             large, _ = self.job(fmt, "--long-edge", "336", "--quality", "100")
@@ -324,6 +328,7 @@ class Suite:
         for fmt in ["jpeg", "heic", "avif", "tiff", "png"]:
             self.job(fmt, "--quality", "lossless", failure="无损")
         self.job("jpeg", "--tiff-compression", "lzw", failure="--format tiff")
+        self.job("webp", "--long-edge", "16384", failure="16383")
         self.job("tiff", "--tiff-compression", "bad", failure="zip")
         self.job("webp", "--quality", "61", "--quality", "lossless", failure="只能指定一次")
         self.job("tiff", "--tiff-compression", "none", "--tiff-compression", "zip", failure="只能指定一次")

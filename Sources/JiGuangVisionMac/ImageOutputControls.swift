@@ -117,7 +117,7 @@ enum ImageSizePresentation: Equatable {
             case .message(let message):
                 Text(message).font(.caption).foregroundStyle(.secondary)
             case .estimate(let estimate, let locked):
-                Text("当前图片约 \(estimate.rangeText)")
+                Text("当前图片预计体积 \(estimate.rangeText)")
                     .font(.callout.weight(.medium)).monospacedDigit()
                 Group {
                     Text("\(locked ? "锁定预设 · " : "")\(String(estimate.width))×\(String(estimate.height)) · \(estimate.basis)")
@@ -127,7 +127,18 @@ enum ImageSizePresentation: Equatable {
             }
         }
         .fixedSize(horizontal: false, vertical: true)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("当前图片预估体积")
+        .accessibilityValue(spokenEstimate)
         .accessibilityIdentifier("settings.imageOutputSizeEstimate")
+    }
+
+    private var spokenEstimate: String {
+        switch self {
+        case .message(let message): return message
+        case .estimate(let estimate, let locked):
+            let range = estimate.rangeText.replacingOccurrences(of: "–", with: " 到 ")
+            return "\(range)，\(locked ? "锁定预设，" : "")\(estimate.width) 乘 \(estimate.height) 像素，\(estimate.basis)。纹理、透明度和拍摄信息会影响实际大小。"
+        }
     }
 }

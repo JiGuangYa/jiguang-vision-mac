@@ -19,7 +19,8 @@ extension MediaProcessor {
         var source = png
         switch format {
         case .webp:
-            guard (1...16_383).contains(width), (1...16_383).contains(height) else {
+            let limit = ImageCompression.webPMaximumDimension
+            guard (1...limit).contains(width), (1...limit).contains(height) else {
                 throw ProcessorError.invalidOptions("WebP 每边最多 16383 像素，请减小输出尺寸或改选 PNG")
             }
             // Feeding subsampled YUV to libwebp would irreversibly lose

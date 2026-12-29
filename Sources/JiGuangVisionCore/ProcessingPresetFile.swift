@@ -62,7 +62,7 @@ enum ProcessingPresetFile {
             guard (try? CustomModelStore.cleanedName(name)) == name else { throw invalid }
         }
         if let issue = preset.validationIssue { throw ProcessingPresetError.invalid(issue) }
-        if let issue = options.imageCompression.validationIssue(for: options.imageOutputFormat) {
+        if let issue = options.imageCompressionIssue {
             throw ProcessingPresetError.invalid(issue)
         }
         guard (1...4).contains(options.scale), [2, 4].contains(options.interpolationFactor),

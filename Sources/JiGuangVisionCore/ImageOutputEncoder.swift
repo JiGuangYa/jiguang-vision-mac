@@ -175,7 +175,9 @@ public enum ImageOutputEncoder {
             png[kCGImagePropertyPNGCompressionFilter] = IMAGEIO_PNG_FILTER_SUB
             options[kCGImagePropertyPNGDictionary] = png
         }
-        if format.isLossy { options[kCGImageDestinationLossyCompressionQuality] = compression.fractionalQuality(quality) }
+        if format.isLossy {
+            options[kCGImageDestinationLossyCompressionQuality] = compression.fractionalQuality(quality, format: format)
+        }
         if format == .tiff {
             options[kCGImagePropertyTIFFCompression] = compression.tiff.tag
             options[kCGImagePropertyDepth] = 16
@@ -221,8 +223,8 @@ public enum ImageOutputEncoder {
         try autoreleasepool {
             let ext = url.pathExtension.lowercased()
             let expectedFormat = ext == "jpeg" ? .jpeg : ImageOutputFormat.allCases.first { $0.fileExtension == ext }
-            if expectedFormat == .jpeg || expectedFormat == .heic {
-                try verifyContainer(url, heic: expectedFormat == .heic)
+            if expectedFormat == .jpeg || expectedFormat == .heic || expectedFormat == .avif {
+                try verifyContainer(url, isHEIF: expectedFormat != .jpeg)
             } else if expectedFormat == .webp {
                 try WebPOutput.validate(url)
             } else if expectedFormat == .png && !checkedPNG {
@@ -376,13 +378,13 @@ public enum ImageOutputEncoder {
 
     /// Some decoders recover an incomplete final scan or grid and still
     /// return an image. Inspect the encoder's framing before decoding pixels.
-    private static func verifyContainer(_ url: URL, heic: Bool) throws {
+    private static func verifyContainer(_ url: URL, isHEIF: Bool) throws {
         let corrupt = ProcessorError.outputValidationFailed("编码图片的文件数据不完整")
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         let size = try file.seekToEnd()
         guard size >= 4 else { throw corrupt }
-        guard heic else {
+        guard isHEIF else {
             try file.seek(toOffset: 0)
             guard try file.read(upToCount: 2) == Data([0xff, 0xd8]) else { throw corrupt }
             try file.seek(toOffset: size - 2)

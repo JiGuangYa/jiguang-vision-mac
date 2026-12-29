@@ -24,6 +24,7 @@ public enum TIFFCompression: String, CaseIterable, Codable, Sendable {
 /// for animations, and for stills until the user actually moves the slider.
 public struct ImageCompression: Codable, Equatable, Sendable {
     public static let qualityRange = 60...100
+    public static let webPMaximumDimension = 16_383
     public var qualityPercent: Int?
     public var lossless: Bool
     public var tiff: TIFFCompression
@@ -36,8 +37,11 @@ public struct ImageCompression: Codable, Equatable, Sendable {
 
     public func percent(_ preset: ImageOutputQuality) -> Int { qualityPercent ?? preset.percent }
 
-    func fractionalQuality(_ preset: ImageOutputQuality) -> Double {
-        qualityPercent.map { Double($0) / 100 } ?? preset.compressionQuality
+    func fractionalQuality(_ preset: ImageOutputQuality, format: ImageOutputFormat) -> Double {
+        // ImageIO rejects AVIF at exactly 1.0 for both RGB and RGBA. Stay
+        // in its highest lossy quantizer band without requesting that mode.
+        if format == .avif, qualityPercent == 100 { return 0.999 }
+        return qualityPercent.map { Double($0) / 100 } ?? preset.compressionQuality
     }
 
     /// Preserve distances 2, 1 and 0.3 at 80, 90 and 97. Only an explicit
@@ -60,6 +64,21 @@ public struct ImageCompression: Codable, Equatable, Sendable {
 }
 
 public extension ProcessingOptions {
+    var imageCompressionIssue: String? {
+        if let issue = imageCompression.validationIssue(for: imageOutputFormat) { return issue }
+        guard imageOutputFormat == .webp else { return nil }
+        // Avoid running inference for a target already known to exceed the
+        // codec limit. Aspect fit and native scales need the final dimensions.
+        let requiredEdge: Int
+        if case .display(let target, .fill) = imageOutputSizing {
+            requiredEdge = max(target.width, target.height)
+        } else {
+            requiredEdge = imageOutputSizing.customPixels ?? 0
+        }
+        return requiredEdge > ImageCompression.webPMaximumDimension
+            ? "WebP 每边最多 16383 像素，请减小输出尺寸或改选 PNG" : nil
+    }
+
     /// A format chosen in the inspector or overriding a preset should not
     /// inherit options that cannot be used by the new encoder.
     mutating func selectImageOutputFormat(_ format: ImageOutputFormat) {

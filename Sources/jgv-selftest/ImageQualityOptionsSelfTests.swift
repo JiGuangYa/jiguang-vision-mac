@@ -13,6 +13,7 @@ extension SelfTest {
             checkImageSizeEstimates(into: &failures)
             let input = root.appendingPathComponent("透明 100%.png")
             try writeOutputFormatFixture(to: input, transparent: true, p3: true)
+            try checkSystemQualityExtremes(in: root, into: &failures)
             for compression in TIFFCompression.allCases {
                 let recipe = ProcessingOptions(imageOutputFormat: .tiff, imageCompression: .init(tiff: compression))
                 let output = try await MediaProcessor().encodeImageOutput(
@@ -96,6 +97,10 @@ extension SelfTest {
               && ImageCompression(tiff: .zip).validationIssue(for: .webp) != nil
               && ProcessingOptions(imageOutputFormat: .webp).validationIssue(for: .imageUpscale, availableImageFormats: [.png]) != nil,
               "拒绝质量越界、选错编码器或无法解码的 WebP", into: &failures)
+        let oversized = ProcessingOptions(imageOutputSizing: .longEdge(16_384), imageOutputFormat: .webp)
+        check(oversized.imageCompressionIssue != nil
+              && ImageOutputSizeEstimate(sourceWidth: 200, sourceHeight: 100, options: oversized) == nil,
+              "已知超出 WebP 限制的目标不得启动推理或误报估算", into: &failures)
         for format in ImageOutputFormat.allCases {
             let supported = format == .webp || format == .jpegXL
             check((ImageCompression(lossless: true).validationIssue(for: format) == nil) == supported,
@@ -152,6 +157,26 @@ extension SelfTest {
         options.imageEngine = .generative
         check(estimate()?.width == 12000 && ImageOutputSizeEstimate(sourceWidth: Int.max, sourceHeight: 2, options: options) == nil,
               "预估识别生成式固定四倍并拒绝溢出", into: &failures)
+    }
+
+    private static func checkSystemQualityExtremes(in root: URL, into failures: inout [String]) throws {
+        let rgb = root.appendingPathComponent("quality.png")
+        try writeOutputFormatFixture(to: rgb, transparent: false, hasAlphaChannel: false)
+        for format in [ImageOutputFormat.jpeg, .heic, .avif] where format.isAvailable {
+            for value in [60, 98, 99, 100] {
+                let result = try ImageOutputEncoder.encode(stagedPNG: rgb, into: root, format: format, quality: .high,
+                                                           compression: ImageCompression(qualityPercent: value))
+                try ImageOutputEncoder.validateEncoded(result.url, expectedWidth: 64, expectedHeight: 48, expectsAlpha: false)
+                check(result.format == format, "\(format.title) 质量 \(value)% 写入及完整解码", into: &failures)
+                if format == .avif && value == 100 {
+                    let truncated = root.appendingPathComponent("truncated.avif")
+                    try Data(contentsOf: result.url).dropLast().write(to: truncated)
+                    let succeeds = (try? ImageOutputEncoder.validateEncoded(
+                        truncated, expectedWidth: 64, expectedHeight: 48, expectsAlpha: false)) != nil
+                    check(!succeeds, "拒绝不完整的 AVIF 容器", into: &failures)
+                }
+            }
+        }
     }
 
     private static func check16BitAlpha(into failures: inout [String]) throws {

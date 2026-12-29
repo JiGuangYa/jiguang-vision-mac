@@ -24,7 +24,7 @@ public struct ImageOutputSizeEstimate: Equatable, Sendable {
         guard (1...4).contains(scale) else { return nil }
         let plan = ImageTargetPlan.plan(sourceWidth: sourceWidth, sourceHeight: sourceHeight, sizing: sizing, scale: scale)
         guard !plan.outputLimitExceeded, plan.finalWidth > 0, plan.finalHeight > 0,
-              !(format == .webp && max(plan.finalWidth, plan.finalHeight) > 16_383) else { return nil }
+              !(format == .webp && max(plan.finalWidth, plan.finalHeight) > ImageCompression.webPMaximumDimension) else { return nil }
         width = plan.finalWidth
         height = plan.finalHeight
         let perPixel: ClosedRange<Double>
@@ -51,7 +51,7 @@ public struct ImageOutputSizeEstimate: Equatable, Sendable {
             let factor: Double = switch format {
             case .jpeg: 1
             case .webp: 0.76
-            case .heic: 0.72
+            case .heic: 0.85
             case .avif: 0.62
             default: 0.8
             }
