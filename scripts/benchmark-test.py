@@ -24,18 +24,27 @@ def test(root, cli):
     env.pop("JGV_DISABLE_COREML_UPSCALE", None)
     env.pop("JGV_PHOTO_PROFILE", None)
 
-    def run(args, code=0, cancel=False):
+    def run(args, code=0, cancel=None):
         with (root / "stdout").open("w+") as output, (root / "stderr").open("w+") as errors:
             with subprocess.Popen([cli, *args], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                                   stdout=output, stderr=errors, start_new_session=True) as task:
                 try:
                     if cancel:
                         deadline = time.monotonic() + 100
-                        while "正在测速：RIFE" not in (root / "stderr").read_text(errors="replace"):
-                            require(time.monotonic() < deadline and task.poll() is None, "未进入 RIFE 计算")
+                        def started():
+                            if cancel == "RIFE":
+                                return any(root.glob("jgv-benchmark-*/rife/*.png"))
+                            return "正在测速：" in (root / "stderr").read_text(errors="replace")
+                        while not started():
+                            require(time.monotonic() < deadline and task.poll() is None, f"未进入 {cancel} 计算")
                             time.sleep(0.02)
+                        cancelled_at = time.monotonic()
                         task.send_signal(signal.SIGINT)
                     actual = task.wait(timeout=8 if cancel else 150)
+                    if cancel:
+                        elapsed = time.monotonic() - cancelled_at
+                        require(elapsed <= 1, f"{cancel} 取消超过一秒")
+                        print(f"{cancel} 取消耗时 {elapsed:.3f} 秒", flush=True)
                 finally:
                     if task.poll() is None:
                         os.killpg(task.pid, signal.SIGKILL)
@@ -87,8 +96,23 @@ def test(root, cli):
     saved, = root.rglob("benchmark-v1.json")
     data = saved.read_bytes()
     require(json.loads(run(["benchmark", "--show", "--json"])[0]) == report, "新进程无法读取相同校准")
-    _, cancelled = run(["benchmark", "--json"], 130, cancel=True)
-    require("已取消" in cancelled and saved.read_bytes() == data, "取消后覆盖了上次校准")
+    for engine in ("Core ML", "RIFE"):
+        _, cancelled = run(["benchmark", "--json"], 130, cancel=engine)
+        require("已取消" in cancelled and saved.read_bytes() == data, "取消后覆盖了上次校准")
+    for defect in ("fps", "throughput", "duplicate", "date", "foreign"):
+        invalid = json.loads(data)
+        if defect == "fps":
+            invalid["interpolation"][0]["framesPerSecond"] = -1
+        elif defect == "throughput":
+            invalid["models"][0]["megapixelsPerSecond"] *= 2
+        elif defect == "duplicate":
+            invalid["models"][0]["id"] = invalid["models"][1]["id"]
+        elif defect == "date":
+            invalid["measuredAt"] = "2999-01-01T00:00:00Z"
+        else:
+            invalid["chip"] = "other"
+        saved.write_text(json.dumps(invalid))
+        require("没有可用" in run(["benchmark", "--show"], 1)[1], f"接受了无效校准 {defect}")
     saved.write_bytes(data[:100])
     require("没有可用" in run(["benchmark", "--show"], 1)[1], "未拒绝截断的校准表")
     print(json.dumps(report, ensure_ascii=False, sort_keys=True))

@@ -47,7 +47,7 @@ package struct EngineBenchmarkReport: Codable, Sendable, Equatable {
         func isValid(frames: Bool) -> Bool {
             if status != .measured {
                 return status == .unavailable && reason?.isEmpty == false && megapixelsPerSecond == nil
-                    && framesPerSecond == nil && count == 0 && seconds == 0
+                    && framesPerSecond == nil && width == 0 && height == 0 && count == 0 && seconds == 0
             }
             guard (1...32768).contains(width), (1...32768).contains(height), (1...1000).contains(count),
                   (0.000001...3600).contains(seconds),
@@ -85,6 +85,7 @@ package struct EngineBenchmarkReport: Codable, Sendable, Equatable {
     package var canSave: Bool {
         let names = Set(UpscaleModel.allCases.flatMap(\.coreMLModelFilenames).map { String($0.dropLast(".mlmodelc".count)) })
         return schemaVersion == 1 && chip == Self.chipName && elapsedSeconds.isFinite && elapsedSeconds > 0
+            && measuredAt.timeIntervalSince1970 > 0 && measuredAt.timeIntervalSinceNow <= 300
             && models.count == names.count && Set(models.map(\.id)) == names
             && interpolation.count == InterpolationEngine.allCases.count
             && Set(interpolation.map(\.id)) == Set(InterpolationEngine.allCases.map(\.rawValue))
@@ -126,7 +127,8 @@ package struct BenchmarkStore: Sendable {
     package func load() -> EngineBenchmarkReport? {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let file, let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 128 * 1024,
+        guard let file, let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              info.isRegularFile == true, let size = info.fileSize, size <= 128 * 1024,
               let data = try? Data(contentsOf: file),
               let result = try? decoder.decode(EngineBenchmarkReport.self, from: data), result.canSave
         else { return nil }

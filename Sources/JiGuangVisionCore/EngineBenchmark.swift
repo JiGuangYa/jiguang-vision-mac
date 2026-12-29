@@ -117,13 +117,14 @@ package enum EngineBenchmark {
         let frames = try FileManager.default.contentsOfDirectory(at: output, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "png" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
         guard frames.count == count else { throw ProcessorError.noFrames }
-        for frame in frames {
+        for (index, frame) in frames.enumerated() {
             try Task.checkCancellation()
             try ImageOutputEncoder.validateEncoded(frame, expectedWidth: width, expectedHeight: height, expectsAlpha: false)
+            let reference = input.appendingPathComponent(String(format: "%08d.png", index / 2 + 1))
+            // A successful exit, a valid header and a single good frame
+            // cannot establish that the converter produced the whole sequence.
+            _ = try ImageQualityAuditor.audit(input: reference, output: frame, profile: .faithful)
         }
-        // A successful process exit with blank frames is not a throughput sample.
-        _ = try ImageQualityAuditor.audit(input: input.appendingPathComponent("00000001.png"),
-                                          output: frames[1], profile: .faithful)
         return try Measurement(engine.rawValue, width: width, height: height, count: count, seconds: elapsed, frames: true)
     }
 }

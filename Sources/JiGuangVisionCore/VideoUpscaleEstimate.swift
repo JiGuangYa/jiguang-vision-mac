@@ -70,9 +70,11 @@ public struct VideoWorkload: Sendable, Equatable {
 
     /// The share of the work that a range leaves.
     public func limited(to range: VideoRange?) -> VideoWorkload {
-        guard let range, duration > 0, range.issue(forDuration: duration) == nil else { return self }
+        guard let range, duration.isFinite, duration > 0, frameCount > 0, range.issue(forDuration: duration) == nil
+        else { return self }
         let share = (min(duration, range.end ?? duration) - range.start) / duration
-        return VideoWorkload(frameCount: max(1, Int(Double(frameCount) * share)), width: width, height: height, duration: duration * share)
+        guard share < 1, let frames = Int(exactly: (Double(frameCount) * share).rounded(.towardZero)) else { return self }
+        return VideoWorkload(frameCount: max(1, frames), width: width, height: height, duration: duration * share)
     }
 
     var frameMegapixels: Double {
