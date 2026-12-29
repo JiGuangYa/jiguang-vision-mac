@@ -791,7 +791,8 @@ struct JiGuangVisionCLI {
         相机 RAW 输入（image / batch-image / compare）：
           DNG、NEF、CR3、ARW、RAF、ORF、RW2，具体机型与压缩方式需本机 macOS 支持。
           在本机显影为 16 位工作图，默认使用 Display P3，按 EXIF 方向转正。默认不写 GPS。
-          Core ML 超分按模型管线使用 8 位 RGB 输入，保真插值与保护区域可用 16 位 TIFF 输出。
+          内置忠实超分将 RAW 工作图直接转换为半精度模型输入，模型结果按 8 位输出。
+          选择 16 位 TIFF 可保留原图插值和保护区域的高位深细节。
         图片输出（image / batch-image）：
           --format png|heic|jpeg|avif|tiff|jpegxl（默认 png；AVIF 需要系统支持，JPEG XL 需要 macOS 14）
           --animated-format auto|gif|apng|webp（动图的输出格式，默认 auto 与原图相同）

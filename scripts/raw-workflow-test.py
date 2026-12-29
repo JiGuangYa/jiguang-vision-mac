@@ -42,7 +42,7 @@ class Workflow:
         home.mkdir()
         (home / "tmp").mkdir()
         self.env = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(home / "tmp"),
-                        JGV_ISOLATED_TOOL_DISCOVERY="1", JGV_RESOURCES_DIR=str(PROJECT / "vendor"),
+                        JGV_ISOLATED_TOOL_DISCOVERY="1", JGV_RESOURCES_DIR=str(PROJECT / "vendor"), JGV_PHOTO_PROFILE="1",
                         JGV_UI_SMOKE_TEST_ROOT=str(home), JGV_PRESETS_FILE=str(home / "presets.json"))
         for variable in ("JGV_GENERATIVE_MODELS_DIR", "JGV_DISABLE_COREML_UPSCALE"):
             self.env.pop(variable, None)
@@ -75,16 +75,30 @@ class Workflow:
             modules = build / "Modules"
             objects = sorted((build / "JiGuangVisionCore.build").glob("*.swift.o"))
         require(objects and (modules / "JiGuangVisionCore.swiftmodule").exists(), "请先严格构建完整的 SwiftPM 产品")
+        package = PROJECT.name.replace("-", "_")
+        pif = next((p for p in (build.parent / "manifest.pif", PROJECT / ".build/manifest.pif") if p.exists()), None)
+        if pif:
+            for item in json.loads(pif.read_text()):
+                for config in item["contents"].get("buildConfigurations", []):
+                    package = config.get("buildSettings", {}).get("SWIFT_PACKAGE_NAME", package)
         driver = self.root / "driver"
         self.run("xcrun", "swiftc", "-j", "2", "-target", f"{platform.machine()}-apple-macosx13.0",
                  "-swift-version", "6", "-strict-concurrency=complete", "-warnings-as-errors", "-warn-concurrency",
-                 "-parse-as-library", "-I", modules, *objects, "Sources/jgv-selftest/CameraRAWFixture.swift",
+                 "-parse-as-library", "-package-name", package, "-I", modules, *objects, "Sources/jgv-selftest/CameraRAWFixture.swift",
+                 "Sources/JiGuangVisionMac/WorkspaceMetadata.swift", "Sources/JiGuangVisionMac/GUISmokeSession.swift",
                  "Sources/JiGuangVisionMac/WorkspaceMediaLoader.swift", "Sources/JiGuangVisionMac/FinderServices.swift",
                  "scripts/raw-workflow-tests.swift", "-o", driver)
         status = self.run(self.cli, "check")
         require("Core ML 超分: " in status and "models/coreml" in status, status)
         print(status.strip())
-        print(self.run(driver, self.root, timeout=150).strip())
+        empty = self.root / "missing-generative-models"
+        for model in ("VOSRSD2Encoder", "VOSRDINOv2BLayer8", "VOSRDiT05BOneStep", "VOSRLightDecoderExport"):
+            (empty / f"{model}.mlmodelc").mkdir(parents=True)
+        self.env["JGV_GENERATIVE_MODELS_DIR"] = str(empty)
+        try:
+            print(self.run(driver, self.root, timeout=150).strip())
+        finally:
+            self.env.pop("JGV_GENERATIVE_MODELS_DIR")
 
     def metadata(self, path):
         return json.loads(self.run("exiftool", "-j", "-n", path))[0]
@@ -185,6 +199,17 @@ class Workflow:
                 and "31.2" not in probe and "121.4" not in probe, probe)
         print(probe.strip())
         normalized = self.deep(root / "normalized.png")
+        tensor = np.fromfile(root / "input.f16", dtype="<f2").reshape(3, 384, 256).transpose(1, 2, 0)
+        expected = (normalized.astype(np.float64) / 65535).astype(np.float16)
+        rounded = (np.rint(normalized.astype(np.float64) / 257) / 255).astype(np.float16)
+        changed = np.count_nonzero(tensor != rounded)
+        require(np.array_equal(expected, tensor) and changed > tensor.size * 0.8 and
+                np.unique(tensor[:, :, 1]).size > 512, "模型张量未直接保留工作图的低位，或通道/行序不符")
+        print(f"Float16 张量 {tensor.size} 个通道样本逐位一致，绿色 {np.unique(tensor[:, :, 1]).size} 级，"
+              f"{changed} 个样本区别于 UInt8 路径")
+        generated = root / "generative-input.png"
+        self.capture(generated, (256, 384), stripped=True)
+        require(np.array_equal(self.deep(generated), normalized), "生成式输入与原图显影不一致")
         other = self.deep(root / "level.png")
         require(normalized.shape == (384, 256, 3) and np.mean(np.abs(normalized.astype(float) - np.rot90(other, -1))) < 40,
                 "DNG 方向有误或重复转正")
@@ -192,6 +217,7 @@ class Workflow:
             check_pixels(root / f"{name}.png", target)
         default, log = self.image("default", source, observe=self.observe_input)
         require("Core ML · realesrgan-x4plus" in log and "质量闸门" in log, log)
+        require(log.count("JGV_PROFILE cameraRGB16ToFloat16 ") == 1, "默认模型未走高位深张量路径\n" + log)
         work = root / "model-input.png"
         staged = self.deep(work)
         self.capture(work, (256, 384), stripped=True)
@@ -203,6 +229,7 @@ class Workflow:
         fast = ("--model", "photo-fast")
         jpg, log = self.image("fast", source, *fast, "--format", "jpeg", "--keep-location")
         require("Core ML · span-photo-x2" in log and jpg.suffix == ".jpg", log)
+        require(log.count("JGV_PROFILE cameraRGB16ToFloat16 ") == 1, "照片直写未走高位深张量路径\n" + log)
         self.capture(jpg, (512, 768), gps=True)
         compatible, _ = self.image("compatible", source, "--preset", root / "camera.jgvpreset", "--strip-metadata")
         self.capture(compatible, (512, 768), wide=False, stripped=True)
@@ -232,6 +259,7 @@ class Workflow:
                        *fast, "--ai-strength", "0.5", "--output", folder, code=2)
         require("尝试 3，成功 2，失败 1" in log and "Core ML · span-photo-x2" in log and
                 "AI 批量图片超分" in log and "无法解码相机 RAW" in log, log)
+        require(log.count("JGV_PROFILE cameraRGB16ToFloat16 ") == 2, "批量工作图未按项进入高位深张量\n" + log)
         outputs = sorted(folder.rglob("*.png"))
         require(len(outputs) == 2, log)
         for path in outputs:
@@ -244,6 +272,7 @@ class Workflow:
         log = self.run(self.cli, "compare", source, "--output", compare, timeout=180)
         crops = list(compare.rglob("preview-source.png"))
         require(len(crops) == 1 and len(list(compare.rglob("*.png"))) == 3 and "局部对比已完成" in log, log)
+        require(log.count("JGV_PROFILE cameraRGB16ToFloat16 ") == 2, "原图局部对比未让两侧直接读取高位深裁片\n" + log)
         crop = self.deep(crops[0])
         require(crop.shape == (320, 320, 3) and crop[:, :, 1].std() > 600, "局部对比误用嵌图")
         for broken in sorted(bad.iterdir()):

@@ -3,6 +3,21 @@ import Foundation
 import ImageIO
 
 extension CameraRAW {
+    // Mark only the exact work images in this invocation. Neither a PNG file
+    // name nor a wide profile identifies a camera input. The runner takes a
+    // snapshot before crossing into detached I/O tasks.
+    @TaskLocal static var modelInputs: Set<String> = []
+
+    static func isPrepared(_ url: URL) -> Bool {
+        !modelInputs.isEmpty && modelInputs.contains(url.standardizedFileURL.path)
+    }
+
+    static func withModelInput<T>(_ url: URL, fromCamera: Bool,
+                                  perform: () async throws -> T) async rethrows -> T {
+        guard fromCamera else { return try await perform() }
+        return try await $modelInputs.withValue([url.standardizedFileURL.path]) { try await perform() }
+    }
+
     /// Vision's focus region and the existing preview are bottom-left based.
     /// Draw the same region into a P3 canvas without an 8-bit NSBitmapImageRep.
     static func writeCrop(_ image: CGImage, sourceRect: CGRect, side: Int, to output: URL) throws {

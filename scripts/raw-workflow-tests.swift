@@ -1,5 +1,6 @@
 import AppKit
 import CoreImage
+import CoreML
 import Foundation
 import ImageIO
 import JiGuangVisionCore
@@ -34,6 +35,12 @@ struct CameraRAWWorkflow {
             try CameraRAWFixture.write(level, orientation: 1)
             try CameraRAWFixture.write(root.appendingPathComponent("cancel.DNG"), width: 3072, height: 2048)
             try checkFinder([input, level])
+            let sizes = try await WorkspaceImageMetadata.shared.sourceSizes(for: [input, level])
+            let loads = await WorkspaceImageMetadata.shared.workloads(for: [input, level])
+            try require(sizes[input] == ComparisonPixelSize(width: 256, height: 384) &&
+                        sizes[level] == ComparisonPixelSize(width: 384, height: 256) &&
+                        loads == [ImageWorkload(width: 256, height: 384), ImageWorkload(width: 384, height: 256)],
+                        "工作区估时或目标尺寸误用缩略图")
             guard let filter = CIRAWFilter(imageURL: input), let preview = filter.previewImage else {
                 throw ProcessorError.invalidMedia("缺少原生相机解码器或内嵌预览")
             }
@@ -58,6 +65,8 @@ struct CameraRAWWorkflow {
             try save(review.image, to: root.appendingPathComponent("review.png"))
             try ImageQualityAuditor.writeOrientationNormalizedPNG(from: input, to: root.appendingPathComponent("normalized.png"))
             try ImageQualityAuditor.writeOrientationNormalizedPNG(from: level, to: root.appendingPathComponent("level.png"))
+            try writeTensor(in: root)
+            try await generativeBoundary(in: root, input: input)
             try save(PhotoFidelityProcessor.orientedImage(at: input), to: root.appendingPathComponent("fidelity.png"))
             try await checkQueue(in: root, first: input)
             // An asymmetric box in the oriented image. The independent reader
@@ -72,6 +81,63 @@ struct CameraRAWWorkflow {
             FileHandle.standardError.write(Data("RAW 验收失败：\(error.localizedDescription)\n".utf8))
             exit(1)
         }
+    }
+
+    // Exercise the same decoder and tile writer as both prediction lanes.
+    // The independent FFmpeg/NumPy reader verifies every channel and sample.
+    private static func writeTensor(in root: URL) throws {
+        let url = root.appendingPathComponent("normalized.png")
+        let image = try CoreMLUpscaleImage.decode(url, scale: 4, cameraRGB16: true)
+        let tensor = try MLMultiArray(shape: [1, 3, 384, 256], dataType: .float16)
+        let tile = CoreMLTilePlan(width: 256, height: 384, tileWidth: 256, tileHeight: 384).tiles[0]
+        CoreMLUpscalePixels.prepare(tensor, image: image, tile: tile, transform: 0)
+        let strides = tensor.strides.map(\.intValue)
+        let samples = tensor.withUnsafeBytes { raw -> Data in
+            let values = raw.bindMemory(to: Float16.self)
+            var result = Data(capacity: 384 * 256 * 6)
+            for channel in 0..<3 {
+                for row in 0..<384 {
+                    for column in 0..<256 {
+                        let offset = channel * strides[1] + row * strides[2] + column * strides[3]
+                        var value = values[offset].bitPattern.littleEndian
+                        withUnsafeBytes(of: &value) { result.append(contentsOf: $0) }
+                    }
+                }
+            }
+            return result
+        }
+        try samples.write(to: root.appendingPathComponent("input.f16"))
+    }
+
+    // Empty, isolated model directories let the real generative entry reach
+    // its header check. Model loading must fail, leaving no published file.
+    private static func generativeBoundary(in root: URL, input: URL) async throws {
+        let fm = FileManager.default
+        let output = root.appendingPathComponent("generative")
+        let observed = root.appendingPathComponent("generative-input.png")
+        let options = ProcessingOptions(imageEngine: .generative, scale: 4, outputDirectory: output)
+        var rejected = false
+        do {
+            _ = try await MediaProcessor().process(inputs: [input], mode: .imageUpscale, options: options) { progress in
+                let fm = FileManager.default
+                guard progress.stage == "加载生成式模型",
+                      let work = try? fm.contentsOfDirectory(at: output, includingPropertiesForKeys: nil)
+                        .first(where: { $0.lastPathComponent.hasPrefix(".jgv-image-") }) else { return }
+                try? fm.copyItem(at: work.appendingPathComponent("oriented-input.png"), to: observed)
+            }
+        } catch { rejected = true }
+        try require(rejected && fm.fileExists(atPath: observed.path) && (try fm.contentsOfDirectory(atPath: output.path)).isEmpty,
+                    "生成式引擎未收到相机工作图或加载失败后未清理")
+        do {
+            _ = try await MediaProcessor().process(inputs: [root.appendingPathComponent("cancel.DNG")],
+                                                    mode: .imageUpscale, options: options) { _ in }
+            throw ProcessorError.invalidMedia("生成式画布超限未拒绝")
+        } catch {
+            try require(error.localizedDescription.contains("生成式工作画布过大") &&
+                        (try fm.contentsOfDirectory(atPath: output.path)).isEmpty,
+                        "生成式超限原片未在显影前拒绝")
+        }
+        print("生成式入口已读取转正工作图，空模型目录加载失败后清理，6 MP 输入按上限拒绝")
     }
 
     @MainActor

@@ -208,22 +208,25 @@ extension MediaProcessor {
                     detail: "一次加载 \(options.currentModel.title) · \(groupedItems.count) 张 · \(options.scale)x"
                 ))
                 do {
-                    try await runFaithfulUpscale(
-                        tools: tools,
-                        input: preparedDirectory,
-                        output: inferenceDirectory,
-                        outputIsDirectory: true,
-                        options: options,
-                        inferenceScale: inferenceScale,
-                        start: 0.1,
-                        end: 0.78,
-                        stage: "AI 批量图片超分",
-                        expectedItemCount: groupedItems.count,
-                        inputMegapixels: uniform ? first.features.megapixels : nil,
-                        longestEdge: groupedItems.map { $0.features.longestEdge }.max(),
-                        measureWholeBatch: true,
-                        progress: progress
-                    )
+                    let cameraInputs = groupedItems.compactMap { $0.features.isCameraRAW ? $0.preparedInput.standardizedFileURL.path : nil }
+                    _ = try await CameraRAW.$modelInputs.withValue(Set(cameraInputs)) {
+                        try await runFaithfulUpscale(
+                            tools: tools,
+                            input: preparedDirectory,
+                            output: inferenceDirectory,
+                            outputIsDirectory: true,
+                            options: options,
+                            inferenceScale: inferenceScale,
+                            start: 0.1,
+                            end: 0.78,
+                            stage: "AI 批量图片超分",
+                            expectedItemCount: groupedItems.count,
+                            inputMegapixels: uniform ? first.features.megapixels : nil,
+                            longestEdge: groupedItems.map { $0.features.longestEdge }.max(),
+                            measureWholeBatch: true,
+                            progress: progress
+                        )
+                    }
                 } catch {
                     try rethrowIfBatchAbort(error)
                     // Core ML reports decode, prediction and write errors directly.
@@ -264,19 +267,21 @@ extension MediaProcessor {
                     try checkCancellation()
                     let stage = "AI 逐张图片超分 · \(offset + 1)/\(singleItems.count)"
                     do {
-                        try await runFaithfulUpscale(
-                            tools: tools,
-                            input: item.preparedInput,
-                            output: item.inferenceOutput,
-                            options: options,
-                            inferenceScale: inferenceScale,
-                            start: 0.1 + 0.68 * Double(offset) / Double(singleItems.count),
-                            end: 0.1 + 0.68 * Double(offset + 1) / Double(singleItems.count),
-                            stage: stage,
-                            inputMegapixels: item.features.megapixels,
-                            longestEdge: item.features.longestEdge,
-                            progress: progress
-                        )
+                        _ = try await CameraRAW.withModelInput(item.preparedInput, fromCamera: item.features.isCameraRAW) {
+                            try await runFaithfulUpscale(
+                                tools: tools,
+                                input: item.preparedInput,
+                                output: item.inferenceOutput,
+                                options: options,
+                                inferenceScale: inferenceScale,
+                                start: 0.1 + 0.68 * Double(offset) / Double(singleItems.count),
+                                end: 0.1 + 0.68 * Double(offset + 1) / Double(singleItems.count),
+                                stage: stage,
+                                inputMegapixels: item.features.megapixels,
+                                longestEdge: item.features.longestEdge,
+                                progress: progress
+                            )
+                        }
                     } catch {
                         try rethrowIfBatchAbort(error)
                         if case ProcessorError.processFailed = error {
@@ -673,7 +678,7 @@ extension MediaProcessor {
         if features.isCameraRAW {
             normalizedInput = workRoot.appendingPathComponent("oriented-input.png")
             try prepareCameraRAW(from: sourceInput, to: normalizedInput, features: features, fraction: 0.04, progress: progress)
-        } else if features.requiresNormalization {
+        } else if features.requiresNormalization && !CameraRAW.isPrepared(sourceInput) {
             progress(orientation != 1
                 ? ProgressUpdate(fraction: 0.04, stage: "规范图片方向", detail: "应用 EXIF 方向 \(orientation)，避免竖拍图片旋转")
                 : ProgressUpdate(fraction: 0.05, stage: "转换图片格式", detail: input.lastPathComponent))
@@ -718,10 +723,12 @@ extension MediaProcessor {
         let height = plan.sourceCrop?.height ?? inputSize.height
         let inputMegapixels = Double(width) * Double(height) / 1_000_000
         if let model = Self.directPhotoModel(for: input, options: options, tools: tools) {
-            let result = try await encodeCoreMLPhoto(
-                input: input, prepared: preparedInput, model: model, workRoot: workRoot,
-                options: options, features: features, plan: plan, ffmpeg: ffmpeg, progress: progress
-            )
+            let result = try await CameraRAW.withModelInput(preparedInput, fromCamera: features.isCameraRAW) {
+                try await encodeCoreMLPhoto(
+                    input: input, prepared: preparedInput, model: model, workRoot: workRoot,
+                    options: options, features: features, plan: plan, ffmpeg: ffmpeg, progress: progress
+                )
+            }
             return try publishImage(result, input: input, output: output, options: options,
                                     recoveryCheckpointHandler: recoveryCheckpointHandler, progress: progress)
         }
@@ -733,10 +740,12 @@ extension MediaProcessor {
                 let inferenceOutput = workRoot.appendingPathComponent("native-\(inferenceScale)x.png")
                 progress(ProgressUpdate(fraction: 0.1, stage: "AI 图片超分",
                     detail: "\(options.currentModel.title) · 推理倍率 \(inferenceScale)x", kind: .log))
-                try await runFaithfulUpscale(tools: tools, input: preparedInput, output: inferenceOutput,
-                    options: options, inferenceScale: inferenceScale,
-                    start: 0.1, end: 0.9, stage: "AI 图片超分",
-                    inputMegapixels: inputMegapixels, longestEdge: max(width, height), progress: progress)
+                _ = try await CameraRAW.withModelInput(preparedInput, fromCamera: features.isCameraRAW) {
+                    try await runFaithfulUpscale(tools: tools, input: preparedInput, output: inferenceOutput,
+                        options: options, inferenceScale: inferenceScale,
+                        start: 0.1, end: 0.9, stage: "AI 图片超分",
+                        inputMegapixels: inputMegapixels, longestEdge: max(width, height), progress: progress)
+                }
                 resizeInput = inferenceOutput
             } else {
                 progress(ProgressUpdate(fraction: 0.1, stage: "输出尺寸",
@@ -770,18 +779,20 @@ extension MediaProcessor {
             } else {
                 let finishPNG = options.imageOutputFormat == .png && inferenceScale == options.scale
                     && !options.requiresPhotoFidelityProcessing(for: input)
-                finalizedPNG = try await runFaithfulUpscale(
-                    tools: tools,
-                    input: preparedInput,
-                    output: inferenceOutput,
-                    options: options,
-                    inferenceScale: inferenceScale,
-                    start: 0.1,
-                    end: inferenceScale == options.scale ? (options.requiresPhotoFidelityProcessing(for: input) ? 0.93 : 0.96) : 0.9,
-                    stage: "AI 图片超分",
-                    inputMegapixels: inputMegapixels, longestEdge: max(width, height),
-                    finalPNG: finishPNG ? features : nil, progress: progress
-                )
+                finalizedPNG = try await CameraRAW.withModelInput(preparedInput, fromCamera: features.isCameraRAW) {
+                    try await runFaithfulUpscale(
+                        tools: tools,
+                        input: preparedInput,
+                        output: inferenceOutput,
+                        options: options,
+                        inferenceScale: inferenceScale,
+                        start: 0.1,
+                        end: inferenceScale == options.scale ? (options.requiresPhotoFidelityProcessing(for: input) ? 0.93 : 0.96) : 0.9,
+                        stage: "AI 图片超分",
+                        inputMegapixels: inputMegapixels, longestEdge: max(width, height),
+                        finalPNG: finishPNG ? features : nil, progress: progress
+                    )
+                }
 
                 if inferenceScale != options.scale {
                     try checkCancellation()

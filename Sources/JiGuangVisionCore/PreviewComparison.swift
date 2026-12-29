@@ -102,19 +102,23 @@ public enum PreviewComparisonGenerator {
             try FileManager.default.createDirectory(at: rightDirectory, withIntermediateDirectories: true)
 
             progress("生成左侧：\(models.0.title)")
-            let left = try await processor.process(
-                inputs: [crop.url],
-                mode: .imageUpscale,
-                options: previewOptions(model: models.0, outputDirectory: leftDirectory)
-            ) { _ in }
+            let left = try await CameraRAW.withModelInput(crop.url, fromCamera: CameraRAW.isCandidate(input)) {
+                try await processor.process(
+                    inputs: [crop.url],
+                    mode: .imageUpscale,
+                    options: previewOptions(model: models.0, outputDirectory: leftDirectory)
+                ) { _ in }
+            }
             guard let leftURL = left.first else { throw PreviewError.noOutput }
 
             progress("生成右侧：\(models.1.title)")
-            let right = try await processor.process(
-                inputs: [crop.url],
-                mode: .imageUpscale,
-                options: previewOptions(model: models.1, outputDirectory: rightDirectory)
-            ) { _ in }
+            let right = try await CameraRAW.withModelInput(crop.url, fromCamera: CameraRAW.isCandidate(input)) {
+                try await processor.process(
+                    inputs: [crop.url],
+                    mode: .imageUpscale,
+                    options: previewOptions(model: models.1, outputDirectory: rightDirectory)
+                ) { _ in }
+            }
             guard let rightURL = right.first else { throw PreviewError.noOutput }
 
             progress("局部对比已完成")
@@ -172,19 +176,21 @@ public enum EnginePreviewComparisonGenerator {
 
             let faithfulTitle = faithfulCustomModelName.map { "\($0)（自定义模型）" } ?? faithfulModel.title
             progress("生成忠实超分：\(faithfulTitle)")
-            let faithful = try await processor.process(
-                inputs: [crop.url],
-                mode: .imageUpscale,
-                options: ProcessingOptions(
-                    imageEngine: .faithful,
-                    scale: 4,
-                    model: faithfulModel,
-                    customModelName: faithfulCustomModelName,
-                    tileSize: 0,
-                    outputDirectory: faithfulDirectory,
-                    useTTA: false
-                )
-            ) { _ in }
+            let faithful = try await CameraRAW.withModelInput(crop.url, fromCamera: CameraRAW.isCandidate(input)) {
+                try await processor.process(
+                    inputs: [crop.url],
+                    mode: .imageUpscale,
+                    options: ProcessingOptions(
+                        imageEngine: .faithful,
+                        scale: 4,
+                        model: faithfulModel,
+                        customModelName: faithfulCustomModelName,
+                        tileSize: 0,
+                        outputDirectory: faithfulDirectory,
+                        useTTA: false
+                    )
+                ) { _ in }
+            }
             guard let faithfulURL = faithful.first else { throw PreviewError.noOutput }
 
             progress("生成式重绘：种子 \(seed)")

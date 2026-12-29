@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreML
 import Foundation
 import ImageIO
 import JiGuangVisionCore
@@ -56,6 +57,7 @@ extension SelfTest {
             check(stored?[kCGImagePropertyDepth] as? Int == 16 && !ImageMetadata.hasLocationData(at: work) &&
                   ImageQualityAuditor.orientation(at: work) == 1 && ImageQualityAuditor.hasNonSRGBColorProfile(at: work),
                   "RAW 模型工作图保留 16 位宽色域且不含位置", into: &failures)
+            try cameraTensorTests(in: root, into: &failures)
             let audit = try ImageQualityAuditor.audit(input: input, output: work, profile: .faithful)
             check(audit.lumaCorrelation > 0.98, "DNG 缩略审计和工作图内容一致，未使用洋红嵌图", into: &failures)
             var cancelled = false
@@ -69,5 +71,56 @@ extension SelfTest {
         } catch {
             check(false, "相机 RAW 自检失败：\(error.localizedDescription)", into: &failures)
         }
+    }
+
+    private static func cameraTensorTests(in root: URL, into failures: inout [String]) throws {
+        // These reds quantize to the same UInt8. The other two planes catch
+        // endian, RGBA order, reflection and transpose errors independently.
+        let codes: [UInt16] = [
+            30000, 0, 65535, 0, 30064, 1024, 51200, 0,
+            30016, 2048, 49000, 0, 30048, 4096, 38333, 0
+        ]
+        let file = root.appendingPathComponent("low-bits.png")
+        defer { try? FileManager.default.removeItem(at: file) }
+        guard let provider = CGDataProvider(data: codes.withUnsafeBytes { Data($0) } as CFData),
+              let image = CGImage(width: 2, height: 2, bitsPerComponent: 16, bitsPerPixel: 64, bytesPerRow: 16,
+                    space: CGColorSpace(name: CGColorSpace.displayP3)!,
+                    bitmapInfo: [.byteOrder16Little, CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)],
+                    provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent),
+              let destination = CGImageDestinationCreateWithURL(file as CFURL, "public.png" as CFString, 1, nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
+        let camera = try CoreMLUpscaleImage.decode(file, scale: 2, cameraRGB16: true)
+        let ordinary = try CoreMLUpscaleImage.decode(file, scale: 2)
+        let tensor = try MLMultiArray(shape: [1, 3, 4, 4], dataType: .float16)
+        let tile = CoreMLTilePlan(width: 2, height: 2, tileWidth: 4, tileHeight: 4).tiles[0]
+        func value(_ channel: Int, _ y: Int, _ x: Int) -> Float {
+            tensor[[0, NSNumber(value: channel), NSNumber(value: y), NSNumber(value: x)]].floatValue
+        }
+        CoreMLUpscalePixels.prepare(tensor, image: ordinary, tile: tile, transform: 0)
+        let tied = value(0, 1, 1) == value(0, 1, 2)
+        var exact = true
+        for transform in 0..<8 {
+            CoreMLUpscalePixels.prepare(tensor, image: camera, tile: tile, transform: transform)
+            for y in 0..<4 {
+                for x in 0..<4 {
+                    let tx = transform & 1 == 0 ? x : 3 - x
+                    let ty = transform & 2 == 0 ? y : 3 - y
+                    let (row, column) = transform & 4 == 0 ? (ty, tx) : (tx, ty)
+                    let sample = ((1 - y % 2) * 2 + (1 - x % 2)) * 4
+                    for channel in 0..<3 {
+                        let expected = Float(Float16(Double(codes[sample + channel]) / 65535))
+                        if value(channel, row, column) != expected { exact = false }
+                    }
+                }
+            }
+            if transform == 0 {
+                check(tied && value(0, 1, 1) != value(0, 1, 2),
+                      "RAW 同一 8 位格点的低位差异直接到达半精度模型张量", into: &failures)
+            }
+        }
+        check(exact, "RAW RGB16 样点在镜像边界、八向变换及三个模型平面均逐值正确", into: &failures)
     }
 }
