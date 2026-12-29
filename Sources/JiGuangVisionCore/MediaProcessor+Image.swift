@@ -85,6 +85,9 @@ extension MediaProcessor {
         }
 
         var items: [FaithfulImageBatchItem] = []
+        // The normalized inference PNG may be eight-bit. Keep each frozen
+        // original keyed by its input index even if preparation skips a file.
+        var fidelitySources: [Int: URL] = [:]
         var outputsByIndex = Array<URL?>(repeating: nil, count: inputs.count)
         var failuresByIndex = Array<String?>(repeating: nil, count: inputs.count)
 
@@ -96,6 +99,7 @@ extension MediaProcessor {
                     throw ProcessorError.unsupportedInput(input)
                 }
                 let sourceInput = try frozenFidelitySource(input, in: workRoot, options: options)
+                if options.requiresPhotoFidelityProcessing(for: input) { fidelitySources[index] = sourceInput }
                 let features = try inspected[index].get()
                 let orientedSize = features.orientedSize
                 guard orientedSize.width > 0, orientedSize.height > 0 else {
@@ -335,7 +339,8 @@ extension MediaProcessor {
             try checkCancellation()
             do {
                 try await applyPhotoFidelity(
-                    input: item.preparedInput, selectionInput: item.input, stagedOutput: item.stagedOutput,
+                    input: item.preparedInput, frozenInput: fidelitySources[item.index], selectionInput: item.input,
+                    stagedOutput: item.stagedOutput,
                     options: options, colorSpace: item.features.workingColorSpace, fraction: 0.89, progress: progress
                 )
                 try validateImageOutputMetadata(
@@ -732,7 +737,8 @@ extension MediaProcessor {
                 : workRoot.appendingPathComponent("native-\(inferenceScale)x.png")
             if options.imageAIStrength == 0 {
                 try await Task.detached(priority: .userInitiated) {
-                    try PhotoFidelityProcessor.writeInterpolatedPNG(from: preparedInput, to: stagedOutput, scale: options.scale,
+                    try PhotoFidelityProcessor.writeInterpolatedPNG(
+                        from: options.imageOutputFormat == .tiff ? sourceInput : preparedInput, to: stagedOutput, scale: options.scale,
                         bitsPerComponent: options.imageOutputFormat == .tiff ? 16 : 8,
                         colorSpace: features.workingColorSpace,
                         checkCancellation: { try self.checkCancellation() })
@@ -771,7 +777,7 @@ extension MediaProcessor {
         guard FileManager.default.fileExists(atPath: stagedOutput.path) else {
             throw ProcessorError.invalidMedia("超分工具没有生成输出文件")
         }
-        try await applyPhotoFidelity(input: preparedInput, selectionInput: input,
+        try await applyPhotoFidelity(input: preparedInput, frozenInput: sourceInput, selectionInput: input,
                                      stagedOutput: stagedOutput, options: options, colorSpace: features.workingColorSpace, progress: progress)
         progress(ProgressUpdate(
             fraction: 0.97,

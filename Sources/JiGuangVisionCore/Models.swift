@@ -332,6 +332,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     /// 1 keeps the existing AI output; 0 uses only interpolation of the source.
     public var imageAIStrength: Double
     public var protectImageText: Bool
+    public var protectImageFaces: Bool
+    public var imageProtectionFeatherRadius: Int
     public var imageProtectionSelections: [ImageProtectionSelection]
     public var outputNaming: OutputNaming
     public var videoInputHandling: VideoInputHandling
@@ -364,6 +366,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         generativeColorAlignment: GenerativeColorAlignment = .adaptive,
         imageAIStrength: Double = 1,
         protectImageText: Bool = false,
+        protectImageFaces: Bool = false,
+        imageProtectionFeatherRadius: Int = 4,
         imageProtectionSelections: [ImageProtectionSelection] = [],
         outputNaming: OutputNaming = OutputNaming(),
         videoInputHandling: VideoInputHandling = VideoInputHandling(),
@@ -395,6 +399,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.generativeColorAlignment = generativeColorAlignment
         self.imageAIStrength = imageAIStrength
         self.protectImageText = protectImageText
+        self.protectImageFaces = protectImageFaces
+        self.imageProtectionFeatherRadius = imageProtectionFeatherRadius
         self.imageProtectionSelections = imageProtectionSelections
         self.outputNaming = outputNaming
         self.videoInputHandling = videoInputHandling
@@ -409,6 +415,9 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         availableImageFormats: [ImageOutputFormat] = ImageOutputFormat.available
     ) -> String? {
         if mode == .imageUpscale {
+            if imageOutputSizing != .scale, protectImageFaces {
+                return "自动保护人脸需要按倍率输出，请改用倍率或关闭人脸保护"
+            }
             switch imageOutputSizing {
             case .display(let target, _):
                 guard target.isValid else { return "目标显示器尺寸必须在 1–32768 像素之间" }
@@ -436,6 +445,9 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         if mode == .imageUpscale && imageEngine == .faithful {
             guard imageAIStrength.isFinite, (0...1).contains(imageAIStrength) else {
                 return "AI 增强强度必须在 0%–100% 之间"
+            }
+            guard PhotoFidelityProcessor.featherRange.contains(imageProtectionFeatherRadius) else {
+                return "保护区羽化半径必须是 0–64 个输出像素"
             }
             guard imageProtectionSelections.count <= 128,
                   Set(imageProtectionSelections.map { $0.input.standardizedFileURL }).count == imageProtectionSelections.count,
@@ -484,7 +496,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         case imageEngine, scale, interpolationFactor, interpolationSettings, model, customModelName, tileSize, outputDirectory
         case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata, preserveLocation, imageColorSpace, videoContainerSettings
         case generativeSeed, generativeColorAlignment
-        case imageAIStrength, protectImageText, imageProtectionSelections, outputNaming
+        case imageAIStrength, protectImageText, protectImageFaces, imageProtectionFeatherRadius
+        case imageProtectionSelections, outputNaming
         case videoInputHandling, videoRangeSelections
     }
 
@@ -515,6 +528,8 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         // Old settings and recovery recipes must retain their original output.
         imageAIStrength = try values.decodeIfPresent(Double.self, forKey: .imageAIStrength) ?? 1
         protectImageText = try values.decodeIfPresent(Bool.self, forKey: .protectImageText) ?? false
+        protectImageFaces = try values.decodeIfPresent(Bool.self, forKey: .protectImageFaces) ?? false
+        imageProtectionFeatherRadius = try values.decodeIfPresent(Int.self, forKey: .imageProtectionFeatherRadius) ?? 4
         imageProtectionSelections = try values.decodeIfPresent([ImageProtectionSelection].self, forKey: .imageProtectionSelections) ?? []
         outputNaming = try values.decodeIfPresent(OutputNaming.self, forKey: .outputNaming) ?? OutputNaming()
         videoInputHandling = try values.decodeIfPresent(VideoInputHandling.self, forKey: .videoInputHandling) ?? VideoInputHandling()
@@ -524,7 +539,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     }
 
     public func requiresPhotoFidelityProcessing(for input: URL) -> Bool {
-        imageEngine == .faithful && (imageAIStrength < 1 || protectImageText ||
+        imageEngine == .faithful && (imageAIStrength < 1 || protectImageText || protectImageFaces ||
             imageProtectionSelections.contains { $0.input.standardizedFileURL == input.standardizedFileURL && !$0.rectangles.isEmpty })
     }
 }

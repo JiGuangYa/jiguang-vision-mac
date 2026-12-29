@@ -1,5 +1,14 @@
 import AppKit
 import SwiftUI
+import JiGuangVisionCore
+
+/// Survives ResultComparisonView's result-id replacement. Keeping frequent
+/// pan updates here avoids invalidating the entire workspace.
+@MainActor
+final class ComparisonReviewSession: ObservableObject {
+    @Published var state = ComparisonReviewState()
+    var refocus = false
+}
 
 /// Interposes fullscreen presentation and windowShouldClose while still
 /// forwarding window delegate messages to SwiftUI's original delegate.
@@ -7,6 +16,7 @@ import SwiftUI
 final class ComparisonFullscreenController: NSObject, ObservableObject, NSWindowDelegate {
     @Published private(set) var isComparingFullscreen = false
     @Published private(set) var isTransitioning = false
+    let review = ComparisonReviewSession()
     weak var window: NSWindow?
     // NSObject forwarding is nonisolated; AppKit invokes it on the main
     // thread. The forwarding override asserts that before reading this slot.
@@ -25,6 +35,7 @@ final class ComparisonFullscreenController: NSObject, ObservableObject, NSWindow
         originalDelegate = window.delegate
         window.delegate = self
         for (name, selector) in [
+            (NSWindow.didResignKeyNotification, #selector(releaseKeys)),
             (NSWindow.willEnterFullScreenNotification, #selector(willEnter)),
             (NSWindow.didEnterFullScreenNotification, #selector(didEnter)),
             (NSWindow.willExitFullScreenNotification, #selector(willExit)),
@@ -32,9 +43,16 @@ final class ComparisonFullscreenController: NSObject, ObservableObject, NSWindow
         ] {
             NotificationCenter.default.addObserver(self, selector: selector, name: name, object: window)
         }
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.isComparingFullscreen,
-                  let window = self.window, event.window === window, window.attachedSheet == nil,
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+            guard let self, let window = self.window, event.window === window else { return event }
+            // The old key view can be gone before its successor is mounted
+            // when navigating while holding Space. The window owns key-up.
+            if event.type == .keyUp, event.keyCode == 49, self.review.state.holdingOriginal {
+                self.review.state.releaseKeys()
+                return nil
+            }
+            guard self.isComparingFullscreen, event.type == .keyDown, window.isKeyWindow,
+                  window.attachedSheet == nil, !(window.firstResponder is NSTextView),
                   event.keyCode == 53,
                   event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return event }
             self.toggle()
@@ -43,6 +61,7 @@ final class ComparisonFullscreenController: NSObject, ObservableObject, NSWindow
     }
 
     func detach() {
+        releaseKeys()
         NotificationCenter.default.removeObserver(self)
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = nil
@@ -57,6 +76,7 @@ final class ComparisonFullscreenController: NSObject, ObservableObject, NSWindow
     func toggle() {
         guard let window, !isTransitioning else { return }
         if isComparingFullscreen {
+            releaseKeys()
             if enteredFullscreen, window.styleMask.contains(.fullScreen) {
                 isTransitioning = true
                 window.toggleFullScreen(nil)
@@ -79,6 +99,10 @@ final class ComparisonFullscreenController: NSObject, ObservableObject, NSWindow
         }
     }
 
+    @objc private func releaseKeys() {
+        if review.state.holdingOriginal { review.state.releaseKeys() }
+        review.refocus = false
+    }
     @objc private func willEnter(_ notification: Notification) {
         isTransitioning = true
         if hasComparison() { isComparingFullscreen = true; enteredFullscreen = true }
@@ -87,7 +111,7 @@ final class ComparisonFullscreenController: NSObject, ObservableObject, NSWindow
         isTransitioning = false
         if isComparingFullscreen && !hasComparison() { toggle() }
     }
-    @objc private func willExit(_ notification: Notification) { isTransitioning = true }
+    @objc private func willExit(_ notification: Notification) { releaseKeys(); isTransitioning = true }
     @objc private func didExit(_ notification: Notification) {
         isTransitioning = false
         isComparingFullscreen = false
@@ -109,6 +133,7 @@ final class ComparisonFullscreenController: NSObject, ObservableObject, NSWindow
     }
 
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        releaseKeys()
         isTransitioning = false
         isComparingFullscreen = false
         enteredFullscreen = false

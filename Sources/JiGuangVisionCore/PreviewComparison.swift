@@ -13,6 +13,9 @@ public struct PreviewComparison: Identifiable, Sendable {
     public let leftModel: UpscaleModel
     public let rightModel: UpscaleModel
     public let workingDirectory: URL
+    public let video: ComparisonVideoRequest?
+    public var leftTitle: String { video?.left.title ?? leftModel.title }
+    public var rightTitle: String { video?.right.title ?? rightModel.title }
 
     public init(
         inputName: String,
@@ -22,7 +25,8 @@ public struct PreviewComparison: Identifiable, Sendable {
         rightURL: URL,
         leftModel: UpscaleModel,
         rightModel: UpscaleModel,
-        workingDirectory: URL
+        workingDirectory: URL,
+        video: ComparisonVideoRequest? = nil
     ) {
         self.inputName = inputName
         self.cropKind = cropKind
@@ -32,6 +36,7 @@ public struct PreviewComparison: Identifiable, Sendable {
         self.leftModel = leftModel
         self.rightModel = rightModel
         self.workingDirectory = workingDirectory
+        self.video = video
     }
 }
 

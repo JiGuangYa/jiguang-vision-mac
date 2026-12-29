@@ -16,6 +16,7 @@ struct InspectorModels: InspectorSection {
     let videoEstimate: VideoUpscaleEstimateSummary?
     let imageEstimate: ImageUpscaleEstimateSummary?
     let hasInputs: Bool
+    let videoInput: URL?
     let generatingPreview: Bool
     let cancellingPreview: Bool
     let canPreview: Bool
@@ -105,7 +106,7 @@ struct InspectorModels: InspectorSection {
                 }
                 if images { imageEstimateRows } else { videoEstimateRows }
             }
-            if images && hasInputs {
+            if hasInputs {
                 previewComparisonActions
             }
         }
@@ -220,7 +221,10 @@ struct InspectorModels: InspectorSection {
                     .accessibilityLabel("取消局部对比")
                     .accessibilityIdentifier("preview.cancel")
             }
-        } else {
+        } else if !images, let videoInput {
+            ComparisonVideoControls(model: model, enabled: canPreview)
+                .id(videoInput)
+        } else if images {
             if engine == .faithful {
                 Button(action: model.generatePreview) {
                     Label("比较忠实超分模型", systemImage: "square.split.2x1")

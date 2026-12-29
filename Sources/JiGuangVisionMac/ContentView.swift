@@ -82,6 +82,8 @@ struct ContentView: View {
         .sheet(item: $imageProtectionRequest, onDismiss: { model.isEditingImageProtection = false }) { request in
             ImageProtectionEditor(request: request, parentSize: windowSize,
                 automaticProtection: model.options.protectImageText,
+                automaticFaces: model.options.protectImageFaces,
+                featherRadius: model.options.imageProtectionFeatherRadius,
                 existing: model.options.imageProtectionSelections.first { $0.input == request.input.standardizedFileURL },
                 save: model.saveImageProtection,
                 close: { imageProtectionRequest = nil; model.isEditingImageProtection = false })
@@ -299,7 +301,7 @@ struct ContentView: View {
                     .frame(width: content.size.width, height: content.size.height)
                 }
             }
-            if !fullscreen.isComparingFullscreen && (model.isProcessing || !model.completedOutputs.isEmpty || !model.failedItems.isEmpty || model.recoveryWarning != nil) {
+            if !fullscreen.isComparingFullscreen && (model.isProcessing || !model.completedOutputs.isEmpty || !model.failedItems.isEmpty || model.recoveryWarning != nil || model.batchReview != nil) {
                 DisclosureGroup("处理详情", isExpanded: $showsProcessingDetails) {
                     ScrollView { progressPanel.padding(12) }
                         .frame(maxHeight: min(180, viewport.size.height * (model.interruptedSession == nil ? 0.34 : 0.20)))
@@ -481,6 +483,11 @@ struct ContentView: View {
                 }
                 .padding(10)
                 .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
+            }
+
+            if let review = model.batchReview, !model.isProcessing {
+                BatchReviewSummaryView(model: model, report: review, parentSize: windowSize)
+                    .id(review.id)
             }
 
             if !model.completedOutputs.isEmpty || !model.failedItems.isEmpty {

@@ -174,39 +174,7 @@ struct JiGuangVisionCLI {
             print("判断依据：\(recommendation.reason)")
 
         case "compare":
-            guard let path = arguments.first else { throw CLIError("compare 需要一个输入图片") }
-            arguments.removeFirst()
-            let input = URL(fileURLWithPath: path)
-            guard SupportedMedia.accepts(input, for: .imageUpscale) else {
-                throw CLIError("compare 当前只支持图片")
-            }
-            var outputParent = input.deletingLastPathComponent()
-                .appendingPathComponent("JiGuang Vision Preview", isDirectory: true)
-            if !arguments.isEmpty {
-                guard arguments.count == 2, arguments[0] == "--output" else {
-                    if arguments.contains("--strip-metadata") { throw imageMetadataError }
-                    throw CLIError("compare 只接受可选参数 --output 目录")
-                }
-                outputParent = URL(fileURLWithPath: arguments[1], isDirectory: true)
-            }
-            let recommendation = await VisualContentAnalyzer.analyze(
-                urls: [input],
-                expectsImages: true,
-                sampleLimit: 1
-            )
-            let family = recommendation?.family ?? .photo
-            let comparison = try await PreviewComparisonGenerator.generate(
-                input: input,
-                family: family,
-                processor: MediaProcessor(),
-                parentDirectory: outputParent
-            ) { detail in
-                print("[局部对比] \(detail)")
-            }
-            print("裁切区域：\(comparison.cropKind)")
-            print("原始局部：\(comparison.originalURL.path)")
-            print("左侧 \(comparison.leftModel.title)：\(comparison.leftURL.path)")
-            print("右侧 \(comparison.rightModel.title)：\(comparison.rightURL.path)")
+            try await compare(arguments)
 
         case "compare-engines":
             guard let path = arguments.first else { throw CLIError("compare-engines 需要一个输入图片") }
@@ -410,6 +378,65 @@ struct JiGuangVisionCLI {
         return value
     }
 
+    private static func compare(_ arguments: [String]) async throws {
+        guard let path = arguments.first, !path.hasPrefix("--") else { throw CLIError("compare 需要一张图片或一段视频") }
+        let input = URL(fileURLWithPath: path)
+        let video = SupportedMedia.accepts(input, for: .videoUpscale)
+        guard video || SupportedMedia.accepts(input, for: .imageUpscale) else { throw CLIError("不支持的对比素材格式") }
+        var parent = input.deletingLastPathComponent().appendingPathComponent("JiGuang Vision Preview", isDirectory: true)
+        var request = ComparisonVideoRequest()
+        var seen: Set<String> = []
+        var index = 1
+        while index < arguments.count {
+            let flag = arguments[index]
+            if flag == "--strip-metadata" { throw imageMetadataError }
+            guard seen.insert(flag).inserted else { throw CLIError("请勿重复指定 \(flag)") }
+            guard video || flag == "--output" else { throw CLIError("图片 compare 仅支持 --output 目录，\(flag) 不可用") }
+            index += 1
+            switch flag {
+            case "--left-deblock": request.left.deblock = true; continue
+            case "--right-deblock": request.right.deblock = true; continue
+            case "--left-deband": request.left.deband = true; continue
+            case "--right-deband": request.right.deband = true; continue
+            default: break
+            }
+            guard index < arguments.count, !arguments[index].isEmpty, !arguments[index].hasPrefix("--") else {
+                throw CLIError("\(flag) 缺少值")
+            }
+            let value = arguments[index]
+            index += 1
+            switch flag {
+            case "--output": parent = URL(fileURLWithPath: value, isDirectory: true)
+            case "--at": request.seconds = try decimal(value, for: flag, in: 0...1_000_000)
+            case "--scale": request.scale = try integer(value, for: flag, in: 2...4)
+            case "--center-x": request.center.x = try decimal(value, for: flag, in: 0...1)
+            case "--center-y": request.center.y = try decimal(value, for: flag, in: 0...1)
+            case "--left-model", "--right-model":
+                guard let model = UpscaleModel(rawValue: value) else { throw CLIError("未知模型：\(value)") }
+                if flag == "--left-model" { request.left.model = model } else { request.right.model = model }
+            case "--left-denoise", "--right-denoise":
+                guard let level = VideoDenoiseLevel(rawValue: value) else {
+                    throw CLIError("\(flag) 支持 off、light、medium 或 strong")
+                }
+                if flag == "--left-denoise" { request.left.denoise = level } else { request.right.denoise = level }
+            default: throw CLIError("compare 未知选项：\(flag)")
+            }
+        }
+        let comparison: PreviewComparison
+        if video {
+            comparison = try await PreviewComparisonGenerator.generateVideo(input: input, request: request,
+                processor: MediaProcessor(), parentDirectory: parent) { print("[视频局部对比] \($0)") }
+        } else {
+            let recommendation = await VisualContentAnalyzer.analyze(urls: [input], expectsImages: true, sampleLimit: 1)
+            comparison = try await PreviewComparisonGenerator.generate(input: input, family: recommendation?.family ?? .photo,
+                processor: MediaProcessor(), parentDirectory: parent) { print("[局部对比] \($0)") }
+        }
+        print("裁切区域：\(comparison.cropKind)")
+        print("原始局部：\(comparison.originalURL.path)")
+        print("左侧 \(comparison.leftTitle)：\(comparison.leftURL.path)")
+        print("右侧 \(comparison.rightTitle)：\(comparison.rightURL.path)")
+    }
+
     private static func parseOptions(_ arguments: [String], mode: TaskMode, input: URL?) throws -> ProcessingOptions {
         var optionArguments = arguments
         var options = ProcessingOptions()
@@ -451,9 +478,10 @@ struct JiGuangVisionCLI {
         var index = 0
         while index < optionArguments.count {
             let flag = optionArguments[index]
-            if flag == "--protect-text" {
+            if flag == "--protect-text" || flag == "--protect-faces" {
                 usedPhotoFidelityOption = flag
-                options.protectImageText = true
+                if flag == "--protect-text" { options.protectImageText = true }
+                else { options.protectImageFaces = true }
                 usedFaithfulOnlyOption = usedFaithfulOnlyOption ?? flag
                 index += 1
                 continue
@@ -565,6 +593,10 @@ struct JiGuangVisionCLI {
                 let format = AnimatedImage.Format(rawValue: value)
                 guard value == "auto" || format != nil else { throw CLIError("未知动图格式：\(value)") }
                 options.animatedImageFormat = format
+            case "--protection-feather":
+                usedPhotoFidelityOption = flag
+                options.imageProtectionFeatherRadius = try integer(value, for: flag, in: PhotoFidelityProcessor.featherRange)
+                usedFaithfulOnlyOption = usedFaithfulOnlyOption ?? flag
             case "--ai-strength":
                 usedPhotoFidelityOption = flag
                 options.imageAIStrength = try decimal(value, for: flag, in: 0...1)
@@ -733,6 +765,12 @@ struct JiGuangVisionCLI {
           jgv-cli probe <视频>
           jgv-cli recommend <图片或视频> [更多同类素材…]
           jgv-cli compare <图片> [--output 目录]
+          jgv-cli compare <视频> [--at 秒] [--scale 2|3|4] [--output 目录]
+            [--left-model 模型] [--right-model 模型] [--center-x 0...1] [--center-y 0...1]
+            [--left-denoise off|light|medium|strong] [--right-denoise off|light|medium|strong]
+            [--left-deblock] [--right-deblock] [--left-deband] [--right-deband]
+            从首帧起计时，默认为 0 秒、中心局部、2 倍。左上角坐标为 0,0。
+            可比较两种内置模型，也可用同一模型对比不同的降噪、去方块或去色带设置。
           jgv-cli compare-engines <图片> [--model 模型] [--seed 数字] [--color-alignment adaptive|none] [--output 目录]
           jgv-cli audit-image <原图> <输出> --scale 1|2|3|4 [--engine faithful|generative]
           jgv-cli batch-image <图片或文件夹> [更多输入…] -- [图片处理选项]
@@ -754,6 +792,8 @@ struct JiGuangVisionCLI {
         其他选项：
           --ai-strength 0...1（忠实图片：原图插值与 AI 输出的融合比例）
           --protect-text（忠实图片：自动检测文字区域，仅保留原图插值）
+          --protect-faces（忠实图片：在本机检测人脸并保留原图插值）
+          --protection-feather 0...64（保护框外侧的输出像素数，默认 4，0 为硬边）
           --tile 0 或 32...32768（0 为自动，仅显存不足时递减重试）
           --seed 0...999999
           --color-alignment adaptive|none

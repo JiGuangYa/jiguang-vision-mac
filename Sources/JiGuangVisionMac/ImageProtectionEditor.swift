@@ -15,12 +15,15 @@ struct ImageProtectionEditor: View {
     let request: ImageProtectionEditorRequest
     let parentSize: CGSize
     let automaticProtection: Bool
+    let automaticFaces: Bool
+    let featherRadius: Int
     let existing: ImageProtectionSelection?
-    let save: (ImageProtectionSelection) -> Bool
+    let save: (ImageProtectionSelection, Int) -> Bool
     let close: () -> Void
     @State private var loaded: ProtectionEditorMedia?
-    @State private var regions: [ImageProtectionRectangle] = []
-    @State private var selected: UUID?
+    @State private var history = ImageProtectionHistory()
+    private var regions: [ImageProtectionRectangle] { history.regions }
+    private var selected: UUID? { history.selected }
     @State private var dragBox: ImageProtectionRectangle?
     @State private var error: String?
     @State private var notice: String?
@@ -31,10 +34,10 @@ struct ImageProtectionEditor: View {
     var body: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 5) {
-                Text("文字与细节保护").font(.title3.weight(.semibold))
+                Text("文字、人脸与细节保护").font(.title3.weight(.semibold))
                 Text(request.input.lastPathComponent).font(.caption).lineLimit(1).truncationMode(.middle)
                     .help(request.input.path).accessibilityIdentifier("protection.inputName")
-                Text("拖动框选要保留原图的区域，也可添加区域后用下方百分比微调。自动文字区为虚线，手动区为实线。")
+                Text("拖动添加手动框，点选实线框后可微调或删除。橙色虚线为文字，绿色点线为人脸。")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 if let notice { Text(notice).font(.caption).foregroundStyle(.orange) }
                 if let error { Text(error).font(.caption).foregroundStyle(.red).accessibilityIdentifier("protection.error") }
@@ -74,6 +77,9 @@ struct ImageProtectionEditor: View {
                     ForEach(loaded.automatic) { box in
                         outline(box, size: size, automatic: true)
                     }
+                    ForEach(loaded.faces) { box in
+                        outline(box, size: size, automatic: true, face: true)
+                    }
                     ForEach(regions) { box in
                         outline(box, size: size, automatic: false)
                     }
@@ -88,8 +94,12 @@ struct ImageProtectionEditor: View {
                                 defer { dragBox = nil }
                                 guard !saving, regions.count < 32,
                                       let box = rectangle(from: value.startLocation, to: value.location, in: size) else { return }
-                                regions.append(box); selected = box.id
+                                history.put(box)
                             })
+                        .simultaneousGesture(SpatialTapGesture().onEnded { value in
+                            guard !saving, size.width > 0, size.height > 0 else { return }
+                            history.select(at: CGPoint(x: value.location.x / size.width, y: value.location.y / size.height))
+                        })
                         .accessibilityLabel("素材保护区域画布")
                         .accessibilityHint("可拖动框选，或使用添加区域按钮和百分比微调")
                         .accessibilityIdentifier("protection.canvas")
@@ -101,13 +111,13 @@ struct ImageProtectionEditor: View {
             VStack { Image(systemName: "exclamationmark.triangle"); Button("重新加载", action: load) }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ProgressView("加载原图与文字位置…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            ProgressView("加载原图与保护区域…").frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    private func outline(_ box: ImageProtectionRectangle, size: CGSize, automatic: Bool) -> some View {
-        Rectangle().strokeBorder(automatic ? Color.orange : Color.accentColor,
-            style: StrokeStyle(lineWidth: box.id == selected ? 3 : 2, dash: automatic ? [5, 3] : []))
+    private func outline(_ box: ImageProtectionRectangle, size: CGSize, automatic: Bool, face: Bool = false) -> some View {
+        Rectangle().strokeBorder(face ? Color.green : automatic ? Color.orange : Color.accentColor,
+            style: StrokeStyle(lineWidth: box.id == selected ? 3 : 2, dash: face ? [2, 3] : automatic ? [5, 3] : []))
             .background(automatic ? Color.clear : Color.accentColor.opacity(0.08))
             .frame(width: size.width * box.width, height: size.height * box.height)
             .offset(x: size.width * box.x, y: size.height * box.y)
@@ -117,45 +127,65 @@ struct ImageProtectionEditor: View {
     private var regionControls: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
+                Button("撤销") { history.undo() }
+                    .keyboardShortcut("z").disabled(!history.canUndo)
+                    .accessibilityIdentifier("protection.undo")
+                Button("重做") { history.redo() }
+                    .keyboardShortcut("z", modifiers: [.command, .shift]).disabled(!history.canRedo)
+                    .accessibilityIdentifier("protection.redo")
+                Spacer()
+                Stepper("本批次羽化 \(history.radius) 输出像素", value: Binding(
+                    get: { history.radius }, set: { history.setRadius($0) }
+                ), in: PhotoFidelityProcessor.featherRange)
+                .disabled(loaded == nil).fixedSize()
+                .accessibilityLabel("本批次保护框外侧羽化半径")
+                .accessibilityValue("\(history.radius) 个输出像素")
+                .accessibilityIdentifier("protection.feather")
+            }
+            HStack {
                 Button("添加区域") {
                     let box = ImageProtectionRectangle(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
-                    regions.append(box); selected = box.id
+                    history.put(box)
                 }.disabled(loaded == nil || regions.count >= 32)
                     .accessibilityIdentifier("protection.add")
                 if !regions.isEmpty {
-                    Picker("当前区域", selection: $selected) {
+                    Picker("当前区域", selection: $history.selected) {
+                        Text("未选择").tag(UUID?.none)
                         ForEach(Array(regions.enumerated()), id: \.element.id) { index, box in
                             Text("区域 \(index + 1)").tag(Optional(box.id))
                         }
                     }.frame(maxWidth: 160).accessibilityIdentifier("protection.selection")
-                    Button("删除区域") { regions.removeAll { $0.id == selected }; selected = regions.last?.id }
+                    Button("删除区域") { history.deleteSelected() }
+                        .keyboardShortcut(.delete, modifiers: [])
                         .disabled(selected == nil).accessibilityIdentifier("protection.remove")
-                    Button("清空") { regions = []; selected = nil }
+                    Button("清空") { history.clear() }
                 }
                 Spacer()
-                Text(automaticProtection ? "自动检测：\(loaded?.automatic.count ?? 0) 区（预估）" : "自动检测未开启")
+                Text(automaticProtection || automaticFaces
+                     ? "预估文字 \(loaded?.automatic.count ?? 0) · 人脸 \(loaded?.faces.count ?? 0)" : "自动检测未开启")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if let index = regions.firstIndex(where: { $0.id == selected }) {
+            if let box = regions.first(where: { $0.id == selected }) {
                 HStack(spacing: 16) {
-                    adjustment("左", field: \.x, index: index)
-                    adjustment("上", field: \.y, index: index)
-                    adjustment("宽", field: \.width, index: index)
-                    adjustment("高", field: \.height, index: index)
-                }
+                    adjustment("左", field: \.x, box: box)
+                    adjustment("上", field: \.y, box: box)
+                    adjustment("宽", field: \.width, box: box)
+                    adjustment("高", field: \.height, box: box)
+                }.id(box.id)
             }
         }.disabled(saving)
     }
 
-    private func adjustment(_ label: String, field: WritableKeyPath<ImageProtectionRectangle, Double>, index: Int) -> some View {
-        Stepper(value: Binding(get: { regions.indices.contains(index) ? regions[index][keyPath: field] * 100 : 0 }, set: { value in
-            guard regions.indices.contains(index) else { return }
-            var box = regions[index]
+    private func adjustment(_ label: String, field: WritableKeyPath<ImageProtectionRectangle, Double>, box target: ImageProtectionRectangle) -> some View {
+        Stepper(value: Binding(get: {
+            (regions.first(where: { $0.id == target.id }) ?? target)[keyPath: field] * 100
+        }, set: { value in
+            guard !saving, selected == target.id, var box = regions.first(where: { $0.id == target.id }) else { return }
             box[keyPath: field] = min(1, max(field == \.width || field == \.height ? 0.01 : 0, value / 100))
             box.x = min(box.x, 1 - box.width); box.y = min(box.y, 1 - box.height)
-            if box.isValid { regions[index] = box }
+            history.put(box)
         }), in: (field == \.width || field == \.height ? 1 : 0)...100, step: 1) {
-            Text("\(label) \(Int((regions[index][keyPath: field] * 100).rounded()))%")
+            Text("\(label) \(Int((target[keyPath: field] * 100).rounded()))%")
                 .monospacedDigit().font(.caption)
         }.accessibilityLabel("保护区域\(label)百分比")
          .accessibilityIdentifier("protection.adjust.\(label)")
@@ -174,24 +204,27 @@ struct ImageProtectionEditor: View {
         let input = request.input, automatic = automaticProtection
         loadTask = Task {
             do {
-                let payload = try await ImageProtectionAnalysisService.shared.load(input, automatic: automatic)
+                let payload = try await ImageProtectionAnalysisService.shared.load(input, automatic: automatic, faces: automaticFaces)
                 try Task.checkCancellation()
                 loaded = payload
                 if let existing, existing.sourceSHA256 == payload.hash {
-                    regions = existing.rectangles; selected = regions.first?.id
+                    history = ImageProtectionHistory(regions: existing.rectangles, radius: featherRadius)
+                    if history.regions != existing.rectangles {
+                        notice = "旧记录含无效或重复区域，请检查保留的保护框后再保存。"
+                    }
                 } else {
-                    regions = []; selected = nil
+                    history = ImageProtectionHistory(radius: featherRadius)
                     if existing != nil { notice = "源文件已变化，旧保护框未载入。请重新框选。" }
                 }
                 if payload.detectionFailed { notice = "自动检测暂不可用；仍可手动框选，或关闭自动保护后处理。" }
-            } catch is CancellationError { } catch { self.error = error.localizedDescription }
+            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
     }
 
     private func commit() {
         guard let loaded, !saving else { return }
         saving = true; error = nil
-        let input = request.input, draft = regions, hash = loaded.hash
+        let input = request.input, draft = regions, hash = loaded.hash, radius = history.radius
         saveTask = Task {
             defer { saving = false }
             do {
@@ -202,9 +235,9 @@ struct ImageProtectionEditor: View {
                     error = "源文件已改变，尚未保存保护区域。请取消并重新打开面板后重新框选。"
                     return
                 }
-                if save(ImageProtectionSelection(input: input, sourceSHA256: hash, rectangles: draft)) { close() }
+                if save(ImageProtectionSelection(input: input, sourceSHA256: hash, rectangles: draft), radius) { close() }
                 else { error = "设置已锁定或区域超过保存上限，未保存。" }
-            } catch is CancellationError { } catch { self.error = error.localizedDescription }
+            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
     }
 }

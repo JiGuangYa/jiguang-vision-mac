@@ -313,6 +313,6 @@ extension ProcessingOptions {
         let hasSelection = imageProtectionSelections.contains {
             !$0.rectangles.isEmpty && (input == nil || $0.input.standardizedFileURL == input?.standardizedFileURL)
         }
-        return protectImageText || hasSelection ? "动图不支持文字保护，请先关闭" : nil
+        return protectImageText || protectImageFaces || hasSelection ? "动图不支持文字保护或人脸保护，请先关闭" : nil
     }
 }

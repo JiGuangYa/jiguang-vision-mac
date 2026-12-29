@@ -156,7 +156,7 @@ public struct FailedRetryPlan: Sendable, Codable, Equatable {
 extension ProcessingOptions {
     /// Callers without an input list still validate the entire recipe.
     public func hasDisplaySizingConflict(for inputs: [URL]?) -> Bool {
-        if imageAIStrength != 1 || protectImageText { return true }
+        if imageAIStrength != 1 || protectImageText || protectImageFaces { return true }
         let protected = Set(imageProtectionSelections.compactMap {
             $0.rectangles.isEmpty ? nil : $0.input.standardizedFileURL
         })

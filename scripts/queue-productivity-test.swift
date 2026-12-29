@@ -220,6 +220,10 @@ enum QueueFixture {
                     && model.selectedFiles == [bad, reset], "混合队列成功或失败状态不符，\(model.failedItems)")
         let records = try await model.historyStore.load()
         let images = Dictionary(uniqueKeysWithValues: records.map { ($0.input, $0) })
+        let labels = Dictionary(uniqueKeysWithValues: model.imageResults.map { ($0.input, $0.reviewModelTitle) })
+        try require(labels[photos[0]] == UpscaleModel.anime.title
+                    && labels[photos[1]] == UpscaleModel.anime.title && labels[photos[2]] == UpscaleModel.photoFast.title,
+                    "审片标签未采用各自实际执行的模型")
         try require(images[photos[0]]?.outputSize?.description == "384×288"
                     && images[photos[1]]?.output.pathExtension == "jpg" && images[photos[0]]?.grouped == true
                     && images[photos[2]]?.outputSize?.description == "256×192" && images[photos[2]]?.options.model == .photoFast

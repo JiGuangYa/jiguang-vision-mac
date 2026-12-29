@@ -135,7 +135,8 @@ private struct InspectorForm: View, Equatable {
             managing: model.isManagingCustomModels, importing: model.isImportingCustomModels,
             importProgress: model.customModelImportProgress, importDetail: model.customModelImportDetail,
             videoEstimate: model.videoUpscaleEstimate, imageEstimate: model.imageUpscaleEstimate,
-            hasInputs: !model.selectedFiles.isEmpty, generatingPreview: model.isGeneratingPreview,
+            hasInputs: !model.selectedFiles.isEmpty, videoInput: images ? nil : model.browsingURL,
+            generatingPreview: model.isGeneratingPreview,
             cancellingPreview: model.isCancellingPreview, canPreview: model.canGeneratePreview,
             canCompareEngines: model.canGenerateEnginePreview, generativeReady: model.toolStatus.generativeImageReady
         ) : nil
@@ -147,6 +148,7 @@ private struct InspectorForm: View, Equatable {
             customName: options.customModelName, customModels: model.customModels,
             seed: options.generativeSeed, alignment: options.generativeColorAlignment,
             strength: options.imageAIStrength, protectText: options.protectImageText,
+            protectFaces: options.protectImageFaces, featherRadius: options.imageProtectionFeatherRadius,
             selections: options.imageProtectionSelections, canEdit: model.canEditPhotoFidelity,
             files: images ? model.selectedFiles : [], input: images ? input : nil, pixelSize: images ? model.workspacePreviewPixelSize : nil
         ) : nil

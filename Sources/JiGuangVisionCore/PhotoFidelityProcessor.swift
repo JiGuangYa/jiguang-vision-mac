@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import CryptoKit
 import Darwin
@@ -8,10 +9,10 @@ import Vision
 
 /// VNRequest.cancel is the cross-thread cancellation API. All other request
 /// configuration and result access stays on the performing thread.
-private final class TextRequestCancellationMonitor: @unchecked Sendable {
-    let request: VNRecognizeTextRequest
+private final class VisionRequestCancellationMonitor: @unchecked Sendable {
+    let request: VNRequest
     let check: @Sendable () throws -> Void
-    init(request: VNRecognizeTextRequest, check: @escaping @Sendable () throws -> Void) {
+    init(request: VNRequest, check: @escaping @Sendable () throws -> Void) {
         self.request = request; self.check = check
     }
     func poll() { do { try check() } catch { request.cancel() } }
@@ -30,7 +31,7 @@ public struct ImageProtectionRectangle: Codable, Equatable, Sendable, Identifiab
     }
 
     public var isValid: Bool {
-        [x, y, width, height].allSatisfy(\.isFinite) && x >= 0 && y >= 0 &&
+        [x, y, width, height].allSatisfy(\.isFinite) && x >= 0 && x < 1 && y >= 0 && y < 1 &&
             width > 0 && height > 0 && x + width <= 1.000001 && y + height <= 1.000001
     }
 }
@@ -50,16 +51,31 @@ public struct ImageProtectionSelection: Codable, Equatable, Sendable {
 
 public struct PhotoFidelityReport: Sendable {
     public let automaticRegionCount: Int
+    public let faceRegionCount: Int
     public let manualRegionCount: Int
     public let aiStrength: Double
     public var summary: String {
-        "AI 强度 \(Int((aiStrength * 100).rounded()))% · 自动文字区 \(automaticRegionCount) · 手动保护区 \(manualRegionCount)" +
-            (automaticRegionCount == 0 ? "；自动检测可能漏检，可手动框选。" : "；文字区保留原图插值，不重画文字。")
+        "AI 强度 \(Int((aiStrength * 100).rounded()))% · 自动文字区 \(automaticRegionCount) · 自动人脸区 \(faceRegionCount) · 手动保护区 \(manualRegionCount)" +
+            (automaticRegionCount + faceRegionCount == 0 ? "；自动检测可能漏检，可手动框选。" : "；保护区保留原图插值。")
     }
 }
 
 public enum PhotoFidelityProcessor {
-    public static let maximumPixels = 96_000_000
+    public static let featherRange = 0...64
+    // Retain the established 96 MP path on small machines. The scheduler
+    // already isolates larger results. Only admit the extra pixels when a
+    // conservative 16-bit working set fits one quarter of physical memory:
+    // source, AI, destination and an encoder/decoder scratch image at 8 B/px
+    // each, plus 512 MiB for model, strip, Vision and framework overhead.
+    private static let standardPixels = 96_000_000
+    public static let maximumPixels = pixelLimit(physicalMemory: ProcessInfo.processInfo.physicalMemory)
+
+    package static func pixelLimit(physicalMemory: UInt64) -> Int {
+        let budget = physicalMemory / 4
+        let overhead: UInt64 = 512 * 1_024 * 1_024
+        guard budget > overhead else { return standardPixels }
+        return max(standardPixels, min(100_000_000, Int((budget - overhead) / 32)))
+    }
 
     public static func sourceSHA256(_ url: URL,
                                     checkCancellation: @Sendable () throws -> Void = { try Task.checkCancellation() }) throws -> String {
@@ -71,7 +87,7 @@ public enum PhotoFidelityProcessor {
             throw ProcessorError.invalidMedia("保护区域的源文件不可读取")
         }
         var hash = SHA256()
-        while let data = try handle.read(upToCount: 1_048_576), !data.isEmpty {
+        while let data = try autoreleasepool(invoking: { try handle.read(upToCount: 1_048_576) }), !data.isEmpty {
             try checkCancellation()
             hash.update(data: data)
         }
@@ -107,30 +123,140 @@ public enum PhotoFidelityProcessor {
         let supported = try request.supportedRecognitionLanguages()
         request.recognitionLanguages = ["ja-JP", "en-US", "zh-Hans", "zh-Hant", "ko-KR"].filter { supported.contains($0) }
         // Only geometry is used. Recognized strings are neither rendered nor saved.
-        let monitor = TextRequestCancellationMonitor(request: request, check: checkCancellation)
+        try performVision(request, image: image, checkCancellation: checkCancellation)
+        return (request.results ?? []).prefix(256).compactMap { observation in
+            let box = observation.boundingBox
+            let paddingX = max(3 / Double(image.width), box.height * 0.12)
+            let paddingY = max(3 / Double(image.height), box.height * 0.20)
+            return protectionRect(box, paddingX: paddingX, paddingY: paddingY)
+        }
+    }
+
+    public static func detectFaces(
+        in image: CGImage,
+        checkCancellation: @escaping @Sendable () throws -> Void = { try Task.checkCancellation() }
+    ) throws -> [ImageProtectionRectangle] {
+        try checkCancellation()
+        let request = VNDetectFaceRectanglesRequest()
+        try performVision(request, image: image, checkCancellation: checkCancellation)
+        return (request.results ?? []).prefix(256).compactMap { face in
+            faceProtectionRect(face.boundingBox)
+        }
+    }
+
+    package static func faceProtectionRect(_ boundingBox: CGRect) -> ImageProtectionRectangle? {
+        protectionRect(boundingBox, paddingX: boundingBox.width * 0.1, paddingY: boundingBox.height * 0.14)
+    }
+
+    private static func protectionRect(_ boundingBox: CGRect, paddingX: CGFloat, paddingY: CGFloat) -> ImageProtectionRectangle? {
+        // Vision uses an upright image and a lower-left origin. Leave a small
+        // margin for the jaw/forehead, clipping each edge independently.
+        guard boundingBox.origin.x.isFinite, boundingBox.origin.y.isFinite,
+              boundingBox.size.width.isFinite, boundingBox.size.height.isFinite,
+              boundingBox.size.width > 0, boundingBox.size.height > 0 else { return nil }
+        let padded = boundingBox.insetBy(dx: -paddingX, dy: -paddingY)
+            .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        guard !padded.isNull, !padded.isEmpty else { return nil }
+        let region = ImageProtectionRectangle(x: padded.minX, y: max(0, 1 - padded.maxY),
+                                               width: padded.width, height: padded.height)
+        return region.isValid ? region : nil
+    }
+
+    private static func performVision(_ request: VNRequest, image: CGImage,
+                                      checkCancellation: @escaping @Sendable () throws -> Void) throws {
+        try checkCancellation()
+        let monitor = VisionRequestCancellationMonitor(request: request, check: checkCancellation)
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         timer.schedule(deadline: .now(), repeating: .milliseconds(50), leeway: .milliseconds(10))
         timer.setEventHandler { monitor.poll() }; timer.resume()
         defer { timer.cancel() }
         do { try VNImageRequestHandler(cgImage: image, options: [:]).perform([request]) }
-        catch { try checkCancellation(); throw error }
+        catch { try checkCancellation(); throw ProcessorError.invalidMedia("保护区检测失败，请关闭自动检测并手动框选。") }
         try checkCancellation()
-        return (request.results ?? []).prefix(256).map { observation in
-            let box = observation.boundingBox
-            let paddingX = max(3 / Double(image.width), box.height * 0.12)
-            let paddingY = max(3 / Double(image.height), box.height * 0.20)
-            let x = max(0, box.minX - paddingX), y = max(0, 1 - box.maxY - paddingY)
-            return ImageProtectionRectangle(x: x, y: y,
-                width: min(1 - x, box.width + paddingX * 2),
-                height: min(1 - y, box.height + paddingY * 2))
-        }.filter(\.isValid)
+    }
+
+    /// For four byte-wide RGB components, Quartz's default layout is
+    /// component order (RGBA or ARGB). Drawing it into an explicit-order
+    /// context can retain a converted copy for every distinct input. Make
+    /// that layout explicit on a header sharing the exact same provider.
+    /// Never reinterpret a little-endian, high-depth or packed source.
+    private static func explicitByteOrder(_ image: CGImage) -> CGImage {
+        guard image.bitsPerComponent == 8, image.bitsPerPixel == 32,
+              image.bitmapInfo.intersection(.byteOrderMask).isEmpty,
+              let space = image.colorSpace, space.model == .rgb,
+              let provider = image.dataProvider else { return image }
+        return CGImage(width: image.width, height: image.height, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: image.bytesPerRow, space: space, bitmapInfo: image.bitmapInfo.union(.byteOrder32Big),
+            provider: provider, decode: image.decode, shouldInterpolate: image.shouldInterpolate,
+            intent: image.renderingIntent) ?? image
+    }
+
+    /// Cross-depth Quartz draws can keep one converted surface per image.
+    /// Convert only at source resolution, before interpolation. For a 1:1
+    /// draw vImage writes directly into the destination, with no scratch.
+    private static func drawSource(_ source: CGImage, into canvas: CGContext, space: CGColorSpace,
+                                   checkCancellation: () throws -> Void) throws {
+        let image = explicitByteOrder(source)
+        let rect = CGRect(x: 0, y: 0, width: canvas.width, height: canvas.height)
+        let bits = canvas.bitsPerComponent
+        guard image.bitsPerComponent != bits else {
+            canvas.draw(image, in: rect)
+            return
+        }
+        try validateSize(width: image.width, height: image.height)
+        let rowBytes = image.width * (bits / 2)
+        let byteCount = rowBytes * image.height
+        let format = canvas.bitmapInfo
+        func convert(to pixels: UnsafeMutableRawPointer) throws {
+            var description = vImage_CGImageFormat(bitsPerComponent: UInt32(bits), bitsPerPixel: UInt32(bits * 4),
+                colorSpace: Unmanaged.passUnretained(space), bitmapInfo: format, version: 0, decode: nil,
+                renderingIntent: .defaultIntent)
+            var buffer = vImage_Buffer(data: pixels, height: UInt(image.height), width: UInt(image.width), rowBytes: rowBytes)
+            let status = vImageBuffer_InitWithCGImage(&buffer, &description, nil, image, vImage_Flags(kvImageNoAllocate))
+            guard status == kvImageNoError else { throw ProcessorError.invalidMedia("无法转换原图的保真位深，请检查图片格式。") }
+        }
+        if image.width == canvas.width, image.height == canvas.height, rowBytes == canvas.bytesPerRow, let data = canvas.data {
+            try convert(to: data)
+            return
+        }
+        guard let pixels = mmap(nil, byteCount, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0),
+              pixels != MAP_FAILED else { throw ProcessorError.invalidMedia("无法分配原图位深转换缓冲区") }
+        guard let provider = CGDataProvider(dataInfo: nil, data: pixels, size: byteCount, releaseData: { _, data, size in
+            munmap(UnsafeMutableRawPointer(mutating: data), size)
+        }) else {
+            munmap(pixels, byteCount)
+            throw ProcessorError.invalidMedia("无法创建原图位深转换缓冲区")
+        }
+        try withExtendedLifetime(provider) { try convert(to: pixels) }
+        try checkCancellation()
+        guard let converted = CGImage(width: image.width, height: image.height, bitsPerComponent: bits,
+            bitsPerPixel: bits * 4, bytesPerRow: rowBytes, space: space, bitmapInfo: format, provider: provider,
+            decode: nil, shouldInterpolate: true, intent: .defaultIntent) else {
+            throw ProcessorError.invalidMedia("无法读取原图位深转换结果")
+        }
+        canvas.draw(converted, in: rect)
     }
 
     public static func orientedImage(at url: URL) throws -> CGImage {
         let size = try ImageQualityAuditor.orientedPixelSize(at: url)
         try validateSize(width: size.width, height: size.height)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            throw ProcessorError.invalidMedia("无法打开保真处理素材")
+        }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let orientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let depth = (properties?[kCGImagePropertyDepth] as? NSNumber)?.intValue ?? 8
+        if orientation == 1 || depth > 8 {
+            guard let full = CGImageSourceCreateImageAtIndex(source, 0,
+                [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else {
+                throw ProcessorError.invalidMedia("无法解码保真处理素材：\(url.lastPathComponent)")
+            }
+            guard (2...8).contains(orientation) else { return explicitByteOrder(full) }
+            // ImageIO's thumbnail transform can quantize 16-bit channels.
+            // Apply the EXIF transform directly on an integer 16-bit canvas.
+            return try orientHighDepth(full, orientation: orientation)
+        }
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: max(size.width, size.height),
@@ -138,36 +264,85 @@ public enum PhotoFidelityProcessor {
               ] as CFDictionary) else {
             throw ProcessorError.invalidMedia("无法解码保真处理素材：\(url.lastPathComponent)")
         }
-        return image
+        return explicitByteOrder(image)
+    }
+
+    private static func orientHighDepth(_ image: CGImage, orientation: Int) throws -> CGImage {
+        let w = CGFloat(image.width), h = CGFloat(image.height)
+        let swapped = (5...8).contains(orientation)
+        let width = swapped ? image.height : image.width
+        let height = swapped ? image.width : image.height
+        try validateSize(width: width, height: height)
+        let transform: CGAffineTransform
+        // Quartz uses a lower-left origin. Use edge coordinates so pixel
+        // centers stay on the grid even with odd dimensions or mirroring.
+        switch orientation {
+        case 2: transform = CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: w, ty: 0)
+        case 3: transform = CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: w, ty: h)
+        case 4: transform = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: h)
+        case 5: transform = CGAffineTransform(a: 0, b: -1, c: -1, d: 0, tx: h, ty: w)
+        case 6: transform = CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: w)
+        case 7: transform = CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0)
+        case 8: transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: h, ty: 0)
+        default: return image
+        }
+        let space = image.colorSpace?.model == .rgb ? image.colorSpace : CGColorSpace(name: CGColorSpace.sRGB)
+        let format = CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let space, let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 16,
+            bytesPerRow: width * 8, space: space, bitmapInfo: format) else {
+            throw ProcessorError.invalidMedia("无法分配 16 位原图旋转画布")
+        }
+        canvas.concatenate(transform)
+        canvas.interpolationQuality = .none
+        canvas.setBlendMode(.copy)
+        canvas.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let result = canvas.makeImage() else { throw ProcessorError.invalidMedia("16 位原图旋转失败") }
+        return result
     }
 
     /// One image at a time, in the existing staging directory and before commit.
-    public static func process(input: URL, selectionInput: URL, aiOutput: URL, output: URL,
+    public static func process(input: URL, selectionInput: URL, frozenInput: URL? = nil, aiOutput: URL, output: URL,
                                options: ProcessingOptions, colorSpace: CGColorSpace? = nil,
                                checkCancellation: @escaping @Sendable () throws -> Void = { try Task.checkCancellation() }) throws -> PhotoFidelityReport {
         try checkCancellation()
         if let issue = options.validationIssue(for: .imageUpscale) { throw ProcessorError.invalidMedia(issue) }
         let size = try ImageQualityAuditor.orientedPixelSize(at: aiOutput)
         try validateSize(width: size.width, height: size.height)
+        // selectionInput identifies the recipe only. The user may have moved
+        // or replaced it while the model was running.
+        let snapshot = frozenInput ?? input
         let manual = options.imageProtectionSelections.first { $0.input.standardizedFileURL == selectionInput.standardizedFileURL }
         if let manual, !manual.rectangles.isEmpty,
-           try sourceSHA256(selectionInput, checkCancellation: checkCancellation) != manual.sourceSHA256 {
+           try sourceSHA256(snapshot, checkCancellation: checkCancellation) != manual.sourceSHA256 {
             throw ProcessorError.invalidMedia("源图片已改变，旧文字保护框未应用。请重新框选。")
         }
-        let source = try orientedImage(at: input)
-        try checkCancellation()
-        let automatic = options.protectImageText ? try detectText(in: source, checkCancellation: checkCancellation) : []
-        try checkCancellation()
-        let ai = try orientedImage(at: aiOutput)
-        let result = try (options.imageOutputFormat == .tiff
-            ? compose16Bit(source: source, ai: ai, strength: options.imageAIStrength,
-                          rectangles: automatic + (manual?.rectangles ?? []),
-                          colorSpace: colorSpace ?? ImageMetadata.workingColorSpace(at: selectionInput, preference: options.imageColorSpace),
-                          checkCancellation: checkCancellation)
-            : compose(source: source, ai: ai, strength: options.imageAIStrength,
-                      rectangles: automatic + (manual?.rectangles ?? []),
-                      colorSpace: colorSpace ?? ImageMetadata.workingColorSpace(at: selectionInput, preference: options.imageColorSpace),
-                      checkCancellation: checkCancellation))
+        // Drain decoder and Vision temporaries before rendering/encoding the
+        // output. Only the fused image must live across the encode boundary.
+        let (result, textCount, faceCount) = try autoreleasepool {
+            let highDepth = options.imageOutputFormat == .tiff
+            let source = try autoreleasepool { try orientedImage(at: highDepth ? snapshot : input) }
+            if highDepth, frozenInput != nil {
+                let prepared = try ImageQualityAuditor.orientedPixelSize(at: input)
+                guard source.width == prepared.width, source.height == prepared.height else {
+                    throw ProcessorError.invalidMedia("原图与推理画面尺寸不一致，无法应用保护区域。")
+                }
+            }
+            try checkCancellation()
+            let text = try autoreleasepool {
+                options.protectImageText ? try detectText(in: source, checkCancellation: checkCancellation) : []
+            }
+            let faces = try autoreleasepool {
+                options.protectImageFaces ? try detectFaces(in: source, checkCancellation: checkCancellation) : []
+            }
+            try checkCancellation()
+            let ai = try orientedImage(at: aiOutput)
+            let boxes = text + faces + (manual?.rectangles ?? [])
+            let space = colorSpace ?? ImageMetadata.workingColorSpace(at: snapshot, preference: options.imageColorSpace)
+            let image = try render(source: source, ai: ai, strength: options.imageAIStrength, rectangles: boxes,
+                                   featherRadius: options.imageProtectionFeatherRadius, colorSpace: space,
+                                   sixteenBit: highDepth, convertSourceColor: highDepth, checkCancellation: checkCancellation)
+            return (image, text.count, faces.count)
+        }
         try checkCancellation()
         guard let destination = CGImageDestinationCreateWithURL(output as CFURL, UTType.png.identifier as CFString, 1, nil) else {
             throw ProcessorError.invalidMedia("无法写入保真图片")
@@ -175,14 +350,17 @@ public enum PhotoFidelityProcessor {
         CGImageDestinationAddImage(destination, result, [kCGImagePropertyOrientation: 1] as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { throw ProcessorError.invalidMedia("保真图片写入失败") }
         try checkCancellation()
-        return PhotoFidelityReport(automaticRegionCount: automatic.count, manualRegionCount: manual?.rectangles.count ?? 0,
+        return PhotoFidelityReport(automaticRegionCount: textCount, faceRegionCount: faceCount, manualRegionCount: manual?.rectangles.count ?? 0,
                                    aiStrength: options.imageAIStrength)
     }
 
     public static func validateSize(width: Int, height: Int) throws {
         let (count, overflow) = width.multipliedReportingOverflow(by: height)
         guard width > 0, height > 0, !overflow, count <= maximumPixels else {
-            throw ProcessorError.invalidMedia("保真融合图片超过 96 MP 内存预算，请降低倍率。")
+            throw ProcessorError.invalidMedia("保真融合图片超过本机 \(maximumPixels / 1_000_000) MP 内存预算，请降低倍率。")
+        }
+        if count > standardPixels && max(width, height) > ImageTargetPlan.maximumDimension {
+            throw ProcessorError.invalidMedia("大图保真融合最长边不能超过 32768 像素，请降低倍率。")
         }
     }
 
@@ -201,18 +379,26 @@ public enum PhotoFidelityProcessor {
                                             checkCancellation: () throws -> Void = { try Task.checkCancellation() }) throws {
         guard (2...4).contains(scale) else { throw ProcessorError.invalidMedia("原图插值倍率必须为 2–4") }
         try checkCancellation()
-        let image = try orientedImage(at: input)
+        try autoreleasepool {
+            try interpolate(input: input, output: output, scale: scale, bitsPerComponent: bitsPerComponent,
+                            colorSpace: colorSpace, checkCancellation: checkCancellation)
+        }
+    }
+
+    private static func interpolate(input: URL, output: URL, scale: Int, bitsPerComponent: Int,
+                                    colorSpace: CGColorSpace?, checkCancellation: () throws -> Void) throws {
+        let image = try autoreleasepool { try orientedImage(at: input) }
         let width = image.width * scale, height = image.height * scale
         try validateSize(width: width, height: height)
         let space = colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)
         guard [8, 16].contains(bitsPerComponent), let space,
               let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: bitsPerComponent,
                  bytesPerRow: width * 4 * (bitsPerComponent / 8), space: space,
-                 bitmapInfo: (bitsPerComponent == 16 ? CGBitmapInfo.byteOrder16Big.rawValue : CGBitmapInfo.byteOrder32Big.rawValue) | CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                 bitmapInfo: (bitsPerComponent == 16 ? CGBitmapInfo.byteOrder16Little.rawValue : CGBitmapInfo.byteOrder32Big.rawValue) | CGImageAlphaInfo.premultipliedLast.rawValue) else {
             throw ProcessorError.invalidMedia("无法分配原图插值画布")
         }
         canvas.interpolationQuality = .high
-        canvas.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        try drawSource(image, into: canvas, space: space, checkCancellation: checkCancellation)
         try checkCancellation()
         guard let result = canvas.makeImage(),
               let destination = CGImageDestinationCreateWithURL(output as CFURL, UTType.png.identifier as CFString, 1, nil) else {
@@ -224,141 +410,181 @@ public enum PhotoFidelityProcessor {
     }
 
     public static func compose16Bit(source: CGImage, ai: CGImage, strength: Double,
-                                     rectangles: [ImageProtectionRectangle],
-                                     colorSpace: CGColorSpace? = nil,
-                                     checkCancellation: () throws -> Void = { try Task.checkCancellation() }) throws -> CGImage {
-        guard strength.isFinite, (0...1).contains(strength), rectangles.allSatisfy(\.isValid) else {
-            throw ProcessorError.invalidMedia("无效的 AI 强度或文字保护框")
-        }
-        let width = ai.width, height = ai.height
-        try validateSize(width: width, height: height)
-        // CGContext exposes 16-bit samples in host-endian memory. The blend
-        // loop reads UInt16 directly, so use little-endian on Apple Silicon.
-        let format = CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
-        let workingSpace = colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)
-        guard let space = workingSpace,
-              let baseline = CGContext(data: nil, width: width, height: height, bitsPerComponent: 16,
-                                       bytesPerRow: width * 8, space: space, bitmapInfo: format),
-              let detail = CGContext(data: nil, width: width, height: height, bitsPerComponent: 16,
-                                     bytesPerRow: width * 8, space: space, bitmapInfo: format) else {
-            throw ProcessorError.invalidMedia("无法分配 16 位保真融合画布")
-        }
-        baseline.interpolationQuality = .high
-        detail.interpolationQuality = .high
-        let drawableSource = ImageMetadata.retaggedImage(source, as: space)
-        let drawableAI = ImageMetadata.retaggedImage(ai, as: space)
-        baseline.draw(drawableSource, in: CGRect(x: 0, y: 0, width: width, height: height))
-        detail.draw(drawableAI, in: CGRect(x: 0, y: 0, width: width, height: height))
-        guard let baseData = baseline.data, let aiData = detail.data else { throw ProcessorError.invalidMedia("无法读取 16 位保真画布") }
-        let baseBytes = baseData.assumingMemoryBound(to: UInt16.self)
-        let aiBytes = aiData.assumingMemoryBound(to: UInt16.self)
-        var mask = [UInt16](repeating: 0, count: rectangles.isEmpty ? 0 : width * height)
-        for box in rectangles {
-            let x0 = max(0, Int(floor(box.x * Double(width)))), y0 = max(0, Int(floor(box.y * Double(height))))
-            let x1 = min(width, Int(ceil((box.x + box.width) * Double(width)))), y1 = min(height, Int(ceil((box.y + box.height) * Double(height))))
-            for y in max(0, y0 - 4)..<min(height, y1 + 4) {
-                try checkCancellation()
-                for x in max(0, x0 - 4)..<min(width, x1 + 4) {
-                    let distance = max(0, max(max(x0 - x, x - x1 + 1), max(y0 - y, y - y1 + 1)))
-                    mask[y * width + x] = max(mask[y * width + x], UInt16(max(0, 65_535 - distance * 13_107)))
-                }
-            }
-        }
-        try blend(mask: mask, base: baseBytes, detail: aiBytes, width: width, height: height,
-                  strength: strength, checkCancellation: checkCancellation)
-        guard let result = baseline.makeImage() else { throw ProcessorError.invalidMedia("无法生成 16 位保真结果") }
-        return result
+                                    rectangles: [ImageProtectionRectangle], featherRadius: Int = 4,
+                                    colorSpace: CGColorSpace? = nil,
+                                    checkCancellation: () throws -> Void = { try Task.checkCancellation() }) throws -> CGImage {
+        try render(source: source, ai: ai, strength: strength, rectangles: rectangles, featherRadius: featherRadius,
+                   colorSpace: colorSpace, sixteenBit: true, checkCancellation: checkCancellation)
     }
 
     public static func compose(source: CGImage, ai: CGImage, strength: Double,
-                               rectangles: [ImageProtectionRectangle],
+                               rectangles: [ImageProtectionRectangle], featherRadius: Int = 4,
                                colorSpace: CGColorSpace? = nil,
                                checkCancellation: () throws -> Void = { try Task.checkCancellation() }) throws -> CGImage {
-        guard strength.isFinite, (0...1).contains(strength), rectangles.allSatisfy(\.isValid) else {
-            throw ProcessorError.invalidMedia("无效的 AI 强度或文字保护框")
+        try render(source: source, ai: ai, strength: strength, rectangles: rectangles, featherRadius: featherRadius,
+                   colorSpace: colorSpace, sixteenBit: false, checkCancellation: checkCancellation)
+    }
+
+    private struct PixelBox: Sendable {
+        let x0: Int, x1: Int, y0: Int, y1: Int
+
+        init(_ box: ImageProtectionRectangle, width: Int, height: Int) {
+            x0 = max(0, Int(floor(box.x * Double(width))))
+            y0 = max(0, Int(floor(box.y * Double(height))))
+            x1 = min(width, Int(ceil((box.x + box.width) * Double(width))))
+            y1 = min(height, Int(ceil((box.y + box.height) * Double(height))))
+        }
+    }
+
+    private static func render(source: CGImage, ai: CGImage, strength: Double, rectangles: [ImageProtectionRectangle],
+                               featherRadius: Int, colorSpace: CGColorSpace?, sixteenBit: Bool,
+                               convertSourceColor: Bool = false,
+                               checkCancellation: () throws -> Void) throws -> CGImage {
+        try checkCancellation()
+        guard strength.isFinite, (0...1).contains(strength), rectangles.allSatisfy(\.isValid),
+              featherRange.contains(featherRadius) else {
+            throw ProcessorError.invalidMedia("无效的 AI 强度、保护框或羽化半径")
         }
         let width = ai.width, height = ai.height
         try validateSize(width: width, height: height)
-        let format = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
-        let workingSpace = colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)
-        guard let space = workingSpace,
-              let baseline = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
-                                       bytesPerRow: width * 4, space: space, bitmapInfo: format),
-              let detail = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
-                                     bytesPerRow: width * 4, space: space, bitmapInfo: format) else {
-            throw ProcessorError.invalidMedia("无法分配保真融合画布")
+        let bits = sixteenBit ? 16 : 8
+        let order: CGBitmapInfo = sixteenBit ? .byteOrder16Little : .byteOrder32Big
+        let format = order.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        let rowBytes = width * (bits / 2)
+        let byteCount = rowBytes * height // Bounded by validateSize (at most 100 MP × 8).
+        // A different-sized malloc block from each previous photo can stay
+        // resident in the allocator cache. An anonymous, zero-filled mapping
+        // is private to this image and unmapped on its final release.
+        guard let space = colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+              let base = mmap(nil, byteCount, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0),
+              base != MAP_FAILED else { throw ProcessorError.invalidMedia("无法分配保真融合画布") }
+        // Accessing bitmapContext.data before makeImage can force Quartz to
+        // snapshot the entire bitmap. Instead hand the exact storage to the
+        // returned image, with one owner on every success/error/cancel path.
+        var transferred = false
+        defer { if !transferred { munmap(base, byteCount) } }
+        try autoreleasepool {
+            guard let baseline = CGContext(data: base, width: width, height: height, bitsPerComponent: bits,
+                                           bytesPerRow: rowBytes, space: space, bitmapInfo: format) else {
+                throw ProcessorError.invalidMedia("无法创建保真融合画布")
+            }
+            baseline.interpolationQuality = .high
+            let drawable = convertSourceColor ? source : ImageMetadata.retaggedImage(source, as: space)
+            try drawSource(drawable, into: baseline, space: space, checkCancellation: checkCancellation)
         }
-        baseline.interpolationQuality = .high
-        let drawableSource = ImageMetadata.retaggedImage(source, as: space)
-        let drawableAI = ImageMetadata.retaggedImage(ai, as: space)
-        baseline.draw(drawableSource, in: CGRect(x: 0, y: 0, width: width, height: height))
-        detail.draw(drawableAI, in: CGRect(x: 0, y: 0, width: width, height: height))
-        guard let baseData = baseline.data, let aiData = detail.data else { throw ProcessorError.invalidMedia("无法读取保真画布") }
-        let baseBytes = baseData.assumingMemoryBound(to: UInt8.self)
-        let aiBytes = aiData.assumingMemoryBound(to: UInt8.self)
-        var mask = [UInt8](repeating: 0, count: rectangles.isEmpty ? 0 : width * height)
-        // Fully preserve each requested box. Feather only OUTSIDE its boundary.
-        for box in rectangles {
-            let x0 = max(0, Int(floor(box.x * Double(width)))), y0 = max(0, Int(floor(box.y * Double(height))))
-            let x1 = min(width, Int(ceil((box.x + box.width) * Double(width))))
-            let y1 = min(height, Int(ceil((box.y + box.height) * Double(height))))
-            for y in max(0, y0 - 4)..<min(height, y1 + 4) {
+        try checkCancellation()
+        let weight = Int((strength * 4096).rounded())
+        if weight > 0 {
+            let boxes = rectangles.map { PixelBox($0, width: width, height: height) }
+            let drawable = explicitByteOrder(ImageMetadata.retaggedImage(ai, as: space))
+            // Reuse one conversion strip. Clip a native-sized draw to avoid
+            // creating a new provider/decoder for every CGImage crop. The
+            // first memory row is at the top of this bottom-up drawing space.
+            let rows = min(height, 256, max(1, 1_048_576 / width))
+            // Keep the model's native depth. Expand 8-bit samples by 257
+            // inside the blend instead of converting a full 16-bit image.
+            let detailBits = drawable.bitsPerComponent > 8 ? 16 : 8
+            let detailOrder: CGBitmapInfo = detailBits == 16 ? .byteOrder16Little : .byteOrder32Big
+            let detailFormat = detailOrder.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+            guard let band = CGContext(data: nil, width: width, height: rows, bitsPerComponent: detailBits,
+                                       bytesPerRow: width * (detailBits / 2), space: space, bitmapInfo: detailFormat),
+                  let detail = band.data else { throw ProcessorError.invalidMedia("无法读取保真融合像素") }
+            band.setBlendMode(.copy)
+            band.interpolationQuality = .none
+            for first in stride(from: 0, to: height, by: rows) {
                 try checkCancellation()
-                for x in max(0, x0 - 4)..<min(width, x1 + 4) {
-                    let distance = max(0, max(max(x0 - x, x - x1 + 1), max(y0 - y, y - y1 + 1)))
-                    let value = UInt8(max(0, 255 - distance * 51))
-                    mask[y * width + x] = max(mask[y * width + x], value)
+                autoreleasepool {
+                    let count = min(rows, height - first)
+                    band.draw(drawable, in: CGRect(x: 0, y: first + rows - height, width: width, height: height))
+                    let target = base.advanced(by: first * rowBytes)
+                    withExtendedLifetime(band) {
+                        if sixteenBit && detailBits == 8 {
+                            blend(base: target.assumingMemoryBound(to: UInt16.self), detail: detail.assumingMemoryBound(to: UInt8.self),
+                                  width: width, first: first, count: count, weight: weight, boxes: boxes, radius: featherRadius)
+                        } else if !sixteenBit && detailBits == 16 {
+                            blend(base: target.assumingMemoryBound(to: UInt8.self), detail: detail.assumingMemoryBound(to: UInt16.self),
+                                  width: width, first: first, count: count, weight: weight, boxes: boxes, radius: featherRadius)
+                        } else if sixteenBit {
+                            blend(base: target.assumingMemoryBound(to: UInt16.self), detail: detail.assumingMemoryBound(to: UInt16.self),
+                                  width: width, first: first, count: count, weight: weight, boxes: boxes, radius: featherRadius)
+                        } else {
+                            blend(base: target.assumingMemoryBound(to: UInt8.self), detail: detail.assumingMemoryBound(to: UInt8.self),
+                                  width: width, first: first, count: count, weight: weight, boxes: boxes, radius: featherRadius)
+                        }
+                    }
                 }
             }
         }
-        try blend(mask: mask, base: baseBytes, detail: aiBytes, width: width, height: height,
-                  strength: strength, checkCancellation: checkCancellation)
-        guard let result = baseline.makeImage() else { throw ProcessorError.invalidMedia("无法生成保真结果") }
+        try checkCancellation()
+        guard let provider = CGDataProvider(dataInfo: nil, data: base, size: byteCount, releaseData: { _, pixels, length in
+            munmap(UnsafeMutableRawPointer(mutating: pixels), length)
+        }) else { throw ProcessorError.invalidMedia("无法交付保真融合像素") }
+        transferred = true
+        guard let result = CGImage(width: width, height: height, bitsPerComponent: bits, bitsPerPixel: bits * 4,
+                                   bytesPerRow: rowBytes, space: space, bitmapInfo: CGBitmapInfo(rawValue: format),
+                                   provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else {
+            throw ProcessorError.invalidMedia("无法生成保真结果")
+        }
         return result
     }
 
-    /// The pointers are valid for the synchronous dispatch only. Each band
-    /// owns distinct destination rows and shares a read-only mask and detail.
-    private struct BlendBuffers<Sample>: @unchecked Sendable {
-        let mask: UnsafeBufferPointer<Sample>
+    /// The pointers are valid for the synchronous dispatch only. Each worker
+    /// owns distinct destination rows and shares read-only detail samples.
+    private struct BlendBuffers<Sample, Detail>: @unchecked Sendable {
         let base: UnsafeMutablePointer<Sample>
-        let detail: UnsafePointer<Sample>
+        let detail: UnsafePointer<Detail>
     }
 
-    private static func blend<Sample: FixedWidthInteger & UnsignedInteger & Sendable>(
-        mask: [Sample], base: UnsafeMutablePointer<Sample>, detail: UnsafePointer<Sample>,
-        width: Int, height: Int, strength: Double, checkCancellation: () throws -> Void
-    ) throws {
-        let globalWeight = Int((strength * 4096).rounded())
-        let workers = max(1, ProcessInfo.processInfo.activeProcessorCount)
-        try mask.withUnsafeBufferPointer { maskBytes in
-            let buffers = BlendBuffers(mask: maskBytes, base: base, detail: detail)
-            // Keep cancellation on the caller's task, including zero strength.
-            for first in stride(from: 0, to: height, by: 256) {
-                try checkCancellation()
-                guard globalWeight > 0 else { continue }
-                let count = min(height - first, 256)
-                let bands = min(count, workers)
-                DispatchQueue.concurrentPerform(iterations: bands) { band in
-                    let start = first + band * count / bands
-                    let end = first + (band + 1) * count / bands
-                    blendRows(start..<end, width: width, globalWeight: globalWeight, buffers: buffers)
-                }
-            }
+    private static func blend<Sample: FixedWidthInteger & UnsignedInteger & Sendable,
+                              Detail: FixedWidthInteger & UnsignedInteger & Sendable>(
+        base: UnsafeMutablePointer<Sample>, detail: UnsafePointer<Detail>, width: Int, first: Int,
+        count: Int, weight: Int, boxes: [PixelBox], radius: Int
+    ) {
+        let buffers = BlendBuffers(base: base, detail: detail)
+        let workers = min(count, max(1, ProcessInfo.processInfo.activeProcessorCount))
+        DispatchQueue.concurrentPerform(iterations: workers) { worker in
+            let start = worker * count / workers, end = (worker + 1) * count / workers
+            blendRows(start..<end, width: width, globalWeight: weight, buffers: buffers,
+                      first: first, boxes: boxes, radius: radius)
         }
     }
 
-    private static func blendRows<Sample: FixedWidthInteger & UnsignedInteger & Sendable>(
-        _ rows: Range<Int>, width: Int, globalWeight: Int, buffers: BlendBuffers<Sample>
+    private static func blendRows<Sample: FixedWidthInteger & UnsignedInteger & Sendable,
+                                  Detail: FixedWidthInteger & UnsignedInteger & Sendable>(
+        _ rows: Range<Int>, width: Int, globalWeight: Int, buffers: BlendBuffers<Sample, Detail>,
+        first: Int, boxes: [PixelBox], radius: Int
     ) {
-        let mask = buffers.mask, base = buffers.base, detail = buffers.detail
+        let base = buffers.base, detail = buffers.detail
+        func modelValue(_ index: Int) -> Int {
+            let value = Int(detail[index])
+            if Sample.bitWidth == Detail.bitWidth { return value }
+            return Sample.bitWidth == 16 ? value * 257 : (value + 128) / 257
+        }
+        // At most 65 distances, including the fully unprotected sentinel.
+        // Keep the established integer rounding at both component depths.
         let full = Int(Sample.max)
+        let outside = UInt8(radius + 1)
+        let weights = boxes.isEmpty ? [] : (0...Int(outside)).map { globalWeight * (full * $0 / Int(outside)) / full }
+        var mask = [UInt8](repeating: outside, count: boxes.isEmpty ? 0 : width)
         for y in rows {
+            if !mask.isEmpty {
+                mask.withUnsafeMutableBufferPointer { $0.update(repeating: outside) }
+                for box in boxes {
+                    let dy = max(0, max(box.y0 - first - y, first + y - box.y1 + 1))
+                    guard dy <= radius else { continue }
+                    // Preserve every interior pixel, and use the strongest
+                    // protection when two outside feather bands overlap.
+                    for x in max(0, box.x0 - radius)..<min(width, box.x1 + radius) {
+                        let d = max(dy, max(box.x0 - x, x - box.x1 + 1))
+                        mask[x] = min(mask[x], UInt8(d))
+                    }
+                }
+            }
             for x in 0..<width {
                 let pixel = y * width + x, offset = pixel * 4
-                let weight = mask.isEmpty ? globalWeight : globalWeight * (full - Int(mask[pixel])) / full
+                let weight = mask.isEmpty ? globalWeight : weights[Int(mask[x])]
                 if weight == 0 { continue }
-                let sourceAlpha = Int(base[offset + 3]), detailAlpha = Int(detail[offset + 3])
+                let sourceAlpha = Int(base[offset + 3]), detailAlpha = modelValue(offset + 3)
                 // Keep the original alpha and integer rounding at both depths.
                 for channel in 0..<3 {
                     let original = Int(base[offset + channel])
@@ -366,9 +592,9 @@ public enum PhotoFidelityProcessor {
                     if detailAlpha == 0 {
                         adjusted = Sample.bitWidth == 16 && sourceAlpha == 0 ? 0 : original
                     } else if detailAlpha == sourceAlpha {
-                        adjusted = min(sourceAlpha, Int(detail[offset + channel]))
+                        adjusted = min(sourceAlpha, modelValue(offset + channel))
                     } else {
-                        adjusted = min(sourceAlpha, (Int(detail[offset + channel]) * sourceAlpha + detailAlpha / 2) / detailAlpha)
+                        adjusted = min(sourceAlpha, (modelValue(offset + channel) * sourceAlpha + detailAlpha / 2) / detailAlpha)
                     }
                     base[offset + channel] = Sample((original * (4096 - weight) + adjusted * weight + 2048) / 4096)
                 }

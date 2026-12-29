@@ -165,6 +165,12 @@ final class AppModel: ObservableObject {
     var completionCounts = CompletionBadge(total: 0)
     let live = LiveProgress()
     @Published var imageResults: [ImageResult] = []
+    @Published var batchReview: BatchReviewReport?
+    @Published var reviewSelection: Set<Int> = []
+    @Published var preparingReviewRerun = false
+    var reviewGeneration: UUID?
+    var reviewTask: Task<Void, Never>?
+    var deferredReviewFailures: [BatchProcessingFailure] = []
     @Published var showsImageResults = false
     @Published var selectedImageResultID: UUID?
     var wallpaperSetter = WallpaperSetter()
@@ -514,8 +520,12 @@ final class AppModel: ObservableObject {
     }
 
     var canGeneratePreview: Bool {
-        mode == .imageUpscale && options.imageEngine == .faithful && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isInstallingGenerativeModels &&
-            !isScanningFiles && !isAnalyzingRecommendation && !isLoadingWorkspacePreview && environmentReady
+        let ready = mode.expectsImages
+            ? options.imageEngine == .faithful && environmentReady
+            : mode.performsUpscale && toolStatus.videoUpscaleReady
+        return ready && browsingURL != nil && !selectedFiles.isEmpty && !isWaitingForTermination && !isProcessing && !isGeneratingPreview &&
+            !isEditingImageProtection && !isInstallingGenerativeModels && !isScanningFiles &&
+            !isAnalyzingRecommendation && !isLoadingWorkspacePreview && !isTaskConfigurationFrozen
     }
 
     var canGenerateEnginePreview: Bool {

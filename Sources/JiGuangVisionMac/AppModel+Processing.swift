@@ -185,6 +185,7 @@ extension AppModel {
             completedOutputs.removeAll()
             completedOutputPaths.removeAll(keepingCapacity: true)
         }
+        let review = beginBatchReview()
         failedItems.removeAll()
         terminalDiagnosticFailure = nil
         softwareEncoderFallbackDecision = nil
@@ -226,6 +227,7 @@ extension AppModel {
                         try queue.record(change)
                     }
                 ) { [weak self] update in
+                    review.record(update)
                     let shouldScheduleDrain = progressMailbox.submit(update)
                     let requiresImmediateDrain: Bool
                     switch update.kind {
@@ -243,9 +245,8 @@ extension AppModel {
                     }
                 }
                 self.drainProgressUpdates(from: progressMailbox)
+                self.captureBatchReview(review.finish(report: report, session: queue.session))
                 await finishHistory()
-                // Batch quality review (#9) receives the complete report here,
-                // before the finished inputs and their queue locks are pruned.
                 self.completedOutputs = Array(Set(existingOutputs + self.completedOutputs + report.outputs)).sorted {
                     $0.path.localizedStandardCompare($1.path) == .orderedAscending
                 }
@@ -266,7 +267,8 @@ extension AppModel {
                             } ?? CGRect(x: 0, y: 0, width: 1, height: 1)
                             return ImageResult(input: completion.input, output: completion.output,
                                 sizing: executionSizing, sourceRegion: region, completedAt: Date(),
-                                sourceSize: source, outputSize: ComparisonImagePipeline.pixelSize(at: completion.output))
+                                sourceSize: source, outputSize: ComparisonImagePipeline.pixelSize(at: completion.output),
+                                reviewModelTitle: Self.reviewModelTitle(effective.options))
                         }
                     }.value
                     self.imageResults.append(contentsOf: results)
@@ -372,6 +374,11 @@ extension AppModel {
                 )
             }
             if self.isPaused { self.processor.resume() }
+            if finishedWithFailures == nil {
+                self.captureBatchReview(review.finish(report: nil, session: queue.session,
+                    interrupted: self.terminalDiagnosticFailure != nil || self.continuationSavePending))
+            }
+            self.finishReviewRetry()
             self.isProcessing = false
             self.isFinishingQueue = false
             self.isPaused = false
