@@ -156,6 +156,7 @@ final class AppModel: ObservableObject {
     @Published var imageUpscaleEstimate: ImageUpscaleEstimateSummary?
     var imageWorkloadTask: Task<Void, Never>?
     let aiCalibration: AIUpscaleCalibrationStore
+    @Published var interpolationEstimateSeconds: Double?
     let completionNotifier = CompletionNotifier()
     var completionCounts = CompletionBadge(total: 0)
     let live = LiveProgress()

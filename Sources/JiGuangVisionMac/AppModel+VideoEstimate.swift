@@ -9,11 +9,15 @@ extension AppModel {
         videoWorkloadTask?.cancel()
         videoWorkloadTask = nil
         guard !isProcessing else { return }
-        guard !mode.expectsImages, mode.performsUpscale, !selectedFiles.isEmpty,
+        guard !mode.expectsImages, !selectedFiles.isEmpty,
               let ffprobe = toolStatus.ffprobe else {
             if videoUpscaleEstimate != nil { videoUpscaleEstimate = nil }
+            if interpolationEstimateSeconds != nil { interpolationEstimateSeconds = nil }
             return
         }
+        let mode = mode
+        if !mode.performsUpscale, videoUpscaleEstimate != nil { videoUpscaleEstimate = nil }
+        if !mode.performsInterpolation, interpolationEstimateSeconds != nil { interpolationEstimateSeconds = nil }
         let files = selectedFiles.prefix(500)
         let options = options
         let input = browsingURL
@@ -32,11 +36,17 @@ extension AppModel {
                 }
             }
             guard !Task.isCancelled else { return }
-            let estimate = await Task.detached(priority: .utility) { [workloads] in
-                VideoUpscaleEstimate.summary(for: workloads, options: options, tools: tools, measured: calibration.secondsPerInputMegapixel)
+            let (estimate, interpolation) = await Task.detached(priority: .utility) { [workloads] in
+                let upscale = mode.performsUpscale ? VideoUpscaleEstimate.summary(
+                    for: workloads, options: options, tools: tools, measured: calibration.secondsPerInputMegapixel
+                ) : nil
+                return (upscale, VideoUpscaleEstimate.interpolationSeconds(
+                    for: workloads, mode: mode, options: options, report: calibration.benchmarkReport
+                ))
             }.value
             guard !Task.isCancelled, let self else { return }
             if self.videoUpscaleEstimate != estimate { self.videoUpscaleEstimate = estimate }
+            if self.interpolationEstimateSeconds != interpolation { self.interpolationEstimateSeconds = interpolation }
             self.videoWorkloadTask = nil
         }
     }
