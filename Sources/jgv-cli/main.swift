@@ -141,6 +141,10 @@ struct JiGuangVisionCLI {
         case "probe":
             guard let path = arguments.first else { throw CLIError("probe 需要输入文件") }
             let input = URL(fileURLWithPath: path)
+            if CameraRAW.isCandidate(input) {
+                print(try CameraRAW.information(at: input))
+                return
+            }
             let probe = try await MediaProcessor().probe(input)
             print(String(format: "%dx%d | %.6f fps | %.3f s | %d 帧 | %d 条音轨",
                          probe.width, probe.height, probe.fps, probe.duration, probe.frameCount, probe.audioStreamCount))
@@ -762,7 +766,7 @@ struct JiGuangVisionCLI {
           jgv-cli models import <.param/.bin/文件夹>… [--replace]
           jgv-cli models remove <名称>
           jgv-cli install-generative-models <VOSR ZIP 或目录>
-          jgv-cli probe <视频>
+          jgv-cli probe <视频或相机 RAW 原图>
           jgv-cli recommend <图片或视频> [更多同类素材…]
           jgv-cli compare <图片> [--output 目录]
           jgv-cli compare <视频> [--at 秒] [--scale 2|3|4] [--output 目录]
@@ -784,6 +788,10 @@ struct JiGuangVisionCLI {
           jgv-cli enhance <视频> [--preset 名称或 JSON 文件] [--scale 2|3|4] [--fps-factor 2|4 | --target-fps 60|120] [--interpolation-engine rife|system] [--slow-motion 2|4|8] [选项]
 
         模型：realesrgan-x4plus | realesrnet-x4plus | photo-fast | realesr-animevideov3 | realesrgan-x4plus-anime | custom:名称
+        相机 RAW 输入（image / batch-image / compare）：
+          DNG、NEF、CR3、ARW、RAF、ORF、RW2，具体机型与压缩方式需本机 macOS 支持。
+          在本机显影为 16 位工作图，默认使用 Display P3，按 EXIF 方向转正。默认不写 GPS。
+          Core ML 超分按模型管线使用 8 位 RGB 输入，保真插值与保护区域可用 16 位 TIFF 输出。
         图片输出（image / batch-image）：
           --format png|heic|jpeg|avif|tiff|jpegxl（默认 png；AVIF 需要系统支持，JPEG XL 需要 macOS 14）
           --animated-format auto|gif|apng|webp（动图的输出格式，默认 auto 与原图相同）

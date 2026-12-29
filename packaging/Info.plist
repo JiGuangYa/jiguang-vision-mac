@@ -34,6 +34,7 @@
             <key>LSItemContentTypes</key>
             <array>
                 <string>public.image</string>
+                <string>public.camera-raw-image</string>
                 <string>public.movie</string>
             </array>
         </dict>
@@ -49,6 +50,7 @@
             <key>NSSendFileTypes</key>
             <array>
                 <string>public.image</string>
+                <string>public.camera-raw-image</string>
                 <string>public.movie</string>
                 <string>public.folder</string>
             </array>
