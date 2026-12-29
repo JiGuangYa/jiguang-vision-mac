@@ -175,6 +175,7 @@ extension AppModel {
             completedOutputs.removeAll()
             completedOutputPaths.removeAll(keepingCapacity: true)
         }
+        let review = beginBatchReview()
         failedItems.removeAll()
         terminalDiagnosticFailure = nil
         softwareEncoderFallbackDecision = nil
@@ -183,7 +184,6 @@ extension AppModel {
 
         processingTask = Task { [weak self] in
             guard let self else { return }
-            let review = self.beginBatchReview()
             var finishedWithFailures: Bool?
             do {
                 let sourceSizes = selectedMode.expectsImages
@@ -342,6 +342,7 @@ extension AppModel {
                 self.captureBatchReview(review.finish(report: nil, session: queue.session,
                     interrupted: self.terminalDiagnosticFailure != nil || self.continuationSavePending))
             }
+            self.finishReviewRetry(completed: finishedWithFailures != nil)
             self.isProcessing = false
             self.isPaused = false
             self.processingTask = nil

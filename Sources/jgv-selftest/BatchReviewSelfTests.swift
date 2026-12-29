@@ -34,12 +34,37 @@ extension SelfTest {
             check(review.inputBytes == 6 && review.outputBytes == 4 && review.unknownInputSizes == 1
                   && review.unknownOutputSizes == 0 && review.elapsedSeconds >= 0,
                   "统计真实文件大小，无法访问单列，失败项无输出", into: &failures)
+            let untouched = PendingProcessingSession(mode: .imageUpscale, options: ProcessingOptions(),
+                remainingInputs: [input, other], completedOutputs: [output])
+            let noEvents = try BatchReviewRecorder().finish(report: nil, session: untouched).build()
+            check(noEvents.outcome == .cancelled && noEvents.unfinished == 2 && noEvents.succeeded == 0 &&
+                  noEvents.failed == 0 && noEvents.outputBytes == 0 && noEvents.rows.allSatisfy { $0.output == nil },
+                  "启动即取消时无终态事件，旧批次同名输出不算成功", into: &failures)
+            let labelled = root.appendingPathComponent("临时空间不足.png")
+            let onlyFailure = BatchReviewRecorder()
+            let formula = "\u{feff}\t\r\n=1+1"
+            onlyFailure.record(.init(fraction: 1, stage: "", detail: "\(labelled.lastPathComponent)：\(formula)",
+                                     kind: .failedFile, input: labelled))
+            let interrupted = try onlyFailure.finish(report: nil, session: session, interrupted: true).build()
+            let guardedCSV = String(decoding: try interrupted.data(.csv), as: UTF8.self)
+            check(interrupted.outcome == .interrupted && interrupted.groups.first?.reason == DiagnosticPrivacy.safeFailureSummary(formula)
+                  && interrupted.rows.first?.detail == formula && guardedCSV.contains("\"'\(formula)\""),
+                  "进度文件名不参与失败分组，隐藏前缀不能绕过表格公式转义", into: &failures)
             check(review.filtered(.failure).map(\.input) == [other.path] && review.filtered(.success).map(\.output) == [output.path]
                   && review.filtered(nil).count == 3 && review.filtered(.unfinished).map(\.input) == [pending.path],
                   "按完整路径区分同名文件，并按实际状态筛选", into: &failures)
             let csv = String(decoding: try review.data(.csv), as: UTF8.self)
             check(csv.contains("同名,\"\"甲\"\"\n.png") && csv.contains("\"' =1+1,\"\"无法解码\"\"\r\n第二行\""),
                   "CSV 转义逗号、引号和换行，并防止表格公式注入", into: &failures)
+            let alias = root.appendingPathComponent("别名.csv")
+            try FileManager.default.linkItem(at: input, to: alias)
+            do {
+                try review.export(.csv, to: alias)
+                failures.append("清单覆盖了输入文件的硬链接")
+            } catch ProcessorError.invalidOptions {
+                let original = try Data(contentsOf: alias)
+                check(original == Data([0, 1, 2]), "导出前核对文件标识，保护同一文件的别名", into: &failures)
+            }
             let json = try JSONSerialization.jsonObject(with: review.data(.json)) as? [String: Any]
             let rows = json?["rows"] as? [[String: Any]]
             check(rows?[1]["detail"] as? String == message && json?["inputBytes"] as? Int == 6,

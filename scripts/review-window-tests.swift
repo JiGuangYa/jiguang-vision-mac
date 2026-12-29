@@ -121,14 +121,63 @@ struct NativeReviewTests {
         try need(!model.isProcessing && !model.preparingReviewRerun && model.selectedFiles == pending, "续跑锁失效")
         model.interruptedSession = nil
         model.restoredSessionPendingTakeover = nil
+        model.startReviewSelection(report)
         model.options.imageAIStrength = 1
+        while model.preparingReviewRerun { try await Task.sleep(for: .milliseconds(5)) }
+        try need(!model.isProcessing && model.batchReview?.id == report.id && model.selectedFiles == pending &&
+                 model.reviewSelection == [row.id], "预检期间设置变动却启动了过期的重跑")
         model.startReviewSelection(report)
         while model.preparingReviewRerun { try await Task.sleep(for: .milliseconds(5)) }
         await model.processingTask?.value
         await model.reviewTask?.value
         try need(model.selectedFiles == pending && model.batchReview?.rows.map(\.input) == [urls[1].path] &&
-                 model.imageResults.count == 5 && model.completedOutputs.count == 5, "选中重跑失败或消费了其他队列项")
+                 model.imageResults.count == 5 && model.completedOutputs.count == 5 &&
+                 model.failedItems.map(\.input) == [bad] && model.retryPlan?.inputs == [bad] &&
+                 model.imageResults.last?.reviewModelTitle == UpscaleModel.photoFast.title &&
+                 !model.stageReviewSelection([row.id], report: report), "选中重跑失败、丢失未选失败项或旧报告仍可提交")
+        let originalRun = model.imageResults[1].output
+        let newRun = model.imageResults[4].output
+        let oldPixels = try PhotoFidelityProcessor.orientedImage(at: originalRun)
+        let newPixels = try PhotoFidelityProcessor.orientedImage(at: newRun)
+        let oldBitmap = NSBitmapImageRep(cgImage: oldPixels).representation(using: .png, properties: [:])
+        let newBitmap = NSBitmapImageRep(cgImage: newPixels).representation(using: .png, properties: [:])
+        try need(oldBitmap != nil && newBitmap != nil && oldBitmap != newBitmap && originalRun != newRun,
+                 "重跑参数改变后输出像素或路径未变")
         print("选中重跑后结果 \(model.imageResults.count)，未选仍排队 \(model.selectedFiles.count)")
+        let added = root.appendingPathComponent("added-bad.png")
+        let removed = root.appendingPathComponent("removed.png")
+        try Data("not pixels".utf8).write(to: added)
+        try f.copyItem(at: urls[0], to: removed)
+        guard let retry = model.retryPlan, await model.beginProcessing(retry: retry, preservingCompletedOutputs: true) else {
+            throw ProcessorError.invalidMedia("无法启动失败重试")
+        }
+        // These synchronous edits run before the processor can claim inputs.
+        model.addURLs([added, removed])
+        model.remove(removed)
+        try need(model.runningQueue?.unstartedInputs == [bad, added], "增删未进入本次运行队列")
+        await model.processingTask?.value
+        await model.reviewTask?.value
+        guard let failures = model.batchReview, let addedRow = failures.rows.first(where: { $0.input == added.path }) else {
+            throw ProcessorError.invalidMedia("新增失败项未写入报告")
+        }
+        try need(failures.outcome == .failed && failures.failed == 2 && model.retryPlan?.inputs == [bad, added]
+                 && model.selectedFiles == pending + [added], "运行中增加的失败项消失或已删除项复活")
+        try need(model.stageReviewSelection([addedRow.id], report: failures), "不能只选新增失败项")
+        model.startReviewSelection(failures)
+        while model.preparingReviewRerun { try await Task.sleep(for: .milliseconds(5)) }
+        await model.processingTask?.value
+        await model.reviewTask?.value
+        guard let last = model.batchReview else { throw ProcessorError.invalidMedia("缺少重跑报告") }
+        try need(model.reviewFailurePlan(last)?.inputs == [added] && model.retryPlan?.inputs == [bad, added]
+                 && last.failed == 1, "本次失败与队列留存失败串批")
+        try Data(contentsOf: urls[0]).write(to: added)
+        model.retryReviewFailures(last)
+        for _ in 0..<300 where model.batchReview?.id == last.id { try await Task.sleep(for: .milliseconds(5)) }
+        await model.processingTask?.value
+        await model.reviewTask?.value
+        try need(model.batchReview?.rows.map(\.input) == [added.path] && model.batchReview?.succeeded == 1 &&
+                 model.selectedFiles == pending && model.retryPlan?.inputs == [bad], "报告重试处理了旧的失败项或无关队列")
+        print("运行中增删及失败重试通过，重跑成功 1，保留其他失败 1、未选 1")
         model.showsImageResults = true
         let controller = ComparisonFullscreenController()
         controller.review.state.mode = .grid
@@ -184,5 +233,13 @@ struct NativeReviewTests {
         model.cancelPreview()
         await model.previewTask?.value
         try need(model.previewComparison == nil && !model.isGeneratingPreview, "取消过期结果回写")
+        try need(await model.beginProcessing(preservingCompletedOutputs: true), "无法启动取消对照")
+        model.cancel()
+        await model.processingTask?.value
+        await model.reviewTask?.value
+        try need(model.batchReview?.outcome == .cancelled && model.batchReview?.unfinished == 1 &&
+                 model.batchReview?.succeeded == 0 && model.batchReview?.outputBytes == 0 &&
+                 model.interruptedSession?.remainingInputs == [video], "无事件取消错误统计为成功或删除了续跑素材")
+        print("启动即取消，成功 0，未完成 1，输出字节 0，续跑 1")
     }
 }

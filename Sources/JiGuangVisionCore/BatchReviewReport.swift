@@ -74,7 +74,12 @@ public struct BatchReviewSnapshot: Sendable {
                 try append(input, output: URL(fileURLWithPath: event.detail))
             }
             for event in events where event.kind == .failedFile {
-                if let input = event.input { try append(input, failure: event.detail) }
+                guard let input = event.input else { continue }
+                // Progress adds the file name for the live log. It is already
+                // a column here and may contain words used to classify errors.
+                let prefix = input.lastPathComponent + "："
+                let detail = event.detail.hasPrefix(prefix) ? String(event.detail.dropFirst(prefix.count)) : event.detail
+                try append(input, failure: detail)
             }
             for pending in session.remainingInputs { try append(pending) }
         }
@@ -210,8 +215,10 @@ public struct BatchReviewReport: Identifiable, Encodable, Sendable {
 
     private static func quoted(_ field: String) -> String {
         // Quoting alone doesn't prevent formula execution in spreadsheet apps.
-        let first = field.drop(while: \.isWhitespace).first
-        let dangerous = first.map { "=+-@＝＋－＠".contains($0) } ?? false
+        let first = field.unicodeScalars.first {
+            !($0.properties.isWhitespace || CharacterSet.controlCharacters.contains($0) || $0 == "\u{feff}")
+        }
+        let dangerous = first.map { "=+-@＝＋－＠".unicodeScalars.contains($0) } ?? false
         let safe = (dangerous ? "'" : "") + field
         return "\"" + safe.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }
@@ -221,9 +228,18 @@ public struct BatchReviewReport: Identifiable, Encodable, Sendable {
             throw ProcessorError.invalidOptions("请选择与清单格式对应的文件名")
         }
         let destination = url.standardizedFileURL.resolvingSymlinksInPath().path
-        let paths = Set(rows.flatMap { [$0.input, $0.output].compactMap { $0 } })
-        guard !paths.contains(destination), !paths.contains(url.standardizedFileURL.path) else {
-            throw ProcessorError.invalidOptions("清单不能覆盖原图、视频或处理结果")
+        let path = url.standardizedFileURL.path
+        var target = stat()
+        let exists = stat(path, &target) == 0
+        for row in rows {
+            try Task.checkCancellation()
+            for original in [row.input, row.output].compactMap({ $0 }) {
+                var source = stat()
+                if original == path || original == destination ||
+                    (exists && stat(original, &source) == 0 && source.st_ino == target.st_ino && source.st_dev == target.st_dev) {
+                    throw ProcessorError.invalidOptions("清单不能覆盖原图、视频或处理结果")
+                }
+            }
         }
         let bytes = try data(format)
         try Task.checkCancellation()

@@ -165,6 +165,7 @@ final class AppModel: ObservableObject {
     @Published var preparingReviewRerun = false
     var reviewGeneration: UUID?
     var reviewTask: Task<Void, Never>?
+    var reviewRetryContext: ReviewRetryContext?
     @Published var showsImageResults = false
     @Published var selectedImageResultID: UUID?
     var wallpaperSetter = WallpaperSetter()

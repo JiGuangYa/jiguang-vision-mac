@@ -164,8 +164,8 @@ private struct BatchReviewSheet: View {
                 .help("返回工作区修改设置，点击“按当前设置重跑选中项”才会开始")
                 .accessibilityIdentifier("review.prepareSelected")
                 if report.failed > 0 {
-                    Button("仅重试失败项") { close(); model.retryFailed() }
-                        .disabled(!allowed || !model.canRetryFailed)
+                    Button("仅重试失败项") { close(); model.retryReviewFailures(report) }
+                        .disabled(model.reviewFailurePlan(report) == nil)
                         .accessibilityIdentifier("review.retryFailed")
                 }
                 Spacer()
