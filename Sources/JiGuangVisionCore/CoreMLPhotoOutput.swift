@@ -19,6 +19,32 @@ extension MediaProcessor {
         input: URL, prepared: URL, model: URL, workRoot: URL, options: ProcessingOptions,
         features: ImageMetadata.Input, plan: ImageTargetPlan, ffmpeg: URL, progress: @escaping ProgressHandler
     ) async throws -> EncodedImageOutput {
+        let (encoded, quality) = try await writePhoto(
+            input: input, prepared: prepared, model: model, workRoot: workRoot, options: options,
+            features: features, plan: plan, progress: progress
+        )
+        // End the render frame (and its CGDataProvider) before a lossy decoder
+        // or transparency check allocates another full-resolution raster.
+        try checkCancellation()
+        let validation = PhotoPerformance.now
+        try validateImageOutputMetadata(encoded.url, expectedWidth: plan.finalWidth, expectedHeight: plan.finalHeight)
+        if encoded.format == .png {
+            try await validateImageDecodability(encoded.url, ffmpeg: ffmpeg)
+        }
+        if encoded.format != .png || encoded.sourceHasTransparentPixels == true {
+            try ImageOutputEncoder.validateEncoded(encoded.url, expectedWidth: plan.finalWidth,
+                expectedHeight: plan.finalHeight, expectsAlpha: encoded.sourceHasTransparentPixels == true)
+        }
+        PhotoPerformance.record("validate", since: validation)
+        try checkCancellation()
+        progress(ProgressUpdate(fraction: 0.99, stage: "质量闸门", detail: quality.summary, kind: .log))
+        return encoded
+    }
+
+    private func writePhoto(
+        input: URL, prepared: URL, model: URL, workRoot: URL, options: ProcessingOptions,
+        features: ImageMetadata.Input, plan: ImageTargetPlan, progress: @escaping ProgressHandler
+    ) async throws -> (EncodedImageOutput, ImageQualityMetrics) {
         let stage = "AI 图片超分"
         let audit = "质量闸门"
         let name = model.deletingPathExtension().lastPathComponent
@@ -49,34 +75,31 @@ extension MediaProcessor {
         if fallback {
             progress(ProgressUpdate(fraction: 0.93, stage: "图片编码", detail: "含透明像素，JPEG 已改存 PNG", kind: .log, input: input))
         }
-        let quality = try autoreleasepool {
-            let image = try result.image.cgImage(in: features.workingColorSpace)
-            let auditStart = PhotoPerformance.now
-            let metrics = try ImageQualityAuditor.audit(input: prepared, rendered: image, profile: .faithful)
-            PhotoPerformance.record("audit", since: auditStart)
-            try checkCancellation()
-            progress(ProgressUpdate(fraction: 0.95, stage: "图片编码", detail: format.title))
+        let image = try autoreleasepool { try result.image.cgImage(in: features.workingColorSpace) }
+        async let quality = auditPhoto(prepared, image: image)
+        progress(ProgressUpdate(fraction: 0.95, stage: "图片编码", detail: format.title))
+        try autoreleasepool {
             let encoding = PhotoPerformance.now
-            try ImageOutputEncoder.write(image, to: output, format: format, quality: options.imageOutputQuality,
-                                         capture: features.capture, preserveLocation: options.preserveLocation)
+            if try format != .png || !PhotoPNG.writeIfSupported(
+                result.image, image: image, to: output, features: features,
+                preserveLocation: options.preserveLocation, check: { try self.checkCancellation() }
+            ) {
+                try ImageOutputEncoder.write(image, to: output, format: format, quality: options.imageOutputQuality,
+                                             capture: features.capture, preserveLocation: options.preserveLocation)
+            }
             PhotoPerformance.record("encode", since: encoding)
-            return metrics
         }
+        let encoded = EncodedImageOutput(url: output, format: format, fellBackToPNGForTransparency: fallback,
+                                         sourceHasTransparentPixels: result.image.hasAlpha)
+        return try await (encoded, quality)
+    }
+
+    private func auditPhoto(_ input: URL, image: CGImage) async throws -> ImageQualityMetrics {
         try checkCancellation()
-        let validation = PhotoPerformance.now
-        let expectsAlpha = result.image.hasAlpha
-        try validateImageOutputMetadata(output, expectedWidth: plan.finalWidth, expectedHeight: plan.finalHeight)
-        if format == .png {
-            try await validateImageDecodability(output, ffmpeg: ffmpeg)
+        let start = PhotoPerformance.now
+        defer { PhotoPerformance.record("audit", since: start) }
+        return try autoreleasepool {
+            try ImageQualityAuditor.audit(input: input, rendered: image, profile: .faithful)
         }
-        if format != .png || expectsAlpha {
-            try ImageOutputEncoder.validateEncoded(output, expectedWidth: plan.finalWidth,
-                                                   expectedHeight: plan.finalHeight, expectsAlpha: expectsAlpha)
-        }
-        PhotoPerformance.record("validate", since: validation)
-        try checkCancellation()
-        progress(ProgressUpdate(fraction: 0.99, stage: audit, detail: quality.summary, kind: .log))
-        return EncodedImageOutput(url: output, format: format, fellBackToPNGForTransparency: fallback,
-                                  sourceHasTransparentPixels: options.imageOutputFormat == .png ? nil : expectsAlpha)
     }
 }

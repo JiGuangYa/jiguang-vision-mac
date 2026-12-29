@@ -770,7 +770,9 @@ extension MediaProcessor {
     }
 
     package func validateImageDecodability(_ output: URL, ffmpeg: URL) async throws {
-        if try StagedPNG.validate(output, checkCancellation: checkCancellation) { return }
+        if try autoreleasepool(invoking: { try StagedPNG.validate(output, checkCancellation: checkCancellation) }) {
+            return
+        }
         try await validateWithFFmpeg(output, ffmpeg: ffmpeg)
     }
 

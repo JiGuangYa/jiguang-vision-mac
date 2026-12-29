@@ -23,7 +23,9 @@ enum PhotoPerformance {
         }
         let footprint = status == KERN_SUCCESS ? info.phys_footprint : 0
         let rss = status == KERN_SUCCESS ? info.resident_size : 0
-        let line = "JGV_PROFILE \(stage) \(seconds) \(rss) \(footprint)\n"
+        var usage = rusage()
+        getrusage(RUSAGE_SELF, &usage)
+        let line = "JGV_PROFILE \(stage) \(seconds) \(rss) \(footprint) \(usage.ru_maxrss)\n"
         FileHandle.standardError.write(Data(line.utf8))
     }
 }

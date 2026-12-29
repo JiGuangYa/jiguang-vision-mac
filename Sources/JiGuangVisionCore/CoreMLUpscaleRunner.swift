@@ -12,6 +12,7 @@ package actor CoreMLUpscaleRunner {
     private var preparingModel = false
     private static let pressureEpoch = OSAllocatedUnfairLock(initialState: UInt64(0))
     private let preparation = DispatchQueue(label: "JiGuangVision.CoreML.prepare", qos: .userInitiated)
+    private let composition = DispatchQueue(label: "JiGuangVision.CoreML.compose", qos: .userInitiated)
     private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical])
 
     private init() {
@@ -150,7 +151,7 @@ package actor CoreMLUpscaleRunner {
         }
         try checkCancellation()
         let processing = PhotoPerformance.now
-        var canvas = try image.canvas(scale: scale)
+        let canvas = OSAllocatedUnfairLock(initialState: (image: try image.canvas(scale: scale), sums: [Float]()))
         // Transposed passes also need to fit a rectangular model's shorter axis.
         let side = min(network.width, network.height)
         let tiles = CoreMLTilePlan(width: image.width, height: image.height,
@@ -167,9 +168,9 @@ package actor CoreMLUpscaleRunner {
         }
 
         var seconds = 0.0
-        var sums: [Float] = []
         let pending = DispatchGroup()
-        defer { pending.wait() }
+        let writing = DispatchGroup()
+        defer { pending.wait(); writing.wait() }
         prepare(0)
         for index in 0..<count {
             try checkCancellation()
@@ -178,9 +179,6 @@ package actor CoreMLUpscaleRunner {
                 preparation.async(group: pending) { prepare(index + 1) }
             }
             let tile = tiles[index / passes], transform = index % passes
-            if useTTA && transform == 0 {
-                sums = [Float](repeating: 0, count: tile.x.count * tile.y.count * scale * scale * 3)
-            }
             try autoreleasepool {
                 let result = try inputs[index % 2].withLockUnchecked { input in
                     let features = try MLDictionaryFeatureProvider(dictionary: ["input": MLFeatureValue(multiArray: input)])
@@ -194,15 +192,32 @@ package actor CoreMLUpscaleRunner {
                       output.dataType == .float16, output.shape == network.outputShape else {
                     throw ProcessorError.outputValidationFailed("Core ML 超分模型返回的张量与模型描述不符")
                 }
-                CoreMLUpscalePixels.write(output, tile: tile, transform: transform, scale: scale,
-                                          width: canvas.width, rgba: &canvas.rgba, sums: &sums)
+                // A completed prediction owns its tensor. Overlap its CPU
+                // writeback with the next prediction, retaining at most one
+                // pending tensor. TTA accumulation stays in strict pass order.
+                writing.wait()
+                let tensor = OSAllocatedUnfairLock(uncheckedState: output)
+                composition.async(group: writing) {
+                    autoreleasepool {
+                        tensor.withLockUnchecked { output in
+                            canvas.withLockUnchecked { target in
+                                if useTTA && transform == 0 {
+                                    target.sums = [Float](repeating: 0, count: tile.x.count * tile.y.count * scale * scale * 3)
+                                }
+                                CoreMLUpscalePixels.write(output, tile: tile, transform: transform, scale: scale,
+                                    width: target.image.width, rgba: &target.image.rgba, sums: &target.sums)
+                            }
+                        }
+                    }
+                }
             }
             progress(Double(index + 1) / Double(count))
         }
+        writing.wait()
         try checkCancellation()
         PhotoPerformance.record("stitch", seconds: PhotoPerformance.now - processing - seconds)
         PhotoPerformance.record("prediction", seconds: seconds)
-        return (canvas, seconds)
+        return (canvas.withLock { $0.image }, seconds)
     }
 
     /// A still only needs its input until prediction finishes. Keep decoding
