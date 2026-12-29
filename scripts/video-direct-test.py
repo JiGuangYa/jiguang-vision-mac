@@ -227,9 +227,12 @@ def _():
 def _():
     """A task of several parts goes the same way: HDR stays HDR, and no part writes pictures."""
     s = moving(ROOT / "long.mp4", "arib-std-b67", 1440, luma="if(between(X-mod(4*N,240)-16,0,31)*between(Y,40,87),800,100+X*1.3+Y*0.3)"); out = ROOT / "long-out"; out.mkdir(); seen = set()
-    p = subprocess.Popen([*LOCK, args.cli, "interpolate", str(s), "--output", str(out), *SYSTEM, "--fps-factor", "2", "--hdr", "keep"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=ENV)
-    while p.poll() is None: seen |= {f.suffix for f in out.rglob("*") if f.suffix.lower() in (".png", ".tif", ".tiff", ".raw", ".yuv")}; time.sleep(0.02)
-    need(p.returncode == 0, "处理失败：" + p.stderr.read()[-300:]); need(not seen, f"处理时写了图片文件：{seen}"); o = next(f for f in out.iterdir() if not f.name.startswith(".")); need(tags(o) == tags(s), f"标记 {tags(o)}"); frames_ok(o, 2880, 48)
+    with (ROOT / "long.log").open("w+") as log:
+        p = subprocess.Popen([*LOCK, args.cli, "interpolate", str(s), "--output", str(out), *SYSTEM, "--fps-factor", "2", "--hdr", "keep"], stdout=log, stderr=subprocess.STDOUT, env=ENV)
+        while p.poll() is None: seen |= {f.suffix for f in out.rglob("*") if f.suffix.lower() in (".png", ".tif", ".tiff", ".raw", ".yuv")}; time.sleep(0.02)
+        log.seek(0)
+        need(p.returncode == 0, "处理失败：" + log.read()[-300:])
+    need(not seen, f"处理时写了图片文件：{seen}"); o = next(f for f in out.iterdir() if not f.name.startswith(".")); need(tags(o) == tags(s), f"标记 {tags(o)}"); frames_ok(o, 2880, 48)
     worst, at, _ = psnr(s, o, "select='not(mod(n,2))',"); need(worst >= 36, f"原画面第 {at} 帧变了，PSNR {worst:.1f}")
 
 

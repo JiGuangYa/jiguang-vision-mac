@@ -40,6 +40,10 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
     public let sourceFrameEstimate: Double
     public let toolchain: [FileFingerprint]
     public let encoderIdentifier: String
+    /// Absent on v2 picture sequences and the 16-bit interpolation route.
+    /// The Core ML pipe may resample before VT with a different kernel and
+    /// reconstructs the preceding anchor instead of reading a context PNG.
+    public let coreMLStreamVersion: Int?
     public let applicationBuild: String
     public let systemVersion: String
 
@@ -64,6 +68,7 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
         sourceFrameEstimate: Double,
         toolchain: [FileFingerprint],
         encoderIdentifier: String = "unknown",
+        coreMLStreamVersion: Int? = nil,
         applicationBuild: String,
         systemVersion: String = "unknown"
     ) {
@@ -88,6 +93,7 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
         self.sourceFrameEstimate = sourceFrameEstimate
         self.toolchain = toolchain
         self.encoderIdentifier = encoderIdentifier
+        self.coreMLStreamVersion = coreMLStreamVersion
         self.applicationBuild = applicationBuild
         self.systemVersion = systemVersion
     }
@@ -102,6 +108,7 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
         plan: (framesPerChunk: Int, chunkCount: Int, sourceFrameEstimate: Double),
         tools: ToolchainStatus,
         encoderIdentifier: String = "unknown",
+        streamsCoreML: Bool = false,
         rangeWindow: (firstFrame: Int, frameCount: Int, reachesEnd: Bool)? = nil,
         applicationBuild: String? = nil,
         systemVersion: String? = nil
@@ -109,7 +116,7 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
         let inputFingerprint = try fingerprint(of: input)
         let range = rangeWindow
         let coreMLModel = mode.performsUpscale
-            ? tools.coreMLModelURL(for: options, inferenceScale: options.model.inferenceScale(for: options.scale)) : nil
+            ? tools.coreMLModelURL(for: options, inferenceScale: options.currentModel.inferenceScale(for: options.scale)) : nil
         let relevantTools: [URL] = [
             tools.ffmpeg, tools.ffprobe, coreMLModel == nil ? tools.realESRGAN : nil,
             coreMLModel ?? tools.modelDirectory(for: options), tools.rife, tools.rifeModel
@@ -135,6 +142,7 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
             sourceFrameEstimate: plan.sourceFrameEstimate,
             toolchain: try relevantTools.map(fingerprint(of:)),
             encoderIdentifier: encoderIdentifier,
+            coreMLStreamVersion: streamsCoreML ? 1 : nil,
             applicationBuild: applicationBuild ?? Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "development",
             systemVersion: systemVersion ?? ProcessInfo.processInfo.operatingSystemVersionString
         )
@@ -254,7 +262,9 @@ public struct VideoSegmentCheckpoint: Codable, Equatable, Sendable {
     /// Drops the first invalid record and every later record. Files are removed
     /// by the caller while holding the work-directory lock.
     public mutating func truncate(after index: Int) {
-        records.removeAll { $0.index >= index }
+        // A damaged or duplicated stored index must never survive a prefix
+        // repair. Only positions before the first rejected record are valid.
+        records = Array(records.prefix(max(0, index)))
     }
 }
 
@@ -283,6 +293,16 @@ public enum VideoSegmentCheckpointStore {
         try JSONDecoder().decode(VideoSegmentCheckpoint.self, from: Data(contentsOf: fileURL(in: root)))
     }
 
+    static func isDirectory(_ url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return false }
+        return values.isDirectory == true && values.isSymbolicLink != true
+    }
+
+    static func isFile(_ url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
+        return values.isRegularFile == true && values.isSymbolicLink != true
+    }
+
     public static func save(_ checkpoint: VideoSegmentCheckpoint, in root: URL) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -303,8 +323,9 @@ public enum VideoSegmentCheckpointStore {
         return entries
             .filter { $0.lastPathComponent.hasPrefix(".jgv-video-") }
             .compactMap { root in
-                guard let values = try? root.resourceValues(forKeys: [.isDirectoryKey]), values.isDirectory == true,
-                      let checkpoint = try? load(from: root), checkpoint.signature == signature else { return nil }
+                guard isDirectory(root), isFile(fileURL(in: root)),
+                      let checkpoint = try? load(from: root), checkpoint.signature == signature,
+                      checkpoint.formatVersion == VideoSegmentCheckpoint.currentFormatVersion else { return nil }
                 return (root, checkpoint)
             }
             .sorted { ($1.checkpoint.completedCount, $0.root.path) < ($0.checkpoint.completedCount, $1.root.path) }
@@ -321,7 +342,7 @@ public enum VideoSegmentCheckpointStore {
         guard let entries = try? FileManager.default.contentsOfDirectory(at: outputDirectory, includingPropertiesForKeys: nil, options: []) else { return }
         for root in entries where root.lastPathComponent.hasPrefix(".jgv-video-") {
             if let excludedRoot, root.standardizedFileURL == excludedRoot.standardizedFileURL { continue }
-            guard let lock = try? AdvisoryFileLock.acquire(at: lockURL(in: root), blocking: false) else { continue }
+            guard isDirectory(root), let lock = try? AdvisoryFileLock.acquire(at: lockURL(in: root), blocking: false) else { continue }
             defer { lock.release() }
             let loaded = try? load(from: root)
             let belongs: Bool
@@ -342,12 +363,18 @@ public enum VideoSegmentCheckpointStore {
         in root: URL,
         checkpoint: inout VideoSegmentCheckpoint
     ) throws {
-        for record in checkpoint.records where record.index >= index {
-            let url = root.appendingPathComponent(record.relativePath)
-            try? FileManager.default.removeItem(at: url)
-            if let contextRelativePath = record.contextRelativePath {
-                try? FileManager.default.removeItem(at: root.appendingPathComponent(contextRelativePath))
+        // Never delete a path supplied by a rejected record. A malformed
+        // checkpoint can point outside this job or back into a good prefix.
+        let segments = root.appendingPathComponent("segments", isDirectory: true)
+        let localSegments = isDirectory(segments)
+        for position in checkpoint.records.indices.dropFirst(max(0, index)) {
+            let stem = String(format: "%05d", position)
+            if localSegments {
+                for ext in ["mp4", "mov"] {
+                    try? FileManager.default.removeItem(at: segments.appendingPathComponent("segment_\(stem).\(ext)"))
+                }
             }
+            try? FileManager.default.removeItem(at: root.appendingPathComponent("context_\(stem).png"))
         }
         checkpoint.truncate(after: index)
         try save(checkpoint, in: root)

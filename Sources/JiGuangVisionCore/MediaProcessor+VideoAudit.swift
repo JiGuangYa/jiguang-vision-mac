@@ -4,14 +4,27 @@ import ImageIO
 
 private final class CSVTimeAccumulator: @unchecked Sendable {
     private let lock = NSLock()
-    private(set) var values: [Double] = []
-    private(set) var lines: [String] = []
+    private let packetTimesOnly: Bool
+    private var values: [Double] = []
+    private var textLines: [String] = []
+    var lines: [String] { lock.withLock { textLines } }
+
+    init(packetTimesOnly: Bool = false) { self.packetTimesOnly = packetTimesOnly }
+
     func append(_ text: String) {
         lock.lock(); defer { lock.unlock() }
         for line in text.split(whereSeparator: \.isNewline) {
             let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            lines.append(clean)
-            if let value = Double(clean), value.isFinite { values.append(value) }
+            if packetTimesOnly {
+                if let value = Double(clean), value.isFinite { values.append(value) }
+            } else { textLines.append(clean) }
+        }
+    }
+
+    func sortedPacketTimes() -> [Double] {
+        lock.withLock {
+            values.sort()
+            return values
         }
     }
 }
@@ -201,6 +214,7 @@ extension MediaProcessor {
             in: output,
             windows: windows,
             includesLumaSamples: true,
+            largeFrames: max(result.width, result.height) >= 3840,
             videoDelay: Self.muxVideoStartOffset(for: result, preservesSubtitles: preservesSubtitles),
             ffmpeg: ffmpeg
         )
@@ -211,6 +225,7 @@ extension MediaProcessor {
             input: rangePictures?.source ?? input,
             windows: windows,
             outputFreezeDurations: outputAnalysis.freezeDurations,
+            largeFrames: max(inputProbe.width, inputProbe.height) >= 3840,
             timeline: inputProbe.source.timeline,
             timelineStart: rangePictures?.start ?? 0,
             videoStreamOrdinal: inputProbe.source.streamOrdinal,
@@ -325,7 +340,9 @@ extension MediaProcessor {
         expectedFrameCount: Int,
         ffprobe: URL
     ) async throws -> MatroskaFrameAudit {
-        let accumulator = CSVTimeAccumulator()
+        // Preserve the full packet audit without retaining one string per
+        // frame and a second copy of the timestamp array on long videos.
+        let accumulator = CSVTimeAccumulator(packetTimesOnly: true)
         _ = try await runner.run(
             executable: ffprobe,
             arguments: ["-v", "error", "-select_streams", "v:0", "-show_packets",
@@ -333,7 +350,7 @@ extension MediaProcessor {
             maximumCapturedOutputBytes: 4_096,
             separatesStandardError: true
         ) { accumulator.append($0) }
-        let times = accumulator.values.sorted()
+        let times = accumulator.sortedPacketTimes()
         guard times.count == expectedFrameCount, let first = times.first else {
             return MatroskaFrameAudit(frameCount: times.count)
         }
@@ -588,6 +605,7 @@ extension MediaProcessor {
         input: URL,
         windows: [TemporalSampleWindow],
         outputFreezeDurations: [Double],
+        largeFrames: Bool,
         timeline: VariableFrameTimeline? = nil,
         timelineStart: Double = 0,
         videoStreamOrdinal: Int = 0,
@@ -605,6 +623,7 @@ extension MediaProcessor {
             in: input,
             windows: suspiciousWindows,
             includesLumaSamples: false,
+            largeFrames: largeFrames,
             slowMotionFactor: slowMotionFactor,
             videoStreamOrdinal: videoStreamOrdinal,
             videoDelay: videoDelay,
@@ -639,14 +658,33 @@ extension MediaProcessor {
         in video: URL,
         windows: [TemporalSampleWindow],
         includesLumaSamples: Bool,
+        largeFrames: Bool,
         slowMotionFactor: Int = 1,
         videoStreamOrdinal: Int = 0,
         videoDelay: Double = 0,
         ffmpeg: URL
     ) async throws -> TemporalWindowAnalysis {
         guard !windows.isEmpty else { return TemporalWindowAnalysis(lumaSamples: [], freezeDurations: []) }
+        // A long video normally opens up to five decoders at once. At 4K
+        // and above keep just one reference-frame pool. Sample exactly the
+        // same windows, including full-resolution luma on the first one.
+        if largeFrames && windows.count > 1 {
+            var samples: [Double] = [], freezes: [Double] = []
+            for (index, window) in windows.enumerated() {
+                try checkCancellation()
+                let single = try await analyzeTemporalWindows(
+                    in: video, windows: [window], includesLumaSamples: includesLumaSamples && index == 0,
+                    largeFrames: true, slowMotionFactor: slowMotionFactor, videoStreamOrdinal: videoStreamOrdinal,
+                    videoDelay: videoDelay, ffmpeg: ffmpeg
+                )
+                samples += single.lumaSamples
+                freezes += single.freezeDurations
+            }
+            return TemporalWindowAnalysis(lumaSamples: samples, freezeDurations: freezes)
+        }
         var arguments = ["-hide_banner", "-loglevel", "info", "-nostats"]
         for window in windows {
+            if largeFrames { arguments += ["-threads:v", "2"] }
             arguments += [
                 "-ss", formatDecimal(videoDelay + window.start / Double(slowMotionFactor)),
                 "-t", formatDecimal(window.duration / Double(slowMotionFactor)),
@@ -694,7 +732,7 @@ extension MediaProcessor {
             for window in windows {
                 try checkCancellation()
                 let single = try await analyzeTemporalWindows(
-                    in: video, windows: [window], includesLumaSamples: false,
+                    in: video, windows: [window], includesLumaSamples: false, largeFrames: largeFrames,
                     slowMotionFactor: slowMotionFactor, videoStreamOrdinal: videoStreamOrdinal, videoDelay: videoDelay, ffmpeg: ffmpeg
                 )
                 freezeDurations.append(single.freezeDurations.first ?? 0)

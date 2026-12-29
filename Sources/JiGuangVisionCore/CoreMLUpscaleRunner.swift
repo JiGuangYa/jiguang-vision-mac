@@ -7,7 +7,7 @@ import os
 /// share a serial prediction lane. Only immutable decoded pixels and completed
 /// canvases cross the actor boundary. Core ML chooses ANE, GPU or CPU per op.
 package actor CoreMLUpscaleRunner {
-    private static let shared = CoreMLUpscaleRunner()
+    static let shared = CoreMLUpscaleRunner()
     private var cache: [Network] = []
     private var preparingModel = false
     // Only native stills and their benchmark opt in. Keep single-tile
@@ -180,7 +180,7 @@ package actor CoreMLUpscaleRunner {
         return network
     }
 
-    private func infer(
+    func infer(
         _ image: CoreMLUpscaleImage, modelURL: URL, expectedScale: Int, useTTA: Bool,
         checkCancellation: @Sendable () throws -> Void, progress: @Sendable (Double) -> Void
     ) throws -> (image: CoreMLUpscaleImage, seconds: Double) {
