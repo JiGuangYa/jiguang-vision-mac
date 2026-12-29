@@ -9,8 +9,8 @@ private func require(_ success: Bool, _ message: String) throws {
     if !success { throw ProcessorError.invalidMedia(message) }
 }
 
-/// Real Debug AppModel, native inspector and queue. No installed app, event
-/// injection, panel automation or changes to a user's own document/settings.
+/// Real Debug AppModel, native inspector, canvas and queue. Events stay in
+/// this isolated process, with no access to a user's own document/settings.
 @main
 struct PhotoWindowTests {
     @MainActor static func main() {
@@ -59,6 +59,24 @@ struct PhotoWindowTests {
         try await Task.sleep(for: .milliseconds(200))
         window.contentView?.layoutSubtreeIfNeeded()
         try require((window.contentView?.fittingSize.width ?? 0) > 0 && model.canPointPhotoFocus(for: normal), "检查器或点选不可用")
+        try await checkFocusCanvas(model, input: normal)
+        await model.imageWorkloadTask?.value
+        let firstEstimate = model.imageUpscaleEstimate
+        let pixels = 108*192 + 144*256
+        try require(firstEstimate?.imageCount == 2 && firstEstimate?.inputMegapixels == Double(pixels) / 1e6 &&
+                    model.imageQueueTimeEstimate != nil, "估时没有按定向后的保留像素计算")
+        model.options.photoAdjustments.crop.ratio = .square
+        await model.imageWorkloadTask?.value
+        try require(model.imageUpscaleEstimate?.inputMegapixels == 2 * 193 * 193 / 1e6 &&
+                    model.imageUpscaleEstimate?.seconds != firstEstimate?.seconds, "切换画幅没有刷新估时")
+        model.options.photoAdjustments = shared.photoAdjustments
+        model.options.photoAdjustments.grainSeed = 101
+        await model.imageWorkloadTask?.value
+        try require(model.imageQueueTimeEstimate?.seconds(selected: model.selectedFiles, queued: model.selectedFiles,
+            mode: model.mode, options: model.options, tools: model.toolStatus, computing: false, retrying: false) != nil,
+            "仅改变照片参数后，整批估时未绑定新配方")
+        model.options.photoAdjustments = shared.photoAdjustments
+        print("定向裁切估时 \(pixels) → \(2 * 193 * 193) 像素，更新种子仍使用当前配方")
         model.setPhotoFocus(CGPoint(x: 1.01, y: -0.1), for: normal)
         shared.photoAdjustments.crop.x = 1
         shared.photoAdjustments.crop.y = 0
@@ -80,6 +98,8 @@ struct PhotoWindowTests {
         let store = ProcessingPresetStore(fileURL: root.appendingPathComponent("test-presets.json"))
         try store.export(preset, to: presetFile)
         model.lockQueueSelection(to: try store.importPreset(from: presetFile))
+        try require(model.imageWorkloadTask == nil && model.imageUpscaleEstimate == nil &&
+                    model.imageQueueTimeEstimate == nil, "单项锁错误复用了全局估时")
         model.setPhotoFocus(CGPoint(x: 0.8, y: 0.3), for: rotated)
         try require(model.options == shared && model.queuePresetLocks[rotated]?.options.photoAdjustments == locked.photoAdjustments,
                     "单项锁被全局点选覆盖")
@@ -90,6 +110,12 @@ struct PhotoWindowTests {
         model.isEditingImageProtection = false
         for _ in 0..<1000 where !model.canGeneratePreview { try await Task.sleep(for: .milliseconds(15)) }
         try require(model.canGeneratePreview, "局部比较入口不可用")
+        let global = model.options
+        model.options.imageEngine = .generative
+        for _ in 0..<1000 where model.isAnalyzingRecommendation { try await Task.sleep(for: .milliseconds(15)) }
+        try require(model.canGeneratePreview, "全局引擎错误阻止锁定的忠实照片预览")
+        model.options = global
+        for _ in 0..<1000 where !model.canGeneratePreview { try await Task.sleep(for: .milliseconds(15)) }
         model.generatePreview()
         model.cancelPreview()
         await model.previewTask?.value
@@ -101,6 +127,8 @@ struct PhotoWindowTests {
         }
         try require(preview.cropKind.contains("手动保护区") && preview.cropKind.contains("左上 0,64 · 193×193"),
                     "选区预览没有按锁定配方取交集 \(preview.cropKind)")
+        try require(preview.leftModel == .photoFast && preview.photoOutput.contains("386×386"),
+                    "预览未使用当前锁定的模型或尺寸说明")
         for url in [preview.leftURL, preview.rightURL] {
             try require(ComparisonImagePipeline.pixelSize(at: url) == .init(width: 386, height: 386),
                         "保护区预览尺寸不符")
@@ -152,6 +180,116 @@ struct PhotoWindowTests {
         try require(model.options.photoAdjustments == locked.photoAdjustments && model.options.outputDirectory == destination &&
                     model.options.imageProtectionSelections == [manual], "复用历史时丢失文件保护或照片配方")
         print("全局 216×384，锁定项重试 386×386，结果区域、文件名、历史记录、保护指纹和复用配方一致")
+        try await checkAutomaticProtection(root)
+    }
+
+    @MainActor private static func checkFocusCanvas(_ model: AppModel, input: URL) async throws {
+        let canvas = WorkspaceCanvas(url: input, crop: model.options.photoAdjustments.crop,
+            scale: model.options.scale, canPoint: model.canPointPhotoFocus(for: input),
+            onFocus: { model.setPhotoFocus($0, for: input) },
+            onLoadStarted: { model.workspacePreviewDidStart(input) }, onTimeChanged: { _ in },
+            onLoadCompleted: { model.workspacePreviewDidFinish(input, media: $0) })
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = NSHostingView(rootView: canvas)
+        let previous = NSWorkspace.shared.frontmostApplication
+        window.center()
+        if #available(macOS 14, *) { NSApp.activate() }
+        else { NSApp.activate(ignoringOtherApps: true) }
+        window.makeKeyAndOrderFront(nil)
+        defer {
+            window.orderOut(nil)
+            if NSApp.isActive { previous?.activate(options: []) }
+        }
+        for _ in 0..<100 where !window.isKeyWindow { try await Task.sleep(for: .milliseconds(25)) }
+        try require(window.isKeyWindow, "隔离照片原图窗口未获得键盘焦点")
+        try await Task.sleep(for: .milliseconds(350))
+        window.contentView?.layoutSubtreeIfNeeded()
+        try require(model.canPointPhotoFocus(for: input), "照片预览完成后无法选择焦点")
+        for (n, type) in [NSEvent.EventType.leftMouseDown, .leftMouseDragged, .leftMouseUp].enumerated() {
+            let point = n == 0 ? CGPoint(x: 210, y: 140) : CGPoint(x: 500, y: 310)
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: n + 1, clickCount: 1, pressure: 1) else {
+                throw ProcessorError.invalidMedia("无法创建照片画布拖动事件")
+            }
+            NSApp.postEvent(event, atStart: false)
+        }
+        try await Task.sleep(for: .milliseconds(250))
+        let crop = model.options.photoAdjustments.crop
+        try require((0.75...0.85).contains(crop.x) && (0.15...0.35).contains(crop.y),
+                    "原图画布拖动未到达焦点 \(crop.x), \(crop.y)")
+        print("原图画布接收拖动，从左 \(crop.x)，从上 \(crop.y)")
+    }
+
+    @MainActor private static func checkAutomaticProtection(_ root: URL) async throws {
+        for faces in [false, true] {
+            let name = faces ? "人脸" : "文字"
+            let input = root.appendingPathComponent(name + ".png")
+            var found = false
+            for glyph in (faces ? ["👨🏻", "👩🏽", "🧑🏼‍🦱", "👩", "👨🏽‍💼", "🧔🏻", "😐", "👩🏼‍🦳", "🧑"] : ["PHOTO 2026"]) {
+                let image = NSImage(size: NSSize(width: 320, height: 320))
+                image.lockFocus()
+                NSColor.gray.setFill()
+                NSRect(x: 0, y: 0, width: 320, height: 320).fill()
+                let ink = NSAttributedString(string: glyph, attributes: [
+                    .font: NSFont.boldSystemFont(ofSize: faces ? 240 : 38), .foregroundColor: NSColor.white])
+                ink.draw(at: CGPoint(x: (320 - ink.size().width)/2, y: (320 - ink.size().height)/2))
+                image.unlockFocus()
+                guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                      let bytes = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else {
+                    throw ProcessorError.invalidMedia("无法生成本机字体样本")
+                }
+                try bytes.write(to: input)
+                let source = try PhotoFidelityProcessor.orientedImage(at: input)
+                let detected = try faces ? PhotoFidelityProcessor.detectFaces(in: source)
+                                         : PhotoFidelityProcessor.detectText(in: source)
+                guard let box = detected.first else { continue }
+                var settings = ProcessingOptions(scale: 2, model: .photoFast, outputDirectory: root,
+                                                 imageAIStrength: 0, imageProtectionFeatherRadius: 0)
+                settings.photoAdjustments.crop = PhotoCrop(ratio: .free, position: .focus,
+                                                         x: 1, y: 1, width: 0.84, height: 0.87)
+                func export(_ recipe: ProcessingOptions) async throws -> [UInt8] {
+                    let results = try await MediaProcessor().process(inputs: [input], mode: .imageUpscale, options: recipe) { _ in }
+                    guard let file = results.first else { throw ProcessorError.invalidMedia("自动保护未生成结果") }
+                    let image = try PhotoFidelityProcessor.orientedImage(at: file)
+                    let w = image.width, h = image.height
+                    guard let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w*4,
+                        space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                        bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+                        let data = context.data else { throw ProcessorError.invalidMedia("无法读取自动保护画布") }
+                    context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+                    return withExtendedLifetime(context) {
+                        Array(UnsafeBufferPointer(start: data.assumingMemoryBound(to: UInt8.self), count: w*h*4))
+                    }
+                }
+                let base = try await export(settings)
+                settings.protectImageFaces = faces
+                settings.protectImageText = !faces
+                settings.imageAIStrength = 0.73
+                settings.photoAdjustments.preDenoise = .standard
+                settings.photoAdjustments.grainPercent = 100
+                settings.photoAdjustments.sharpen = .standard
+                let actual = try await export(settings)
+                let w = Int((Double(source.width) * 0.84).rounded())
+                let h = Int((Double(source.height) * 0.87).rounded())
+                func edge(_ value: Double, _ size: Int, _ kept: Int) -> Int {
+                    min(2*kept, max(0, Int((2 * (value * Double(size) - Double(size - kept))).rounded())))
+                }
+                let left = edge(box.x, source.width, w), right = edge(box.x + box.width, source.width, w)
+                let top = edge(box.y, source.height, h), bottom = edge(box.y + box.height, source.height, h)
+                try require(actual.count == w*h*16 && base.count == actual.count && base != actual &&
+                            left < right && top < bottom, "\(name) 自动保护缺少有效对照")
+                for y in top..<bottom {
+                    let range = (y*w*2 + left)*4..<(y*w*2 + right)*4
+                    try require(base[range] == actual[range], "\(name) 保护区第 \(y) 行被改变")
+                }
+                print("Vision 自动\(name) 实测 \((right-left)*(bottom-top)) 个框内像素与无调整插值一致，框外发生变化")
+                found = true
+                break
+            }
+            try require(found, "本机 Vision 未发现有效\(name)正例")
+        }
     }
 
     private static func checkProtectedPixel(_ url: URL) throws {

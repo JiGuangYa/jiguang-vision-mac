@@ -8,8 +8,10 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import random
+import re
 import shutil
 import signal
 import statistics
@@ -30,24 +32,32 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def png(path, width, height, color, alpha=False):
+def png(path, width, height, color, alpha=False, depth=8):
     def chunk(name, body):
         return (struct.pack(">I", len(body)) + name + body +
                 struct.pack(">I", zlib.crc32(name + body)))
-    header = struct.pack(">IIBBBBB", width, height, 8, 6 if alpha else 2, 0, 0, 0)
-    rows = b"".join(b"\0" + b"".join(bytes(color(x, y)) for x in range(width)) for y in range(height))
+    header = struct.pack(">IIBBBBB", width, height, depth, 6 if alpha else 2, 0, 0, 0)
+    def pixel(x, y):
+        value = color(x, y)
+        return bytes(value) if depth == 8 else struct.pack(">HHHH" if alpha else ">HHH", *value)
+    rows = b"".join(b"\0" + b"".join(pixel(x, y) for x in range(width)) for y in range(height))
     path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) +
                      chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
 def p3_tiff(path, orientation):
     # Deliberately use odd dimensions and low-bit steps that cannot survive an
-    # eight-bit round trip. The same upright pattern is stored in two rotations.
-    width, height = 257, 193
+    # eight-bit round trip. Store the same upright pattern in all eight EXIF
+    # layouts, including a non-square, mirrored transpose in both directions.
+    width, height = (257, 193) if orientation >= 5 else (193, 257)
     profile = Path("/System/Library/ColorSync/Profiles/Display P3.icc").read_bytes()
 
     def pixel(x, y):
-        u, v = (height - 1 - y, x) if orientation == 6 else (y, width - 1 - x)
+        u, v = (y, x) if orientation >= 5 else (x, y)
+        if orientation in (2, 3, 6, 7):
+            u = 192 - u
+        if orientation in (3, 4, 7, 8):
+            v = 256 - v
         if u < 130 and 64 <= v < 140:
             index = u // 8 + 17 * ((v - 64) // 8)
             return struct.pack("<HHH", 35551 + index, 2352 + 2 * index, 4210 + index * 3)
@@ -81,7 +91,7 @@ class Workflow:
         self.image = work / "原图 01.png"
         self.rotated = work / "P3-6.tiff"
 
-    def run(self, *command, timeout=100, failure=None, cancel=None):
+    def run(self, *command, timeout=100, failure=None, cancel=None, cancel_stage=None):
         self.count += 1
         log = self.work / f"task-{self.count}.log"
         with log.open("wb") as stream:
@@ -89,7 +99,14 @@ class Workflow:
                                        stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
                                        start_new_session=True)
             try:
-                if cancel:
+                if cancel_stage:
+                    deadline = time.monotonic() + timeout
+                    while f"JGV_PROFILE {cancel_stage} " not in log.read_text(errors="replace"):
+                        require(time.monotonic() < deadline and process.poll() is None, f"未进入 {cancel_stage}")
+                        time.sleep(0.005)
+                    start = time.monotonic()
+                    process.send_signal(signal.SIGINT)
+                elif cancel:
                     deadline = time.monotonic() + 30
                     while not list(cancel.glob(".jgv-image-*/source-*")):
                         require(time.monotonic() < deadline and process.poll() is None, "未进入照片工作目录")
@@ -103,9 +120,11 @@ class Workflow:
                     process.wait(timeout=8)
                 raise
         text = log.read_text(errors="replace")
-        if cancel:
+        if cancel or cancel_stage:
             require(code == 130 and "取消" in text, f"取消状态异常 {code} {text[-900:]}")
-            print(f"取消退出 130，信号至清理完成 {time.monotonic()-start:.3f} 秒")
+            elapsed = time.monotonic() - start
+            print(f"{cancel_stage or '冻结'} 取消退出 130，信号至清理完成 {elapsed:.3f} 秒")
+            require(elapsed <= 1, "照片处理取消超过一秒")
         elif failure:
             require(code > 0 and failure in text, f"错误诊断应包含 {failure}，实际 {code} {text[-900:]}")
         else:
@@ -122,7 +141,7 @@ class Workflow:
             require((ROOT / f"vendor/models/coreml/{model}.mlmodelc").is_dir(), f"缺少真实模型 {model}")
         print(core)
         png(self.image, 323, 193, rgb)
-        for orientation in [6, 8]:
+        for orientation in range(1, 9):
             path = self.work / f"P3-{orientation}.tiff"
             p3_tiff(path, orientation)
             self.run("exiftool", "-q", "-overwrite_original", "-Make=JGV", "-Model=Photo Camera", "-ISO=800",
@@ -139,11 +158,13 @@ class Workflow:
                  "-frames:v", 1, "-pix_fmt", fmt, "-f", "rawvideo", raw)
         return raw.read_bytes()
 
-    def job(self, name, *flags, source=None, batch=None):
+    def job(self, name, *flags, source=None, batch=None, downscale=False):
         folder = self.work / name
         command = ["batch-image", *batch, "--"] if batch else ["image", source or self.image]
         log = self.run(self.cli, *command, "--model", "photo-fast", "--output", folder, *flags)
-        if "--ai-strength" in flags and flags[flags.index("--ai-strength") + 1] == "0":
+        if downscale:
+            require("未使用 AI 放大" in log and "Core ML · 推理" not in log, "直接缩小错误地启动了模型")
+        elif "--ai-strength" in flags and flags[flags.index("--ai-strength") + 1] == "0":
             require("Core ML · 推理" not in log, "原图插值误用网络")
         else:
             require("Core ML · 推理" in log, f"未命中真实 Core ML 推理 {log[-600:]}")
@@ -250,6 +271,23 @@ class Workflow:
                 {0, 103, 255} <= set(rgba[3::4]), "透明或半透明像素未保留")
         print("透明、半透明和不透明像素的 Alpha 全部一致，JPEG 透明回退 PNG")
 
+    def deep_alpha(self):
+        original = self.work / "透明低位.png"
+        levels = (0, 12345, 32789, 59127, 65535)
+        png(original, 201, 143, lambda x, y: (1000 + x*211, 357 + y*241, 60555 - x*162,
+                                           levels[min(4, x//40)]), alpha=True, depth=16)
+        flags = ["--crop", "free", "--crop-size", "0.94,0.88", "--format", "tiff"]
+        base = self.job("透明低位原图", *flags, "--ai-strength", "0", source=original)
+        treated = self.job("透明低位融合", *flags, "--pre-denoise", "standard", "--sharpen", "standard",
+                           "--grain", "89", "--ai-strength", "0.63", source=original)
+        def alpha(path):
+            rgba = self.pixels(path, "rgba64le")
+            require(len(rgba) == 378*252*8, "16 位透明图像尺寸错误")
+            return [a for _, _, _, a in struct.iter_unpack("<HHHH", rgba)]
+        first, second = alpha(base), alpha(treated)
+        require(first == second and set(levels) <= set(second), "16 位透明通道低位丢失或发生变化")
+        print(f"RGBA64 TIFF 的 {len(first)} 个 Alpha 与未调整插值相同，五档覆盖 {levels}")
+
     def fidelity(self):
         crop = ["--crop", "1:1", "--crop-focus", "0,1"]
         args = ["--format", "tiff", *crop]
@@ -258,7 +296,8 @@ class Workflow:
         require(len(reference) == 386*386*6, "P3 原图裁切尺寸不符")
         source_tags = self.tags(self.rotated)
         require(source_tags["GPSLatitude"] == 31.5 and source_tags["Orientation"] == 6, source_tags)
-        for orientation in [6, 8]:
+        adjusted = []
+        for orientation in range(1, 9):
             source = self.work / f"P3-{orientation}.tiff"
             data = dict(imageOutputFormat="tiff", model="photo-fast", scale=2, imageAIStrength=.68,
                         photoAdjustments=dict(preDenoise="standard", grainPercent=45, grainSeed=77, sharpen="standard",
@@ -274,6 +313,7 @@ class Workflow:
             require("手动保护区 1" in report and "Core ML · 推理" in report, report)
             path = next(output.glob("*.tif*"))
             values = self.pixels(path, "rgb48le")
+            adjusted.append(values)
             tags = self.tags(path)
             require((tags["ImageWidth"], tags["ImageHeight"]) == (386, 386) and
                     "P3" in tags["ProfileDescription"] and "16" in str(tags["BitsPerSample"]) and
@@ -302,6 +342,7 @@ class Workflow:
             stale = self.work / f"过期-{orientation}"
             self.run(self.tests, "--process-fidelity-fixture", source, recipe, stale, failure="源图片已改变")
             require(not list(stale.glob("*")), "过期选区生成了文件")
+        require(all(frame == adjusted[0] for frame in adjusted), "同一画面八种 EXIF 方向的 RGB48 不一致")
         common = [*args, "--pre-denoise", "standard", "--grain", "50", "--grain-seed", "33",
                   "--sharpen", "light", "--ai-strength", "0.43"]
         single = self.job("P3 单图", *common, source=self.rotated)
@@ -313,6 +354,72 @@ class Workflow:
             require(result == sample, f"{path.name} 与 EXIF 6 单张 16 位结果相差 {differences} 字节")
         require(any(value[0] % 257 for value in struct.iter_unpack("<H", sample)), "16 位 TIFF 仅有 8 位填充")
         print("真实 P3 融合单批一致，RGB48 SHA256", hashlib.sha256(sample).hexdigest())
+
+    def edges(self):
+        original = self.work / "整数边界.png"
+        png(original, 100, 150, rgb)
+        flags = ["--crop", "1:1", "--crop-focus", "0,1", "--ai-strength", "0"]
+        full = self.pixels(self.job("无框", *flags, "--grain", "100", "--sharpen", "standard", source=original))
+        base = self.pixels(self.job("未调整", *flags, source=original))
+        recipe = self.work / "整数边界.json"
+        # The first box ends at the crop's top, with no positive overlap.
+        def box(x, y, width, height):
+            return dict(id=str(uuid.uuid4()), x=x, y=y, width=width, height=height)
+        adjusted = dict(preDenoise="off", grainPercent=100, grainSeed=42, sharpen="standard",
+                        crop=dict(ratio="1:1", position="focus", x=0, y=1, width=.8, height=.8))
+        recipe.write_text(json.dumps(dict(model="photo-fast", scale=2, imageAIStrength=0,
+            photoAdjustments=adjusted, imageProtectionFeatherRadius=0, imageProtectionSelections=[dict(
+                input=original.as_uri(), sourceSHA256=hashlib.sha256(original.read_bytes()).hexdigest(),
+                rectangles=[box(0, 0, 1, 50/150), box(.29, .2, .26, .4)])])))
+        directory = self.work / "精确边缘"
+        report = self.run(self.tests, "--process-fidelity-fixture", original, recipe, directory)
+        require("手动保护区 1" in report, report)
+        result = self.pixels(next(directory.glob("*.png")))
+        expected = bytearray(full)
+        for y in range(80):
+            start, end = (y*200 + 58)*3, (y*200 + 110)*3
+            expected[start:end] = base[start:end]
+        diff = sum(a != b for a, b in zip(result, expected))
+        require(result == expected, f"保护交集应精确为 [58,110)×[0,80)，差异 {diff} 通道")
+        print("裁切外框与边界相切不参与，硬边保护内外 40000 像素逐通道准确")
+
+    def patch_alignment(self):
+        large = self.work / "窗口外原件.png"
+        png(large, 521, 387, rgb)
+        flags = ["--crop", "1:1", "--crop-focus", "1,1", "--grain", "78", "--grain-seed", "591",
+                 "--ai-strength", "0", "--pre-denoise", "light", "--sharpen", "standard"]
+        out = self.work / "边缘窗口"
+        log = self.run(self.cli, "compare", large, *flags, "--output", out)
+        require("左上 201,67 · 320×320" in log, log)
+        full = self.pixels(self.job("大图对照", "--scale", "4", *flags, source=large))
+        # Exclude the filter support at the patch boundary. The grain at
+        # every interior coordinate must be identical to the final export.
+        for side in ("left", "right"):
+            patch = self.pixels(next(out.glob(f"jgv-preview-*/{side}/*.png")))
+            require(len(patch) == 1280*1280*3 and len(full) == 1548*1548*3, "局部或全图尺寸错误")
+            for y in range(16, 1264):
+                start = ((y + 268)*1548 + 268 + 16)*3
+                row = patch[(y*1280+16)*3:(y*1280+1264)*3]
+                require(row == full[start:start+len(row)], f"{side} 局部预览与成品颗粒或滤镜错位，行 {y}")
+        print("大图右下局部与全图成品内部 1248×1248 像素完全一致")
+
+    def target_preview(self):
+        common = ["--format", "tiff", "--crop", "1:1", "--crop-focus", "0,1",
+                  "--grain", "51", "--pre-denoise", "light", "--sharpen", "standard"]
+        for name, flags, pixels in [("缩小", ["--width", "127"], 127),
+                                    ("插值", ["--scale", "2", "--ai-strength", "0"], 386)]:
+            dest = self.work / ("尺寸对比" + name)
+            self.run(self.cli, "compare", self.rotated, *common, *flags, "--output", dest)
+            full = self.job("尺寸成品" + name, *common, *flags, source=self.rotated, downscale=name == "缩小")
+            reference = self.pixels(full, "rgb48le")
+            require(len(reference) == pixels*pixels*6, "尺寸对照不符")
+            for side in ("left", "right"):
+                result = next(dest.glob(f"jgv-preview-*/{side}/*.tif*"))
+                values = self.pixels(result, "rgb48le")
+                tags = self.tags(result)
+                require(values == reference and "P3" in tags["ProfileDescription"] and "16" in str(tags["BitsPerSample"])
+                        and "ISO" not in tags and "GPSLatitude" not in tags, f"局部 {name} 位深、尺寸、隐私或成品像素不符")
+            print(f"局部 {name} {pixels}×{pixels}，两侧与正式 P3 RGB48 逐像素一致、无拍摄信息")
 
     def previews(self):
         parent = self.work / "局部比较"
@@ -338,6 +445,16 @@ class Workflow:
         right = self.pixels(next(normal.glob("jgv-preview-*/right/*.png")))
         require(len(left) == len(right) > 0 and left != right, "局部比较未应用两侧真实模型")
         print("照片调整双模型预览有效，右上焦点零强度两侧与成品逐像素一致")
+
+        selected = self.work / "指定模型预览"
+        flags = ["--crop", "4:3", "--crop-focus", "0,1", "--scale", "2", "--pre-denoise", "standard",
+                 "--ai-strength", "0.68", "--sharpen", "light", "--grain", "59", "--grain-seed", "128"]
+        info = self.run(self.cli, "compare", self.image, "--model", "photo-fast", *flags, "--output", selected)
+        require("左侧 照片快速" in info and "局部输出 512×384" in info, info)
+        preview = self.pixels(next(selected.glob("jgv-preview-*/left/*.png")))
+        full = self.pixels(self.job("指定模型成品", *flags))
+        require(preview == full, "指定照片模型的预览像素与完整保留区域成品不同")
+        print("指定 SPAN 2× 真实模型和全部照片调整，预览左侧与成品 512×384 逐像素一致")
 
     def defaults(self):
         self.env["JGV_PHOTO_PROFILE"] = "1"
@@ -380,9 +497,11 @@ class Workflow:
         for flags, expected in cases:
             self.run(self.cli, "image", self.image, *flags, "--output", out, failure=expected)
         self.run(self.cli, "compare", self.image, "--grain", "200", "--output", out, failure="--grain")
+        self.run(self.cli, "compare", self.image, "--scale", "2", "--width", "20", "--output", out, failure="自定义尺寸")
+        self.run(self.cli, "compare", self.image, "--format", "jpeg", "--output", out, failure="--format")
         self.run(self.cli, "video-upscale", self.image, "--crop", "1:1", "--output", out, failure="静态图片")
         require(not list(out.glob("*")), "非法配方留下文件")
-        print(f"异常参数 {len(cases)+2} 例均被拒绝")
+        print(f"异常参数 {len(cases)+4} 例均被拒绝")
         animation = self.work / "动图.gif"
         self.run("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=4:duration=1",
                  animation)
@@ -394,6 +513,47 @@ class Workflow:
         self.run(self.cli, "image", large, "--model", "photo-fast", "--pre-denoise", "standard", "--crop", "3:2",
                  "--sharpen", "standard", "--grain", "75", "--output", dest, cancel=dest, timeout=15)
         require(not list(dest.glob("*")), "取消后残留成品或暂存文件")
+        self.env["JGV_PHOTO_PROFILE"] = "1"
+        try:
+            for stage in ("beforePhotoCleanup", "beforePhotoFinish"):
+                self.run(self.cli, "image", large, "--model", "photo-fast", "--pre-denoise", "standard", "--crop", "3:2",
+                         "--sharpen", "standard", "--grain", "75", "--output", dest, cancel_stage=stage, timeout=90)
+                require(not list(dest.glob("*")), f"{stage} 取消后残留成品或暂存文件")
+        finally:
+            self.env.pop("JGV_PHOTO_PROFILE")
+
+    def camera(self, source):
+        tags = self.tags(source)
+        require((tags["ImageWidth"], tags["ImageHeight"]) == (6048, 4032), "需要 6048×4032 的相机 JPEG")
+        sample = self.work / "相机原片.jpg"
+        shutil.copyfile(source, sample)
+        directory = self.work / "大图"
+        timing = self.work / "camera-time.txt"
+        self.env["JGV_PHOTO_PROFILE"] = "1"
+        log = self.run("/usr/bin/time", "-l", "-o", timing, self.cli, "image", sample, "--model", "photo-fast",
+                       "--format", "tiff", "--scale", "2", "--crop", "3:2", "--crop-focus", "1,0",
+                       "--grain", "72", "--pre-denoise", "standard", "--sharpen", "standard",
+                       "--grain-seed", "3209", "--ai-strength", "0.63", "--output", directory, timeout=300)
+        outputs = list(directory.glob("*.tif*"))
+        require(len(outputs) == 1 and "Core ML · 推理" in log and "保真融合完成" in log and
+                "质量闸门 结构" in log and not list(directory.glob(".jgv-*")), "相机大图缺少真实阶段或清理失败")
+        tags = self.tags(outputs[0])
+        require((tags["ImageWidth"], tags["ImageHeight"]) == (12096, 8064) and
+                "16" in str(tags["BitsPerSample"]) and "GPSLatitude" not in tags, "相机成品规格或隐私保护错误")
+        audit = self.run(self.cli, "audit-image", sample, outputs[0], "--scale", "2", "--engine", "faithful", timeout=140)
+        require("图片质量审计通过" in audit, "相机成品独立审计失败")
+        print(audit.strip())
+        stats = timing.read_text()
+        rss = int(re.search(r"(\d+)\s+maximum resident set size", stats)[1])
+        peak = int(re.search(r"(\d+)\s+peak memory footprint", stats)[1])
+        bound = 32*12096*8064 + (512 << 20)
+        for key in ["photoCleanup", "photoFinish", "total"]:
+            values = re.findall(rf"JGV_PROFILE {key} ([\de+.-]+) (\d+) (\d+)", log)
+            require(len(values) == 1 and float(values[0][0]) > 0, f"阶段缺失 {key}")
+            print(key, "秒、常驻与物理水位", values[0])
+        print("24 MP → 12096×8064 TIFF", outputs[0].stat().st_size, "字节，", stats.splitlines()[0].strip(),
+              f"RSS {rss}，物理占用峰值 {peak}，上限 {bound}")
+        require(0 < max(rss, peak) <= bound, "全部调整的大图超过保真内存预算")
 
     def build_native(self):
         debug = ROOT / ".build/debug"
@@ -402,8 +562,15 @@ class Workflow:
         require(len(matches) == 1 and (debug / "JiGuangVisionCore.o").is_file(), "请先执行严格 Debug 构建")
         objects = matches[0].parent
         binary = self.work / "PhotoWindowTests"
+        package = re.sub(r"[^a-z0-9_]", "_", ROOT.name.lower())
+        pif = ROOT / ".build/manifest.pif"
+        if pif.exists():
+            for item in json.loads(pif.read_text()):
+                for config in item["contents"].get("buildConfigurations", []):
+                    package = config.get("buildSettings", {}).get("SWIFT_PACKAGE_NAME", package)
         self.run("xcrun", "swiftc", "-j", "2", "-parse-as-library", "-module-name", "PhotoWindowHarness",
-                 "-swift-version", "6", "-strict-concurrency=complete", "-warnings-as-errors",
+                 "-package-name", package, "-target", f"{platform.machine()}-apple-macosx13.0",
+                 "-swift-version", "6", "-strict-concurrency=complete", "-warn-concurrency", "-warnings-as-errors",
                  "-I", debug, "-I", objects, "-Xfrontend", "-entry-point-function-name", "-Xfrontend", "PhotoMain",
                  "-Xlinker", "-e", "-Xlinker", "_PhotoMain", ROOT / "scripts/photo-window-test.swift",
                  debug / "JiGuangVisionCore.o", *sorted(objects.glob("*.o")), "-o", binary, timeout=110)
@@ -421,6 +588,7 @@ def main():
     group.add_argument("--native", action="store_true")
     group.add_argument("--build-native", action="store_true")
     group.add_argument("--only-defaults", action="store_true")
+    group.add_argument("--camera-photo", type=Path, help="单独实测本地 6048×4032 相机 JPEG 的全部照片调整和内存峰值")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="photo-tests-", dir=ROOT / ".build") as temporary:
         suite = Workflow(args, Path(temporary).resolve())
@@ -428,6 +596,9 @@ def main():
             suite.build_native()
             return
         suite.setup()
+        if args.camera_photo:
+            suite.camera(args.camera_photo)
+            return
         if args.native:
             require(NATIVE.is_file(), "请先运行 --build-native")
             print(suite.run(NATIVE, suite.image, suite.rotated, timeout=160))
@@ -437,8 +608,8 @@ def main():
             print("默认配置对照通过" if not suite.baseline else f"旧版本像素对照通过 {suite.baseline}")
             return
         failures = []
-        for test in [suite.defaults, suite.levels, suite.crop, suite.consistency,
-                     suite.fidelity, suite.previews, suite.invalid_and_cancel]:
+        for test in [suite.defaults, suite.levels, suite.crop, suite.consistency, suite.deep_alpha, suite.fidelity,
+                     suite.edges, suite.previews, suite.patch_alignment, suite.target_preview, suite.invalid_and_cancel]:
             try:
                 test()
             except (RuntimeError, OSError, subprocess.TimeoutExpired, StopIteration, KeyError) as error:
