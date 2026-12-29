@@ -79,6 +79,9 @@ struct WorkspaceMediaTests {
         precondition(decoded.pixelWidth == 4200 && decoded.pixelHeight == 2400 && decoded.hasAlpha)
         let thumbnail = try await loader.load(large, maximumPixel: 256)
         precondition(max(thumbnail.image.width, thumbnail.image.height) <= 256)
+        precondition(loader.cachedMedia(for: large)?.image === decoded.image)
+        precondition(loader.cachedMedia(for: large, maximumPixel: 256)?.image === thumbnail.image)
+        precondition(loader.cachedMedia(for: large, maximumPixel: 512) == nil)
         let rotated = try fixture("rotated.tiff", width: 120, height: 80, orientation: 6)
         let rotation = try await loader.load(rotated)
         precondition(rotation.pixelWidth == 80 && rotation.pixelHeight == 120)
@@ -113,6 +116,8 @@ struct WorkspaceMediaTests {
         precondition(replacementAttributes[.size] as! Int == attributes[.size] as! Int)
         try FileManager.default.setAttributes([.modificationDate: timestamp], ofItemAtPath: replacement.path)
         _ = try FileManager.default.replaceItemAt(mutable, withItemAt: replacement, options: .usingNewMetadataOnly)
+        precondition(loader.cachedMedia(for: mutable) == nil)
+        precondition(loader.cachedMedia(for: mutable, maximumPixel: 256) == nil)
         let replaced = try await loader.load(mutable)
         precondition(replaced.pixelWidth == 120 && replaced.pixelHeight == 320, "Atomic replacement must invalidate both preview sizes")
         let replacementThumbnail = try await loader.load(mutable, maximumPixel: 256)
@@ -223,11 +228,13 @@ struct WorkspaceMediaTests {
         // Continuation resumption can precede the worker's final bookkeeping by one turn.
         for _ in 0..<100 where loader.diagnostics.activeDecodes > 0 { try await Task.sleep(nanoseconds: 1_000_000) }
         precondition(loader.diagnostics.activeDecodes == 0)
-        precondition(loader.diagnostics.peakDecodes == 2)
+        let workerLimit = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
+        precondition(loader.diagnostics.peakDecodes == workerLimit)
         precondition(loader.cachedByteCount <= 96 * 1024 * 1024)
 
         // Simulate only the service's response; never induce pressure in the user's system.
         loader.setCacheConstrained(true)
+        precondition(loader.cachedMedia(for: large) == nil)
         precondition(loader.cachedByteCount == 0)
         _ = try await loader.load(large)
         precondition(loader.cachedByteCount == 0, "A constrained cache must not refill")

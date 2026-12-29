@@ -185,9 +185,8 @@ extension AppModel {
             guard let self else { return }
             var finishedWithFailures: Bool?
             do {
-                let sourceSizes = await Task.detached {
-                    selectedMode.expectsImages ? inputs.map { ComparisonImagePipeline.pixelSize(at: $0) } : []
-                }.value
+                let sourceSizes = selectedMode.expectsImages
+                    ? try await WorkspaceImageMetadata.shared.sourceSizes(for: inputs) : [:]
                 let report = try await processor.processQueue(
                     queue,
                     mode: selectedMode,
@@ -229,7 +228,7 @@ extension AppModel {
                 if selectedMode.expectsImages {
                     let results = await Task.detached {
                         report.completions.map { completion in
-                            let source = inputs.firstIndex(of: completion.input).flatMap { sourceSizes[$0] }
+                            let source = sourceSizes[completion.input]
                                 ?? ComparisonImagePipeline.pixelSize(at: completion.input)
                             let region = source.map {
                                 ImageTargetPlan.plan(sourceWidth: $0.width, sourceHeight: $0.height,
@@ -445,8 +444,8 @@ extension AppModel {
     func cancelCompletionAction() {
         completionActionTask?.cancel()
         completionActionTask = nil
-        completionActionRemainingSeconds = 0
-        pendingCompletionAction = .none
+        if completionActionRemainingSeconds != 0 { completionActionRemainingSeconds = 0 }
+        if pendingCompletionAction != .none { pendingCompletionAction = .none }
     }
 
     func togglePause() {

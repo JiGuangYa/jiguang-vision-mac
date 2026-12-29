@@ -247,6 +247,7 @@ final class JiGuangApplicationDelegate: NSResponder, NSApplicationDelegate, NSUs
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        model?.flushPendingSettingsSave()
         updateController?.installReadyUpdateOnQuit()
         instanceLease.release()
     }

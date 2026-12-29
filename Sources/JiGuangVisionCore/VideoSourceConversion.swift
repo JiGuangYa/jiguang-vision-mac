@@ -612,15 +612,36 @@ extension MediaProcessor {
             throw ProcessorError.missingTools("缺少 FFmpeg/FFprobe")
         }
         let probe = try await probe(input, ffprobe: ffprobe)
+        try Self.validateVideoInput(probe, handling: handling, planned: planned)
+        let fieldOrder = handling.deinterlace == .automatic
+            ? try await detectedFieldOrder(input, probe: probe, ffmpeg: ffmpeg) : nil
+        return Self.videoInputInspection(probe: probe, fieldOrder: fieldOrder, handling: handling,
+                                         containerSettings: containerSettings, slowMotion: slowMotion, cutsRange: cutsRange)
+    }
+
+    // The inspector can reuse source metadata when only the output recipe changes.
+    package static func validateVideoInput(
+        _ probe: MediaProbe,
+        handling: VideoInputHandling,
+        planned: (mode: TaskMode, options: ProcessingOptions)?
+    ) throws {
         if let issue = handling.rejection(of: probe.source) { throw ProcessorError.invalidMedia(issue) }
         if let planned, let issue = handling.keepRejection(of: probe.source.color, mode: planned.mode, options: planned.options) {
             throw ProcessorError.invalidMedia(issue)
         }
-        let fieldOrder = handling.deinterlace == .automatic
-            ? try await detectedFieldOrder(input, probe: probe, ffmpeg: ffmpeg) : nil
+    }
+
+    package static func videoInputInspection(
+        probe: MediaProbe,
+        fieldOrder: VideoFieldOrder?,
+        handling: VideoInputHandling,
+        containerSettings: VideoContainerSettings,
+        slowMotion: Bool,
+        cutsRange: Bool
+    ) -> VideoInputInspection {
         let keepsSubtitles = containerSettings.preserveSubtitles && !slowMotion
         return VideoInputInspection(
-            conversions: probe.source.conversionSummaries(fieldOrder: fieldOrder, handling: handling)
+            conversions: probe.source.conversionSummaries(fieldOrder: handling.deinterlace == .automatic ? fieldOrder : nil, handling: handling)
             + (handling.cleanupSummary().map { [$0] } ?? [])
             + (cutsRange && keepsSubtitles ? Self.uncutSubtitleNotices(probe.subtitleTracks) : [])
             + VideoContainerPlan.preflightMessages(

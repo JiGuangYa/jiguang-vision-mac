@@ -1,6 +1,35 @@
 import JiGuangVisionCore
 import SwiftUI
 
+private struct ProcessingTimeLabel: View {
+    let timing: ProcessingTimeEstimate.Snapshot
+
+    private func duration(_ seconds: Double) -> String {
+        guard let total = Int(exactly: seconds.rounded(.down)) else { return "—" }
+        if total >= 3600 { return String(format: "%lld:%02lld:%02lld", total / 3600, total / 60 % 60, total % 60) }
+        return String(format: "%02lld:%02lld", total / 60, total % 60)
+    }
+
+    var body: some View {
+        let elapsed = "已用 \(duration(timing.elapsed))"
+        let detail = timing.remaining.map { "\(elapsed) · 预计剩余约 \(duration($0))" } ?? elapsed
+        ViewThatFits(in: .horizontal) {
+            Text(detail).fixedSize()
+            if let remaining = timing.remaining {
+                Text("剩余约 \(duration(remaining))")
+            } else {
+                Text(elapsed)
+            }
+        }
+        .font(.caption.monospacedDigit())
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(detail)
+        .help(detail)
+    }
+}
+
 struct ProcessingProgressHeader: View {
     @ObservedObject var live: LiveProgress
     let hasFailures: Bool
@@ -17,6 +46,10 @@ struct ProcessingProgressHeader: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                         .accessibilityIdentifier("processing.stageDetail")
+                    if let timing = live.timing {
+                        ProcessingTimeLabel(timing: timing)
+                            .accessibilityIdentifier("processing.time")
+                    }
                 }
                 Spacer()
                 Text(live.progress, format: .percent.precision(.fractionLength(0)))
@@ -53,6 +86,11 @@ struct ProcessingActionStatus: View {
                 .accessibilityValue(Text(String(format: "%.0f%%", live.progress * 100)))
                 .accessibilityHint(live.stageDetail)
                 .accessibilityIdentifier("processing.actionProgress")
+            if let timing = live.timing {
+                ProcessingTimeLabel(timing: timing)
+                    .frame(maxWidth: 300, alignment: .leading)
+                    .accessibilityIdentifier("processing.actionTime")
+            }
         }
     }
 }
@@ -120,7 +158,7 @@ struct CompletedOutputsList: View, Equatable {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        LazyVStack(spacing: 0) {
             ForEach(completedOutputs, id: \.self) { output in
                 VStack(spacing: 0) {
                     HStack(spacing: 9) {
@@ -165,7 +203,7 @@ struct FailedItemsList: View, Equatable {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        LazyVStack(spacing: 0) {
             ForEach(Array(failedItems.enumerated()), id: \.element.input) { index, failure in
                 VStack(spacing: 0) {
                     HStack(alignment: .top, spacing: 9) {

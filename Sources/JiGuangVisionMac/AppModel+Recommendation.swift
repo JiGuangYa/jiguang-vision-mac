@@ -31,45 +31,36 @@ extension AppModel {
     func dismissModelRecommendation() {
         recommendationTask?.cancel()
         recommendationTask = nil
-        isAnalyzingRecommendation = false
-        recommendationDismissed = true
+        if !recommendationDismissed { recommendationDismissed = true }
+        if isAnalyzingRecommendation { isAnalyzingRecommendation = false }
     }
 
-    func invalidateModelRecommendation() {
+    func invalidateModelRecommendation(analyzing: Bool = false) {
         recommendationTask?.cancel()
         recommendationTask = nil
         recommendationGeneration += 1
         recommendationSourceRevision = nil
-        modelRecommendation = nil
-        isAnalyzingRecommendation = false
-        recommendationDismissed = false
-        recommendationWasApplied = false
+        if modelRecommendation != nil { modelRecommendation = nil }
+        if isAnalyzingRecommendation != analyzing { isAnalyzingRecommendation = analyzing }
+        if recommendationDismissed { recommendationDismissed = false }
+        if recommendationWasApplied { recommendationWasApplied = false }
         previousModelBeforeRecommendation = nil
     }
 
     func refreshModelRecommendation() {
-        invalidateModelRecommendation()
+        guard !isTaskConfigurationFrozen, !isProcessing, mode.performsUpscale,
+              !usesGenerativeImageEngine, !selectedFiles.isEmpty,
+              let input = browsingURL ?? selectedFiles.first else {
+            invalidateModelRecommendation()
+            return
+        }
+
+        invalidateModelRecommendation(analyzing: true)
         let generation = recommendationGeneration
-
-        guard !isTaskConfigurationFrozen, !isProcessing else {
-            isAnalyzingRecommendation = false
-            modelRecommendation = nil
-            return
-        }
-
-        guard mode.performsUpscale,
-              !options.usesGenerativeImageEngine(for: mode),
-              !selectedFiles.isEmpty else {
-            isAnalyzingRecommendation = false
-            modelRecommendation = nil
-            return
-        }
-
-        isAnalyzingRecommendation = true
-        modelRecommendation = nil
-        guard let input = browsingURL ?? selectedFiles.first else { isAnalyzingRecommendation = false; return }
         let expectsImages = mode.expectsImages
         recommendationTask = Task { [weak self] in
+            // Skip transient selections before starting a non-cancellable Vision analysis.
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
             var result = await WorkspaceRecommendationService.shared.analyze(input, expectsImages: expectsImages)
             guard let self, !Task.isCancelled, generation == self.recommendationGeneration else { return }
             // If newer decoded pixels won a race with an older analysis,
@@ -85,9 +76,9 @@ extension AppModel {
                 self.workspacePreviewSourceRevision == nil || self.workspacePreviewSourceRevision == result?.sourceRevision
             if self.unavailableWorkspacePreviewInput != input, matchesCanvas {
                 self.recommendationSourceRevision = result?.sourceRevision
-                self.modelRecommendation = result?.decision
+                if self.modelRecommendation != result?.decision { self.modelRecommendation = result?.decision }
             }
-            self.isAnalyzingRecommendation = false
+            if self.isAnalyzingRecommendation { self.isAnalyzingRecommendation = false }
             self.recommendationTask = nil
         }
     }

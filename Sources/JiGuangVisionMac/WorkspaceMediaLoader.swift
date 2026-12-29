@@ -82,14 +82,13 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
     private let workers: OperationQueue = {
         let queue = OperationQueue()
         queue.name = "JiGuang.WorkspacePreview"
-        queue.maxConcurrentOperationCount = 2
+        queue.maxConcurrentOperationCount = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
         queue.qualityOfService = .userInitiated
         return queue
     }()
     private let lock = NSLock()
     private struct CacheKey: Hashable {
         let path: String
-        let revision: WorkspaceSourceRevision
         let limit: Int
     }
     private struct Entry { let media: WorkspaceMedia; let cost: Int; var accessed: UInt64 }
@@ -158,6 +157,14 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
 
     private struct Moment { let firstPicture: Double; let time: Double }
 
+    /// A miss never stats the file on the caller. A hit only needs one fresh
+    /// stat (outside the cache lock), never an ImageIO or AVFoundation decode.
+    func cachedMedia(for url: URL, maximumPixel: Int = 2048) -> WorkspaceMedia? {
+        let key = CacheKey(path: url.standardizedFileURL.path, limit: min(2048, max(1, maximumPixel)))
+        guard lock.withLock({ cache[key] != nil }), let revision = try? WorkspaceSourceRevision(url) else { return nil }
+        return cached(key, revision: revision)
+    }
+
     func load(_ url: URL, maximumPixel: Int = 2048, retry: Bool = false) async throws -> WorkspaceMedia {
         try await load(url, maximumPixel: maximumPixel, retry: retry, moment: nil)
     }
@@ -170,8 +177,9 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
                 let operation = BlockOperation {
                     do {
                         try cancellation.check()
-                        let key = CacheKey(path: url.standardizedFileURL.path, revision: try WorkspaceSourceRevision(url), limit: limit)
-                        if !retry, moment == nil, let media = self.cached(key) {
+                        let key = CacheKey(path: url.standardizedFileURL.path, limit: limit)
+                        let revision = try WorkspaceSourceRevision(url)
+                        if !retry, moment == nil, let media = self.cached(key, revision: revision) {
                             try cancellation.check()
                             continuation.resume(returning: media)
                             return
@@ -180,10 +188,10 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
                         defer { self.endDecode() }
                         let type = UTType(filenameExtension: url.pathExtension)
                         let media = type?.conforms(to: .movie) == true
-                            ? try Self.video(url, moment: moment, limit: limit, revision: key.revision, cancellation: cancellation)
-                            : try Self.picture(url, limit: limit, revision: key.revision)
+                            ? try Self.video(url, moment: moment, limit: limit, revision: revision, cancellation: cancellation)
+                            : try Self.picture(url, limit: limit, revision: revision)
                         try cancellation.check()
-                        guard try WorkspaceSourceRevision(url) == key.revision else { throw WorkspaceMediaError.sourceChanged }
+                        guard try WorkspaceSourceRevision(url) == revision else { throw WorkspaceMediaError.sourceChanged }
                         if moment == nil { self.insert(media, key: key, generation: generation) }
                         continuation.resume(returning: media)
                     } catch { continuation.resume(throwing: error) }
@@ -195,9 +203,9 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
         } onCancel: { cancellation.cancel() }
     }
 
-    private func cached(_ key: CacheKey) -> WorkspaceMedia? {
+    private func cached(_ key: CacheKey, revision: WorkspaceSourceRevision) -> WorkspaceMedia? {
         lock.lock(); defer { lock.unlock() }
-        guard var entry = cache[key] else { return nil }
+        guard var entry = cache[key], entry.media.sourceRevision == revision else { return nil }
         clock += 1; entry.accessed = clock; cache[key] = entry
         return entry.media
     }
@@ -218,7 +226,7 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
         guard bytes <= budget else { return }
         // Retain both preview sizes for this version, not abandoned versions
         // of an edited source that would needlessly displace other queue rows.
-        for stale in cache.keys.filter({ $0.path == key.path && $0.revision != key.revision }) {
+        for stale in cache.keys.filter({ $0.path == key.path && cache[$0]?.media.sourceRevision != media.sourceRevision }) {
             if let old = cache.removeValue(forKey: stale) { cost -= old.cost }
         }
         if let old = cache.removeValue(forKey: key) { cost -= old.cost }
