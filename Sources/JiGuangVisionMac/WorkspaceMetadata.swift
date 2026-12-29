@@ -64,8 +64,7 @@ actor WorkspaceImageMetadata {
     private var pictures = SourceCache<Picture>(capacity: 512)
 
     // Observe actual lookups in the isolated GUI test. Never log source names.
-    private let smokeCounts = ProcessInfo.processInfo.environment["JGV_UI_SMOKE_TEST_ROOT"]
-        .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).appendingPathComponent("image-cache-counts") }
+    private let smokeCounts = GUISmokeSession.current?.cacheCountsURL
     private var reads = 0
     private var hits = 0
 

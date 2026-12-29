@@ -19,7 +19,14 @@ private enum WorkspaceWorkflowTest {
                   environment["CFFIXED_USER_HOME"] == path, environment["HOME"] == path,
                   environment["JGV_DISABLE_UPDATES"] == "1" else { throw Failure("需要隔离家目录并禁用更新") }
             let root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+            for kind: FileManager.SearchPathDirectory in [.applicationSupportDirectory, .cachesDirectory] {
+                guard let url = FileManager.default.urls(for: kind, in: .userDomainMask).first,
+                      url.resolvingSymlinksInPath().path.hasPrefix(root.resolvingSymlinksInPath().path + "/") else {
+                    throw Failure("系统用户目录未隔离")
+                }
+            }
             _ = NSApplication.shared.setActivationPolicy(.prohibited)
+            try verifyPasteboardSelection(root: path)
             let model = AppModel()
             guard model.processInstanceLease.isHeld else { throw Failure("隔离实例锁未获得") }
             if environment["JGV_DISABLE_COREML_UPSCALE"] == "1" {
@@ -32,6 +39,24 @@ private enum WorkspaceWorkflowTest {
             FileHandle.standardError.write(Data("工作台流程验收失败：\(error)\n".utf8))
             exit(1)
         }
+    }
+
+    private static func verifyPasteboardSelection(root: String) throws {
+        let token = UUID().uuidString
+        let prefix = "--jgv-ui-smoke-token="
+        let valid = prefix + token.lowercased()
+        let invalid = [
+            [], [prefix], [prefix + "invalid"], [valid, valid],
+            [prefix + "11111111-1111-1111-8111-111111111111"],
+            [prefix + "11111111-1111-4111-C111-111111111111"],
+        ]
+        guard [nil, "", "  ", "/", "relative"].allSatisfy({ GUISmokeSession(root: $0, arguments: [valid]) == nil }),
+              invalid.allSatisfy({ GUISmokeSession(root: root, arguments: $0) == nil }),
+              GUISmokeSession(root: root, arguments: [valid])?.diagnosticPasteboardName
+                == "com.jiguang.visionmac.diagnostics." + token else {
+            throw Failure("诊断剪贴板隔离条件有误")
+        }
+        print("通过：仅测试根目录与唯一合法 UUIDv4 参数同时存在时选择专属剪贴板")
     }
 
     private static func wait(
@@ -56,7 +81,7 @@ private enum WorkspaceWorkflowTest {
 
     private static func verifyPhoto(_ model: AppModel, root: URL) async throws {
         let camera = root.appendingPathComponent("camera.png")
-        let counts = root.appendingPathComponent("image-cache-counts")
+        guard let counts = GUISmokeSession.current?.cacheCountsURL else { throw Failure("缺少测试令牌") }
         model.openExternalURLs([camera])
         try await wait(model, "大图估时") { model.imageUpscaleEstimate?.suggestsFastModel == true }
         guard let before = model.imageUpscaleEstimate, before.inputMegapixels == 24.385536,

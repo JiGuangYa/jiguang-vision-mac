@@ -58,7 +58,7 @@ owns_test_process() {
   [[ "$candidate_pid" =~ ^[0-9]+$ ]] || return 1
   (( candidate_pid > 1 )) || return 1
   process_uid="$(ps -p "$candidate_pid" -o uid= 2>/dev/null | tr -d '[:space:]')"
-  process_command="$(ps -p "$candidate_pid" -o command= 2>/dev/null || true)"
+  process_command="$(ps -ww -p "$candidate_pid" -o command= 2>/dev/null || true)"
   [[ "$process_uid" == "$current_uid" ]] || return 1
   [[ "$process_command" == "$app_executable "* || "$process_command" == "/private$app_executable "* ]] || return 1
   [[ "$process_command" == *"--jgv-ui-smoke-token=$test_token"* ]]
@@ -131,8 +131,8 @@ cleanup() {
   fi
 
   unregister_temporary_app
-  if [[ -n "$test_token" && -n "${TMPDIR:-}" ]]; then
-    rmdir "$TMPDIR/com.jiguang.visionmac.smoke-$test_token.savedState" 2>/dev/null || true
+  if [[ -n "$test_token" ]]; then
+    rmdir "$test_parent/com.jiguang.visionmac.smoke-$test_token.savedState" 2>/dev/null || true
   fi
 
   if [[ "$exit_status" != "0" && "${JGV_UI_SMOKE_KEEP_FAILURE:-0}" == "1" ]]; then
@@ -545,6 +545,15 @@ func runSmokeTest(coreML: Bool) -> Int32 {
     }
 
     let stateRoot = testHome + (coreML ? "/coreml-state" : "/ncnn-state")
+    for kind: FileManager.SearchPathDirectory in [.applicationSupportDirectory, .cachesDirectory] {
+        guard let directory = FileManager.default.urls(for: kind, in: .userDomainMask).first,
+              directory.resolvingSymlinksInPath().path.hasPrefix(
+                URL(fileURLWithPath: isolatedHome).resolvingSymlinksInPath().path + "/"
+              ) else {
+            fputs("界面冒烟测试失败：系统未使用隔离家目录\n", stderr)
+            return 1
+        }
+    }
     let isolatedEnvironment = [
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
         "HOME": isolatedHome,
@@ -901,7 +910,7 @@ func runSmokeTest(coreML: Bool) -> Int32 {
     func verifyCoreML() throws {
         let camera = goodInput.deletingLastPathComponent().appendingPathComponent("coreml/camera.png")
         let output = camera.deletingLastPathComponent().appendingPathComponent("JiGuang Vision Output/camera-AI-2x.png")
-        let counts = URL(fileURLWithPath: stateRoot).appendingPathComponent("image-cache-counts")
+        let counts = URL(fileURLWithPath: stateRoot).appendingPathComponent("image-cache-counts-\(token.uuidString)")
         func cache() -> (reads: Int, hits: Int) {
             let values = (try? String(contentsOf: counts, encoding: .utf8))?.split(separator: " ").compactMap { Int($0) }
             guard let values, values.count == 2 else { return (-1, -1) }
@@ -1385,6 +1394,9 @@ func runSmokeTest(coreML: Bool) -> Int32 {
             find(root, identifier: "processing.copyLog") != nil
                 && find(root, identifier: "processing.copyFullLog") != nil
         }
+        guard FileManager.default.fileExists(atPath: stateRoot + "/image-cache-counts-" + token.uuidString) else {
+            throw SmokeFailure.message("测试应用未确认本轮专属剪贴板，已停止复制")
+        }
         let pasteboard = NSPasteboard(name: .init("com.jiguang.visionmac.diagnostics.\(token.uuidString)"))
         defer { pasteboard.releaseGlobally() }
         try press("processing.copyLog")
@@ -1415,6 +1427,24 @@ func runSmokeTest(coreML: Bool) -> Int32 {
         guard pasteboard.string(forType: .string) == redactedClipboard else {
             throw SmokeFailure.message("取消完整日志复制后仍改写了测试剪贴板")
         }
+        try press("processing.copyFullLog")
+        try waitFor("再次显示完整日志确认框", application: application) {
+            find(root, role: kAXButtonRole as String, name: "复制完整日志") != nil
+        }
+        guard let confirmCopy = find(root, role: kAXButtonRole as String, name: "复制完整日志") else {
+            throw SmokeFailure.message("找不到完整日志确认按钮")
+        }
+        try press(confirmCopy, description: "确认复制测试日志")
+        try waitFor("完整日志仅写入本轮专属剪贴板", application: application) {
+            guard let raw = pasteboard.string(forType: .string) else { return false }
+            return raw != redactedClipboard && raw.contains("broken.png")
+                && find(root, role: kAXButtonRole as String, name: "好") != nil
+        }
+        guard let dismissFullCopy = find(root, role: kAXButtonRole as String, name: "好") else {
+            throw SmokeFailure.message("找不到完整复制完成提示")
+        }
+        try press(dismissFullCopy, description: "关闭完整复制提示")
+        print("专属剪贴板通过：脱敏、取消确认后保持原值、确认后写入夹具原始日志")
         try require("processing.start", label: "仅重试失败 1 项", enabled: true)
         try requireRemoval("broken.png", enabled: true)
         guard FileManager.default.fileExists(atPath: goodOutput.path),

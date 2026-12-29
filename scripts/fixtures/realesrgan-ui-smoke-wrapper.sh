@@ -4,6 +4,13 @@ set -euo pipefail
 wrapper_dir="$(cd "$(dirname "$0")" && pwd)"
 real_tool="$wrapper_dir/realesrgan-ncnn-vulkan.real"
 arguments=" $* "
+owner_pid="$PPID"
+
+wait_for_smoke_gate() {
+  (( SECONDS < 180 )) || exit 124
+  kill -0 "$owner_pid" 2>/dev/null || exit 143
+  sleep 0.05
+}
 
 if [[ -n "${JGV_UI_SMOKE_NCNN_LOG:-}" ]]; then
   [[ "${JGV_DISABLE_COREML_UPSCALE:-}" == "1" ]] || {
@@ -26,8 +33,7 @@ if [[ -n "${JGV_UI_SMOKE_PREVIEW_RELEASE:-}" && ( "$arguments" == *"/jgv-preview
   printf 'ready' > "${JGV_UI_SMOKE_PREVIEW_READY:?}"
   trap 'exit 143' TERM INT
   while [[ ! -f "$JGV_UI_SMOKE_PREVIEW_RELEASE" ]]; do
-    (( SECONDS < 180 )) || exit 124
-    sleep 0.05
+    wait_for_smoke_gate
   done
 fi
 
@@ -49,8 +55,7 @@ if [[ "$arguments" == *"cancel-slow"* ]]; then
   printf 'ready' > "$ready_file"
   trap 'exit 143' TERM INT
   while [[ ! -f "$release_file" ]]; do
-    (( SECONDS < 180 )) || exit 124
-    sleep 0.05
+    wait_for_smoke_gate
   done
 fi
 
@@ -65,8 +70,7 @@ if [[ -n "${JGV_UI_SMOKE_COMPLETION_GATE:-}" && -f "$JGV_UI_SMOKE_COMPLETION_GAT
   printf 'ready' > "${JGV_UI_SMOKE_COMPLETION_GATE}.ready"
   trap 'exit 143' TERM INT
   while [[ -f "$JGV_UI_SMOKE_COMPLETION_GATE" ]]; do
-    (( SECONDS < 180 )) || exit 124
-    sleep 0.05
+    wait_for_smoke_gate
   done
 fi
 

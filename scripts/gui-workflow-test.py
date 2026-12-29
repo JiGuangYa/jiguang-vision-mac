@@ -2,13 +2,13 @@
 """Non-AX AppModel integration test. Run under the external GPU lock."""
 
 import json
-import os
 from pathlib import Path
 import platform
 import shutil
 import subprocess
 import sys
 import tempfile
+from uuid import uuid4
 
 SCRIPTS = Path(__file__).resolve().parent
 PROJECT = SCRIPTS.parent
@@ -49,6 +49,10 @@ def build_driver(root):
 
 
 def run(root):
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        raise RuntimeError("需要本地 ffmpeg 和 ffprobe")
     build_driver(root)
     resources = root / "resources"
     tools = resources / "tools"
@@ -62,12 +66,13 @@ def run(root):
     for name in ("realesrgan-x4plus", "span-photo-x2"):
         directory = f"coreml/{name}.mlmodelc"
         shutil.copytree(vendor / "models" / directory, models / directory)
-    shutil.copy2(shutil.which("ffprobe"), tools / "ffprobe.real")
+    shutil.copy2(ffprobe, tools / "ffprobe.real")
+    shutil.copy2(ffmpeg, tools / "ffmpeg")
     shutil.copy2(SCRIPTS / "fixtures/ffprobe-ui-smoke-wrapper.sh", tools / "ffprobe")
     shutil.copy2(SCRIPTS / "fixtures/realesrgan-ui-smoke-wrapper.sh", tools / "realesrgan-ncnn-vulkan")
     (root / "tmp").mkdir()
     env = {
-        "PATH": os.environ["PATH"], "HOME": str(root), "CFFIXED_USER_HOME": str(root),
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(root), "CFFIXED_USER_HOME": str(root),
         "TMPDIR": str(root / "tmp") + "/", "CFPREFERENCES_AVOID_DAEMON": "1",
         "JGV_DISABLE_UPDATES": "1", "JGV_UI_SMOKE_TEST_ROOT": str(root),
         "JGV_UI_SMOKE_PROBE_LOG": str(root / "probe-calls"), "JGV_RESOURCES_DIR": str(resources),
@@ -80,7 +85,7 @@ def run(root):
     ]:
         (root / path).parent.mkdir(exist_ok=True)
         subprocess.run([
-            "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=10",
+            ffmpeg, "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=10",
             "-frames:v", str(count), "-threads", "2", root / path,
         ], check=True, env=env, timeout=30, stdin=subprocess.DEVNULL)
     (root / "cancel-slow").mkdir()
@@ -91,7 +96,7 @@ def run(root):
         log = root / (disable + ".log")
         try:
             with log.open("w") as output:
-                subprocess.run([root / "driver"], check=True, env=env, cwd=root, timeout=200,
+                subprocess.run([root / "driver", f"--jgv-ui-smoke-token={uuid4()}"], check=True, env=env, cwd=root, timeout=200,
                                stdin=subprocess.DEVNULL, stdout=output, stderr=output)
         except subprocess.SubprocessError as error:
             failures.append(f"{mode}: {error}")
@@ -102,6 +107,8 @@ def run(root):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 2:
+        sys.exit("用法：gui-workflow-test.py [SwiftPM 构建目录]")
     with tempfile.TemporaryDirectory(prefix="jgv-gui-workflow-") as directory:
         try:
             run(Path(directory).resolve())

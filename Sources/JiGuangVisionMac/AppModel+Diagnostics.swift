@@ -17,12 +17,8 @@ extension AppModel {
     }
 
     private var diagnosticPasteboard: NSPasteboard {
-        let prefix = "--jgv-ui-smoke-token="
-        guard let root = ProcessInfo.processInfo.environment["JGV_UI_SMOKE_TEST_ROOT"], !root.isEmpty,
-              let argument = CommandLine.arguments.first(where: { $0.hasPrefix(prefix) }),
-              let token = UUID(uuidString: String(argument.dropFirst(prefix.count))),
-              token.uuid.6 >> 4 == 4, token.uuid.8 >> 6 == 2 else { return .general }
-        return NSPasteboard(name: .init("com.jiguang.visionmac.diagnostics.\(token.uuidString)"))
+        guard let session = GUISmokeSession.current else { return .general }
+        return NSPasteboard(name: .init(session.diagnosticPasteboardName))
     }
 
     func copyLog() {
