@@ -3,6 +3,8 @@ import JiGuangVisionCore
 
 extension SelfTest {
     static func runQueueProductivityTests(into failures: inout [String]) async {
+        await runQueueHistoryTests(into: &failures)
+        runQueueMenuTests(into: &failures)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("jgv-recipe-\(UUID())", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         do {

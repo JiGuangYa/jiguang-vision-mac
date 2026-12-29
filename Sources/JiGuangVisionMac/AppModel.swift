@@ -240,12 +240,15 @@ final class AppModel: ObservableObject {
     @Published var energySaving = false {
         didSet { if energySaving != oldValue { saveSettings() } }
     }
+    let queueStatusItem = QueueStatusItem()
     var activeQueuePolicy: QueueExecutionPolicy = .standard
     @Published var queueSelection = Set<URL>()
     @Published var queuePresetLocks = QueuePresetLocks() {
         didSet { cachedOptionsValid = nil }
     }
     var parkedFailures: [BatchProcessingFailure] = []
+    let historyStore: ProcessingHistoryStore
+    @Published var showsProcessingHistory = false
     let presetStore: ProcessingPresetStore
     @Published var availablePresets: [ProcessingPreset] = []
     var presetLoadIssue: String?
@@ -322,6 +325,10 @@ final class AppModel: ObservableObject {
         }
         self.settingsStore = settingsStore
         self.presetStore = presetStore
+        let support = uiSmokeTestRoot?.appendingPathComponent("Library/Application Support", isDirectory: true)
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        self.historyStore = ProcessingHistoryStore(fileURL: support.appendingPathComponent("JiGuang Vision Mac/history.json"))
         let presetLoadReport = presetStore.loadReport()
         self.availablePresets = presetLoadReport.presets
         self.presetLoadIssue = presetLoadReport.issue

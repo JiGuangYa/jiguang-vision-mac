@@ -32,9 +32,15 @@ public final class RunningQueue: @unchecked Sendable {
     private var unstartedPaths: Set<String>
     private var active: [URL] = []
     private var sealed = false
+    private let onCommit: (@Sendable (ProcessingHistoryEntry) -> Void)?
+    private var waveClock: ProcessingTimeEstimate?
+    private var grouped = false
+    private var paused = false
 
     /// `session` must already be saved in `store`.
-    public init(session: PendingProcessingSession, store: ProcessingSessionStore) {
+    public init(session: PendingProcessingSession, store: ProcessingSessionStore,
+                onCommit: (@Sendable (ProcessingHistoryEntry) -> Void)? = nil) {
+        self.onCommit = onCommit
         self.store = store
         currentSession = session
         var paths = Set<String>()
@@ -168,10 +174,29 @@ public final class RunningQueue: @unchecked Sendable {
 
     // MARK: Processing
 
+    public func setTimingPaused(_ value: Bool) {
+        stateLock.withLock {
+            paused = value
+            waveClock?.setPaused(value, at: ProcessInfo.processInfo.systemUptime)
+        }
+    }
+
     /// Durable acknowledgement for a processing checkpoint: the change is in
     /// the recovery journal before memory shows it.
     public func record(_ change: ProcessingSessionChange) throws {
+        var entry: ProcessingHistoryEntry?
+        // The rename already succeeded, including when the journal write
+        // below fails and the GUI must repair the complete snapshot.
+        defer { if let entry { onCommit?(entry) } }
         try editLock.withLock {
+            if onCommit != nil, case .completed(let input, let output) = change {
+                entry = stateLock.withLock {
+                    guard let waveClock else { return nil }
+                    let elapsed = waveClock.elapsed(at: ProcessInfo.processInfo.systemUptime)
+                    return ProcessingHistoryEntry(input: input, output: output, elapsed: elapsed,
+                                                  grouped: grouped, session: currentSession)
+                }
+            }
             try store.append([change], to: session.identifier)
             stateLock.withLock {
                 switch change {
@@ -200,6 +225,12 @@ public final class RunningQueue: @unchecked Sendable {
                 unstarted.removeFirst(planned.count)
                 unstartedPaths.subtract(planned.map(\.path))
                 active += planned
+                if onCommit != nil {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    waveClock = ProcessingTimeEstimate(start: now, estimatedSeconds: nil)
+                    waveClock?.setPaused(paused, at: now)
+                    grouped = planned.count > 1
+                }
                 return planned
             }
         }

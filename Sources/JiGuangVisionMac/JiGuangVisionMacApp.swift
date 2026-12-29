@@ -94,6 +94,7 @@ final class JiGuangApplicationDelegate: NSResponder, NSApplicationDelegate, NSUs
     func connect(to model: AppModel, updateController: UpdateController) {
         guard instanceLease.isHeld else { return }
         self.model = model
+        model.queueStatusItem.connect(to: model)
         self.updateController = updateController
         model.completionActionEnvironmentIsIdle = { [weak updateController] in
             updateController?.readyUpdate == nil && updateController?.isActivelyUpdating == false
@@ -306,6 +307,15 @@ struct JiGuangVisionMacApp: App {
                     .keyboardShortcut(.downArrow, modifiers: [.command, .option])
                     .disabled(model.browsingURL.map { !model.canMoveQueueItem($0, .down) } ?? true)
                 Divider()
+                Button("打开对比（空格）") { model.openQueueComparison() }
+                    .disabled(!model.canOpenQueueComparison)
+                    .accessibilityIdentifier("queue.compare")
+                Button("历史记录…") {
+                    model.queueStatusItem.openMainWindow()
+                    model.showsProcessingHistory = true
+                }
+                .disabled(model.hasPreviewComparison || model.isEditingImageProtection)
+                .accessibilityIdentifier("queue.history")
                 Button("智能局部对比") { model.generatePreview() }
                     .keyboardShortcut("p", modifiers: [.command, .option])
                     .disabled(!model.canGeneratePreview)
@@ -317,7 +327,7 @@ struct JiGuangVisionMacApp: App {
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(!model.canStart)
                 Button("仅重试失败项") { model.retryFailed() }
-                    .keyboardShortcut(.return, modifiers: [.command, .shift])
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
                     .disabled(!model.canRetryFailed)
                 if model.isProcessing {
                     Button(model.isPaused ? "继续任务" : "暂停任务") { model.togglePause() }
@@ -341,7 +351,7 @@ struct JiGuangVisionMacApp: App {
         }
 
         Settings {
-            GeneralSettingsView()
+            GeneralSettingsView(model: model)
         }
     }
 }

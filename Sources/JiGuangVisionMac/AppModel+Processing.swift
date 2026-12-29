@@ -162,7 +162,9 @@ extension AppModel {
         continuationSavePending = false
         preservesSessionForTermination = false
         recoveryRecordCleanupWarning = nil
-        let queue = RunningQueue(session: activeProcessingSession!, store: processingSessionStore)
+        let history = QueueHistoryWriter(store: historyStore, ffprobe: toolStatus.ffprobe)
+        let queue = RunningQueue(session: activeProcessingSession!, store: processingSessionStore,
+                                 onCommit: { history.submit($0) })
         activeQueuePolicy = energySaving ? .energySaving : .standard
         runningQueue = queue
         startedInputs = []
@@ -346,6 +348,10 @@ extension AppModel {
                     failureDetail: safeSummary
                 )
             }
+            if let issue = await history.finish() {
+                self.appendLog(issue)
+                self.alertMessage = issue
+            }
             self.isProcessing = false
             self.isPaused = false
             self.processingTask = nil
@@ -465,6 +471,7 @@ extension AppModel {
     func togglePause() {
         guard isProcessing else { return }
         isPaused.toggle()
+        runningQueue?.setTimingPaused(isPaused)
         if isPaused {
             processor.pause()
             // Nothing runs while paused, so the Mac may sleep.
