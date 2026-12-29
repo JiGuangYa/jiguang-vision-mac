@@ -177,16 +177,19 @@ exec "$REAL_FFMPEG" "$@"
 
 
 def run(name, source, options=(), *, combo=False, legacy=False, out=None, action=None,
-        cancel=None, resume=False, refuse=None, fallback=None, timeout=240):
+        cancel=None, resume=False, refuse=None, fallback=None, timeout=240, probe_tools=None):
     out = out or root / (name + "-out")
     out.mkdir(exist_ok=True)
     settings = env.copy()
     if legacy and not args.baseline:
         settings["JGV_DISABLE_COREML_VIDEO_STREAM"] = "1"
     marker = root / (name + ".pids")
-    if action:
+    if action and action != "probe":
         settings.update(JGV_RESOURCES_DIR=str(inject(name, action)), ACTION=action, REAL_FFMPEG=ffmpeg,
                         FLAG=str(marker), SOURCE=str(source))
+    if probe_tools:
+        settings.update(JGV_RESOURCES_DIR=str(probe_tools), REAL_FFPROBE=ffprobe, PROBE_FLAG=str(marker),
+                        INTERRUPT_PROBE="1" if action == "probe" else "0")
     command = [args.baseline if legacy and args.baseline else args.cli, "enhance" if combo else "video-upscale", source,
                "--output", out, "--model", "photo-fast", "--scale", "2", "--codec", "hevc", *options]
     if resume:
@@ -219,7 +222,9 @@ def run(name, source, options=(), *, combo=False, legacy=False, out=None, action
                 footprint = max(footprint, physical)
                 family_rss = max(family_rss, current + sum(data[0] for data in active.values()))
                 if cancel and sent is None:
-                    if resume:
+                    if action == "probe":
+                        ready = marker.exists()
+                    elif resume:
                         ready = any(out.glob(".jgv-video-*/segments/segment_00000.*")) and any(
                             out.glob(".jgv-video-*/segments/.segment_00001-*"))
                     else:
@@ -343,14 +348,39 @@ def faults():
 
 def resume_job(name, source, options, combo, reference, expected, seam):
     out = root / (name + "-out")
-    run(name + "-interrupt", source, options, combo=combo, out=out, resume=True, cancel=signal.SIGINT)
+    # Keep the tool path, mtime and digest identical across all attempts.
+    resources = root / (name + "-resume-resources")
+    (resources / "tools").mkdir(parents=True)
+    (resources / "models").symlink_to(args.resources / "models")
+    wrapper = resources / "tools/ffprobe"
+    wrapper.write_text("""#!/bin/sh
+case "$*" in
+    *"/segments/segment_00000."*)
+        if [ "$INTERRUPT_PROBE" = 1 ]; then echo $$ >> "$PROBE_FLAG"; exec /bin/sleep 180; fi;;
+esac
+exec "$REAL_FFPROBE" "$@"
+""")
+    wrapper.chmod(0o700)
+    run(name + "-interrupt", source, options, combo=combo, out=out, resume=True,
+        cancel=signal.SIGINT, probe_tools=resources)
     work = list(out.glob(".jgv-video-*"))
     need(len(work) == 1, f"{name} 缺少工作目录")
-    records = json.loads((work[0] / "video-segment-checkpoint.json").read_text())["records"]
+    checkpoint = work[0] / "video-segment-checkpoint.json"
+    saved = checkpoint.read_bytes()
+    records = json.loads(saved)["records"]
+    need(json.loads(saved)["signature"].get("coreMLStreamVersion") == 1, f"{name} 签名未记录直连模式")
     need(len(records) == 1 and records[0]["sourceFrameCount"] == seam, f"{name} 分段边界不对")
     need(not records[0].get("contextRelativePath") and not any(work[0].rglob("*.png"))
          and not any(work[0].rglob("*.tmp.*")), f"{name} 留下待处理画面或未完成分段")
-    retried, log, _ = run(name, source, options, combo=combo, out=out, resume=True)
+    segment = work[0] / records[0]["relativePath"]
+    identity = segment.stat()
+    stale = segment.with_name(f".segment_00001-aborted.tmp{segment.suffix}")
+    stale.write_bytes(b"interrupted encode")
+    run(name + "-probe", source, options, combo=combo, out=out, resume=True,
+        cancel=signal.SIGTERM, probe_tools=resources, action="probe", timeout=30)
+    need(not stale.exists() and checkpoint.read_bytes() == saved and segment.stat().st_ino == identity.st_ino and
+         segment.stat().st_size == identity.st_size, f"{name} 取消分段复核后丢失了已完成的进度")
+    retried, log, _ = run(name, source, options, combo=combo, out=out, resume=True, probe_tools=resources)
     need("接着上次的进度" in log and "已完成 1/2 段" in log and log.count("Core ML 直连") == 1,
          f"{name} 未跳过已完成分段")
     compare(name, reference, retried, *expected, least=38)

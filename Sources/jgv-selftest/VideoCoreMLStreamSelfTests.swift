@@ -79,6 +79,26 @@ extension SelfTest {
                 "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x96:r=24:d=0.5",
                 "-c:v", "mpeg4", "-pix_fmt", "yuv420p", input.path
             ])
+            let pictures = try VideoSegmentTaskSignature.make(input: input, mode: .videoUpscale, options: options,
+                plan: (8, 2, 12), tools: tools)
+            let stream = try VideoSegmentTaskSignature.make(input: input, mode: .videoUpscale, options: options,
+                plan: (8, 2, 12), tools: tools, streamsCoreML: true)
+            let v2 = try JSONEncoder().encode(pictures)
+            let decoded = try JSONDecoder().decode(VideoSegmentTaskSignature.self, from: v2)
+            check(!String(decoding: v2, as: UTF8.self).contains("coreMLStreamVersion")
+                  && decoded == pictures && decoded != stream && stream.coreMLStreamVersion == 1,
+                  "旧图片检查点可解码，切换 Core ML 直连不会混用分段", into: &failures)
+            let job = root.appendingPathComponent("checkpoint", isDirectory: true)
+            try FileManager.default.createDirectory(at: job, withIntermediateDirectories: false)
+            let prefix = VideoSegmentCheckpointRecord(index: 0, relativePath: "segments/segment_00000.mp4",
+                                                       frameCount: 8, byteCount: 8, sourceFrameCount: 8)
+            let corrupt = VideoSegmentCheckpointRecord(index: 1, relativePath: "../source.mp4", frameCount: 4,
+                byteCount: 4, sourceFrameCount: Int.max, contextRelativePath: "../source.mp4")
+            var saved = VideoSegmentCheckpoint(signature: stream, records: [prefix, corrupt])
+            try VideoSegmentCheckpointStore.removeRecordsAndFiles(after: 1, in: job, checkpoint: &saved)
+            check(FileManager.default.fileExists(atPath: input.path) && saved.records == [prefix],
+                  "修复损坏的分段记录只清理任务目录内的对应文件", into: &failures)
+            try FileManager.default.removeItem(at: job)
             // With a 1 MB test volume the real pipeline must stream two chunks.
             // Pause from a tile callback, resume independently, and verify
             // calibration is emitted once for each successful chunk.
