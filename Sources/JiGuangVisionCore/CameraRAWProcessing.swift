@@ -53,7 +53,13 @@ extension CameraRAW {
             // directory prediction. Never open an existing source for write.
             let temp = destination.deletingLastPathComponent().appendingPathComponent(".jgv-raw-\(UUID()).png")
             defer { try? manager.removeItem(at: temp) }
-            try CameraRAWWorkPNG.write(frame.image, to: temp, check: checkCancellation)
+            do {
+                try CameraRAWWorkPNG.write(frame.image, to: temp, check: checkCancellation)
+            } catch let error as ProcessorError { throw error }
+            catch is CancellationError { throw CancellationError() }
+            catch {
+                throw ProcessorError.outputValidationFailed("无法写入相机 RAW 工作图，请检查输出目录的空间和写入权限。")
+            }
             try checkCancellation()
             guard let properties = ImageMetadata.sourceProperties(at: temp),
                   properties[kCGImagePropertyDepth] as? Int == 16,

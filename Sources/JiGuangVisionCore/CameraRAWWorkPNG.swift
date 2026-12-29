@@ -17,10 +17,11 @@ enum CameraRAWWorkPNG {
               let space = image.colorSpace, space.model == .rgb, let profile = space.copyICCData() as Data?,
               !profile.isEmpty, profile.count <= 4 << 20 else { throw failed }
         try check()
-        try Data([137, 80, 78, 71, 13, 10, 26, 10]).write(to: url, options: .withoutOverwriting)
+        try Data().write(to: url, options: .withoutOverwriting)
         let file = try FileHandle(forWritingTo: url)
         var complete = false
         defer { if !complete { try? file.close() } }
+        try file.write(contentsOf: Data([137, 80, 78, 71, 13, 10, 26, 10]))
         var header = word(UInt32(width)) + word(UInt32(height))
         header.append(contentsOf: [16, 2, 0, 0, 0])
         try chunk(0x49484452, header, to: file) // IHDR
@@ -87,7 +88,7 @@ enum CameraRAWWorkPNG {
         withExtendedLifetime(context) {
             bytes.withUnsafeMutableBytes { raw in
                 for row in 0..<rows {
-                    let input = storage.assumingMemoryBound(to: UInt8.self) + row * width * 8
+                    let input = storage.assumingMemoryBound(to: UInt8.self) + row * context.bytesPerRow
                     let target = raw.bindMemory(to: UInt8.self).baseAddress! + row * (width * 6 + 1)
                     target[0] = 1 // PNG SUB, byte-wise on big-endian RGB samples.
                     for i in 0..<6 { target[i + 1] = input[i] }
