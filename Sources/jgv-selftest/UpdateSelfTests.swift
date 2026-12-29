@@ -4,6 +4,9 @@ import JiGuangVisionCore
 
 extension SelfTest {
     static func runUpdateTests(into failures: inout [String]) {
+        runUpdatePromptTests(into: &failures)
+        runUpdateReleaseNotesTests(into: &failures)
+        runUpdateProgressTests(into: &failures)
         runUpdateDownloadPolicyTests(into: &failures)
         do {
             let json = """
@@ -181,6 +184,94 @@ extension SelfTest {
         try manager.removeItem(at: swap)
         check(retained == retry && retry.readyAfterInstallFailure == nil,
               "安装失败仅在暂存包已消耗时撤销就绪，允许重下同一构建", into: &failures)
+    }
+
+    private static func runUpdatePromptTests(into failures: inout [String]) {
+        let available = updateManifest()
+        let unsupported = updateManifest(system: "99.0")
+        let prompt = UpdatePromptDecision.promptAvailable(available)
+        typealias Scenario = (
+            name: String, manifest: UpdateManifest, current: Int, ready: Int?, skipped: Int?, deferred: Int?,
+            automatic: UpdatePromptDecision, manual: UpdatePromptDecision
+        )
+        let cases: [Scenario] = [
+            ("系统不兼容", unsupported, 110, nil, nil, nil, .ignore, .upToDate),
+            ("系统不兼容但有可用暂存包", unsupported, 110, 112, nil, nil, .ignore, .presentReady),
+            ("清单等于当前版本", available, 113, nil, nil, nil, .ignore, .upToDate),
+            ("清单低于当前版本且暂存包已过期", available, 114, 113, nil, nil, .ignore, .upToDate),
+            ("暂存包等于当前版本", available, 113, 113, nil, nil, .ignore, .upToDate),
+            ("清单过期但有更新的暂存包", available, 114, 115, nil, nil, .ignore, .presentReady),
+            ("同版本已就绪", available, 110, 113, nil, nil, .ignore, .presentReady),
+            ("更高版本已就绪", available, 110, 114, nil, nil, .ignore, .presentReady),
+            ("首次发现", available, 110, nil, nil, nil, prompt, prompt),
+            ("版本高于暂存包", available, 110, 112, nil, nil, prompt, prompt),
+            ("已跳过", available, 110, nil, 113, nil, .ignore, prompt),
+            ("本次已推迟", available, 110, 112, nil, 113, .ignore, prompt),
+            ("跳过或推迟其他版本", available, 110, nil, 112, 114, prompt, prompt),
+        ]
+        for scenario in cases {
+            for manual in [false, true] {
+                let result = UpdatePromptDecision.decide(
+                    manifest: scenario.manifest, currentBuild: scenario.current, readyBuild: scenario.ready,
+                    skippedBuild: scenario.skipped, deferredBuild: scenario.deferred, userInitiated: manual
+                )
+                check(result == (manual ? scenario.manual : scenario.automatic),
+                      "\(manual ? "手动" : "自动")检查更新：\(scenario.name)", into: &failures)
+            }
+        }
+    }
+
+    private static func runUpdateReleaseNotesTests(into failures: inout [String]) {
+        let manifest = UpdateManifest(
+            version: "1.11.0", build: 238, minimumSystemVersion: "13.0", archive: "app.zip", length: 1,
+            signature: "", notes: " \n\tJiGUANG Vision 1.11.0  \r\n\r\n  改进体验  \n-  照片\n \n\n * 视频\n• 预览 \n"
+        )
+        let notes = UpdateReleaseNotes(manifest: manifest)
+        check(notes.items == [.paragraph("改进体验"), .bullet("照片"), .bullet("视频"), .bullet("预览")],
+              "更新说明移除重复标题、空行和多余空白，识别三种列表标记", into: &failures)
+        check(notes.plainText == "改进体验\n• 照片\n• 视频\n• 预览",
+              "更新说明生成紧凑的纯文本摘要", into: &failures)
+        func parse(_ notes: String?) -> [UpdateReleaseNotes.Item] {
+            UpdateReleaseNotes(notes: notes, version: "1.11.0").items
+        }
+        check(parse("  V1.11.0  \n - 修复闪退") == [.bullet("修复闪退")],
+              "更新说明忽略纯版本标题的大小写", into: &failures)
+        check(parse("JiGuang Vision 1.11.0 新功能\nv1.11.0\n-正文")
+              == [.paragraph("JiGuang Vision 1.11.0 新功能"), .paragraph("v1.11.0"), .paragraph("-正文")],
+              "更新说明保留有实际内容的标题、非首行版本与普通连字符", into: &failures)
+        check(parse("v1.10.0") == [.paragraph("v1.10.0")], "更新说明保留其他版本标题", into: &failures)
+        for empty in [nil, "", " \n\n\t", "v1.11.0\n", " JiGuang Vision 1.11.0 \r\n"] {
+            check(parse(empty) == [.paragraph("包含功能改进与问题修复。")],
+                  "更新说明为空或仅有标题时提供默认内容", into: &failures)
+        }
+    }
+
+    private static func runUpdateProgressTests(into failures: inout [String]) {
+        let progress = UpdateDownloadProgress(bytesWritten: 42_500_000, expectedBytes: 171_600_000, manifestLength: 1)
+        check(progress.totalBytes == 171_600_000 && progress.fraction == 42.5 / 171.6
+              && progress.percentageText == "25%" && progress.retryMessage == nil,
+              "下载进度优先使用响应长度并四舍五入显示百分比", into: &failures)
+        check(progress.byteCountText == "42.5 MB / 171.6 MB", "下载进度按文件大小显示已下载与总量", into: &failures)
+        for expected: Int64? in [nil, -1, 0] {
+            let fallback = UpdateDownloadProgress(bytesWritten: 5, expectedBytes: expected, manifestLength: 10)
+            check(fallback.totalBytes == 10 && fallback.fraction == 0.5,
+                  "下载响应长度缺失或无效时使用清单长度", into: &failures)
+            let unknown = UpdateDownloadProgress(bytesWritten: 5, expectedBytes: expected, manifestLength: expected)
+            check(unknown.totalBytes == nil && unknown.fraction == nil && unknown.percentageText == nil
+                  && unknown.byteCountText == UpdateDownloadProgress.formattedBytes(5),
+                  "无法确定总量时仅显示已下载字节数", into: &failures)
+        }
+        for (written, fraction) in [(Int64.min, 0.0), (0, 0.0), (10, 1.0), (Int64.max, 1.0)] {
+            let value = UpdateDownloadProgress(bytesWritten: written, expectedBytes: 10)
+            check(value.fraction == fraction && value.percentageText == (fraction == 0 ? "0%" : "100%"),
+                  "下载进度限制在零到百分之百：\(written)", into: &failures)
+        }
+        let waiting = UpdateDownloadProgress(bytesWritten: 5, expectedBytes: 10, retryAttempt: 2, retryDelaySeconds: 5)
+        check(waiting.fraction == 0.5 && waiting.retryMessage == "网络中断，将在 5 秒后自动重试（第 2/4 次）…",
+              "下载重试保留进度并说明等待时间和下次尝试序号", into: &failures)
+        check(UpdateDownloadProgress(bytesWritten: 0, retryAttempt: 2).retryMessage == nil
+              && UpdateDownloadProgress(bytesWritten: 0, retryDelaySeconds: 5).retryMessage == nil,
+              "重试信息不全时不显示等待提示", into: &failures)
     }
 
     private static func runUpdateDownloadPolicyTests(into failures: inout [String]) {

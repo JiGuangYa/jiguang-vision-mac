@@ -45,20 +45,24 @@
 
 ## 自动更新
 
-打包后的应用在启动 5 秒后检查一次 `https://apps.jiguang.fun/updates/vision/update.json`，之后每 4 小时检查一次；也可从“JiGuang Vision → 检查更新…”手动检查。检查始终自动启用，设置中只保留完成提醒，不再需要 GitHub 访问令牌。自动检查失败保持静默，手动检查会说明错误、提示已是最新版本或询问是否重新启动。
+打包后的应用在启动 5 秒后检查一次 `https://apps.jiguang.fun/updates/vision/update.json`，之后每 4 小时检查一次。也可以从“JiGuang Vision → 检查更新…”或工具栏的“更多 → 检查更新…”手动检查，已有更新时会直接打开更新窗口。检查只获取清单，自动检查失败时不打扰你。
 
-更新须满足最低 macOS 版本要求，且 build 高于当前应用和已有暂存包，才会下载到 `~/Library/Caches/com.jiguang.visionmac/Updates`。下载遇到可重试的网络错误时，优先续传（无续传数据则重新下载），依次等待 5、15、45 秒，总共最多尝试 4 次。解压前校验 ZIP 长度与内置公钥的 Ed25519 签名，解压后校验唯一顶层应用、bundle ID、构建号和全部架构及嵌套代码的严格签名。当前应用有 Team ID 时，新包还必须属于同一团队；ad-hoc 签名没有 Team ID，仍须通过其他全部校验。解压与校验在后台执行，启用更新的实例启动时会尝试清理上次暂存包，允许原地更新时也会清理残留交换包。
+1. **查看更新内容。** 发现符合当前 macOS 要求、构建号高于当前应用和已有暂存包的新版本时，“软件更新”窗口会显示版本变化、包大小和更新要点。点“稍后”后，本次运行不再自动弹出同一版本。点“跳过此版本”后，下次启动也会跳过它，手动检查仍可查看。
+2. **确认下载。** 只有点“立即更新”后才下载更新包。窗口实时显示已下载大小和百分比，随后显示校验与解压进度。可随时取消或选择“后台下载”。遇到可重试的网络错误时，依次等待 5、15、45 秒，优先断点续传，没有续传数据时重新下载，合计最多尝试 4 次。失败后可以手动重试。
+3. **重启并更新。** 校验完成后，即使在后台下载，更新窗口也会再次显示。点“重启并更新”即可安装并自动重新打开应用。处理任务、生成预览、安装模型、扫描或清理恢复记录时，请先等待任务结束。点“稍后”后，能免密安装的更新会在正常退出时通过原子交换安装。应用或所在目录不可直接写入、或应用属于 root 时，需点“重启并更新”并输入管理员密码，取消密码提示会返回就绪状态。
 
-校验完成后，工作区顶部显示“已下载”横幅，全屏对比时隐藏。关闭横幅只隐藏提示。正常退出时通过原子交换安装，也可点击“重新启动以更新”；处理中、预览生成、模型安装、扫描或恢复记录收尾期间不能立即重启。应用或所在目录不可直接写入、或应用属于 root 时，退出不会安装；点击重新启动会请求管理员密码，取消密码提示不会报错。
+关闭更新窗口后，可从工作区顶部的横幅查看更新、查看下载进度或重启安装。全屏对比时隐藏横幅。点“×”只隐藏提示，不影响已就绪更新的退出安装。
 
-安装前会重新读取原位置应用的标识和 build。只有标识一致、build 有效且低于暂存版本时才替换。原应用已移走、信息不符或已安装同一或更高 build 时，退出时会静默跳过，手动重启更新会说明原因。跳过时不动目标应用和暂存包。手动安装失败后，暂存包还在原处就能重试，已被移走则收起“已下载”横幅，下次检查可重新下载同一 build。
+更新包暂存在 `~/Library/Caches/com.jiguang.visionmac/Updates`。解压前校验 ZIP 长度与内置公钥的 Ed25519 签名，解压后校验唯一顶层应用、bundle ID、构建号和全部架构及嵌套代码的严格签名。当前应用有 Team ID 时，新包还必须属于同一团队。ad-hoc 签名没有 Team ID，仍须通过其他全部校验。解压与校验在后台执行，启用更新的实例启动时会尝试清理上次暂存包，允许原地更新时也会清理残留交换包。
+
+安装前会重新读取原位置应用的标识和 build。只有标识一致、build 有效且低于暂存版本时才替换。原应用已移走、信息不符或已安装同一或更高 build 时，退出时会静默跳过，手动重启更新会说明原因。跳过时不动目标应用和暂存包。手动安装失败后，暂存包仍在原处时可以直接重试安装，已被移走时可以重新下载。
 
 从只读卷或 Gatekeeper 的 AppTranslocation 目录运行时不更新，需先移到“应用程序”。裸 `swift run`、设置了 `JGV_UI_SMOKE_TEST_ROOT` 的界面测试，以及 `JGV_DISABLE_UPDATES=1` 的进程完全禁用检查、下载与安装。运行时验证脚本会显式设置后者。
 
 测试入口是启动参数 `-UpdateFeedURL <url>`，仅从 UserDefaults 参数域读取；接受 HTTPS，或 `localhost` / `127.0.0.1` 的 HTTP 地址。测试源仍须使用真实更新密钥签名。相关代码和脚本：
 
-- `Sources/JiGuangVisionCore/UpdateManifest.swift`、`UpdateInstaller.swift`：清单、验签、暂存校验与替换。
-- `Sources/JiGuangVisionMac/UpdateController.swift`、`UpdateBanner.swift`：检查、下载、横幅和提示；`JiGuangVisionMacApp.swift` 接入菜单与退出安装。
+- `Sources/JiGuangVisionCore/UpdateManifest.swift`、`UpdateWorkflow.swift`、`UpdateDownloadPolicy.swift` 和 `UpdateInstaller.swift` 负责清单解析、提示决策、下载策略、验签、暂存校验与替换。
+- `Sources/JiGuangVisionMac/UpdateController.swift` 和 `UpdateDownloadDelegate.swift` 管理更新流程与下载。`UpdateWindow.swift` 和 `UpdateBanner.swift` 显示窗口与横幅，`JiGuangVisionMacApp.swift` 和 `ContentView.swift` 接入菜单与退出安装。
 - `Sources/jgv-selftest/UpdateSelfTests.swift`：更新自检。
 - `scripts/update-signing.swift`、`publish-update.sh`、`release-version.sh`：密钥、发布和版本生成。
 

@@ -76,11 +76,13 @@ public enum UpdateInstaller {
         currentBuild: Int,
         requiredTeamIdentifier: String?
     ) throws -> StagedUpdate {
+        try Task.checkCancellation()
         let data = try Data(contentsOf: archive, options: .mappedIfSafe)
         guard Int64(data.count) == manifest.length else { throw UpdateError.invalidArchive }
         guard isValidSignature(manifest.signature, of: data, publicKey: publicKey) else {
             throw UpdateError.invalidSignature
         }
+        try Task.checkCancellation()
 
         let fileManager = FileManager.default
         try? fileManager.removeItem(at: directory)
@@ -88,6 +90,7 @@ public enum UpdateInstaller {
         var accepted = false
         defer { if !accepted { try? fileManager.removeItem(at: directory) } }
         try run("/usr/bin/ditto", ["-x", "-k", archive.path, directory.path])
+        try Task.checkCancellation()
 
         let apps = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "app" }
@@ -99,6 +102,7 @@ public enum UpdateInstaller {
               hasValidCodeSignature(bundleURL, requiredTeamIdentifier: requiredTeamIdentifier) else {
             throw UpdateError.invalidArchive
         }
+        try Task.checkCancellation()
         accepted = true
         return StagedUpdate(manifest: manifest, bundleURL: bundleURL, bundleIdentifier: bundleIdentifier)
     }
