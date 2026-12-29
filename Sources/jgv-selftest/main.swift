@@ -104,6 +104,7 @@ struct SelfTest {
         runVideoProResTests(into: &failures)
         runVideoDirectTests(into: &failures)
         runQueueStateTests(into: &failures)
+        await runQueueProductivityTests(into: &failures)
         await runQueueControlTests(into: &failures)
         runCompletionNotifierTests(into: &failures)
         runFastPhotoModelTests(into: &failures)
