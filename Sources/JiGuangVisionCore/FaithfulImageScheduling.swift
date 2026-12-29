@@ -626,7 +626,7 @@ extension MediaProcessor {
             // Both the requested and native scales are at most 4×.
             guard size.width <= Int.max / 4, size.height <= Int.max / 4 else { return Int64.max }
             let plan = ImageTargetPlan.plan(sourceWidth: size.width, sourceHeight: size.height,
-                                            sizing: options.imageOutputSizing, scale: options.scale)
+                                            sizing: options.imageOutputSizing, scale: options.scale, crop: options.photoAdjustments.crop)
             guard !plan.outputLimitExceeded else { return Int64.max }
             let width = plan.sourceCrop?.width ?? size.width
             let height = plan.sourceCrop?.height ?? size.height
@@ -640,7 +640,13 @@ extension MediaProcessor {
                 let fileSize = try? input.resourceValues(forKeys: [.fileSizeKey]).fileSize
                 let frozenBytes = fileSize.map(Int64.init) ?? pngBytes
                 addBytes(frozenBytes)
-                addBytes(normalizes ? pngBytes : frozenBytes)
+                if options.photoAdjustments.isActive {
+                    // RGBA16 cropped model/interpolation input.
+                    addBytes(imageBytes(width: width, height: height))
+                    addBytes(imageBytes(width: width, height: height))
+                } else {
+                    addBytes(normalizes ? pngBytes : frozenBytes)
+                }
             } else {
                 // Normalization leaves a full-size PNG alongside the crop.
                 if normalizes { addBytes(imageBytes(width: size.width, height: size.height)) }
@@ -654,7 +660,12 @@ extension MediaProcessor {
                 needsSeparateStagedOutput = width * inferenceScale != plan.finalWidth || height * inferenceScale != plan.finalHeight
             }
             if needsSeparateStagedOutput { addBytes(finalBytes) } // Resized or interpolated PNG.
-            if fidelity && options.imageAIStrength > 0 { addBytes(finalBytes) } // Fusion before replacement.
+            if fidelity && (options.imageAIStrength > 0 || options.photoAdjustments.isActive) { addBytes(finalBytes) }
+            if options.photoAdjustments.isActive && options.imageOutputFormat == .tiff {
+                // A 16-bit stage, its fused replacement and final TIFF, plus
+                // the 8-bit audit view. Keep the default estimates unchanged.
+                for _ in 0..<4 { addBytes(finalBytes) }
+            }
             addBytes(finalBytes) // Committed output.
         }
         return total

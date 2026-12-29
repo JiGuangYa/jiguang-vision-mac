@@ -9,6 +9,7 @@ extension MediaProcessor {
         for input: URL, options: ProcessingOptions, tools: ToolchainStatus
     ) -> URL? {
         guard options.imageEngine == .faithful, options.imageOutputSizing == .scale,
+              !options.photoAdjustments.isActive,
               options.imageAIStrength == 1, !options.requiresPhotoFidelityProcessing(for: input),
               options.currentModel.inferenceScale(for: options.scale) == options.scale,
               [.jpeg, .heic, .png].contains(options.imageOutputFormat) else { return nil }

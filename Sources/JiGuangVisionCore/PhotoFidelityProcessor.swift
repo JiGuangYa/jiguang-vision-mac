@@ -194,7 +194,7 @@ public enum PhotoFidelityProcessor {
     /// Cross-depth Quartz draws can keep one converted surface per image.
     /// Convert only at source resolution, before interpolation. For a 1:1
     /// draw vImage writes directly into the destination, with no scratch.
-    private static func drawSource(_ source: CGImage, into canvas: CGContext, space: CGColorSpace,
+    static func drawSource(_ source: CGImage, into canvas: CGContext, space: CGColorSpace,
                                    checkCancellation: () throws -> Void) throws {
         let image = explicitByteOrder(source)
         let rect = CGRect(x: 0, y: 0, width: canvas.width, height: canvas.height)
@@ -318,12 +318,15 @@ public enum PhotoFidelityProcessor {
         }
         // Drain decoder and Vision temporaries before rendering/encoding the
         // output. Only the fused image must live across the encode boundary.
-        let (result, textCount, faceCount) = try autoreleasepool {
+        let (result, textCount, faceCount, manualCount) = try autoreleasepool {
             let highDepth = options.imageOutputFormat == .tiff
-            let source = try autoreleasepool { try orientedImage(at: highDepth ? snapshot : input) }
-            if highDepth, frozenInput != nil {
+            let photo = options.photoAdjustments
+            let original = highDepth || photo.isActive
+            let source = try autoreleasepool { try orientedImage(at: original ? snapshot : input) }
+            let crop = photo.isActive ? try photo.plan(for: source, options: options).sourceCrop : nil
+            if original, frozenInput != nil {
                 let prepared = try ImageQualityAuditor.orientedPixelSize(at: input)
-                guard source.width == prepared.width, source.height == prepared.height else {
+                guard (crop?.width ?? source.width) == prepared.width, (crop?.height ?? source.height) == prepared.height else {
                     throw ProcessorError.invalidMedia("原图与推理画面尺寸不一致，无法应用保护区域。")
                 }
             }
@@ -335,13 +338,24 @@ public enum PhotoFidelityProcessor {
                 options.protectImageFaces ? try detectFaces(in: source, checkCancellation: checkCancellation) : []
             }
             try checkCancellation()
+            // Vision and manual boxes share the original upright image. Only
+            // the visible part participates, including the feather distance.
+            let visible = try photo.cropped(source, to: crop)
+            func projected(_ boxes: [ImageProtectionRectangle]) -> [ImageProtectionRectangle] {
+                guard let crop else { return boxes }
+                return boxes.compactMap { $0.clipped(to: crop, width: source.width, height: source.height) }
+            }
+            let words = projected(text), people = projected(faces), selected = projected(manual?.rectangles ?? [])
             let ai = try orientedImage(at: aiOutput)
-            let boxes = text + faces + (manual?.rectangles ?? [])
             let space = colorSpace ?? ImageMetadata.workingColorSpace(at: snapshot, preference: options.imageColorSpace)
-            let image = try render(source: source, ai: ai, strength: options.imageAIStrength, rectangles: boxes,
+            // At zero AI the staged image is the cleaned interpolation, if
+            // requested. Reapply the original over protected regions as usual.
+            let strength = options.imageAIStrength == 0 && photo.preDenoise != .off ? 1 : options.imageAIStrength
+            let image = try render(source: visible, ai: ai, strength: strength, rectangles: words + people + selected,
                                    featherRadius: options.imageProtectionFeatherRadius, colorSpace: space,
-                                   sixteenBit: highDepth, convertSourceColor: highDepth, checkCancellation: checkCancellation)
-            return (image, text.count, faces.count)
+                                   sixteenBit: highDepth, convertSourceColor: original, photo: photo,
+                                   checkCancellation: checkCancellation)
+            return (image, words.count, people.count, selected.count)
         }
         try checkCancellation()
         guard let destination = CGImageDestinationCreateWithURL(output as CFURL, UTType.png.identifier as CFString, 1, nil) else {
@@ -350,7 +364,7 @@ public enum PhotoFidelityProcessor {
         CGImageDestinationAddImage(destination, result, [kCGImagePropertyOrientation: 1] as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { throw ProcessorError.invalidMedia("保真图片写入失败") }
         try checkCancellation()
-        return PhotoFidelityReport(automaticRegionCount: textCount, faceRegionCount: faceCount, manualRegionCount: manual?.rectangles.count ?? 0,
+        return PhotoFidelityReport(automaticRegionCount: textCount, faceRegionCount: faceCount, manualRegionCount: manualCount,
                                    aiStrength: options.imageAIStrength)
     }
 
@@ -425,7 +439,7 @@ public enum PhotoFidelityProcessor {
                    colorSpace: colorSpace, sixteenBit: false, checkCancellation: checkCancellation)
     }
 
-    private struct PixelBox: Sendable {
+    struct PixelBox: Sendable {
         let x0: Int, x1: Int, y0: Int, y1: Int
 
         init(_ box: ImageProtectionRectangle, width: Int, height: Int) {
@@ -438,7 +452,7 @@ public enum PhotoFidelityProcessor {
 
     private static func render(source: CGImage, ai: CGImage, strength: Double, rectangles: [ImageProtectionRectangle],
                                featherRadius: Int, colorSpace: CGColorSpace?, sixteenBit: Bool,
-                               convertSourceColor: Bool = false,
+                               convertSourceColor: Bool = false, photo: PhotoAdjustments = PhotoAdjustments(),
                                checkCancellation: () throws -> Void) throws -> CGImage {
         try checkCancellation()
         guard strength.isFinite, (0...1).contains(strength), rectangles.allSatisfy(\.isValid),
@@ -474,8 +488,8 @@ public enum PhotoFidelityProcessor {
         }
         try checkCancellation()
         let weight = Int((strength * 4096).rounded())
+        let boxes = rectangles.map { PixelBox($0, width: width, height: height) }
         if weight > 0 {
-            let boxes = rectangles.map { PixelBox($0, width: width, height: height) }
             let drawable = explicitByteOrder(ImageMetadata.retaggedImage(ai, as: space))
             // Reuse one conversion strip. Clip a native-sized draw to avoid
             // creating a new provider/decoder for every CGImage crop. The
@@ -515,6 +529,15 @@ public enum PhotoFidelityProcessor {
                 }
             }
         }
+        if photo.hasFinishing {
+            if sixteenBit {
+                try PhotoFilters.finish(base.assumingMemoryBound(to: UInt16.self), width: width, height: height,
+                                        photo: photo, boxes: boxes, radius: featherRadius, checkCancellation: checkCancellation)
+            } else {
+                try PhotoFilters.finish(base.assumingMemoryBound(to: UInt8.self), width: width, height: height,
+                                        photo: photo, boxes: boxes, radius: featherRadius, checkCancellation: checkCancellation)
+            }
+        }
         try checkCancellation()
         guard let provider = CGDataProvider(dataInfo: nil, data: base, size: byteCount, releaseData: { _, pixels, length in
             munmap(UnsafeMutableRawPointer(mutating: pixels), length)
@@ -549,6 +572,20 @@ public enum PhotoFidelityProcessor {
         }
     }
 
+    static func distances(_ mask: inout [UInt8], y: Int, boxes: [PixelBox], radius: Int) {
+        mask.withUnsafeMutableBufferPointer { $0.update(repeating: UInt8(radius + 1)) }
+        for box in boxes {
+            let dy = max(0, max(box.y0 - y, y - box.y1 + 1))
+            guard dy <= radius else { continue }
+            // Preserve the entire interior. Overlapping feather bands use
+            // the strongest protection, both for fusion and finishing.
+            for x in max(0, box.x0 - radius)..<min(mask.count, box.x1 + radius) {
+                let d = max(dy, max(box.x0 - x, x - box.x1 + 1))
+                mask[x] = min(mask[x], UInt8(d))
+            }
+        }
+    }
+
     private static func blendRows<Sample: FixedWidthInteger & UnsignedInteger & Sendable,
                                   Detail: FixedWidthInteger & UnsignedInteger & Sendable>(
         _ rows: Range<Int>, width: Int, globalWeight: Int, buffers: BlendBuffers<Sample, Detail>,
@@ -568,17 +605,7 @@ public enum PhotoFidelityProcessor {
         var mask = [UInt8](repeating: outside, count: boxes.isEmpty ? 0 : width)
         for y in rows {
             if !mask.isEmpty {
-                mask.withUnsafeMutableBufferPointer { $0.update(repeating: outside) }
-                for box in boxes {
-                    let dy = max(0, max(box.y0 - first - y, first + y - box.y1 + 1))
-                    guard dy <= radius else { continue }
-                    // Preserve every interior pixel, and use the strongest
-                    // protection when two outside feather bands overlap.
-                    for x in max(0, box.x0 - radius)..<min(width, box.x1 + radius) {
-                        let d = max(dy, max(box.x0 - x, x - box.x1 + 1))
-                        mask[x] = min(mask[x], UInt8(d))
-                    }
-                }
+                distances(&mask, y: first + y, boxes: boxes, radius: radius)
             }
             for x in 0..<width {
                 let pixel = y * width + x, offset = pixel * 4

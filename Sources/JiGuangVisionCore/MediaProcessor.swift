@@ -388,6 +388,7 @@ public final class MediaProcessor: @unchecked Sendable {
     func usesFaithfulGroups(mode: TaskMode, options: ProcessingOptions) -> Bool {
         mode == .imageUpscale && options.imageEngine == .faithful
             && options.imageOutputSizing == .scale && options.imageAIStrength > 0
+            && !options.photoAdjustments.isActive
     }
 
     func processBatchIndividually(

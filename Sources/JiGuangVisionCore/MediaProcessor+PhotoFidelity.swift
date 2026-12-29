@@ -38,7 +38,7 @@ extension MediaProcessor {
         guard options.requiresPhotoFidelityProcessing(for: selectionInput) else { return }
         guard let frozenInput else { throw ProcessorError.invalidMedia("找不到本次处理的原图副本，请重新处理。") }
         try checkCancellation()
-        if options.imageAIStrength == 0 {
+        if options.imageAIStrength == 0 && !options.photoAdjustments.isActive {
             progress(ProgressUpdate(fraction: fraction, stage: "原图插值完成",
                 detail: "AI 强度 0%，未执行神经网络推理；整张图保留原图字形与结构。", kind: .log, input: selectionInput))
             return
@@ -48,7 +48,7 @@ extension MediaProcessor {
         let fused = stagedOutput.deletingLastPathComponent().appendingPathComponent("fidelity-\(UUID().uuidString).png")
         defer { try? FileManager.default.removeItem(at: fused) }
         let cancellation = FidelityCancellation()
-        let work = Task.detached(priority: .userInitiated) {
+        let work = Task.detached(priority: QueueExecutionPolicy.current.priority) {
             try autoreleasepool {
                 try PhotoFidelityProcessor.process(input: input, selectionInput: selectionInput, frozenInput: frozenInput,
                     aiOutput: stagedOutput, output: fused, options: options, colorSpace: colorSpace,
