@@ -83,7 +83,10 @@ final class LocalPerformance: ObservableObject {
         selected = url
         warmup?.cancel()
         guard let url else { return }
-        warmup = Task.detached(priority: .background) {
+        // Utility remains below interactive work. Background QoS can starve
+        // an on-device first compilation for minutes under load, occupying
+        // the one reservation shared with a subsequent explicit benchmark.
+        warmup = Task.detached(priority: .low) {
             try? await CoreMLUpscaleRunner.prewarm(url)
         }
     }
