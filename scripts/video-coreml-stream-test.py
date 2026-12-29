@@ -155,7 +155,9 @@ case " $* " in
 esac
 case "$ACTION:$role" in
     dead:encoder) echo $$ >> "$FLAG"; echo "encoder failure 4771" >&2; exit 71;;
+    empty:decoder) echo $$ >> "$FLAG"; exit 0;;
     short:decoder) echo $$ >> "$FLAG"; printf 'partial frame'; exit 0;;
+    eof:decoder) echo $$ >> "$FLAG"; exec 1>&-; exec /bin/sleep 180;;
     stalled:encoder|paused:decoder) echo $$ >> "$FLAG"; trap '' TERM; exec /bin/sleep 180;;
     tree:encoder)
         trap 'exit 0' TERM
@@ -353,7 +355,9 @@ def quality():
 
 def faults():
     source = clip("failures.mp4", size="640x360", frames=36)
+    run("空解码", source, action="empty", refuse="没有从视频中提取到")
     run("截断解码", source, action="short", refuse="不完整")
+    run("解码关闭输出后挂起", source, action="eof", refuse="解码器未退出", timeout=15)
     run("编码失败", source, action="dead", refuse="4771")
     run("编码阻塞", source, action="stalled", cancel=signal.SIGINT)
     run("解码阻塞", source, action="paused", cancel=signal.SIGTERM)

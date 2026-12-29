@@ -504,6 +504,9 @@ final class DirectPipePair: @unchecked Sendable {
         @discardableResult
         func signal(_ number: Int32) -> Bool {
             guard let target = lock.withLock({ signalTarget }), target < 0 || process.isRunning else { return false }
+            // An early decoder may finish long before the encoder. Never
+            // signal a new leader that has since inherited the old PID.
+            if target < 0, !process.isRunning, getpgid(-target) >= 0 { return false }
             return kill(target, number) == 0
         }
 
@@ -714,13 +717,18 @@ final class DirectPipePair: @unchecked Sendable {
     }
 
     private func waitForDecoder() throws -> ProcessorError? {
-        while !decoder.waitForExit(milliseconds: 50) {
+        // Only reached after read returned EOF. There's no more video to
+        // decode and the encoder is waiting for us to close its input.
+        // Bound this shutdown handshake, excluding user pauses. Never put
+        // this deadline on active decoding, backpressure or encoder flush.
+        for _ in 0..<100 {
+            if decoder.waitForExit(milliseconds: 50) { return decoder.failure }
             try check()
             if encoder.waitForExit(milliseconds: 0) {
                 throw encoder.failure ?? ProcessorError.outputValidationFailed("编码器提前结束")
             }
         }
-        return decoder.failure
+        throw ProcessorError.outputValidationFailed("解码管道已关闭，但解码器未退出，请重试")
     }
 
     /// Call after the last picture. Why the decoder ended, if it had a reason.
