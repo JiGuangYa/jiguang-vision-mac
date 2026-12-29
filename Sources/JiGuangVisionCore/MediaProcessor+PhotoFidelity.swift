@@ -16,7 +16,15 @@ extension MediaProcessor {
     func frozenFidelitySource(_ input: URL, in directory: URL, options: ProcessingOptions) throws -> URL {
         guard options.requiresPhotoFidelityProcessing(for: input) else { return input }
         let snapshot = directory.appendingPathComponent("source-\(UUID().uuidString)").appendingPathExtension(input.pathExtension)
-        try FileManager.default.copyItem(at: input, to: snapshot)
+        try checkCancellation()
+        // copyItem on a symbolic link would freeze the link, leaving both
+        // inference and protection dependent on a mutable external file.
+        try FileManager.default.copyItem(at: input.resolvingSymlinksInPath(), to: snapshot)
+        let attributes = try FileManager.default.attributesOfItem(atPath: snapshot.path)
+        guard attributes[.type] as? FileAttributeType == .typeRegular else {
+            throw ProcessorError.invalidMedia("无法固定原图，请检查源文件类型并重试。")
+        }
+        try checkCancellation()
         if let manual = options.imageProtectionSelections.first(where: { $0.input.standardizedFileURL == input.standardizedFileURL }),
            !manual.rectangles.isEmpty, try PhotoFidelityProcessor.sourceSHA256(snapshot, checkCancellation: { try self.checkCancellation() }) != manual.sourceSHA256 {
             throw ProcessorError.invalidMedia("源图片已改变，旧文字保护框未应用。请重新框选。")
@@ -24,10 +32,11 @@ extension MediaProcessor {
         return snapshot
     }
 
-    func applyPhotoFidelity(input: URL, selectionInput: URL, stagedOutput: URL,
+    func applyPhotoFidelity(input: URL, frozenInput: URL?, selectionInput: URL, stagedOutput: URL,
                            options: ProcessingOptions, colorSpace: CGColorSpace, fraction: Double = 0.94,
                            progress: @escaping ProgressHandler) async throws {
         guard options.requiresPhotoFidelityProcessing(for: selectionInput) else { return }
+        guard let frozenInput else { throw ProcessorError.invalidMedia("找不到本次处理的原图副本，请重新处理。") }
         try checkCancellation()
         if options.imageAIStrength == 0 {
             progress(ProgressUpdate(fraction: fraction, stage: "原图插值完成",
@@ -41,7 +50,7 @@ extension MediaProcessor {
         let cancellation = FidelityCancellation()
         let work = Task.detached(priority: .userInitiated) {
             try autoreleasepool {
-                try PhotoFidelityProcessor.process(input: input, selectionInput: selectionInput,
+                try PhotoFidelityProcessor.process(input: input, selectionInput: selectionInput, frozenInput: frozenInput,
                     aiOutput: stagedOutput, output: fused, options: options, colorSpace: colorSpace,
                     checkCancellation: {
                         try cancellation.check()

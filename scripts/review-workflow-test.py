@@ -248,6 +248,95 @@ class Workflow:
         self.run(self.tests, "--photo-fidelity-fixture", source, ai, stale, options, failure="源图片已改变")
         require(not stale.exists(), "原图已改变却套用了旧框")
 
+    @staticmethod
+    def tiff(source, width, height, orientation, pixels, profile=b""):
+        # A single native RGB48 TIFF strip. Set orientation without relying on a
+        # system utility which might silently quantize the source or rotate it.
+        offset = 8 + 2 + (12 if profile else 11) * 12 + 4
+        tags = [(256, 4, 1, width), (257, 4, 1, height), (258, 3, 3, offset),
+                (259, 3, 1, 1), (262, 3, 1, 2), (273, 4, 1, offset + 6), (274, 3, 1, orientation),
+                (277, 3, 1, 3), (278, 4, 1, height), (279, 4, 1, len(pixels)), (284, 3, 1, 1)]
+        if profile:
+            tags.append((34675, 7, len(profile), offset + 6 + len(pixels)))
+        source.write_bytes(struct.pack("<2sHIH", b"II", 42, 8, len(tags)) +
+                           b"".join(struct.pack("<HHII", *tag) for tag in tags) +
+                           struct.pack("<IHHH", 0, 16, 16, 16) + pixels + profile)
+
+    def rotated_protection(self):
+        """EXIF 6, non-square, with samples that cannot survive an 8-bit detour."""
+        source = self.work / "转向.tiff"
+        width, height = 192, 128
+        rgb = (46215, 1396, 2017)
+        pixels = b"".join(struct.pack("<HHH", *(rgb if x < 80 and y > 64 else
+                          (1400 + x * 307, 2800 + y * 450, 57000 - x * 218)))
+                          for y in range(height) for x in range(width))
+        self.tiff(source, width, height, 6, pixels)
+        fixture = self.work / "旋转保护.json"
+        selection = dict(input=source.as_uri(), sourceSHA256=hashlib.sha256(source.read_bytes()).hexdigest(),
+                         rectangles=[dict(id=str(uuid.uuid4()), x=0, y=0, width=.25, height=.25)])
+        fixture.write_text(json.dumps(dict(imageProtectionSelections=[selection], imageProtectionFeatherRadius=4,
+                                           imageOutputFormat="tiff", model="photo-fast", scale=2)))
+        ai = self.work / "rotated-ai.png"
+        self.media("-f", "lavfi", "-i", "color=blue:s=256x384", "-frames:v", 1, ai)
+        fused = self.work / "rotated-protected.png"
+        self.run(self.tests, "--photo-fidelity-fixture", source, ai, fused, fixture)
+        def sample(data, x, y):
+            require(len(data) == 256 * 384 * 6, "旋转后宽高或位深不符")
+            return struct.unpack_from("<HHH", data, 6 * (y * 256 + x))
+        raw = self.pixels(fused, fmt="rgb48le")
+        actual = sample(raw, 32, 48)
+        require(actual == rgb and sample(raw, 32, 336) != rgb, f"EXIF 方向、16 位框内像素或纵轴有误 {actual} / {rgb}")
+        for strength in [1, 0]:
+            out = self.work / f"rotated-{strength}"
+            recipe = json.loads(fixture.read_text())
+            recipe["imageAIStrength"] = strength
+            fixture.write_text(json.dumps(recipe))
+            self.run(self.tests, "--process-fidelity-fixture", source, fixture, out)
+            final = next(out.glob("*.tif*"))
+            result = self.pixels(final, fmt="rgb48le")
+            protected = sample(result, 32, 48)
+            require(protected == rgb, f"旋转 16 位原图经正式链路后丢失精度 {protected} / {rgb}")
+            print(f"EXIF 6，AI 强度 {strength}，16 位 TIFF 框内 {protected} 与原始通道完全相等")
+
+    def wide_gamut(self):
+        profile = Path("/System/Library/ColorSync/Profiles/Display P3.icc").read_bytes()
+        width, height = 192, 128
+
+        def channels(x, y, orientation):
+            # Every 8x8 block in the protected region has its own RGB triple.
+            # Adjacent steps are much smaller than the 257-unit spacing of RGB8.
+            if x < 64 and y < 72:
+                step = x // 8 + 8 * (y // 8)
+                return (11000 + orientation * 4000 + step, 21318 + 2 * step, 47111 - step * 3)
+            return (1200 + x * 480, 2300 + y * 310, 54000 - x * 241)
+
+        for orientation in [6, 8]:
+            def stored(x, y):
+                u, v = (height - y - 1, x) if orientation == 6 else (y, width - x - 1)
+                return struct.pack("<HHH", *channels(u, v, orientation))
+            pixels = b"".join(stored(x, y) for y in range(height) for x in range(width))
+            self.tiff(self.work / f"p3-{orientation}.tiff", width, height, orientation, pixels, profile)
+        print(self.run(self.tests, "--comparison-batch-fixture", self.work, "review-p3", timeout=120).strip())
+        for kind, orientation in [("single", 6), ("batch", 6), ("batch", 8)]:
+            results = []
+            for strength in [0, 1]:
+                filename = self.work / f"gradient-{kind}-{strength}" / f"result-p3-{orientation}.tiff"
+                data = self.pixels(filename, fmt="rgb48le")
+                require(len(data) == 256 * 384 * 6, "广色域成品尺寸错误")
+                results.append(data)
+                samples = []
+                for y in range(4, 72, 8):
+                    for x in range(4, 64, 8):
+                        actual = struct.unpack_from("<HHH", data, 6 * (2 * y * 256 + 2 * x))
+                        expected = channels(x, y, orientation)
+                        require(actual == expected, f"{kind} EXIF {orientation} 强度 {strength} 细渐变不符 {x},{y}: {actual}/{expected}")
+                        samples.append(actual)
+                require(len(set(samples)) == 72, "16 位渐变被量化")
+            require(all(results[0][y*1536:y*1536+768] == results[1][y*1536:y*1536+768] for y in range(144)),
+                    "保护框内与零强度插值存在像素差异")
+            require(results[0][160*1536:] != results[1][160*1536:], "框外未执行 AI")
+            print(f"Display P3 {kind} EXIF {orientation}，两档各 72 组低位完全匹配，框内 18432 像素差异 0")
+
     def review(self):
         text = self.run(self.tests, "--comparison-batch-fixture", self.work, "review-workflow", timeout=120)
         print(text.splitlines()[-1])
@@ -355,7 +444,8 @@ def main():
             return
         suite.fixture()
         failures = []
-        for check in [suite.video, suite.video_timeline, suite.protection, suite.review, suite.memory]:
+        for check in [suite.video, suite.video_timeline, suite.protection, suite.rotated_protection,
+                      suite.wide_gamut, suite.review, suite.memory]:
             try:
                 check()
             except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:

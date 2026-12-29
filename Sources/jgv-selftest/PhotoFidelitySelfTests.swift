@@ -183,6 +183,7 @@ extension SelfTest {
             try write(ai, to: aiURL, type: .png, orientation: 1)
             let oriented = pixels(try PhotoFidelityProcessor.orientedImage(at: input))
             check(oriented[0] != oriented[23 * 4], "保护框参照 EXIF 旋转后的图像", into: &failures)
+            try checkHighDepthOrientations(root: root, into: &failures)
             var options = ProcessingOptions(imageAIStrength: 0.25, protectImageText: false,
                 imageProtectionSelections: [ImageProtectionSelection(input: input, sourceSHA256: try PhotoFidelityProcessor.sourceSHA256(input), rectangles: [box])])
             let roundTrip = try JSONDecoder().decode(ProcessingOptions.self, from: JSONEncoder().encode(options))
@@ -220,5 +221,49 @@ extension SelfTest {
             options.imageProtectionSelections = [ImageProtectionSelection(input: input, sourceSHA256: "test", rectangles: [ImageProtectionRectangle(x: -1, y: 0, width: 1, height: 1)])]
             check(options.validationIssue(for: .imageUpscale) != nil, "拒绝越界保护区域", into: &failures)
         } catch { check(false, "照片保真自检：\(error.localizedDescription)", into: &failures) }
+    }
+
+    private static func checkHighDepthOrientations(root: URL, into failures: inout [String]) throws {
+        let w = 7, h = 5
+        var rgba = [UInt16]()
+        for index in 0..<(w * h) {
+            rgba += [UInt16(40_000 + index), UInt16(12_345 - index), UInt16(777 + index), UInt16.max]
+        }
+        let flags = CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        let data = rgba.withUnsafeBytes { Data($0) }
+        guard let space = CGColorSpace(name: CGColorSpace.displayP3),
+              let provider = CGDataProvider(data: data as CFData),
+              let original = CGImage(width: w, height: h, bitsPerComponent: 16, bitsPerPixel: 64, bytesPerRow: w * 8,
+                space: space, bitmapInfo: CGBitmapInfo(rawValue: flags), provider: provider,
+                decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { throw CocoaError(.fileReadUnknown) }
+        for orientation in 1...8 {
+            let file = root.appendingPathComponent("p3-\(orientation).tiff")
+            guard let dest = CGImageDestinationCreateWithURL(file as CFURL, UTType.tiff.identifier as CFString, 1, nil) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            CGImageDestinationAddImage(dest, original, [kCGImagePropertyOrientation: orientation] as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else { throw CocoaError(.fileWriteUnknown) }
+            let result = try PhotoFidelityProcessor.orientedImage(at: file)
+            let width = orientation <= 4 ? w : h, height = orientation <= 4 ? h : w
+            guard let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 16,
+                                         bytesPerRow: width * 8, space: space, bitmapInfo: flags),
+                  let raw = canvas.data else { throw CocoaError(.fileReadUnknown) }
+            canvas.draw(result, in: CGRect(x: 0, y: 0, width: width, height: height))
+            let decoded = withExtendedLifetime(canvas) {
+                Array(UnsafeBufferPointer(start: raw.assumingMemoryBound(to: UInt16.self), count: width * height * 4))
+            }
+            var expected = [UInt16](repeating: 0, count: decoded.count)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let right = w - 1 - x, bottom = h - 1 - y
+                    let (u, v) = [(x, y), (right, y), (right, bottom), (x, bottom),
+                                  (y, x), (bottom, x), (bottom, right), (y, right)][orientation - 1]
+                    for c in 0..<4 { expected[(v * width + u) * 4 + c] = rgba[(y * w + x) * 4 + c] }
+                }
+            }
+            check(result.width == width && result.height == height && result.bitsPerComponent == 16
+                  && result.colorSpace?.isWideGamutRGB == true && decoded == expected,
+                  "Display P3 的 16 位 EXIF \(orientation) 保留全图精细通道值", into: &failures)
+        }
     }
 }

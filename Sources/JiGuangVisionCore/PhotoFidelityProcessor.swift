@@ -181,9 +181,17 @@ public enum PhotoFidelityProcessor {
             throw ProcessorError.invalidMedia("无法打开保真处理素材")
         }
         let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        if (properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1 == 1,
-           let full = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) {
-            return full
+        let orientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let depth = (properties?[kCGImagePropertyDepth] as? NSNumber)?.intValue ?? 8
+        if orientation == 1 || depth > 8 {
+            guard let full = CGImageSourceCreateImageAtIndex(source, 0,
+                [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else {
+                throw ProcessorError.invalidMedia("无法解码保真处理素材：\(url.lastPathComponent)")
+            }
+            guard (2...8).contains(orientation) else { return full }
+            // ImageIO's thumbnail transform can quantize 16-bit channels.
+            // Apply the EXIF transform directly on an integer 16-bit canvas.
+            return try orientHighDepth(full, orientation: orientation)
         }
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -196,23 +204,66 @@ public enum PhotoFidelityProcessor {
         return image
     }
 
+    private static func orientHighDepth(_ image: CGImage, orientation: Int) throws -> CGImage {
+        let w = CGFloat(image.width), h = CGFloat(image.height)
+        let swapped = (5...8).contains(orientation)
+        let width = swapped ? image.height : image.width
+        let height = swapped ? image.width : image.height
+        try validateSize(width: width, height: height)
+        let transform: CGAffineTransform
+        // Quartz uses a lower-left origin. Use edge coordinates so pixel
+        // centers stay on the grid even with odd dimensions or mirroring.
+        switch orientation {
+        case 2: transform = CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: w, ty: 0)
+        case 3: transform = CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: w, ty: h)
+        case 4: transform = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: h)
+        case 5: transform = CGAffineTransform(a: 0, b: -1, c: -1, d: 0, tx: h, ty: w)
+        case 6: transform = CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: w)
+        case 7: transform = CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0)
+        case 8: transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: h, ty: 0)
+        default: return image
+        }
+        let space = image.colorSpace?.model == .rgb ? image.colorSpace : CGColorSpace(name: CGColorSpace.sRGB)
+        let format = CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let space, let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 16,
+            bytesPerRow: width * 8, space: space, bitmapInfo: format) else {
+            throw ProcessorError.invalidMedia("无法分配 16 位原图旋转画布")
+        }
+        canvas.concatenate(transform)
+        canvas.interpolationQuality = .none
+        canvas.setBlendMode(.copy)
+        canvas.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let result = canvas.makeImage() else { throw ProcessorError.invalidMedia("16 位原图旋转失败") }
+        return result
+    }
+
     /// One image at a time, in the existing staging directory and before commit.
-    public static func process(input: URL, selectionInput: URL, aiOutput: URL, output: URL,
+    public static func process(input: URL, selectionInput: URL, frozenInput: URL? = nil, aiOutput: URL, output: URL,
                                options: ProcessingOptions, colorSpace: CGColorSpace? = nil,
                                checkCancellation: @escaping @Sendable () throws -> Void = { try Task.checkCancellation() }) throws -> PhotoFidelityReport {
         try checkCancellation()
         if let issue = options.validationIssue(for: .imageUpscale) { throw ProcessorError.invalidMedia(issue) }
         let size = try ImageQualityAuditor.orientedPixelSize(at: aiOutput)
         try validateSize(width: size.width, height: size.height)
+        // selectionInput identifies the recipe only. The user may have moved
+        // or replaced it while the model was running.
+        let snapshot = frozenInput ?? input
         let manual = options.imageProtectionSelections.first { $0.input.standardizedFileURL == selectionInput.standardizedFileURL }
         if let manual, !manual.rectangles.isEmpty,
-           try sourceSHA256(selectionInput, checkCancellation: checkCancellation) != manual.sourceSHA256 {
+           try sourceSHA256(snapshot, checkCancellation: checkCancellation) != manual.sourceSHA256 {
             throw ProcessorError.invalidMedia("源图片已改变，旧文字保护框未应用。请重新框选。")
         }
         // Drain decoder and Vision temporaries before rendering/encoding the
         // output. Only the fused image must live across the encode boundary.
         let (result, textCount, faceCount) = try autoreleasepool {
-            let source = try orientedImage(at: input)
+            let highDepth = options.imageOutputFormat == .tiff
+            let source = try autoreleasepool { try orientedImage(at: highDepth ? snapshot : input) }
+            if highDepth, frozenInput != nil {
+                let prepared = try ImageQualityAuditor.orientedPixelSize(at: input)
+                guard source.width == prepared.width, source.height == prepared.height else {
+                    throw ProcessorError.invalidMedia("原图与推理画面尺寸不一致，无法应用保护区域。")
+                }
+            }
             try checkCancellation()
             let text = try autoreleasepool {
                 options.protectImageText ? try detectText(in: source, checkCancellation: checkCancellation) : []
@@ -223,10 +274,10 @@ public enum PhotoFidelityProcessor {
             try checkCancellation()
             let ai = try orientedImage(at: aiOutput)
             let boxes = text + faces + (manual?.rectangles ?? [])
-            let space = colorSpace ?? ImageMetadata.workingColorSpace(at: selectionInput, preference: options.imageColorSpace)
+            let space = colorSpace ?? ImageMetadata.workingColorSpace(at: snapshot, preference: options.imageColorSpace)
             let image = try render(source: source, ai: ai, strength: options.imageAIStrength, rectangles: boxes,
                                    featherRadius: options.imageProtectionFeatherRadius, colorSpace: space,
-                                   sixteenBit: options.imageOutputFormat == .tiff, checkCancellation: checkCancellation)
+                                   sixteenBit: highDepth, convertSourceColor: highDepth, checkCancellation: checkCancellation)
             return (image, text.count, faces.count)
         }
         try checkCancellation()
@@ -273,14 +324,14 @@ public enum PhotoFidelityProcessor {
 
     private static func interpolate(input: URL, output: URL, scale: Int, bitsPerComponent: Int,
                                     colorSpace: CGColorSpace?, checkCancellation: () throws -> Void) throws {
-        let image = try orientedImage(at: input)
+        let image = try autoreleasepool { try orientedImage(at: input) }
         let width = image.width * scale, height = image.height * scale
         try validateSize(width: width, height: height)
         let space = colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)
         guard [8, 16].contains(bitsPerComponent), let space,
               let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: bitsPerComponent,
                  bytesPerRow: width * 4 * (bitsPerComponent / 8), space: space,
-                 bitmapInfo: (bitsPerComponent == 16 ? CGBitmapInfo.byteOrder16Big.rawValue : CGBitmapInfo.byteOrder32Big.rawValue) | CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                 bitmapInfo: (bitsPerComponent == 16 ? CGBitmapInfo.byteOrder16Little.rawValue : CGBitmapInfo.byteOrder32Big.rawValue) | CGImageAlphaInfo.premultipliedLast.rawValue) else {
             throw ProcessorError.invalidMedia("无法分配原图插值画布")
         }
         canvas.interpolationQuality = .high
@@ -324,6 +375,7 @@ public enum PhotoFidelityProcessor {
 
     private static func render(source: CGImage, ai: CGImage, strength: Double, rectangles: [ImageProtectionRectangle],
                                featherRadius: Int, colorSpace: CGColorSpace?, sixteenBit: Bool,
+                               convertSourceColor: Bool = false,
                                checkCancellation: () throws -> Void) throws -> CGImage {
         try checkCancellation()
         guard strength.isFinite, (0...1).contains(strength), rectangles.allSatisfy(\.isValid),
@@ -354,7 +406,8 @@ public enum PhotoFidelityProcessor {
                 throw ProcessorError.invalidMedia("无法创建保真融合画布")
             }
             baseline.interpolationQuality = .high
-            baseline.draw(ImageMetadata.retaggedImage(source, as: space), in: CGRect(x: 0, y: 0, width: width, height: height))
+            let drawable = convertSourceColor ? source : ImageMetadata.retaggedImage(source, as: space)
+            baseline.draw(drawable, in: CGRect(x: 0, y: 0, width: width, height: height))
         }
         try checkCancellation()
         let weight = Int((strength * 4096).rounded())

@@ -24,6 +24,8 @@ extension SelfTest {
                 try await reviewRealQueue(root: root)
             case "review-memory":
                 try reviewFidelityMemory()
+            case "review-p3":
+                try await reviewP3(root: root)
             default:
                 throw ProcessorError.invalidOptions("未知审片夹具")
             }
@@ -31,6 +33,77 @@ extension SelfTest {
         } catch {
             print(error.localizedDescription)
             return 1
+        }
+    }
+
+    private static func reviewP3(root: URL) async throws {
+        // Replace only our own test copies, after the production pipeline has
+        // frozen them. The grouped path deliberately leaves a hole at index 1.
+        let manager = FileManager.default
+        for grouped in [false, true] {
+            for strength in [0, 1] {
+                let kind = grouped ? "batch" : "single"
+                let dir = root.appendingPathComponent("gradient-\(kind)-\(strength)", isDirectory: true)
+                try manager.createDirectory(at: dir, withIntermediateDirectories: false)
+                let out = dir.appendingPathComponent("out", isDirectory: true)
+                let orientations = grouped ? [6, 8] : [6]
+                let inputs = try orientations.map { orientation in
+                    let file = dir.appendingPathComponent("p3-\(orientation).tiff")
+                    try manager.copyItem(at: root.appendingPathComponent(file.lastPathComponent), to: file)
+                    return file
+                }
+                let stale = dir.appendingPathComponent("stale.tiff")
+                var batch = inputs
+                if grouped {
+                    try manager.copyItem(at: inputs[0], to: stale)
+                    batch.insert(stale, at: 1)
+                }
+                let selections = try batch.map { url in
+                    let digest = url == stale ? String(repeating: "0", count: 64) : try PhotoFidelityProcessor.sourceSHA256(url)
+                    return ImageProtectionSelection(input: url, sourceSHA256: digest, rectangles: [
+                        .init(x: 0, y: 0, width: 0.5, height: 0.375)
+                    ])
+                }
+                let options = ProcessingOptions(imageOutputFormat: .tiff, scale: 2, model: .photoFast, outputDirectory: out,
+                    imageColorSpace: .source, imageAIStrength: Double(strength),
+                    imageProtectionSelections: selections)
+                let progress: MediaProcessor.ProgressHandler = { update in
+                    let targets: [URL]
+                    if update.stage == "AI 批量图片超分" {
+                        targets = inputs
+                    } else if ["AI 图片超分", "原图插值"].contains(update.stage),
+                              let input = update.input, inputs.contains(input) {
+                        targets = [input]
+                    } else { return }
+                    for input in targets {
+                        try? Data("changed".utf8).write(to: input, options: .atomic)
+                    }
+                }
+                let results: [URL]
+                if grouped {
+                    let report = try await MediaProcessor().processBatch(inputs: batch, mode: .imageUpscale,
+                                                                          options: options, progress: progress)
+                    try verifyReview(report.completions.map(\.input) == inputs && report.failures.map(\.input) == [stale]
+                                     && report.failures.first?.message.contains("源图片已改变") == true,
+                                     "批量冻结副本索引、指纹或处理有误 \(report.failures)")
+                    results = report.outputs
+                } else {
+                    results = try await MediaProcessor().process(inputs: inputs, mode: .imageUpscale,
+                                                                  options: options, progress: progress)
+                }
+                try verifyReview(results.count == inputs.count, "广色域结果数量不符")
+                for (input, output) in zip(inputs, results) {
+                    let changed = try Data(contentsOf: input)
+                    try verifyReview(changed == Data("changed".utf8), "未在冻结后替换测试源")
+                    let result = try PhotoFidelityProcessor.orientedImage(at: output)
+                    let orientation = ImageMetadata.sourceProperties(at: output)?[kCGImagePropertyOrientation] as? Int ?? 1
+                    try verifyReview(result.bitsPerComponent == 16 && result.colorSpace?.isWideGamutRGB == true &&
+                                     orientation == 1 && result.width == 256 && result.height == 384,
+                                     "广色域或方向丢失 \(output.lastPathComponent)")
+                    try manager.copyItem(at: output, to: dir.appendingPathComponent("result-" + input.lastPathComponent))
+                }
+                print("广色域 \(kind)，强度 \(strength)，冻结后替换 \(inputs.count) 个输入，方向与 16 位通过")
+            }
         }
     }
 
