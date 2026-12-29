@@ -8,6 +8,7 @@ nothing is skipped. Usage:
 """
 import argparse, hashlib, json, os, shutil, struct, subprocess, sys, tempfile, traceback
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 parser = argparse.ArgumentParser()
@@ -29,6 +30,24 @@ class Failure(Exception): pass
 
 def need(condition, message):
     if not condition: raise Failure(message)
+
+
+@contextmanager
+def video_gpu_lock():
+    """Keep the real CLI as the direct child when a case signals it by PID."""
+    # lockf starts the helper only after acquiring the lock. A single byte
+    # signals readiness. EOF releases it even if the test process crashes.
+    with subprocess.Popen(
+        ["/usr/bin/lockf", "-k", "/tmp/jgv-gpu.lock", "/bin/sh", "-c",
+         "printf 1; exec /bin/cat >/dev/null"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    ) as lease:
+        need(lease.stdout.read(1) == b"1", "无法获取视频测试所需的 GPU 锁")
+        try:
+            yield
+        finally:
+            lease.stdin.close()
+            need(lease.wait() == 0, "视频测试期间 GPU 锁意外退出")
 
 
 def case(name):

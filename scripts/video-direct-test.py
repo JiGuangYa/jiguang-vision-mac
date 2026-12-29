@@ -191,12 +191,11 @@ def _():
 @case("encoder-stalls")
 def _():
     """A stalled encoder holds the decoder back, and stopping works at once."""
-    import fcntl
     s = clip(ROOT / "stalls.mp4", 6, size="1920x1080")
     for how in (signal.SIGINT, signal.SIGTERM):
         e = Encoder(f"stalls-{how}", "exec sleep 600"); out = ROOT / f"stalls-{how}-out"; out.mkdir()
-        with open("/tmp/jgv-gpu.lock", "a") as f, open(ROOT / f"stalls-{how}.log", "w+") as said:
-            fcntl.flock(f, fcntl.LOCK_EX); p = subprocess.Popen(["/usr/bin/nice", "-n", "10", args.cli, "interpolate", str(s), "--output", str(out), *SYSTEM, *KEEP, "--fps-factor", "2"], stdout=said, stderr=subprocess.STDOUT, env=e.env, start_new_session=True); limit = time.time() + 60
+        with video_gpu_lock(), open(ROOT / f"stalls-{how}.log", "w+") as said:
+            p = subprocess.Popen(["/usr/bin/nice", "-n", "10", args.cli, "interpolate", str(s), "--output", str(out), *SYSTEM, *KEEP, "--fps-factor", "2"], stdout=said, stderr=subprocess.STDOUT, env=e.env, start_new_session=True); limit = time.time() + 60
             while not e.used.exists() and p.poll() is None and time.time() < limit: time.sleep(0.1)
             try:
                 need(e.used.exists(), "编码没有走管道"); time.sleep(6); need(p.poll() is None, "编码器还没有结束，任务却停了"); held = int(subprocess.run(["ps", "-o", "rss=", "-p", str(p.pid)], capture_output=True, text=True).stdout or 0) / 2**20; need(held < 1.0, f"编码停住时内存涨到 {held:.2f} GB，没有背压")
@@ -237,10 +236,9 @@ def _():
 @case("resume")
 def _():
     """Killed in the second part: the finished part is kept and the result is the same as in one go."""
-    import fcntl
     s = ROOT / "resume.mp4"; ff("-f", "lavfi", "-i", "testsrc2=size=160x96:rate=24:duration=60", "-c:v", "libx264", "-crf", "10", s); options = (*SYSTEM, *KEEP, "--fps-factor", "2", "--codec", "hevc10"); once, _ = go("once", s, *options); out = ROOT / "resume-out"; out.mkdir(); command = ["/usr/bin/nice", "-n", "10", args.cli, "interpolate", str(s), "--output", str(out), *options, "--resume"]
-    with open("/tmp/jgv-gpu.lock", "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX); p = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=ENV, start_new_session=True); made = lambda: [x for x in out.rglob("*") if x.suffix in (".mp4", ".mov", ".mkv") and any(y.startswith(".") for y in x.relative_to(out).parts)]
+    with video_gpu_lock():
+        p = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=ENV, start_new_session=True); made = lambda: [x for x in out.rglob("*") if x.suffix in (".mp4", ".mov", ".mkv") and any(y.startswith(".") for y in x.relative_to(out).parts)]
         while len(made()) < 2 and p.poll() is None: time.sleep(0.02)
         need(p.poll() is None, "没有等到第二段就结束了"); time.sleep(0.3); os.killpg(p.pid, signal.SIGKILL); p.wait(); subprocess.run(["pkill", "-9", "-f", str(out)])
         r = subprocess.run(command, capture_output=True, text=True, env=ENV); log = r.stdout + r.stderr

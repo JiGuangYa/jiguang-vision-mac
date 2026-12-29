@@ -2,7 +2,7 @@
 """End-to-end acceptance of cleaning a video before enlarging it, and of removing repeated animation pictures.
 
 Cleaning is judged against the clean picture the noise was added to. FFmpeg enlarges the pictures in place of
-the network there, so only "dedupe…" cases use the GPU (through the lock).
+the network there. VideoToolbox also needs the lock during encoding.
   video-cleanup-test.py <release jgv-cli outside an app bundle> <Resources dir> --baseline <older jgv-cli> [--only a,b] [--keep]
 """
 import os, re, signal, time
@@ -14,9 +14,9 @@ SYSTEM = ("--interpolation-engine", "system", "--fps-factor", "2"); W, H = 320, 
 
 
 def go(name, source, *options, command=UPSCALE, cli=None, fails=False, real=False, tools=None):
-    """One job with the FFmpeg stand-in for the network, or with the real engines behind the GPU lock."""
+    """One job behind the GPU lock with the FFmpeg stand-in or the real engines."""
     t = tools or (None if real else Tools(name)); out = ROOT / f"{name}-out"; out.mkdir()
-    result = subprocess.run([*(["/usr/bin/lockf", "-k", "/tmp/jgv-gpu.lock"] if real else []), "/usr/bin/nice", "-n", "10", cli or args.cli, command[0], str(source), *command[1:], "--output", str(out), *options], capture_output=True, text=True, errors="replace", env=dict(ENV, JGV_RESOURCES_DIR=str(t.root)) if t else ENV)
+    result = subprocess.run(["/usr/bin/lockf", "-k", "/tmp/jgv-gpu.lock", "/usr/bin/nice", "-n", "10", cli or args.cli, command[0], str(source), *command[1:], "--output", str(out), *options], capture_output=True, text=True, errors="replace", env=dict(ENV, JGV_RESOURCES_DIR=str(t.root)) if t else ENV)
     log = result.stdout + result.stderr; files = [f for f in out.iterdir() if not f.name.startswith(".")]
     if fails: need(result.returncode != 0 and not files and "提取画面" not in log, "应在开始处理前拒绝：" + log[-300:]); return None, log
     need(result.returncode == 0, "处理失败：" + " / ".join(log.strip().splitlines()[-3:])[-500:]); need(len(files) == 1, f"应有一个成品，实际 {files}"); return files[0], log
@@ -98,6 +98,7 @@ def _():
 
 
 @case("resume-signature")
+@gpu
 def _():
     """Finished parts are used again only with the same cleaning."""
     s = clean(ROOT / "sign.mp4", 1300, (160, 96)); t = Tools("sign"); out = ROOT / "sign"; interrupt(t, out, s, UPSCALE, 2, signal.SIGKILL, "--resume", "--denoise", "light"); finish(start(t, out, s, UPSCALE, "--resume", "--denoise", "medium")); need(sum(t.seen()) == 1300, f"换了降噪强度仍沿用旧的分段：{t.seen()}")
@@ -175,10 +176,9 @@ def _():
 @case("dedupe-resume")
 def _():
     """Killed after the first part, whose border lies inside a pair: going on gives the same even motion."""
-    import fcntl
     frames = 1300; place = lambda n: 20 + 8 * abs((n // 2) % 50 - 25); s = boxes(ROOT / "again.mp4", "20+8*abs(mod(floor(N/2),50)-25)", frames); out = ROOT / "again-out"; out.mkdir(); command = ["/usr/bin/nice", "-n", "10", args.cli, "interpolate", str(s), "--output", str(out), *SYSTEM, "--dedupe", "--resume"]
-    with open("/tmp/jgv-gpu.lock", "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX); p = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=ENV, start_new_session=True); limit = time.time() + 90
+    with video_gpu_lock():
+        p = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=ENV, start_new_session=True); limit = time.time() + 90
         while p.poll() is None and time.time() < limit and not list(out.rglob("context_00000.png")): time.sleep(0.02)
         time.sleep(1); need(p.poll() is None, "没有在处理途中停下"); os.killpg(p.pid, signal.SIGKILL); p.wait(); subprocess.run(["pkill", "-9", "-f", str(out)]); r = subprocess.run(command, capture_output=True, text=True, env=ENV)
     need(r.returncode == 0 and "接着" in r.stdout + r.stderr, "没有接着做：" + (r.stdout + r.stderr)[-300:]); o = next(x for x in out.iterdir() if not x.name.startswith(".")); frames_ok(o, frames * 2, 48)
