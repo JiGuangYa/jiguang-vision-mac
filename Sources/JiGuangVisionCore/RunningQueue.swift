@@ -198,6 +198,33 @@ public final class RunningQueue: @unchecked Sendable {
         }
     }
 
+    /// Called with stateLock held. A restored rename and a normal completion
+    /// must enqueue the very same history entry, including its UUID.
+    private func historyEntry(input: URL, output: URL) -> ProcessingHistoryEntry? {
+        guard onCommit != nil, let waveClock else { return nil }
+        if let intent = currentSession.videoIntent, intent.input == input.standardizedFileURL,
+           intent.output == output.standardizedFileURL { return intent.history }
+        let elapsed = waveClock.elapsed(at: ProcessInfo.processInfo.systemUptime)
+        return ProcessingHistoryEntry(input: input, output: output, elapsed: elapsed,
+                                      grouped: grouped, session: currentSession, executed: waveRecipe)
+    }
+
+    package func prepareVideoPublication(input: URL, staged: URL, output: URL, job: String?) throws {
+        try editLock.withLock {
+            let (id, index, history) = try stateLock.withLock {
+                guard !sealed, !currentSession.mode.expectsImages, active == [input.standardizedFileURL] else {
+                    throw RunningQueueError.sealed
+                }
+                return (currentSession.identifier, currentSession.publishedRanges(for: input).count,
+                        historyEntry(input: input, output: output))
+            }
+            let intent = try VideoPublicationIntent(staged: staged, output: output, input: input,
+                                                    index: index, job: job, history: history)
+            try store.appendVideoPublication(intent, to: id)
+            stateLock.withLock { currentSession.prepareVideoPublication(intent) }
+        }
+    }
+
     /// Durable acknowledgement for a processing checkpoint: the change is in
     /// the recovery journal before memory shows it.
     public func record(_ change: ProcessingSessionChange) throws {
@@ -212,12 +239,7 @@ public final class RunningQueue: @unchecked Sendable {
         defer { if let entry { onCommit?(entry) } }
         try editLock.withLock {
             if onCommit != nil, case .completed(let input, let output) = change {
-                entry = stateLock.withLock {
-                    guard let waveClock else { return nil }
-                    let elapsed = waveClock.elapsed(at: ProcessInfo.processInfo.systemUptime)
-                    return ProcessingHistoryEntry(input: input, output: output, elapsed: elapsed,
-                                                  grouped: grouped, session: currentSession, executed: waveRecipe)
-                }
+                entry = stateLock.withLock { historyEntry(input: input, output: output) }
             }
             if let entry {
                 try store.appendCompletion(change, history: entry, to: session.identifier)

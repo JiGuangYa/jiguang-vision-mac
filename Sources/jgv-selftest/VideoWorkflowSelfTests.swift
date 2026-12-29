@@ -10,9 +10,56 @@ extension SelfTest {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             try checkVideoMarkers(root, into: &failures)
             try checkRangeJournal(root, into: &failures)
+            try checkVideoPublicationWindow(root, into: &failures)
             try checkVideoCleanup(root, into: &failures)
         } catch {
             check(false, "视频工作流自检异常：\(error)", into: &failures)
+        }
+    }
+
+    private static func checkVideoPublicationWindow(_ parent: URL, into failures: inout [String]) throws {
+        for count in 0...2 {
+            let root = parent.appendingPathComponent("rename-\(count)", isDirectory: true)
+            let work = root.appendingPathComponent(".jgv-video-\(UUID())", isDirectory: true)
+            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            let input = root.appendingPathComponent("movie.mov")
+            let staged = work.appendingPathComponent("final.mp4")
+            let collision = root.appendingPathComponent("result.mp4")
+            let output = root.appendingPathComponent("result-2.mp4")
+            let store = ProcessingSessionStore(fileURL: root.appendingPathComponent("session.json"))
+            var options = ProcessingOptions(outputDirectory: root)
+            let ranges = Array([VideoRange(start: 1, end: 2), VideoRange(start: 4, end: 6)].prefix(count))
+            options.setVideoRanges(ranges, for: input)
+            var locks = QueuePresetLocks()
+            locks.assign(.init(name: "只用这一项", mode: .videoUpscale, options: .init(scale: 3, model: .anime)), to: [input])
+            let session = PendingProcessingSession(mode: .videoUpscale, options: options, remainingInputs: [input],
+                                                   workDirectories: [work], presetLocks: locks)
+            try store.save(session)
+            let queue = RunningQueue(session: session, store: store, onCommit: { _ in })
+            _ = queue.claim([input], revision: 0)
+            let bytes = Data("identical bytes, distinct inodes".utf8)
+            try bytes.write(to: collision)
+            try bytes.write(to: staged)
+            try queue.prepareVideoPublication(input: input, staged: staged, output: collision, job: nil)
+            check(try store.load()?.completedOutputs == [], "同名同内容、不同文件身份不能被误认作已发布", into: &failures)
+            try queue.prepareVideoPublication(input: input, staged: staged, output: output, job: nil)
+            // Simulate a quit snapshot taken before rename while the worker
+            // has already synced the intent. The journal is compacted here.
+            try store.save(session)
+            check(try store.load()?.pendingHistory.isEmpty == true, "改名前的意图不可作为已完成历史", into: &failures)
+            try FileManager.default.moveItem(at: staged, to: output)
+            guard case .session(let recovered) = store.loadForLaunch(), let history = recovered.pendingHistory.first else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            check(try recovered.completedOutputs == [output] && recovered.pendingHistory.count == 1
+                  && history.output == output && history.options.scale == 3 && history.presetName == "只用这一项"
+                  && history.options.videoRanges(for: input) == Array(ranges.prefix(1))
+                  && recovered.remainingInputs == (count == 2 ? [input] : []) && recovered.presetLocks.isEmpty == (count != 2)
+                  && store.load()?.pendingHistory.first?.id == history.id,
+                  "改名后日志前退出，重启先恢复成品、历史与准确锁状态（\(count) 个标记）", into: &failures)
+            try queue.record(.completed(input: input, output: output))
+            check(try store.load()?.pendingHistory.map(\.id) == [history.id],
+                  "发布凭据与正常完成日志使用同一历史编号", into: &failures)
         }
     }
 
@@ -94,6 +141,10 @@ extension SelfTest {
         let done = try store.load()
         check(done?.completedOutputs == [first, last] && done?.remainingInputs == [] && done?.presetLocks.isEmpty == true
               && done?.pendingHistory.last?.options.videoRanges(for: input) == [ranges[1]], "最后一个成品释放锁且两段历史独立", into: &failures)
+        if let done {
+            let restarted = RunningQueue(session: done, store: store)
+            check(try restarted.append([input]).added.isEmpty, "重启后追加来源不能复用已完成的区间游标", into: &failures)
+        }
         let update = ProgressUpdate(fraction: 0.5, stage: "", kind: .completedFile,
                                     videoRange: cursor.publishedVideoRanges.first?.position)
         check(!update.finishesInput && ProgressUpdate(fraction: 1, stage: "", kind: .completedFile, videoRange: position).finishesInput,

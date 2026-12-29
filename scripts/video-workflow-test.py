@@ -260,9 +260,24 @@ def exercise(build, root):
         gui("boundary", "renamed", 84)
         renamed, = (root / "boundary/out").glob("*.mp4")
         stamp = renamed.stat()
+        gui("boundary", "observe", 85)
         gui("boundary", "retry")
         need(renamed.stat().st_ino == stamp.st_ino and renamed.stat().st_mtime_ns == stamp.st_mtime_ns,
              "改名与日志之间退出后首个成品发生变化")
+        for name in ("single", "whole", "last"):
+            gui(name, name + "Renamed", 84)
+            products = sorted((root / name / "out").glob("*.mp4"))
+            stamps = [(p.stat().st_ino, p.stat().st_mtime_ns) for p in products]
+            moved = sample.with_suffix(".moved")
+            sample.rename(moved)
+            try:
+                gui(name, name + "Result")
+            finally:
+                moved.rename(sample)
+            need(stamps == [(p.stat().st_ino, p.stat().st_mtime_ns) for p in products], "恢复时重复提交已完成的输出")
+            numbers(products[0], range(288) if name == "whole" else range(24, 72))
+            if name == "last":
+                numbers(products[1], range(96, 144))
 
     def journal():
         gui("disk", "journal")

@@ -75,7 +75,13 @@ extension AppModel {
               let action = recoveryCardAction else { return }
         switch action {
         case .restore:
-            prepareInterruptedSession(session, action: action)
+            // A crash can follow the final exclusive rename. There is
+            // nothing left to run, but the actual completed files should
+            // still be visible and their orphaned cache must be retired.
+            if prepareInterruptedSession(session, action: action), !session.mode.expectsImages,
+               session.remainingInputs.isEmpty, !session.completedOutputs.isEmpty {
+                performRecoveryAction { await self.dismissInterruptedSession() }
+            }
         case .reload:
             performRecoveryAction {
                 do {
@@ -317,7 +323,7 @@ extension AppModel {
         if discardingPreparedContinuation {
             finishProcessingQueue()
             live.progress = retainedOutputCount > 0 ? 1 : 0
-            live.stage = "剩余任务已放弃"
+            live.stage = session.remainingInputs.isEmpty ? "已恢复完成结果" : "剩余任务已放弃"
             live.stageDetail = retainedOutputCount > 0
                 ? "已完成的 \(retainedOutputCount) 个输出仍然保留"
                 : "没有输出文件被删除"
@@ -515,6 +521,13 @@ extension AppModel {
     /// carried by `recoveryCheckpointFailed` so the full-snapshot fallback can
     /// safely take over. This method never performs I/O itself.
     func applyRecoveryCheckpointChange(_ change: ProcessingSessionChange) {
+        // The queue knows the exact per-range history ID and publication
+        // proof. A progress message alone only carries a path. Take the
+        // durable state even when the completion append failed after rename,
+        // then apply that one missing acknowledgement below.
+        if let runningQueue, activeProcessingSession?.mode.expectsImages == false {
+            activeProcessingSession = runningQueue.session
+        }
         switch change {
         case .completed(let input, let output):
             let normalizedOutput = output.standardizedFileURL

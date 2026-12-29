@@ -28,6 +28,12 @@ extension AppModel {
     }
 
     func retryFailed() {
+        if hasPreparedSessionIdentity {
+            // Never replace a prepared continuation with the subset that
+            // happened to fail before cancellation.
+            start()
+            return
+        }
         Task { @MainActor in
             guard let plan = self.retryPlan else { return }
             await self.beginProcessing(retry: plan, preservingCompletedOutputs: true)

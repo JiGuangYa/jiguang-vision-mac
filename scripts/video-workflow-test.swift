@@ -133,9 +133,11 @@ enum VideoWorkflow {
                         && card.presetLocks[long]?.name == "已锁视频" && model.videoSegmentRecoverySummary?.contains("1/2 段") == true,
                         "中断边界错误 \(model.videoSegmentRecoverySummary ?? "")")
             print("实测 \(scenario) · \(status) · \(model.videoSegmentRecoverySummary ?? "")")
-        case "crash", "journal", "failure", "renamed":
+        case "crash", "journal", "failure", "renamed", "singleRenamed", "wholeRenamed", "lastRenamed":
             let crash = scenario == "crash"
-            try await configure(model, input: crash ? long : sample, output: output, ranges: crash ? [] : shortRanges)
+            let chosen = crash || scenario == "wholeRenamed" ? [] :
+                (scenario == "singleRenamed" ? [shortRanges[0]] : shortRanges)
+            try await configure(model, input: crash ? long : sample, output: output, ranges: chosen)
             let journal = model.processingSessionStore.journalFileURL.path
             let observer = DurableFileSystem.Observer { event in
                 switch event {
@@ -146,8 +148,9 @@ enum VideoWorkflow {
                           checkpoint.completedCount == 2 else { return nil }
                     // Exactly after the last checkpoint rename, before mux.
                     _exit(83)
-                case .synchronize(let path, .full) where scenario == "renamed" && path == output.path:
-                    if (try? FileManager.default.contentsOfDirectory(atPath: path).contains(where: { $0.hasSuffix(".mp4") })) == true {
+                case .synchronize(let path, .full) where scenario.lowercased().hasSuffix("renamed") && path == output.path:
+                    if (try? FileManager.default.contentsOfDirectory(atPath: path).filter({ $0.hasSuffix(".mp4") }).count)
+                        == (scenario == "lastRenamed" ? 2 : 1) {
                         // The destination exists but no journal append has begun.
                         _exit(84)
                     }
@@ -174,6 +177,31 @@ enum VideoWorkflow {
             try require(scenario == "journal" ? model.terminalDiagnosticFailure != nil : model.failedItems.count == 1,
                         "故障未进入预期恢复路径")
             print("实测 \(scenario) 写入失败，已发布 1 个区间，原队列保留")
+        case "observe", "singleResult", "wholeResult", "lastResult":
+            await model.historyRecoveryTask?.value
+            let count = scenario == "lastResult" ? 2 : 1
+            let history = try await model.historyStore.load()
+            guard let card = model.interruptedSession else { throw TestFailure("改名后重启缺失卡片") }
+            try require(history.count == count && card.completedOutputs.count == count
+                        && Set(history.map(\.output)) == Set(card.completedOutputs)
+                        && history.allSatisfy { $0.presetName == "已锁视频" && $0.options.scale == 2 },
+                        "接管前卡片或历史漏报已完成输出 \(card.completedOutputs.count) / \(history.count)")
+            if scenario == "observe" {
+                try require(card.remainingInputs == [sample] && card.nextVideoRange(for: sample)?.index == 1
+                            && card.presetLocks[sample]?.name == "已锁视频", "首区间改名后未正确保留原锁及下一段")
+                _exit(85)
+            }
+            let marked = scenario == "wholeResult" ? [] : Array(shortRanges.prefix(count))
+            try require(card.remainingInputs.isEmpty && card.presetLocks.isEmpty
+                        && history.reversed().flatMap { $0.options.videoRanges(for: $0.input) } == marked,
+                        "已完成边界重新加入原片或遗漏历史区间")
+            model.restoreInterruptedSession()
+            try await wait("收起全部完成的恢复卡片") { !model.isCleaningRecoveryArtifacts }
+            try require(try model.processingSessionStore.load() == nil && model.interruptedSession == nil
+                        && model.completedOutputs == card.completedOutputs && !model.isProcessing && model.selectedFiles.isEmpty
+                        && manager.contentsOfDirectory(atPath: output.path).count == count,
+                        "恢复已完成的输出时重复启动、丢失成品或遗留缓存")
+            print("实测 \(scenario) 仅恢复结果 · 已完成 \(count) 个 · 独立历史 \(history.count) 条 · 不再处理")
         case "cleanup":
             try await cleanup(model)
         case "resume", "mux", "retry":
@@ -250,6 +278,13 @@ enum VideoWorkflow {
         lock.release()
         model.alertMessage = nil
         let link = root.appendingPathComponent("cover-0.jpg")
+        let hardLink = root.appendingPathComponent("final.mp4")
+        let originalOutput = try Data(contentsOf: output)
+        try manager.linkItem(at: output, to: hardLink)
+        try await cannotReuse()
+        try require(try model.processingSessionStore.clearVideoCaches(for: session) == [root]
+                    && Data(contentsOf: output) == originalOutput && manager.fileExists(atPath: hardLink.path), "硬链接保护失败")
+        try manager.removeItem(at: hardLink)
         try manager.createSymbolicLink(at: link, withDestinationURL: output)
         try require(try model.processingSessionStore.clearVideoCaches(for: session) == [root]
                     && manager.fileExists(atPath: output.path), "链接保护失败")

@@ -57,16 +57,20 @@ extension MediaProcessor {
     /// Resolve the whole selection on the same picture grid before the first
     /// output. Each pass below is the unmodified single-range media pipeline.
     func processVideoRanges(
-        _ input: URL, completions: inout [BatchProcessingCompletion], session: PendingProcessingSession?,
+        _ input: URL, completions: inout [BatchProcessingCompletion], videoQueue: RunningQueue?,
         mode: TaskMode, options: ProcessingOptions, tools: ToolchainStatus,
         encoderSelections: EncoderSelectionCache, encoderFallbackHandler: EncoderFallbackHandler?,
         recoveryCheckpointHandler: RecoveryCheckpointHandler?, progress: @escaping ProgressHandler
     ) async throws {
         let ranges = options.videoRanges(for: input)
+        let session = videoQueue?.session
+        if let session, session.options.videoRanges(for: input) != ranges {
+            throw ProcessorError.invalidOptions("队列中的区间标记已变化，请重新读取任务")
+        }
         guard ranges.count > 1 else {
             let output = try await processVideo(input, mode: mode, options: options, tools: tools,
                 encoderSelections: encoderSelections, encoderFallbackHandler: encoderFallbackHandler,
-                recoveryCheckpointHandler: recoveryCheckpointHandler, session: session, progress: progress)
+                recoveryCheckpointHandler: recoveryCheckpointHandler, videoQueue: videoQueue, progress: progress)
             completions.append(.init(input: input, output: output))
             return
         }
@@ -111,7 +115,7 @@ extension MediaProcessor {
                 do {
                     output = try await processVideo(input, mode: mode, options: pass, tools: tools,
                         encoderSelections: encoderSelections, encoderFallbackHandler: encoderFallbackHandler,
-                        recoveryCheckpointHandler: recoveryCheckpointHandler, session: session, sourceProbe: source,
+                        recoveryCheckpointHandler: recoveryCheckpointHandler, videoQueue: videoQueue, sourceProbe: source,
                         position: position, publication: publication, progress: mapped)
                 } catch {
                     try rethrowIfCancelled(error)

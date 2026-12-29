@@ -186,7 +186,7 @@ public final class MediaProcessor: @unchecked Sendable {
                 progress: progress
             )
             try await processInput(
-                input, completions: &completions, session: nil,
+                input, completions: &completions, videoQueue: nil,
                 mode: mode,
                 options: options,
                 tools: tools,
@@ -334,7 +334,7 @@ public final class MediaProcessor: @unchecked Sendable {
                 try await processBatchIndividually(
                     inputs: inputs, mode: mode, options: options, tools: tools,
                     encoderFallbackHandler: encoderFallbackHandler, encoderSelections: encoderSelections,
-                    session: mode.expectsImages ? nil : queue.session,
+                    videoQueue: mode.expectsImages ? nil : queue,
                     recoveryCheckpointHandler: recoveryCheckpointHandler, progress: queueProgress
                 )
             }
@@ -400,7 +400,7 @@ public final class MediaProcessor: @unchecked Sendable {
         tools: ToolchainStatus,
         encoderFallbackHandler: EncoderFallbackHandler?,
         encoderSelections: EncoderSelectionCache = EncoderSelectionCache(),
-        session: PendingProcessingSession? = nil,
+        videoQueue: RunningQueue? = nil,
         recoveryCheckpointHandler: RecoveryCheckpointHandler?,
         progress: @escaping ProgressHandler
     ) async throws -> BatchProcessingReport {
@@ -416,7 +416,7 @@ public final class MediaProcessor: @unchecked Sendable {
             )
             do {
                 try await processInput(
-                    input, completions: &completions, session: session,
+                    input, completions: &completions, videoQueue: videoQueue,
                     mode: mode,
                     options: options,
                     tools: tools,
@@ -509,7 +509,7 @@ public final class MediaProcessor: @unchecked Sendable {
     func processInput(
         _ input: URL,
         completions: inout [BatchProcessingCompletion],
-        session: PendingProcessingSession?,
+        videoQueue: RunningQueue?,
         mode: TaskMode,
         options: ProcessingOptions,
         tools: ToolchainStatus,
@@ -522,7 +522,7 @@ public final class MediaProcessor: @unchecked Sendable {
             throw ProcessorError.unsupportedInput(input)
         }
         guard mode == .imageUpscale else {
-            try await processVideoRanges(input, completions: &completions, session: session,
+            try await processVideoRanges(input, completions: &completions, videoQueue: videoQueue,
                 mode: mode, options: options, tools: tools, encoderSelections: encoderSelections,
                 encoderFallbackHandler: encoderFallbackHandler, recoveryCheckpointHandler: recoveryCheckpointHandler, progress: progress)
             return

@@ -37,7 +37,13 @@ extension MediaProcessor {
                         // advertises a count. Decode legacy unhashed segments.
                         let legacy = record.segmentSHA256 == nil
                         let countKey = legacy ? "nb_read_frames" : "nb_read_packets"
-                        guard let text = try? await self.runner.run(executable: ffprobe, arguments: [
+                        // A ProcessRunner tracks one child. Sharing it across
+                        // this wave makes only the last ffprobe cancellable.
+                        let child = MediaProcessor(runner: self.runner.makeIndependentRunner())
+                        let id = UUID()
+                        guard self.registerChildProcessor(child, identifier: id) else { return index }
+                        defer { self.unregisterChildProcessor(identifier: id) }
+                        guard let text = try? await child.runner.run(executable: ffprobe, arguments: [
                             "-v", "error", "-protocol_whitelist", "file,pipe", "-select_streams", "V:0",
                             legacy ? "-count_frames" : "-count_packets", "-show_entries",
                             "stream=width,height,codec_name,\(countKey)", "-of", "json", url.path

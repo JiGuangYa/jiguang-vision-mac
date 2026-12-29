@@ -566,7 +566,7 @@ extension MediaProcessor {
         encoderSelections: EncoderSelectionCache,
         encoderFallbackHandler: EncoderFallbackHandler?,
         recoveryCheckpointHandler: RecoveryCheckpointHandler?,
-        session: PendingProcessingSession?,
+        videoQueue: RunningQueue?,
         sourceProbe: MediaProbe? = nil,
         position: VideoRangePosition? = nil,
         publication: VideoRangePublication? = nil,
@@ -575,6 +575,7 @@ extension MediaProcessor {
         guard let ffmpeg = tools.ffmpeg, let ffprobe = tools.ffprobe else {
             throw ProcessorError.missingTools(tools.missingSummary)
         }
+        let session = videoQueue?.session
         let wholeProbe: MediaProbe
         if let sourceProbe { wholeProbe = sourceProbe }
         else { wholeProbe = try await probe(input, ffprobe: ffprobe) }
@@ -1619,9 +1620,16 @@ extension MediaProcessor {
                 preferredDestination: output,
                 input: input,
                 beforeRename: { destination in
+                    if let signature {
+                        guard try VideoSegmentTaskSignature.fingerprint(of: input) == signature.input else {
+                            throw ProcessorError.invalidMedia("视频处理期间原片发生变化，请重新检查素材")
+                        }
+                    }
                     if let position {
                         try publication?.prepare(index: position.index, staged: finalTemporary, destination: destination)
                     }
+                    try videoQueue?.prepareVideoPublication(input: input, staged: finalTemporary, output: destination,
+                                                            job: publication?.job)
                 },
                 recoveryCheckpointHandler: recoveryCheckpointHandler
             )

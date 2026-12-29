@@ -43,6 +43,7 @@ public struct PublishedVideoRange: Codable, Equatable, Sendable {
     public let input: URL
     public let output: URL
     public let position: VideoRangePosition
+    let job: String?
 }
 
 extension PendingProcessingSession {

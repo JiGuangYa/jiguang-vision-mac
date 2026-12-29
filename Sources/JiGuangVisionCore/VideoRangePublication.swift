@@ -44,6 +44,9 @@ final class VideoRangePublication {
         if let session, !session.publishedRanges(for: input).isEmpty {
             // A locked partial run must never splice two versions of a source
             // or silently switch a modified custom model halfway through.
+            if session.publishedRanges(for: input).contains(where: { $0.job != nil && $0.job != key }) {
+                throw ProcessorError.invalidOptions("素材或配方已改变，无法接续已发布的区间。请恢复原文件或放弃剩余任务后重新标记")
+            }
             for root in session.workDirectories {
                 guard let owner = VideoWorkDirectory.owner(root), owner.session == session.identifier, owner.ledger,
                       owner.input == input.standardizedFileURL.path else { continue }
@@ -70,7 +73,12 @@ final class VideoRangePublication {
             receipts = saved
             return
         }
-        root = directory.appendingPathComponent(VideoWorkDirectory.prefix + UUID().uuidString, isDirectory: true)
+        // Concurrent CLI invocations must not both win the first directory
+        // scan. Exclusive mkdir arbitrates ownership before the lock exists.
+        let name = session == nil ? [0..<8, 8..<12, 12..<16, 16..<20, 20..<32]
+            .map { String(key.dropFirst($0.lowerBound).prefix($0.count)) }.joined(separator: "-").uppercased()
+            : UUID().uuidString
+        root = directory.appendingPathComponent(VideoWorkDirectory.prefix + name, isDirectory: true)
         try record(root)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         do {
@@ -90,7 +98,7 @@ final class VideoRangePublication {
     }
 
     func prepare(index: Int, staged: URL, destination: URL) throws {
-        guard let info = VideoWorkDirectory.info(staged, kind: S_IFREG),
+        guard let info = VideoWorkDirectory.info(staged, kind: S_IFREG), info.st_nlink == 1,
               info.st_size > 0, destination.deletingLastPathComponent().standardizedFileURL.path == root.deletingLastPathComponent().standardizedFileURL.path
         else { throw CocoaError(.fileWriteUnknown) }
         let receipt = Receipt(filename: destination.lastPathComponent, inode: info.st_ino, size: info.st_size,
