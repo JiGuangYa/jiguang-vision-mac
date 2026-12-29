@@ -118,6 +118,7 @@ struct SelfTest {
         await runDisplayFitTests(into: &failures)
         runOutputNamingTests(into: &failures)
         await runComparisonTests(into: &failures)
+        runBatchReviewTests(into: &failures)
         runVideoChunkTests(into: &failures)
         runVideoSegmentCheckpointTests(into: &failures)
         runPreviewCropTests(into: &failures)

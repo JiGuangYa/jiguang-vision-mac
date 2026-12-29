@@ -1,0 +1,202 @@
+import CoreGraphics
+import Darwin
+import Foundation
+import ImageIO
+import JiGuangVisionCore
+
+private func verifyReview(_ condition: Bool, _ message: String) throws {
+    if !condition { throw ProcessorError.invalidMedia("审片验收失败：\(message)") }
+}
+
+extension SelfTest {
+    static func runReviewFixture(root: URL, scenario: String) async -> Int32 {
+        do {
+            guard ProcessInfo.processInfo.environment["JGV_REVIEW_FIXTURE"] == root.standardizedFileURL.path else {
+                throw ProcessorError.invalidOptions("需要隔离的审片夹具目录")
+            }
+            switch scenario {
+            case "review-workflow":
+                var issues: [String] = []
+                runBatchReviewTests(into: &issues)
+                checkReviewControls(into: &issues)
+                runPhotoFidelityTests(into: &issues)
+                try verifyReview(issues.isEmpty, issues.joined(separator: "\n"))
+                try await reviewRealQueue(root: root)
+            case "review-memory":
+                try reviewFidelityMemory()
+            default:
+                throw ProcessorError.invalidOptions("未知审片夹具")
+            }
+            return 0
+        } catch {
+            print(error.localizedDescription)
+            return 1
+        }
+    }
+
+    private static func reviewRealQueue(root: URL) async throws {
+        let source = root.appendingPathComponent("source.png")
+        let name = "同名,\"照片\".png"
+        let a = root.appendingPathComponent("甲组\n一").appendingPathComponent(name)
+        let b = root.appendingPathComponent("乙组").appendingPathComponent(name)
+        let removed = root.appendingPathComponent("移除.png")
+        let bad = root.appendingPathComponent("坏图.png")
+        let bad2 = root.appendingPathComponent("坏图二.png")
+        let directory = root.appendingPathComponent("outputs")
+        let manager = FileManager.default
+        for url in [a, b, removed] {
+            try manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try manager.copyItem(at: source, to: url)
+        }
+        try Data("broken".utf8).write(to: bad)
+        try Data("also broken".utf8).write(to: bad2)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let options = ProcessingOptions(scale: 2, model: .photoFast, outputDirectory: directory, imageAIStrength: 0)
+        func prepare(_ files: [URL], _ name: String, _ recipe: ProcessingOptions) throws -> (RunningQueue, ProcessingSessionStore) {
+            let session = PendingProcessingSession(mode: .imageUpscale, options: recipe, remainingInputs: files)
+            let store = ProcessingSessionStore(fileURL: root.appendingPathComponent("\(name)-recovery.json"))
+            try store.save(session)
+            return (RunningQueue(session: session, store: store), store)
+        }
+        let (queue, store) = try prepare([a, bad, bad2, removed], "first", options)
+        let recorder = BatchReviewRecorder()
+        let report = try await MediaProcessor().processQueue(queue, mode: .imageUpscale, options: options,
+            recoveryCheckpointHandler: { try queue.record($0) }) { event in
+                recorder.record(event)
+                if event.kind == .completedFile, event.input == a {
+                    // Failures here are checked through both the final output
+                    // identities and the persisted on-disk session below.
+                    try? queue.remove(removed)
+                    _ = try? queue.append([b])
+                }
+            }
+        let review = try recorder.finish(report: report, session: queue.session).build()
+        let saved = try store.load()
+        try verifyReview(report.completions.map(\.input) == [a, b] && report.failures.map(\.input) == [bad, bad2]
+                         && saved?.remainingInputs == [bad, bad2] && Set(report.outputs).count == 2,
+                         "运行时增删、同名输出或恢复记录错误")
+        try verifyReview(review.outcome == .partial && review.succeeded == 2 && review.failed == 2
+                         && review.groups.first?.count == 2 && review.rows.count == 4,
+                         "失败汇总、实际结果或去重错误")
+        try review.export(.json, to: root.appendingPathComponent("review.json"))
+        try review.export(.csv, to: root.appendingPathComponent("review.csv"))
+        let before = try report.outputs.map { try Data(contentsOf: $0) }
+        let (cancelQueue, cancelStore) = try prepare([a, bad, removed], "cancel", options)
+        let processor = MediaProcessor()
+        let cancelling = BatchReviewRecorder()
+        do {
+            _ = try await processor.processQueue(cancelQueue, mode: .imageUpscale, options: options,
+                recoveryCheckpointHandler: { try cancelQueue.record($0) }) { event in
+                    cancelling.record(event)
+                    if event.kind == .completedFile {
+                        try? cancelQueue.remove(removed)
+                        _ = try? cancelQueue.append([b])
+                    }
+                    if event.kind == .failedFile { processor.cancel() }
+                }
+            throw ProcessorError.invalidMedia("取消后仍完整执行了批次")
+        } catch ProcessorError.cancelled { } catch is CancellationError { }
+        let partial = try cancelling.finish(report: nil, session: cancelQueue.session).build()
+        let remaining = try cancelStore.load()?.remainingInputs
+        try verifyReview(partial.filtered(.success).map(\.input) == [a.path] && partial.filtered(.failure).map(\.input) == [bad.path]
+                         && partial.filtered(.unfinished).map(\.input) == [b.path] && remaining == [bad, b],
+                         "取消丢失已提交配对或误报待处理项")
+        try partial.export(.json, to: root.appendingPathComponent("cancelled.json"))
+
+        guard let selected = review.filtered(.success).first(where: { $0.input == b.path }),
+              let plan = review.rerunPlan(selected: [selected.id], queue: MediaQueueState(files: [bad, b, removed, bad2]),
+                                          mode: .imageUpscale) else {
+            throw ProcessorError.invalidOptions("无法生成重跑计划")
+        }
+        var changed = options
+        changed.imageAIStrength = 1
+        let (selectedQueue, selectedStore) = try prepare(plan.inputs, "selected", changed)
+        let selectedRecord = BatchReviewRecorder()
+        let rerun = try await MediaProcessor().processQueue(selectedQueue, mode: .imageUpscale, options: changed,
+            recoveryCheckpointHandler: { try selectedQueue.record($0) }, progress: selectedRecord.record)
+        let selectedReview = try selectedRecord.finish(report: rerun, session: selectedQueue.session).build()
+        let done = try selectedStore.load()
+        try verifyReview(rerun.completions.map(\.input) == [b] && rerun.failures.isEmpty &&
+                         done?.remainingInputs.isEmpty == true && done?.options.imageAIStrength == 1 &&
+                         plan.remainingQueue(after: rerun.failures).files == [bad, removed, bad2],
+                         "更换参数重跑选中项影响了无关队列或恢复配置")
+        try selectedReview.export(.json, to: root.appendingPathComponent("selected.json"))
+
+        let repaired = try Data(contentsOf: source)
+        try repaired.write(to: bad)
+        try repaired.write(to: bad2)
+        guard let retry = FailedRetryPlan(queue: MediaQueueState(files: [bad, removed, bad2]),
+                                         failures: report.failures, mode: .imageUpscale) else {
+            throw ProcessorError.invalidOptions("无法生成失败重试计划")
+        }
+        let (retryQueue, _) = try prepare(retry.inputs, "retry", options)
+        let retried = try await MediaProcessor().processQueue(retryQueue, mode: .imageUpscale, options: options,
+            recoveryCheckpointHandler: { try retryQueue.record($0) }, progress: { _ in })
+        let after = try report.outputs.map { try Data(contentsOf: $0) }
+        try verifyReview(retried.completions.map(\.input) == [bad, bad2] && retry.remainingQueue(after: []).files == [removed]
+                         && before == after, "修复失败项重试改动了既有结果或消耗了未选输入")
+
+        let four = report.outputs + rerun.outputs + retried.outputs.prefix(1)
+        let cells = ComparisonReviewState.cells(count: four.count, selected: 2)
+        try verifyReview(Set(cells.map { four[$0.index] }).count == 4, "四宫格未使用四个独立文件")
+        var state = ComparisonReviewState()
+        state.mode = .grid
+        state.actualPixels(4)
+        let pane = state.paneSize(in: CGSize(width: 201, height: 141))
+        let size = ComparisonImagePipeline.pixelSize(at: four[0])!
+        state.move(to: CGSize(width: 30, height: 20), images: [size], pane: pane, backing: 2)
+        for cell in cells {
+            guard let raster = await ComparisonImagePipeline.shared.raster(at: four[cell.index], maximumPixelDimension: 4096),
+                  let crop = state.viewport(for: raster.pixelSize, pane: pane, backing: 2)
+                    .crop(imageSize: raster.pixelSize, rasterSize: raster.pixelSize),
+                  let pixels = raster.image.cropping(to: crop.pixels) else { throw ProcessorError.invalidMedia("四宫格无法解码") }
+            try verifyReview(Double(pixels.width) * 4 == crop.frame.width * 2, "四宫格实际像素未对齐")
+        }
+        print("真实批次通过，完成 \(review.succeeded)，失败 \(review.failed)，中断前完成 \(partial.succeeded)，选中重跑 \(rerun.succeededCount)，修复后重试 \(retried.succeededCount)，四宫格 \(cells.count) 张")
+    }
+
+    private static func reviewFidelityMemory() throws {
+        // One scaled baseline plus the source and AI image. Keep the extra
+        // headroom bounded even for 16-bit output, with no full mask or
+        // second output-sized color-conversion buffer.
+        func peak() -> Int64 {
+            var stats = rusage()
+            getrusage(RUSAGE_SELF, &stats)
+            return Int64(stats.ru_maxrss)
+        }
+        let initial = peak()
+        for (width, height, bits) in [(6000, 4000, 8), (6000, 4000, 16), (9504, 6336, 16)] {
+            let outputBytes = Int64(width * height * (bits / 2))
+            let budget = initial + outputBytes * 5 / 2 + 112 * 1024 * 1024
+            var peaks: [Int64] = []
+            for _ in 0..<3 {
+                try autoreleasepool {
+                    func solid(_ w: Int, _ h: Int, red: Bool) throws -> CGImage {
+                        let flags = (bits == 16 ? CGBitmapInfo.byteOrder16Little : CGBitmapInfo.byteOrder32Big).rawValue
+                        guard let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: bits, bytesPerRow: 0,
+                            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                            bitmapInfo: flags | CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                            throw ProcessorError.invalidMedia("无法创建大图")
+                        }
+                        c.setFillColor(red: red ? 1 : 0, green: 0, blue: red ? 0 : 1, alpha: 1)
+                        c.fill(CGRect(x: 0, y: 0, width: w, height: h))
+                        guard let image = c.makeImage() else { throw ProcessorError.invalidMedia("大图创建失败") }
+                        return image
+                    }
+                    let source = try solid(width / 2, height / 2, red: true)
+                    let ai = try solid(width, height, red: false)
+                    let boxes = [ImageProtectionRectangle(x: 0.1, y: 0.2, width: 0.6, height: 0.5)]
+                    let result = try bits == 16
+                        ? PhotoFidelityProcessor.compose16Bit(source: source, ai: ai, strength: 0.75, rectangles: boxes)
+                        : PhotoFidelityProcessor.compose(source: source, ai: ai, strength: 0.75, rectangles: boxes)
+                    try verifyReview(result.width == width && result.height == height && result.bitsPerComponent == bits,
+                                     "大图尺寸或位深不符")
+                    withExtendedLifetime((result, source, ai)) { peaks.append(peak()) }
+                }
+            }
+            print("保真融合 \(width)×\(height) \(bits) 位 三轮峰值字节 \(peaks) 上限 \(budget)")
+            try verifyReview(peaks[0] > 0 && peaks[2] < budget && peaks[2] - peaks[0] < 80 * 1024 * 1024,
+                             "大图峰值超预算或每轮增长")
+        }
+    }
+}

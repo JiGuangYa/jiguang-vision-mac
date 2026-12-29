@@ -326,6 +326,9 @@ extension SelfTest {
     }
 
     static func runComparisonBatchFixture(root: URL, grouped: Bool) async -> Int32 {
+        if let kind = CommandLine.arguments.last, kind.hasPrefix("review-") {
+            return await runReviewFixture(root: root, scenario: kind)
+        }
         do {
             guard ToolLocator.discover().realESRGAN?.standardizedFileURL ==
                 root.appendingPathComponent("tools/realesrgan-ncnn-vulkan").standardizedFileURL else {

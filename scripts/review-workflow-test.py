@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Real local review acceptance. Run under the shared GPU lock, outside any other tests."""
+import argparse
+import csv
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def require(condition, explanation):
+    if not condition:
+        raise RuntimeError(explanation)
+
+
+class Workflow:
+    def __init__(self, work, args):
+        self.work = work
+        self.cli = args.cli.resolve()
+        self.tests = args.selftest.resolve()
+        self.ffmpeg = shutil.which("ffmpeg")
+        require(self.cli.is_file() and self.tests.is_file() and self.ffmpeg, "请先构建 CLI、自检工具并安装 FFmpeg")
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("JGV_")}
+        self.env.update(HOME=str(work), CFFIXED_USER_HOME=str(work), TMPDIR=str(work),
+                        JGV_UI_SMOKE_TEST_ROOT=str(work), JGV_ISOLATED_TOOL_DISCOVERY="1",
+                        JGV_REVIEW_FIXTURE=str(work), JGV_RESOURCES_DIR=str(ROOT / "vendor"),
+                        JGV_PRESETS_FILE=str(work / "presets.json"))
+        self.sequence = 0
+
+    def run(self, *arguments, timeout=75, failure=None, interrupt=None):
+        self.sequence += 1
+        log = self.work / f"command-{self.sequence}.log"
+        with log.open("wb") as output:
+            proc = subprocess.Popen([str(arg) for arg in arguments], cwd=ROOT, env=self.env,
+                                    stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+            try:
+                if interrupt:
+                    deadline = time.monotonic() + 20
+                    while not list(interrupt.glob("jgv-preview-*")):
+                        require(time.monotonic() < deadline and proc.poll() is None, "未能在生成预览期间注入取消")
+                        time.sleep(0.005)
+                    proc.send_signal(signal.SIGINT)
+                code = proc.wait(timeout=timeout)
+            except BaseException:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=10)
+                raise
+        text = log.read_text(errors="replace")
+        if interrupt:
+            valid = code == 130 and "取消" in text
+        elif failure:
+            valid = code > 0 and failure in text
+        else:
+            valid = code == 0
+        require(valid, f"{arguments[:4]} 退出码 {code}，预期 {failure or '成功'}\n{text[-2400:]}")
+        return text
+
+    def media(self, *args):
+        self.run(self.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *args)
+
+    def pixels(self, path, filters=None, fmt="rgb24"):
+        raw = self.work / "pixels.raw"
+        self.media("-i", path, *(["-vf", filters] if filters else []), "-frames:v", "1",
+                   "-pix_fmt", fmt, "-f", "rawvideo", raw)
+        return raw.read_bytes()
+
+    def fixture(self):
+        tools = self.run(self.cli, "check")
+        for name in ["Core ML 超分", "FFmpeg", "FFprobe"]:
+            require(any(line.startswith(name) and "缺少" not in line for line in tools.splitlines()), tools)
+        for name in ("span-photo-x2", "realesr-animevideov3-x2"):
+            require((ROOT / f"vendor/models/coreml/{name}.mlmodelc").is_dir(), f"缺少真实模型 {name}")
+        self.image = self.work / "source.png"
+        self.movie = self.work / "参考片 100%.mp4"
+        self.media("-f", "lavfi", "-i", "testsrc2=size=384x192:rate=12:duration=2",
+                   "-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p", self.movie)
+        self.media("-i", self.movie, "-vf", "scale=128:96", "-frames:v", "1", self.image)
+
+    def compare(self, second, label, *choices):
+        dest = self.work / label
+        text = self.run(self.cli, "compare", self.movie, "--at", second, "--scale", "2",
+                        "--center-x", "0.25", *choices, "--output", dest)
+        previews = list(dest.glob("jgv-preview-*"))
+        require(len(previews) == 1, "未生成唯一的局部预览目录")
+        directory = previews[0]
+        source = self.pixels(directory / "preview-source.png")
+        n = int(second * 12)
+        expected = self.pixels(self.movie, rf"select=eq(n\,{n}),format=rgb24,crop=192:192:0:0")
+        require(source == expected and f"第 {n + 1} 帧" in text, f"参考帧 {n} 原始像素与独立解码不符")
+        results = []
+        for side in ("left", "right"):
+            files = list((directory / side).glob("*.png"))
+            require(len(files) == 1, f"{side} 结果数量错误")
+            image = self.pixels(files[0])
+            require(len(image) == 384 * 384 * 3, "真实输出像素尺寸错误")
+            results.append(image)
+        differences = sum(x != y for x, y in zip(*results))
+        require(differences > 0, "两侧真实结果像素相同")
+        print(f"{label} 第 {n+1} 帧，原始像素 SHA256 {hashlib.sha256(source).hexdigest()[:16]}，两侧相异通道 {differences}")
+        return source
+
+    def video(self):
+        two_models = ("--left-model", "photo-fast", "--right-model", "realesr-animevideov3")
+        t1 = self.compare(0.25, "模型对比", *two_models)
+        t2 = self.compare(1.25, "参数对比", "--left-model", "photo-fast", "--right-model", "photo-fast",
+                          "--right-denoise", "light", "--right-deblock", "--right-deband")
+        require(t1 != t2, "两个时间点错误复用了同一局部")
+        bad = [
+            (self.movie, ["--at", "-1"], "--at"), (self.movie, ["--at", "nan"], "--at"),
+            (self.movie, ["--at", "inf"], "--at"), (self.movie, ["--at", "2"], "参考帧时间"),
+            (self.movie, ["--at", "0", "--at", "1"], "重复"), (self.movie, ["--at"], "缺少值"),
+            (self.movie, ["--center-y", "2"], "--center-y"), (self.movie, ["--scale", "0"], "--scale"),
+            (self.movie, ["--right-model", "missing"], "未知模型"),
+            (self.movie, ["--left-denoise", "other"], "--left-denoise"),
+            (self.movie, ["--left-model", "photo-fast", "--right-model", "photo-fast"], "不同"),
+            (self.image, ["--at", "0"], "图片"), (self.image, ["--strip-metadata"], "不支持"),
+        ]
+        bad_root = self.work / "invalid"
+        for path, flags, diagnostic in bad:
+            self.run(self.cli, "compare", path, "--output", bad_root, *flags, failure=diagnostic)
+        require(not list(bad_root.glob("*")), "参数错误遗留预览文件")
+        cancel_dir = self.work / "cancel"
+        self.run(self.cli, "compare", self.movie, "--at", "0.5", "--output", cancel_dir,
+                 interrupt=cancel_dir, timeout=12)
+        require(not list(cancel_dir.glob("*")), "取消后遗留预览目录")
+        print(f"异常参数 {len(bad)} 项及真实 SIGINT 取消通过")
+
+    def protection(self):
+        for radius in ["-1", "65", "1.5"]:
+            self.run(self.cli, "image", self.image, "--protection-feather", radius, failure="--protection-feather")
+        self.run(self.cli, "video-upscale", self.movie, "--protect-faces", failure="图片任务")
+        output = self.work / "vision"
+        text = self.run(self.cli, "image", self.image, "--scale", "2", "--model", "photo-fast",
+                        "--protect-faces", "--protection-feather", "8", "--output", output)
+        require("自动人脸区" in text and len(list(output.glob("*.png"))) == 1, "Vision 人脸保护没有进入正式图片链路")
+        print(next(line for line in text.splitlines() if "自动人脸区" in line))
+        width, height = 384, 512
+        source = self.work / "original.png"
+        ai = self.work / "detail.png"
+        for path, rgb in [(source, (46215, 1396, 2017)), (ai, (1337, 300, 52773))]:
+            raw = self.work / "linear.raw"
+            raw.write_bytes(struct.pack("<HHH", *rgb) * (width * height))
+            self.media("-f", "rawvideo", "-pix_fmt", "rgb48le", "-s", f"{width}x{height}",
+                       "-i", raw, "-frames:v", "1", "-pix_fmt", "rgb48be", path)
+        options = self.work / "options.json"
+        selection = {"input": source.as_uri(), "sourceSHA256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                     "rectangles": [dict(id=str(uuid.uuid4()), x=.25, y=.25, width=.5, height=.5)]}
+        def render(radius, depth):
+            result = self.work / f"fused-{depth}-{radius}.png"
+            options.write_text(json.dumps(dict(imageProtectionSelections=[selection], imageProtectionFeatherRadius=radius,
+                                               imageOutputFormat="tiff" if depth == 16 else "png")))
+            self.run(self.tests, "--photo-fidelity-fixture", source, ai, result, options)
+            if depth == 16:
+                require(result.read_bytes()[24] == 16, "16 位保真中间结果被截断")
+            return self.pixels(result, fmt="rgb48le" if depth == 16 else "rgb24")
+        for depth in (8, 16):
+            hard = render(0, depth)
+            feather = render(12, depth)
+            fmt = "rgb48le" if depth == 16 else "rgb24"
+            base = self.pixels(source, fmt=fmt)
+            detail = self.pixels(ai, fmt=fmt)
+            def sample(data, x, y):
+                return struct.unpack_from("<HHH" if depth == 16 else "BBB", data, (y * width + x) * 3 * depth // 8)
+            for y in (128, 255, 256, 383):
+                for x in (96, 192, 287):
+                    require(sample(hard, x, y) == sample(feather, x, y) == sample(base, x, y),
+                            f"{depth} 位保护框内部或分带接缝像素错误，{sample(feather, x, y)} / {sample(base, x, y)}")
+            require(sample(hard, 95, 256) == sample(detail, 95, 256) == sample(feather, 83, 256), "保护边缘位置错误")
+            values = [sample(feather, x, 256)[0] for x in range(83, 97)]
+            require(all(x < y for x, y in zip(values, values[1:])), f"羽化应向框内单调增强 {values}")
+            print(f"{depth} 位羽化红通道 {values}")
+        shutil.copyfile(ai, source)
+        stale = self.work / "stale.png"
+        self.run(self.tests, "--photo-fidelity-fixture", source, ai, stale, options, failure="源图片已改变")
+        require(not stale.exists(), "原图已改变却套用了旧框")
+
+    def review(self):
+        text = self.run(self.tests, "--comparison-batch-fixture", self.work, "review-workflow", timeout=120)
+        print(text.splitlines()[-1])
+        summary = json.loads((self.work / "review.json").read_text())
+        rows = summary["rows"]
+        records = list(csv.DictReader(io.StringIO((self.work / "review.csv").read_text(), newline="")))
+        require(len(records) == len(rows) == 4 and summary["failed"] == 2 and summary["succeeded"] == 2, "清单数量异常")
+        require(summary["inputBytes"] == sum(row["inputBytes"] for row in rows), "输入字节统计异常")
+        require(summary["outputBytes"] == sum(Path(r["output"]).stat().st_size for r in rows if "output" in r), "输出字节统计异常")
+        for row, csvrow in zip(rows, records):
+            require(csvrow["输入路径"] == row["input"] and csvrow["输出路径"] == row.get("output", "") and
+                    csvrow["状态"] == row["status"] and csvrow["失败详情"] == row.get("detail", ""), "CSV/JSON 解析不一致")
+        require("\n" in rows[0]["input"] and '"' in rows[0]["input"] and "," in rows[0]["input"], "特殊路径未覆盖")
+        cancel = json.loads((self.work / "cancelled.json").read_text())
+        require(cancel["outcome"] == "已取消" and [cancel[k] for k in ("succeeded", "failed", "unfinished")] == [1, 1, 1],
+                "未完成项混入失败项")
+        selected = json.loads((self.work / "selected.json").read_text())
+        require(len(selected["rows"]) == 1 and selected["rows"][0]["input"] == rows[1]["input"], "选择重跑范围不正确")
+        require(self.pixels(selected["rows"][0]["output"]) != self.pixels(rows[1]["output"]), "更换 AI 强度后像素未变")
+        print(f"清单核验通过，输入 {summary['inputBytes']} 字节，输出 {summary['outputBytes']} 字节，耗时 {summary['elapsedSeconds']:.3f} 秒")
+        print(self.run(self.tests, "--comparison-batch-fixture", self.work, "review-memory", timeout=180).strip())
+        require(not list(self.work.rglob(".jgv-*")), "存在未清理的暂存文件")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cli", type=Path, default=ROOT / ".build/release/jgv-cli")
+    parser.add_argument("--selftest", type=Path, default=ROOT / ".build/release/jgv-selftest")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="jgv-review-") as directory:
+        suite = Workflow(Path(directory).resolve(), args)
+        suite.fixture()
+        suite.video()
+        suite.protection()
+        suite.review()
+        print(f"审片工作流通过，共 {suite.sequence} 次子进程调用")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        print(f"审片工作流失败：{error}", file=sys.stderr)
+        sys.exit(1)
