@@ -161,6 +161,23 @@ def check(root, cli, sample, rounds):
     require("19136x12768" in audit, "大图被降采样")
     output.unlink()
 
+    # The TIFF writer uses a 16-bit context snapshot. Inspect the stored
+    # component depth with a decoder independent of the encoding framework.
+    small = root / "small.jpg"
+    run(["/usr/bin/sips", "--resampleHeightWidth", "256", "384", source, "--out", small])
+    _, diagnostic = run([cli, "image", small] + flags + ["tiff"])
+    result, = out.iterdir()
+    require(result.suffix == ".tif" and "JGV_PROFILE png " in diagnostic,
+            "TIFF 不应进入 8 位直写分支")
+    probe, _ = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                    "stream=width,height,pix_fmt", "-of", "json", result])
+    stream, = json.loads(probe)["streams"]
+    require((stream["width"], stream["height"]) == (768, 512)
+            and stream["pix_fmt"] in {"rgb48be", "rgb48le", "rgba64le", "rgba64be"},
+            "TIFF 文件不是预期的 16 位 RGB 输出")
+    print("TIFF 768×512", stream["pix_fmt"], flush=True)
+    result.unlink()
+
     for stage in ("load", "encode"):
         _, stderr = run([cli, "image", sample] + flags + ["png"], expected=130, cancel=stage, timeout=8)
         require("已取消" in stderr and not list(out.iterdir()), "取消后发布了结果或留下暂存目录")
