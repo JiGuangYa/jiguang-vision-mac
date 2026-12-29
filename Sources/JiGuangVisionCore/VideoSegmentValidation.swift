@@ -69,7 +69,9 @@ extension MediaProcessor {
         if let relative = record.contextRelativePath {
             guard relative == String(format: "context_%05d.png", record.index), let hash = record.contextSHA256 else { return false }
             let context = root.appendingPathComponent(relative)
-            return VideoWorkDirectory.regular(context)
+            // safeContents has already proved any other links are internal
+            // PNG staging names left by the interrupted interpolation step.
+            return VideoWorkDirectory.info(context, kind: S_IFREG) != nil
                 && hash == (try? VideoSegmentTaskSignature.fingerprint(of: context).headTailSHA256)
         }
         return record.index + 1 == signature.chunkCount ||
@@ -116,8 +118,8 @@ extension VideoSegmentCheckpointStore {
             }
             guard let current = try? load(from: root), current.signature == signature,
                   current.formatVersion == VideoSegmentCheckpoint.currentFormatVersion,
-                  VideoWorkDirectory.belongs(root, to: session, input: input, job: job),
-                  (try? VideoWorkDirectory.safeContents(root)) != nil else { continue }
+                  VideoWorkDirectory.belongs(root, to: session, input: input, job: job) else { continue }
+            try VideoWorkDirectory.safeContents(root)
             return (root, current, lock)
         }
         return nil

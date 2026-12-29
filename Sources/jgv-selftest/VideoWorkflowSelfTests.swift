@@ -152,6 +152,36 @@ extension SelfTest {
         check(try store.clearVideoCaches(for: session) == [mine] && manager.fileExists(atPath: inside.path),
               "缓存内的目录链接不会被采用或递归清理", into: &failures)
         try manager.removeItem(at: inside)
+        let content = try Data(contentsOf: output)
+        for name in ["final.mp4", "context_00000.png", "range-companion.mkv"] {
+            let alias = mine.appendingPathComponent(name)
+            try manager.linkItem(at: output, to: alias)
+            check(try store.clearVideoCaches(for: session) == [mine]
+                  && store.prepareSessionForResume(session, preserveVideoCheckpoints: true) == [mine]
+                  && Data(contentsOf: alias) == content && Data(contentsOf: output) == content,
+                  "外部成品硬链接 \(name) 不可清理或交给后续编码覆盖", into: &failures)
+            try manager.removeItem(at: alias)
+        }
+        let unknown = mine.appendingPathComponent("context_00000.png\n")
+        try content.write(to: unknown)
+        check(try store.clearVideoCaches(for: session) == [mine] && Data(contentsOf: unknown) == content,
+              "伪装成缓存文件名的用户文件不得删除", into: &failures)
+        try manager.removeItem(at: unknown)
+        let unrecorded = try make(owner)
+        var expanded = session
+        expanded.registerWorkDirectory(unrecorded)
+        let frames = mine.appendingPathComponent("chunk/source", isDirectory: true)
+        try manager.createDirectory(at: frames, withIntermediateDirectories: true)
+        let context = mine.appendingPathComponent("context_00000.png")
+        try Data("接续画面".utf8).write(to: context)
+        try manager.linkItem(at: context, to: frames.appendingPathComponent("00000000.png"))
+        check(try store.prepareSessionForResume(expanded).isEmpty && manager.fileExists(atPath: unrecorded.path)
+              && !manager.fileExists(atPath: mine.path),
+              "只清理日志授权的目录，允许中断时留在目录内部的补帧交接硬链接", into: &failures)
+        try manager.createDirectory(at: mine, withIntermediateDirectories: false)
+        let recreated = try AdvisoryFileLock.acquire(at: VideoSegmentCheckpointStore.lockURL(in: mine), blocking: false)
+        try VideoWorkDirectory.register(mine, input: input, session: owner)
+        recreated.release()
         check(try store.clearVideoCaches(for: session).isEmpty && !manager.fileExists(atPath: mine.path)
               && [output, neighbour, unrelated, link].allSatisfy { manager.fileExists(atPath: $0.path) }
               && store.load() == session, "仅移除本任务未完成缓存，保留成品、队列、其他任务和用户目录", into: &failures)

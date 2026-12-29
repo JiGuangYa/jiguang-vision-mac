@@ -893,7 +893,10 @@ public final class ProcessingSessionStore: @unchecked Sendable {
         }
 
         let remaining = Set(sessions.flatMap { $0.remainingInputs.map(\.standardizedFileURL.path) })
-        let published = Set(sessions.flatMap { $0.completedOutputs.map(\.standardizedFileURL.path) })
+        let published = Set(sessions.flatMap {
+            ($0.completedOutputs + $0.publishedVideoRanges.map(\.output)).map(\.standardizedFileURL.path)
+        })
+        let recordedVideoRoots = Set(sessions.last?.workDirectories.map(\.standardizedFileURL.path) ?? [])
         let manager = FileManager.default
         var failures: [URL] = []
         var visited = Set<String>()
@@ -920,12 +923,14 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             }
             do {
                 if video {
-                    guard let session = sessions.first, !session.mode.expectsImages, VideoWorkDirectory.isRoot(normalized),
+                    guard let session = sessions.last, !session.mode.expectsImages,
+                          recordedVideoRoots.contains(normalized.path), VideoWorkDirectory.isRoot(normalized),
                           !published.contains(where: { $0 == normalized.path || $0.hasPrefix(normalized.path + "/") }) else { continue }
                     let owner = VideoWorkDirectory.owner(normalized)
                     let input: String
                     if let owner {
-                        guard owner.session == session.identifier else { continue }
+                        guard owner.session == session.identifier,
+                              VideoWorkDirectory.markedInput(normalized) == owner.input else { continue }
                         input = owner.input
                     } else {
                         guard let path = VideoWorkDirectory.legacyInput(normalized), remaining.contains(path) else { continue }
@@ -937,9 +942,11 @@ public final class ProcessingSessionStore: @unchecked Sendable {
                     if videoCachesOnly && (owner?.ledger == true || !remaining.contains(input)) { continue }
                     let lock = try VideoWorkDirectory.acquire(normalized)
                     defer { lock.release() }
-                    guard VideoWorkDirectory.owner(normalized) == owner else { throw CocoaError(.fileReadNoPermission) }
+                    guard VideoWorkDirectory.owner(normalized) == owner,
+                          VideoWorkDirectory.markedInput(normalized) == input else { throw CocoaError(.fileReadNoPermission) }
                     if preservingVideoCheckpoints, remaining.contains(input),
                        owner?.ledger == true || VideoWorkDirectory.regular(VideoSegmentCheckpointStore.fileURL(in: normalized)) {
+                        try VideoWorkDirectory.safeContents(normalized)
                         continue
                     }
                     try VideoWorkDirectory.removeLocked(normalized)

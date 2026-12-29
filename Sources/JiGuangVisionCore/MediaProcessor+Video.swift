@@ -684,7 +684,7 @@ extension MediaProcessor {
         }
 
         let plan = try makeChunkPlan(probe: probe, mode: mode, options: options, outputDirectory: outputDirectory)
-        let segmentResumeEnabled = options.resumeVideoSegments && plan.chunkCount > 1
+        let segmentResumeEnabled = options.resumeVideoSegments && (session != nil || plan.chunkCount > 1)
         progress(ProgressUpdate(
             fraction: 0.01,
             stage: "分析视频",
@@ -722,17 +722,15 @@ extension MediaProcessor {
         var workRoot = initialWorkRoot
         var segmentLock: AdvisoryFileLock?
         var retainCheckpoint = false
-        var cleanupRoot = initialWorkRoot
         defer {
-            if retainCheckpoint { try? FileManager.default.removeItem(at: workRoot.appendingPathComponent("chunk", isDirectory: true)) }
+            if retainCheckpoint, (try? VideoWorkDirectory.safeContents(workRoot)) != nil {
+                try? FileManager.default.removeItem(at: workRoot.appendingPathComponent("chunk", isDirectory: true))
+            }
             if !retainCheckpoint {
-                if cleanupRoot == initialWorkRoot { try? FileManager.default.removeItem(at: cleanupRoot) }
-                else { try? VideoWorkDirectory.removeLocked(cleanupRoot) }
+                if !options.resumeVideoSegments { try? FileManager.default.removeItem(at: workRoot) }
+                else { try? VideoWorkDirectory.removeLocked(workRoot) }
             }
             segmentLock?.release()
-            if cleanupRoot.standardizedFileURL != initialWorkRoot.standardizedFileURL {
-                try? FileManager.default.removeItem(at: initialWorkRoot)
-            }
         }
         if options.resumeVideoSegments {
             // The lock tells other runs that this directory is in use. The
@@ -772,9 +770,9 @@ extension MediaProcessor {
         if segmentResumeEnabled, let signature,
            let candidate = try VideoSegmentCheckpointStore.acquireCandidate(in: outputDirectory, signature: signature,
                 input: input, session: session, job: publication?.job) {
-            workRoot = candidate.root
-            cleanupRoot = workRoot
+            try VideoWorkDirectory.removeLocked(initialWorkRoot)
             segmentLock?.release()
+            workRoot = candidate.root
             segmentLock = candidate.lock
             checkpoint = candidate.checkpoint
             retainCheckpoint = true
@@ -787,7 +785,6 @@ extension MediaProcessor {
                 handler: recoveryCheckpointHandler,
                 progress: progress
             )
-            try? FileManager.default.removeItem(at: initialWorkRoot)
         } else {
             if segmentResumeEnabled, let signature {
                 checkpoint = VideoSegmentCheckpoint(signature: signature)
