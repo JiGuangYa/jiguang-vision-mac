@@ -73,7 +73,7 @@ extension SelfTest {
         let movie = VideoUpscaleEstimate.summary(for: workload, options: recipe, measured: calibration.secondsPerInputMegapixel)
         let tools = ToolLocator.discover()
         let files = [root.appendingPathComponent("sample.mp4")]
-        let seed = VideoQueueTimeEstimate(inputs: files, mode: .videoEnhance, options: recipe, tools: tools,
+        let seed = QueueTimeEstimate(inputs: files, mode: .videoEnhance, options: recipe, tools: tools,
                                          workloads: workload, upscale: movie, interpolation: 200)
         func initial(
             selected: [URL] = files, queue: [URL]? = files, mode: TaskMode = .videoEnhance,
@@ -87,17 +87,32 @@ extension SelfTest {
         check(abs((initial() ?? 0) - 269.12) < 0.001 && initial(queue: nil) == nil
               && initial(computing: true) == nil && initial(retrying: true) == nil,
               "仅完整且就绪的视频估时进入计时器，排除试做和重试", into: &failures)
+        let photos = QueueTimeEstimate(inputs: files, options: recipe, tools: tools, image: photo)
+        func photoSeed(_ options: ProcessingOptions, queue: [URL]?, retry: Bool = false) -> Double? {
+            photos?.seconds(selected: files, queued: queue, mode: .imageUpscale, options: options, tools: tools,
+                            computing: false, retrying: retry)
+        }
+        check(photoSeed(recipe, queue: files) == 6 && photoSeed(changed, queue: files) == nil
+              && photoSeed(recipe, queue: nil) == nil && photoSeed(recipe, queue: files, retry: true) == nil
+              && QueueTimeEstimate(inputs: files + files, options: recipe, tools: tools, image: photo) == nil,
+              "照片估时按实际队列与配方匹配，拒绝试做、重试和元数据不全的队列", into: &failures)
+        var timer = ProcessingTimeEstimate(start: 0, estimatedSeconds: initial())
+        var uncalibrated = ProcessingTimeEstimate(start: 0, estimatedSeconds: initial(queue: nil))
+        let observed = uncalibrated.sample(progress: 0.1, at: 4).remaining
+        let calibrated = timer.sample(progress: 0.1, at: 4).remaining
+        check(observed == 36 && (calibrated ?? 0) > 200,
+              "完整视频先验进入计时器并实际改变任务剩余时间", into: &failures)
         let other = [root.appendingPathComponent("other.mp4")]
         check(initial(selected: other) == nil && initial(queue: other) == nil
               && initial(mode: .videoUpscale) == nil && initial(options: changed) == nil,
               "素材、运行队列、任务或参数变化后拒绝旧估时", into: &failures)
         let extra = Array(repeating: files[0], count: 501)
         let tooMany = Array(repeating: workload[0], count: 501)
-        check(VideoQueueTimeEstimate(inputs: extra, mode: .videoInterpolate, options: recipe, tools: tools,
+        check(QueueTimeEstimate(inputs: extra, mode: .videoInterpolate, options: recipe, tools: tools,
                   workloads: tooMany, upscale: nil, interpolation: 10) == nil
-              && VideoQueueTimeEstimate(inputs: files, mode: .videoInterpolate, options: recipe, tools: tools,
+              && QueueTimeEstimate(inputs: files, mode: .videoInterpolate, options: recipe, tools: tools,
                   workloads: [], upscale: nil, interpolation: 10) == nil
-              && VideoQueueTimeEstimate(inputs: files, mode: .videoEnhance, options: recipe, tools: tools,
+              && QueueTimeEstimate(inputs: files, mode: .videoEnhance, options: recipe, tools: tools,
                   workloads: workload, upscale: movie, interpolation: nil) == nil,
               "拒绝超过 500 项、元数据不全或补帧未测的初始估时", into: &failures)
         check(photo?.seconds == 6 && photo?.isMeasuredOnThisMac == true && movie?.isMeasuredOnThisMac == true

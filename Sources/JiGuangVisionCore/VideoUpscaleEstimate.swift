@@ -240,6 +240,7 @@ public final class AIUpscaleCalibrationStore: @unchecked Sendable {
 
     private let defaults: (any SettingsBackend)?
     private let lock = NSLock()
+    private let persistenceLock = NSLock()
     private var values: [String: Double]
     private var timestamps: [String: Double]
     private var benchmark: EngineBenchmarkReport?
@@ -295,11 +296,14 @@ public final class AIUpscaleCalibrationStore: @unchecked Sendable {
         }
         values[sample.key.storageKey] = value
         timestamps[sample.key.storageKey] = Date().timeIntervalSince1970
-        let snapshot = values
-        let dates = timestamps
         lock.unlock()
-        defaults?.set(snapshot, forKey: Self.defaultsKey)
-        defaults?.set(dates, forKey: Self.timestampsKey)
+        // Serialize writes from concurrent jobs and snapshot only after
+        // acquiring the writer slot. Settings notifications may read the store.
+        persistenceLock.withLock {
+            let snapshot = lock.withLock { (values, timestamps) }
+            defaults?.set(snapshot.0, forKey: Self.defaultsKey)
+            defaults?.set(snapshot.1, forKey: Self.timestampsKey)
+        }
         return true
     }
 }

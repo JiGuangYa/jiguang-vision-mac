@@ -3,12 +3,11 @@ import JiGuangVisionCore
 
 extension AppModel {
     var initialProcessingEstimateSeconds: Double? {
-        if mode.expectsImages {
-            return imageWorkloadTask == nil && activeRetryPlan == nil ? imageUpscaleEstimate?.seconds : nil
-        }
-        return videoQueueTimeEstimate?.seconds(
+        let estimate = mode.expectsImages ? imageQueueTimeEstimate : videoQueueTimeEstimate
+        let computing = mode.expectsImages ? imageWorkloadTask != nil : videoWorkloadTask != nil
+        return estimate?.seconds(
             selected: selectedFiles, queued: runningQueue?.unstartedInputs, mode: mode,
-            options: options, tools: toolStatus, computing: videoWorkloadTask != nil, retrying: activeRetryPlan != nil
+            options: options, tools: toolStatus, computing: computing, retrying: activeRetryPlan != nil
         )
     }
 
@@ -29,7 +28,7 @@ extension AppModel {
         let mode = mode
         if !mode.performsUpscale, videoUpscaleEstimate != nil { videoUpscaleEstimate = nil }
         if !mode.performsInterpolation, interpolationEstimateSeconds != nil { interpolationEstimateSeconds = nil }
-        let files = Array(selectedFiles.prefix(VideoQueueTimeEstimate.limit))
+        let files = Array(selectedFiles.prefix(QueueTimeEstimate.limit))
         let completeQueue = files.count == selectedFiles.count
         let options = options
         let input = browsingURL
@@ -44,7 +43,9 @@ extension AppModel {
                 if let workload = await WorkspaceVideoMetadata.shared.workload(
                     for: url, ffprobe: ffprobe, inspectingWith: url == input ? ffmpeg : nil
                 ) {
-                    workloads.append(workload.limited(to: options.videoRange(for: url)))
+                    let range = options.videoRange(for: url)
+                    if let range, workload.duration <= 0 || range.issue(forDuration: workload.duration) != nil { continue }
+                    workloads.append(workload.limited(to: range))
                 }
             }
             guard !Task.isCancelled else { return }
@@ -57,14 +58,16 @@ extension AppModel {
                 ))
             }.value
             guard !Task.isCancelled, let self else { return }
-            if completeQueue {
-                self.videoQueueTimeEstimate = VideoQueueTimeEstimate(
+            let complete = completeQueue && workloads.count == files.count
+            if complete {
+                self.videoQueueTimeEstimate = QueueTimeEstimate(
                     inputs: files, mode: mode, options: options, tools: tools,
                     workloads: workloads, upscale: estimate, interpolation: interpolation
                 )
             }
             if self.videoUpscaleEstimate != estimate { self.videoUpscaleEstimate = estimate }
-            if self.interpolationEstimateSeconds != interpolation { self.interpolationEstimateSeconds = interpolation }
+            let displayed = complete ? interpolation : nil
+            if self.interpolationEstimateSeconds != displayed { self.interpolationEstimateSeconds = displayed }
             self.videoWorkloadTask = nil
         }
     }

@@ -8,14 +8,16 @@ extension VideoUpscaleEstimate {
         report: EngineBenchmarkReport?
     ) -> Double? {
         let settings = options.interpolationSettings
-        guard mode.performsInterpolation,
+        guard mode.performsInterpolation, !workloads.isEmpty,
+              workloads.allSatisfy({ $0.frameMegapixels > 0 }),
               let sample = report?.interpolation.first(where: { $0.id == settings.engine.rawValue }),
+              sample.status == .measured, sample.width > 0, sample.height > 0,
               let fps = sample.framesPerSecond, fps.isFinite, fps > 0 else { return nil }
         let factor = settings.isSlowMotion ? settings.slowMotionFactor : options.interpolationFactor
         let scale = mode.performsUpscale ? Double(options.scale) : 1
         let reference = Double(sample.width) * Double(sample.height)
         var seconds = 0.0
-        for item in workloads where item.frameMegapixels > 0 {
+        for item in workloads {
             let ratio: Double
             if settings.requestedTargetFPS != nil {
                 guard item.duration.isFinite, item.duration > 0 else { return nil }

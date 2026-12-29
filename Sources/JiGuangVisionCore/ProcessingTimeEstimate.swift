@@ -2,13 +2,25 @@ import Foundation
 
 /// A partial preview can be useful in the inspector, but it is never a prior
 /// for a running job. Bind each complete estimate to its exact queue and recipe.
-package struct VideoQueueTimeEstimate: Sendable {
+package struct QueueTimeEstimate: Sendable {
     package static let limit = 500
     private let inputs: [URL]
     private let mode: TaskMode
     private let options: ProcessingOptions
     private let tools: ToolchainStatus
     private let total: Double
+
+    package init?(
+        inputs: [URL], options: ProcessingOptions, tools: ToolchainStatus, image: ImageUpscaleEstimateSummary?
+    ) {
+        guard !inputs.isEmpty, let image, image.imageCount == inputs.count,
+              image.seconds.isFinite, image.seconds > 0 else { return nil }
+        self.inputs = inputs.map(\.standardizedFileURL)
+        mode = .imageUpscale
+        self.options = options
+        self.tools = tools
+        total = image.seconds
+    }
 
     package init?(
         inputs: [URL], mode: TaskMode, options: ProcessingOptions, tools: ToolchainStatus,

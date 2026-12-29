@@ -10,6 +10,7 @@ package actor CoreMLUpscaleRunner {
     private static let shared = CoreMLUpscaleRunner()
     private var cache: [Network] = []
     private var preparingModel = false
+    package static let memoryRecovered = Notification.Name("JiGuangVision.CoreML.memoryRecovered")
     private static let memory = OSAllocatedUnfairLock(initialState: (epoch: UInt64(0), constrained: false))
     private let preparation = DispatchQueue(label: "JiGuangVision.CoreML.prepare", qos: .userInitiated)
     private let composition = DispatchQueue(label: "JiGuangVision.CoreML.compose", qos: .userInitiated)
@@ -22,7 +23,11 @@ package actor CoreMLUpscaleRunner {
             // actor is finishing a synchronous prediction.
             let constrained = event.contains(.warning) || event.contains(.critical)
             Self.setMemoryConstrained(constrained)
-            if constrained { Task { await Self.shared.purge() } }
+            if constrained {
+                Task { await Self.shared.purge() }
+            } else {
+                NotificationCenter.default.post(name: Self.memoryRecovered, object: nil)
+            }
         }
         pressure.resume()
     }
@@ -68,6 +73,9 @@ package actor CoreMLUpscaleRunner {
             guard Self.memory.withLock({ $0.epoch == epoch && !$0.constrained }) else { throw CancellationError() }
         }
         try check()
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw ProcessorError.missingTools("尚未找到要预热的 Core ML 模型")
+        }
         // A superseded selection may still be inside MLModel's synchronous
         // initializer. Its reservation is released as soon as it returns.
         while preparingModel {
@@ -158,6 +166,7 @@ package actor CoreMLUpscaleRunner {
         checkCancellation: @Sendable () throws -> Void, progress: @Sendable (Double) -> Void
     ) throws -> (image: CoreMLUpscaleImage, seconds: Double) {
         try checkCancellation()
+        defer { if Self.memory.withLock({ $0.constrained }) { purge() } }
         let loading = PhotoPerformance.now
         let network = try network(at: modelURL)
         PhotoPerformance.record("load", since: loading)
@@ -244,6 +253,7 @@ package actor CoreMLUpscaleRunner {
 
     private func measure(_ url: URL, scale: Int) throws -> EngineBenchmarkReport.Measurement {
         try Task.checkCancellation()
+        defer { if Self.memory.withLock({ $0.constrained }) { purge() } }
         let network = try network(at: url)
         let width = network.width - 32, height = network.height - 32
         guard (1...1024).contains(width), (1...1024).contains(height) else {
