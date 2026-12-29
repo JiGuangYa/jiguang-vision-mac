@@ -228,7 +228,7 @@ extension SelfTest {
         print("真实批次通过，完成 \(review.succeeded)，失败 \(review.failed)，中断前完成 \(partial.succeeded)，选中重跑 \(rerun.succeededCount)，修复后重试 \(retried.succeededCount)，四宫格 \(cells.count) 张")
     }
 
-    private static func reviewFidelityMemory() throws {
+    nonisolated private static func reviewFidelityMemory() throws {
         // One scaled baseline plus the source and AI image. Keep the extra
         // headroom bounded even for 16-bit output, with no full mask or
         // second output-sized color-conversion buffer.
@@ -255,7 +255,11 @@ extension SelfTest {
             let budget = initial + outputBytes * 5 / 2 + 112 * 1024 * 1024
             var peaks: [Int64] = []
             var released: [UInt64] = []
-            for _ in 0..<3 {
+            var cancelled: [UInt64] = []
+            // Recreate the same two *independent*, native-depth inputs for
+            // each success and cancellation. This also lets us measure the
+            // mapping with both inputs still alive before and after unwinding.
+            for iteration in 0..<5 {
                 try autoreleasepool {
                     func solid(_ w: Int, _ h: Int, red: Bool) throws -> CGImage {
                         let flags = (bits == 16 ? CGBitmapInfo.byteOrder16Little : CGBitmapInfo.byteOrder32Big).rawValue
@@ -272,6 +276,31 @@ extension SelfTest {
                     let source = try solid(width / 2, height / 2, red: true)
                     let ai = try solid(width, height, red: false)
                     let boxes = [ImageProtectionRectangle(x: 0.1, y: 0.2, width: 0.6, height: 0.5)]
+                    if iteration >= 3 {
+                        let inputsOnly = try resident()
+                        var checks = 0, mapped: UInt64 = 0
+                        func interrupt() throws {
+                            checks += 1
+                            // The fourth checkpoint follows a complete band.
+                            if checks == 4 {
+                                mapped = try resident()
+                                throw CancellationError()
+                            }
+                        }
+                        do {
+                            _ = try bits == 16
+                                ? PhotoFidelityProcessor.compose16Bit(source: source, ai: ai, strength: 0.75,
+                                                                      rectangles: boxes, checkCancellation: interrupt)
+                                : PhotoFidelityProcessor.compose(source: source, ai: ai, strength: 0.75,
+                                                                 rectangles: boxes, checkCancellation: interrupt)
+                            throw ProcessorError.invalidMedia("分带处理中取消却返回了结果")
+                        } catch is CancellationError { try verifyReview(checks == 4, "取消发生在映射分配之前") }
+                        let unwound = try withExtendedLifetime((source, ai)) { try resident() }
+                        print("保留两幅输入，分配前 \(inputsOnly)，分带中 \(mapped)，取消后 \(unwound)")
+                        try verifyReview(unwound < inputsOnly + 80 * 1024 * 1024 && mapped > unwound,
+                                         "取消后仍持有映射")
+                        return
+                    }
                     let result = try bits == 16
                         ? PhotoFidelityProcessor.compose16Bit(source: source, ai: ai, strength: 0.75, rectangles: boxes)
                         : PhotoFidelityProcessor.compose(source: source, ai: ai, strength: 0.75, rectangles: boxes)
@@ -279,37 +308,17 @@ extension SelfTest {
                                      "大图尺寸或位深不符")
                     withExtendedLifetime((result, source, ai)) { peaks.append(peak()) }
                 }
-                released.append(try resident())
+                if iteration < 3 { released.append(try resident()) }
+                else { cancelled.append(try resident()) }
             }
             print("释放后常驻字节 \(released)，初始 \(idle)")
             try verifyReview(released.allSatisfy { $0 < idle + 80 * 1024 * 1024 }, "融合释放后仍保留整幅画布")
             print("保真融合 \(width)×\(height) \(bits) 位 三轮峰值字节 \(peaks) 上限 \(budget)")
             try verifyReview(peaks[0] > 0 && peaks[2] < budget && peaks[2] - peaks[0] < 80 * 1024 * 1024,
                              "大图峰值超预算或每轮增长")
-            try autoreleasepool {
-                guard let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                    space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-                    let image = canvas.makeImage() else { throw ProcessorError.invalidMedia("无法创建取消对照图") }
-                for _ in 0..<2 {
-                    var checks = 0
-                    func interrupt() throws {
-                        checks += 1
-                        // Cancel after mapping, the baseline draw and at least one band.
-                        if checks == 4 { throw CancellationError() }
-                    }
-                    do {
-                        _ = try bits == 16
-                            ? PhotoFidelityProcessor.compose16Bit(source: image, ai: image, strength: 0.5,
-                                                                  rectangles: [], checkCancellation: interrupt)
-                            : PhotoFidelityProcessor.compose(source: image, ai: image, strength: 0.5,
-                                                             rectangles: [], checkCancellation: interrupt)
-                        throw ProcessorError.invalidMedia("分带处理中取消却返回了结果")
-                    } catch is CancellationError { try verifyReview(checks == 4, "取消发生在映射分配之前") }
-                }
-            }
-            let afterCancellation = try resident()
-            print("分带中途取消两轮后常驻字节 \(afterCancellation)")
-            try verifyReview(afterCancellation < idle + 80 * 1024 * 1024, "中途取消未释放映射")
+            print("分带中途取消两轮后常驻字节 \(cancelled)")
+            try verifyReview(cancelled.count == 2 && cancelled.allSatisfy { $0 < idle + 80 * 1024 * 1024 },
+                             "中途取消未释放映射")
         }
     }
 }
