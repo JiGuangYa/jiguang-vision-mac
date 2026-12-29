@@ -133,16 +133,18 @@ def exercise(build, root):
            "-t", str(frames / 24), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "12", "-g", "24",
            "-threads", "2", "-c:a", "aac", path)
 
-    def numbers(video, expected):
+    def numbers(video, expected, factor=1):
         raw = root / "pictures.gray"
         ff("pictures", "-i", video, "-map", "0:V:0", "-vf", "crop=iw:ih/2:0:0,scale=11:1:flags=area,format=gray",
            "-fps_mode", "passthrough", "-f", "rawvideo", raw)
         data = raw.read_bytes()
         values = [sum(1 << bit for bit, pixel in enumerate(data[i:i + 11]) if pixel > 125)
                   for i in range(0, len(data), 11)]
-        need(values == list(expected), f"{video.name} 帧序列错误 {values[:4]}…{values[-4:]}，共 {len(values)} 帧")
+        need(values[::factor] == list(expected) and len(values) == len(expected) * factor,
+             f"{video.name} 帧序列错误 {values[:4]}…{values[-4:]}，共 {len(values)} 帧")
         pts = sorted(float(p["pts_time"]) for p in probe(video, "-select_streams", "V:0", "-show_packets")["packets"])
-        need(len(pts) == len(values) and max(abs(t - pts[0] - i / 24) for i, t in enumerate(pts)) < 0.0011, "视频时间戳错误")
+        need(len(pts) == len(values) and max(abs(t - pts[0] - i / (24 * factor)) for i, t in enumerate(pts)) < 0.0011,
+             "视频时间戳错误")
         print(f"{video.name} 逐帧核对 {values[0]}…{values[-1]} 共 {len(values)} 帧", flush=True)
 
     def sound(video):
@@ -270,6 +272,11 @@ def exercise(build, root):
         gui("crash", "mux")
         numbers(next((root / "crash/out").glob("*.mp4")), range(720))
 
+    def direct():
+        gui("direct", "stopDirect", 86)
+        gui("direct", "resumeDirect")
+        numbers(next((root / "direct/out").glob("*.mp4")), range(720), factor=2)
+
     def boundary():
         gui("boundary", "renamed", 84)
         renamed, = (root / "boundary/out").glob("*.mp4")
@@ -302,7 +309,7 @@ def exercise(build, root):
         gui("media", "retry")
 
     errors = []
-    for scenario in (markers, trials, resume, cleanup, mux, boundary, journal, failure):
+    for scenario in (markers, trials, resume, cleanup, mux, direct, boundary, journal, failure):
         try:
             scenario()
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

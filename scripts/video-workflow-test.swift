@@ -98,6 +98,40 @@ enum VideoWorkflow {
         let ranges = [VideoRange(start: 0, end: 1), VideoRange(start: 1, end: 30)]
         let shortRanges = [VideoRange(start: 1, end: 3), VideoRange(start: 4, end: 6)]
         switch scenario {
+        case "stopDirect":
+            try await configure(model, input: long, output: output, ranges: [])
+            var direct = ProcessingOptions(interpolationFactor: 2, videoCodec: .hevc10)
+            direct.interpolationSettings.engine = .system
+            direct.videoInputHandling.hdr = .keep
+            model.queuePresetLocks.assign(.init(name: "直连补帧", mode: .videoInterpolate, options: direct), to: [long])
+            let observer = DurableFileSystem.Observer { event in
+                guard case .synchronize(let path, .full) = event else { return nil }
+                let dir = URL(fileURLWithPath: path, isDirectory: true)
+                guard dir.lastPathComponent.hasPrefix(".jgv-video-"),
+                      let saved = try? VideoSegmentCheckpointStore.load(from: dir), saved.completedCount == 1,
+                      saved.signature.chunkCount == 2, saved.records[0].directInterpolation == true,
+                      saved.records[0].contextRelativePath == nil else { return nil }
+                _exit(86)
+            }
+            let began = await DurableFileSystem.$observer.withValue(observer) {
+                await model.beginProcessing(preservingCompletedOutputs: false)
+            }
+            try require(began, "未启动已有系统直连补帧")
+            await model.processingTask?.value
+            throw TestFailure("直连首个无上下文分段未触发退出")
+        case "resumeDirect":
+            await model.videoRecoveryCheck?.value
+            let summary = model.videoSegmentRecoverySummary ?? ""
+            try require(summary.contains("1/2 段") && summary.contains("第 2 段"), "直连进度错误 \(summary)")
+            model.continueInterruptedVideo()
+            try await wait("接管直连补帧") { model.isProcessing || model.interruptedSession == nil }
+            await model.processingTask?.value
+            let history = try await model.historyStore.load()
+            try require(try model.live.logLines.contains(where: { $0.contains("接着上次的进度") })
+                        && history.count == 1 && history[0].mode == .videoInterpolate && history[0].presetName == "直连补帧"
+                        && model.completedOutputs == [history[0].output] && model.processingSessionStore.load() == nil
+                        && manager.contentsOfDirectory(atPath: output.path).count == 1, "直连续做重算、重复提交或丢失历史")
+            print("实测直连补帧无上下文图 · \(summary) · 仅处理尾段 · 一条历史")
         case "markers":
             let short = sample.deletingLastPathComponent().appendingPathComponent("short.mp4")
             model.queueStatusItem.mainWindow?.setContentSize(NSSize(width: 1180, height: 820))
