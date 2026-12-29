@@ -231,6 +231,28 @@ enum AutomationFixture {
                         "监视任务结束后仍占用队列")
             try intact()
         }
+        if stage == "crash" {
+            try manager.copyItem(at: image, to: target)
+            await service.configure(input: input, output: output, preset: photo, enabled: true)
+            try await finished(1)
+            throw WatchFolderIssue("没有在真实提交边界退出")
+        }
+        if stage == "after-crash" {
+            await model.historyRecoveryTask?.value
+            guard let session = model.interruptedSession else { throw WatchFolderIssue("未发现队列提交日志") }
+            try require(session.pendingHistory.count == 1 && session.remainingInputs.isEmpty &&
+                        service.owner(of: session)?.matchesCompleted(session) == true && service.store.heldCount == 0,
+                        "重启没有重放已发布的真实监视成品")
+            model.restoreInterruptedSession()
+            try require(model.completedOutputs.count == 1 && model.isTaskConfigurationLocked, "未能恢复已发布成品")
+            try intact()
+            await model.dismissInterruptedSession()
+            try await Task.sleep(for: .seconds(7))
+            try await finished(1)
+            await service.disable()
+            print("提交日志已持久化时强制退出，重启补写监视与历史，未重复生成成品")
+            return
+        }
         if stage.hasPrefix("claims-") {
             try await claimCases(model, stage: stage, input: input, output: output, video: video, movie: movie)
             if stage != "claims-manual" { try intact() }

@@ -91,7 +91,8 @@ package struct WatchFolderConfiguration: Codable, Equatable, Sendable {
     fileprivate var outputVolume: String { destination.volume }
     fileprivate func outputDevice() throws -> dev_t { try destination.validate() }
     func sharesInput(with other: Self) -> Bool {
-        source.volume == other.source.volume && source.inode == other.source.inode
+        source.volume == other.source.volume && source.inode == other.source.inode &&
+            preset.mode.expectsImages == other.preset.mode.expectsImages
     }
     func contains(_ url: URL) -> Bool { physicalInputPath(url) != nil }
 

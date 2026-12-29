@@ -808,7 +808,7 @@ struct JiGuangVisionCLI {
           jgv-cli [--json] 命令 …（也可将 --json 放在命令选项中）
           --json 以 NDJSON 逐行输出，包含 schema、sequence、command 和 event。
           处理事件包括 start、progress、result（input、output 或失败信息）和 summary。
-          警告、错误和取消也写入标准输出。退出码：成功 0，失败 1，部分失败 2，取消 130。
+          警告、错误和取消（cancelling、cancelled）也写入标准输出。退出码：成功 0，失败 1，部分失败 2，取消 130。
           示例：jgv-cli batch-image 照片 -- --json --scale 2
           如果输入名为 --json，请写作 ./--json，或将输出标记放在命令前。
           --output、--name-template、--preset 后的 --json 会保留为参数值。

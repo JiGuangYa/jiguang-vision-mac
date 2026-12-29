@@ -53,7 +53,7 @@ extension AppModel {
             alertMessage = "请先移出手动队列中的素材并关闭预览，再恢复监视任务。也可以忽略这份恢复记录，保留手动队列。"
             return false
         }
-        guard owner.matches(session) else {
+        guard owner.matches(session) || owner.matchesCompleted(session) else {
             alertMessage = "监视任务与恢复记录不一致，请先核实成品，忽略恢复记录后在监视设置中重新检查。"
             return false
         }

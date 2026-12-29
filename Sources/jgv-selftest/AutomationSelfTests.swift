@@ -108,6 +108,16 @@ extension SelfTest {
         try store.saveConfiguration(config)
         check(try store.loadConfiguration() == config && config.options.outputDirectory == output,
               "监视配置含授权目录与独立预设快照", into: &failures)
+        let settings = state.appendingPathComponent("watch-folder.json")
+        try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: settings.path)
+        check((try? store.loadConfiguration()) == nil, "监视拒绝向其他用户开放的配置文件", into: &failures)
+        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: settings.path)
+        let saved = state.appendingPathComponent("已保存.json")
+        try manager.moveItem(at: settings, to: saved)
+        try manager.createSymbolicLink(at: settings, withDestinationURL: saved)
+        check((try? store.loadConfiguration()) == nil, "监视配置不跟随同用户私有符号链接", into: &failures)
+        try manager.removeItem(at: settings)
+        try manager.moveItem(at: saved, to: settings)
         check((try? WatchFolderConfiguration(input: input, output: input, preset: preset, enabled: true)) == nil
               && (try? WatchFolderConfiguration(input: output, output: input, preset: preset, enabled: true)) == nil,
               "监视拒绝同目录与输出内的输入目录", into: &failures)
@@ -167,6 +177,10 @@ extension SelfTest {
               "仅相同恢复会话和锁定配方可接管监视认领", into: &failures)
         restart.committed(retried, input: target, output: product)
         let completed = WatchFolderStore(directory: state)
+        var committed = session(retried.identifier)
+        committed.markCompleted(input: target, output: product)
+        check(try completed.recoverOwner(for: committed) == retried && completed.heldCount == 0,
+              "已写入成品但未清理的恢复记录仍保留监视归属", into: &failures)
         let renamed = input.appendingPathComponent("改名.png")
         try manager.moveItem(at: target, to: renamed)
         try manager.moveItem(at: product, to: input.appendingPathComponent("移出的成品.png"))
@@ -184,6 +198,11 @@ extension SelfTest {
         guard let second = try rescan() else { throw WatchFolderIssue("未发现第二份稳定素材") }
         let older = WatchFolderClaim(file: second, configuration: config)
         check(try completed.reserve(older), "可认领同路径的替换版本", into: &failures)
+        let movie = ProcessingPreset(name: "视频", mode: .videoUpscale, options: ProcessingOptions(model: .anime))
+        let other = try WatchFolderConfiguration(input: input, output: output, preset: movie, enabled: true)
+        try completed.retry(in: other)
+        check(try completed.heldCount(in: other) == 0 && completed.claim(for: older.identifier) == older,
+              "视频配置重试不释放图片的待核实认领", into: &failures)
         try manager.removeItem(at: target)
         try manager.copyItem(at: example, to: target)
         try manager.setAttributes([.modificationDate: timestamp], ofItemAtPath: target.path)

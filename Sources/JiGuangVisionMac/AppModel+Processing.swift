@@ -222,6 +222,7 @@ extension AppModel {
                     policy: activeQueuePolicy,
                     preflight: preflight,
                     encoderFallbackHandler: { [weak self] request in
+                        guard watched == nil || resumedSession != nil else { return false }
                         guard let self else { return false }
                         return await self.confirmSoftwareEncoderFallback(request)
                     },

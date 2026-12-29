@@ -21,6 +21,12 @@ package struct WatchFolderClaim: Codable, Equatable, Sendable {
             session.options == configuration.options && session.presetLocks == locks &&
             session.remainingInputs == [file.url]
     }
+
+    package func matchesCompleted(_ session: PendingProcessingSession) -> Bool {
+        identifier == session.identifier && session.mode == configuration.preset.mode &&
+            session.options == configuration.options && session.remainingInputs.isEmpty &&
+            session.presetLocks.isEmpty && !session.completedOutputs.isEmpty
+    }
 }
 
 /// Only the app holding the existing process lease connects a monitor. Keep
@@ -32,6 +38,9 @@ package final class WatchFolderStore: @unchecked Sendable {
         var published = Set<WatchFolderFile.Fingerprint>()
         var held: [WatchFolderClaim] = []
         var unassigned: [WatchFolderFile] = []
+        // The last queue may still have a recovery card after publication.
+        // Retain its owner only until the next successful watch commit.
+        var lastCommitted: WatchFolderClaim?
 
         init() {}
         init(from decoder: Decoder) throws {
@@ -47,6 +56,7 @@ package final class WatchFolderStore: @unchecked Sendable {
                 held = try data.decode([WatchFolderClaim].self, forKey: .held)
                 unassigned = try data.decode([WatchFolderFile].self, forKey: .unassigned)
                 published = try data.decode(Set<WatchFolderFile.Fingerprint>.self, forKey: .published)
+                lastCommitted = try data.decodeIfPresent(WatchFolderClaim.self, forKey: .lastCommitted)
             default: throw WatchFolderIssue("监视记录版本不兼容，请先停用监视。")
             }
         }
@@ -144,6 +154,22 @@ package final class WatchFolderStore: @unchecked Sendable {
         try lock.withLock { try loadLocked().held.first { $0.identifier == identifier } }
     }
 
+    /// The queue journal is durable before onCommit runs. If the app exited
+    /// between those writes, replay only this session's published output.
+    package func recoverOwner(for session: PendingProcessingSession) throws -> WatchFolderClaim? {
+        guard let owner = try claim(for: session.identifier) else {
+            let previous = try lock.withLock { try loadLocked().lastCommitted }
+            return previous?.matchesCompleted(session) == true ? previous : nil
+        }
+        if owner.matchesCompleted(session), let entry = session.pendingHistory.first(where: {
+            $0.input.standardizedFileURL == owner.file.url.standardizedFileURL && $0.mode == session.mode &&
+                session.completedOutputs.contains($0.output.standardizedFileURL)
+        }) {
+            committed(owner, input: entry.input, output: entry.output)
+        }
+        return owner
+    }
+
     /// Claim before submitting to the real queue. A failed or cancelled run,
     /// or a crash between publication and acknowledgement, needs an explicit
     /// retry. A changed file has a new identity and is assessed independently.
@@ -192,6 +218,7 @@ package final class WatchFolderStore: @unchecked Sendable {
                 if verified, published != nil {
                     current.held.remove(at: index)
                     current.completed.insert(claim.file.fingerprint)
+                    current.lastCommitted = claim
                 }
                 try saveLocked(current)
             } catch {

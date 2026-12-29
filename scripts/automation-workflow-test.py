@@ -32,7 +32,7 @@ def stop(process):
     process.wait()
 
 
-def run(args, root, env, name, timeout=60):
+def run(args, root, env, name, timeout=60, expected=0):
     path = root / (name + ".log")
     with path.open("wb") as log:
         process = subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.DEVNULL,
@@ -43,7 +43,7 @@ def run(args, root, env, name, timeout=60):
             stop(process)
             raise
     text = path.read_text(errors="replace")
-    require(code == 0, f"{name} 退出码 {code}\n{text[-6000:]}")
+    require(code == expected, f"{name} 退出码 {code}，预期 {expected}\n{text[-6000:]}")
     return text
 
 
@@ -55,7 +55,16 @@ def build_harness(build, root):
     require(code.count(hook) == 1, "原生启动入口不唯一")
     main = root / entry.name
     main.write_text(code.replace(hook, hook + "\n                    AutomationFixture.start(model)"))
-    sources = sorted(p for p in source.glob("*.swift") if p != entry)
+    # Only the disposable fixture can exit at the real post-journal,
+    # pre-acknowledgement boundary. No fabricated stage or queue callback.
+    service = source / "WatchFolderService.swift"
+    witness = "            history.submit(entry)"
+    swift = service.read_text()
+    require(swift.count(witness) == 1, "无法唯一定位队列提交边界")
+    observed = root / service.name
+    observed.write_text(swift.replace(witness, '            if ProcessInfo.processInfo.environment["AUTOMATION_STAGE"]'
+                                       ' == "crash" { _exit(83) }\n' + witness))
+    sources = sorted(p for p in source.glob("*.swift") if p not in (entry, service)) + [observed]
     bundle = root / "AutomationWorkflow.app/Contents"
     binary = bundle / "MacOS/AutomationWorkflow"
     binary.parent.mkdir(parents=True)
@@ -92,7 +101,7 @@ def stream(cli, args, root, env, name, expected=0, counts=None, cancel=None):
     """Tail the actual stdout file while the process runs. Never deadlock on pipes."""
     path = root / (name + ".ndjson")
     stderr = root / (name + ".stderr")
-    command = next(arg for arg in args if arg != "--json")
+    command = next((arg for arg in args if arg != "--json"), "help")
     rows, pending = [], b""
     deadline = time.monotonic() + 120
     signalled = False
@@ -245,6 +254,7 @@ def exercise(build, root):
         raw.unlink()
 
     check("version", "version", "--json")
+    check("implicit-help", "--json")
     check("help", "--json", "--help")
     require(len(check("presets", "presets", "--json")[0]["data"]["presets"]) >= 7, "预设报告为空")
     require(check("models", "models", "--json", "list")[0]["data"]["models"] == [], "模型目录未隔离")
@@ -291,6 +301,8 @@ def exercise(build, root):
     check("models-collision", "models", "list", "--json")
     check("models-first", "models", "--json", "list")
     check("probe-first", "probe", "--json", video)
+    check("recommend-last", "recommend", image, "--json")
+    check("leading-after-flag", "image", "--json", leading.name, *recipe, counts=(1, 1, 0))
     mixed = check("partial", "batch-image", leading.name, broken, directory.name, "--", *recipe, "--json",
                   expected=2, counts=(3, 2, 1))
     require({r["input"] for r in mixed} == set(map(str, (leading, broken, nested))), "双短横开头的批量输入路径被吞掉")
@@ -301,6 +313,20 @@ def exercise(build, root):
     repeated = check("repeated", "--json", "batch-image", leading.name, leading.name, broken, broken, "--",
                      *recipe, expected=2, counts=(4, 2, 2))
     require(len({r["output"] for r in repeated if "output" in r}) == 2, "重复路径成品被覆盖")
+    literal_dir = check("output-literal", "--json", "image", image, "--output", "--json",
+                        "--preset", "照片 2× 极速", counts=(1, 1, 0))[0]
+    require(Path(literal_dir["output"]).parent == directory, "输出目录标记被错误移除")
+    grouped = []
+    for group in ("并发甲", "并发乙"):
+        folder = root / group
+        folder.mkdir()
+        for source in (image, broken):
+            (folder / source.name).write_bytes(source.read_bytes())
+        grouped.append(folder)
+    multi = check("groups", "batch-image", *grouped, "--", "--model", "photo-fast", "--scale", "2",
+                  "--json", expected=2, counts=(4, 2, 2))
+    require({Path(r["output"]).parent.parent for r in multi if "output" in r} == set(grouped),
+            "跨目录分组计数或输出路径错误")
     directory.rename(root / "已测双短横路径")
     encoded = check("video", "video-upscale", video, "--json", "--preset", "动漫视频 2×",
                     "--output", out, counts=(1, 1, 0))[0]["output"]
@@ -377,9 +403,29 @@ def exercise(build, root):
                 f"同路径交错任务的配方或目录错误 {target}")
         decode(target, 192, 128, 12, f"claim-{index}")
     require((auto.parent / "同路径.mp4").read_bytes() == video.read_bytes(), "同路径交错测试改写原素材")
+    crash = root / "提交边界"
+    (crash / "监视/已完成").mkdir(parents=True)
+    (crash / image.name).write_bytes(image.read_bytes())
+    crash_env = dict(env, JGV_UI_SMOKE_TEST_ROOT=str(crash), HOME=str(crash), CFFIXED_USER_HOME=str(crash), TMPDIR=str(crash))
+    run([binary], crash, dict(crash_env, AUTOMATION_STAGE="crash"), "crash", expected=83)
+    recovery = crash / "Library/Application Support/JiGuang Vision Mac"
+    journal = recovery / "recovery/pending-session.json.journal"
+    entries = [r for r in map(json.loads, journal.read_bytes().splitlines()) if r["kind"] == "completed"]
+    held = json.loads((recovery / "watch-records.json").read_bytes())
+    require(len(entries) == len(held["held"]) == 1 and not held["completed"] and not (recovery / "history.json").exists(),
+            "未在真实发布后、历史和监视确认前退出")
+    result = run([binary], crash, dict(crash_env, AUTOMATION_STAGE="after-crash"), "after-crash")
+    require("WATCH_WORKFLOW_OK" in result, result[-3000:])
+    print(result.strip()[-1000:], flush=True)
+    recovered = json.loads((recovery / "watch-records.json").read_bytes())
+    records = json.loads((recovery / "history.json").read_bytes())
+    require(len(records) == len(recovered["completed"]) == 1 and not recovered["held"] and not journal.exists()
+            and records[0]["id"] == entries[0]["history"]["id"] and len(list((crash / "监视/已完成").iterdir())) == 1,
+            "提交边界重启时成品、历史、监视认领不一致")
+    decode(Path(unquote(urlparse(records[0]["output"]).path)), 256, 192, 1, "crash-recovered")
     require(not list(root.rglob(".jgv-*")) and not (support / "recovery/pending-session.json").exists(),
             "验收后有未清理的暂存文件或队列恢复记录")
-    print("自动化工作流验收通过，已独立解码 4 张监视图片、4 段监视视频和 1 段同路径手动视频", flush=True)
+    print("自动化工作流验收通过，已独立解码 5 张监视图片、4 段监视视频和 1 段同路径手动视频", flush=True)
 
 
 def main():

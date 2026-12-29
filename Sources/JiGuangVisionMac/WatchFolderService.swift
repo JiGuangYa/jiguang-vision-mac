@@ -32,7 +32,7 @@ final class WatchFolderService: ObservableObject {
         Task { [weak self, store] in
             let (settings, owner) = await Task.detached(priority: .utility) {
                 let owner = Result {
-                    try session.flatMap { try store.claim(for: $0.identifier) }
+                    try session.flatMap { try store.recoverOwner(for: $0) }
                 }
                 return (Result { try store.loadConfiguration() }, owner)
             }.value

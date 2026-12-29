@@ -54,11 +54,18 @@ package struct NDJSONArguments {
                 // A literal batch input may itself be a directory named
                 // "--json". Never let that directory disable models list,
                 // models remove or an option following the delimiter.
-                let pathPosition = inBatchPaths || modelPath || command == "recommend" ||
-                    (positional > 0 && (rest.first?.hasPrefix("--") ?? true))
+                // In a fixed-arity command a following input can also begin
+                // with "--". An existing "--json" directory is only a legal
+                // source for the installer, model import or batch discovery.
+                var directory: ObjCBool = false
+                let exists = FileManager.default.fileExists(atPath: token, isDirectory: &directory)
+                let required = positional > 0 && (json || rest.count < positional ||
+                    rest.prefix(positional).contains { $0.hasPrefix("--") && !FileManager.default.fileExists(atPath: $0) })
+                let pathPosition = inBatchPaths || modelPath ||
+                    (required && (!directory.boolValue || command == "install-generative-models"))
                 let literalName = command == "models" && parsed == ["models", "remove"]
                     && json && rest.isEmpty
-                if !literalName && !(pathPosition && FileManager.default.fileExists(atPath: token)) {
+                if !literalName && !(pathPosition && exists) {
                     json = true
                     continue
                 }
