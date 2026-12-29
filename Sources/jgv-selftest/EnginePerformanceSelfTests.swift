@@ -98,6 +98,7 @@ extension SelfTest {
                       "并行切镜与串行结果及末帧签名一致，带前段上下文 \(leading != nil)", into: &failures)
             }
             let original = root.appendingPathComponent("00000001.png")
+            try await checkEnergyPolicy(in: root, profile: m4, into: &failures)
             let png = try Data(contentsOf: original)
             let bad = root.appendingPathComponent("truncated.png")
             var flipped = png
@@ -120,6 +121,56 @@ extension SelfTest {
         } catch {
             check(false, "管线性能自检：\(error.localizedDescription)", into: &failures)
         }
+    }
+
+    private static func checkEnergyPolicy(
+        in root: URL, profile: EnginePerformanceProfile, into failures: inout [String]
+    ) async throws {
+        let ffmpeg = URL(fileURLWithPath: "/tools/ffmpeg")
+        let command = ["-threads:v", "2", "-ss", "3", "-i", "a", "-i", "b", "-vf", "scale=320:-2",
+                       "-c:v", "libx265", "-x265-params", "max-cll=1000,400", "out.mov"]
+        let saving = QueueExecutionPolicy.energySaving
+        check(QueueExecutionPolicy.standard.mediaArguments(executable: ffmpeg, arguments: command) == command &&
+              saving.mediaArguments(executable: ffmpeg, arguments: command) == [
+                "-filter_threads", "1", "-filter_complex_threads", "1", "-ss", "3", "-threads", "1", "-i", "a",
+                "-threads", "1", "-i", "b", "-vf", "scale=320:-2", "-c:v", "libx265",
+                "-x265-params", "max-cll=1000,400:pools=1:frame-threads=1", "-threads", "1", "out.mov"
+              ], "低打扰分别约束多输入解码、编码、滤镜和 x265 工作池，保留 HDR 参数", into: &failures)
+        let attachment = ["-dump_attachment:1", "image.jpg", "-i", "input.mkv"]
+        check(saving.mediaArguments(executable: ffmpeg, arguments: attachment).suffix(4) == ["-threads", "1", "-i", "input.mkv"] &&
+              saving.mediaArguments(executable: root.appendingPathComponent("rife-ncnn-vulkan"), arguments: command) == command,
+              "无输出封面提取不追加编码选项，其他工具不套用 FFmpeg 参数", into: &failures)
+
+        // Read the same real sequence in two independent tasks. This also
+        // exercises task-local propagation through detached and grouped work.
+        @Sendable func analyze(_ policy: QueueExecutionPolicy) async throws -> (Bool, [Int], [Int]) {
+            let waves = OSAllocatedUnfairLock(initialState: [Int]())
+            return try await QueueExecutionPolicy.$observe.withValue({ stage, count in
+                if stage == .sceneWave { waves.withLock { $0.append(count) } }
+            }) {
+                try await policy.run {
+                    try await QueueExecutionPolicy.detached {
+                        let analysis = try await MediaProcessor().interpolationSceneCutPairPositions(
+                            in: root, frameCount: 9, leadingSignature: nil)
+                        let normal = policy == .standard
+                        let matches = QueueExecutionPolicy.current == policy && Task.currentPriority == policy.priority
+                            && profile.realESRGANJobs(outputIsDirectory: true) == (normal ? "4:2:4" : "1:1:1")
+                            && profile.rifeJobs(width: 3840, height: 2160) == (normal ? "2:2:4" : "1:1:1")
+                            && profile.mayOverlapImageEncoding(bytes: 1024) == normal
+                            && DirectInterpolationPipeline.destinationBatchLimit(width: 1920, height: 1080) == (normal ? 8 : 1)
+                        return (matches, analysis.pairStartPositions, waves.withLock { $0 })
+                    }.value
+                }
+            }
+        }
+        async let ordinary = analyze(.standard)
+        async let reduced = analyze(.energySaving)
+        let (a, b) = try await (ordinary, reduced)
+        check(a.0 && b.0 && QueueExecutionPolicy.current == .standard && QueueExecutionPolicy.observe == nil,
+              "并行队列与独立任务各自保有引擎资源策略和任务优先级", into: &failures)
+        check(!a.1.isEmpty && a.1 == b.1 && a.2.reduce(0, +) == 9 &&
+              a.2.max() == min(4, max(1, ProcessInfo.processInfo.activeProcessorCount / 2)) &&
+              b.2 == Array(repeating: 1, count: 9), "低打扰按单帧分析九张真实 PNG，切镜与普通队列一致", into: &failures)
     }
 
     nonisolated private static func checkDecodeRetries(in root: URL) async throws -> Bool {
