@@ -138,7 +138,7 @@ struct InspectorModels: InspectorSection {
     @ViewBuilder
     private var imageEstimateRows: some View {
         if let estimate = imageEstimate {
-            let duration = VideoUpscaleEstimate.durationDescription(seconds: estimate.seconds)
+            let duration = ImageUpscaleEstimate.durationDescription(seconds: estimate.seconds)
             let pixels = String(format: "%.1f MP", estimate.inputMegapixels)
             let source = estimate.isMeasuredOnThisMac ? "按本机实测速度" : "按参考速度粗估"
             LabeledContent {
@@ -159,9 +159,9 @@ struct InspectorModels: InspectorSection {
                         .accessibilityLabel("改用照片快速（轻量）模型")
                         .accessibilityIdentifier("settings.useFastImageModel")
                 } label: {
-                    Text("照片快速（轻量）预计\(VideoUpscaleEstimate.durationDescription(seconds: fast))")
+                    Text("照片快速（轻量）预计\(ImageUpscaleEstimate.durationDescription(seconds: fast))")
                     Text(estimate.usesOnlyDoubleScale
-                         ? "使用原生 2× 照片模型，省去中间的 4× 放大，速度更快。"
+                         ? "使用原生 2× 轻量照片模型，适合快速放大和批量处理。"
                          : "轻量照片模型推理更快，细节可能略有减少。")
                         .fixedSize(horizontal: false, vertical: true)
                 }

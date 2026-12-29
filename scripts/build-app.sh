@@ -3,6 +3,7 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 project_dir="$(cd "$script_dir/.." && pwd)"
+source "$script_dir/coreml-upscale-models.sh"
 tools_dir="$project_dir/vendor/tools"
 models_dir="$project_dir/vendor/models"
 dist_dir="$project_dir/dist"
@@ -60,12 +61,7 @@ using_packaged_resources=0
 for candidate in \
   "$tools_dir/realesrgan-ncnn-vulkan" \
   "$tools_dir/rife-ncnn-vulkan" \
-  "$models_dir/realesrgan/realesrgan-x4plus.bin" \
-  "$models_dir/realesrgan/realesrnet-x4plus.bin" \
-  "$models_dir/realesrgan/realesrgan-x2plus.bin" \
-  "$models_dir/realesrgan/realesrgan-x2plus.param" \
-  "$models_dir/realesrgan/realesr-general-wdn-x4v3.bin" \
-  "$models_dir/realesrgan/realesr-general-wdn-x4v3.param" \
+  "$models_dir/coreml"/*.mlmodelc/weights/weight.bin \
   "$models_dir/rife-v4.6/flownet.bin"; do
   if [[ -e "$candidate" && "$(ls -ldO "$candidate")" == *dataless* ]]; then
     tools_dir="$packaged_resources/tools"
@@ -75,6 +71,11 @@ for candidate in \
     break
   fi
 done
+
+if ! check_coreml_upscale_models "$models_dir/coreml"; then
+  echo "请先运行 ./scripts/build-coreml-models.sh 生成全部 9 个超分模型。" >&2
+  exit 1
+fi
 
 ffmpeg_source="$(command -v ffmpeg || true)"
 ffprobe_source="$(command -v ffprobe || true)"
@@ -90,14 +91,6 @@ fi
 for required in \
   "$tools_dir/realesrgan-ncnn-vulkan" \
   "$tools_dir/rife-ncnn-vulkan" \
-  "$models_dir/realesrgan/realesrgan-x4plus.bin" \
-  "$models_dir/realesrgan/realesrgan-x4plus.param" \
-  "$models_dir/realesrgan/realesrnet-x4plus.bin" \
-  "$models_dir/realesrgan/realesrnet-x4plus.param" \
-  "$models_dir/realesrgan/realesrgan-x2plus.bin" \
-  "$models_dir/realesrgan/realesrgan-x2plus.param" \
-  "$models_dir/realesrgan/realesr-general-wdn-x4v3.bin" \
-  "$models_dir/realesrgan/realesr-general-wdn-x4v3.param" \
   "$models_dir/rife-v4.6/flownet.bin" \
   "$models_dir/rife-v4.6/flownet.param"; do
   if [[ ! -f "$required" ]]; then
@@ -131,7 +124,7 @@ mkdir -p "$dist_dir"
 stage_dir="$(mktemp -d /tmp/jgv-app-stage.XXXXXX)"
 stage_app="$stage_dir/$app_name"
 stage_zip="$stage_dir/JiGuang-Vision.zip"
-mkdir -p "$stage_app/Contents/MacOS" "$stage_app/Contents/Frameworks" "$stage_app/Contents/Resources/tools" "$stage_app/Contents/Resources/models/realesrgan" "$stage_app/Contents/Resources/models/rife-v4.6" "$stage_app/Contents/Resources/licenses"
+mkdir -p "$stage_app/Contents/MacOS" "$stage_app/Contents/Frameworks" "$stage_app/Contents/Resources/tools" "$stage_app/Contents/Resources/models/coreml" "$stage_app/Contents/Resources/models/rife-v4.6" "$stage_app/Contents/Resources/licenses"
 if [[ "$using_packaged_resources" == "1" ]]; then
   while IFS= read -r library; do
     ditto "$library" "$stage_app/Contents/Frameworks/$(basename "$library")"
@@ -199,7 +192,13 @@ install -m 755 "$tools_dir/realesrgan-ncnn-vulkan" "$stage_app/Contents/Resource
 install -m 755 "$tools_dir/rife-ncnn-vulkan" "$stage_app/Contents/Resources/tools/rife-ncnn-vulkan"
 install -m 755 "$ffmpeg_source" "$stage_app/Contents/Resources/tools/ffmpeg"
 install -m 755 "$ffprobe_source" "$stage_app/Contents/Resources/tools/ffprobe"
-ditto "$models_dir/realesrgan" "$stage_app/Contents/Resources/models/realesrgan"
+# ncnn stays available for user imports. Only ship each built-in network once.
+for name in "${coreml_upscale_models[@]}"; do
+  ditto "$models_dir/coreml/$name.mlmodelc" "$stage_app/Contents/Resources/models/coreml/$name.mlmodelc"
+done
+if [[ -f "$models_dir/coreml/manifest.json" ]]; then
+  install -m 644 "$models_dir/coreml/manifest.json" "$stage_app/Contents/Resources/models/coreml/manifest.json"
+fi
 install -m 644 "$models_dir/rife-v4.6/flownet.bin" "$stage_app/Contents/Resources/models/rife-v4.6/flownet.bin"
 install -m 644 "$models_dir/rife-v4.6/flownet.param" "$stage_app/Contents/Resources/models/rife-v4.6/flownet.param"
 install -m 644 "$project_dir/packaging/Info.plist" "$stage_app/Contents/Info.plist"
@@ -231,6 +230,9 @@ if [[ -d "$project_dir/Resources/Brand/AppIcon.icon" ]] && xcrun --find actool >
 fi
 install -m 644 "$project_dir/Resources/THIRD_PARTY_NOTICES.md" "$stage_app/Contents/Resources/THIRD_PARTY_NOTICES.md"
 install -m 644 "$project_dir/LICENSE" "$stage_app/Contents/Resources/licenses/JIGUANG-VISION-LICENSE"
+if [[ -f "$project_dir/Resources/SPAN-CC-BY-4.0.txt" ]]; then
+  install -m 644 "$project_dir/Resources/SPAN-CC-BY-4.0.txt" "$stage_app/Contents/Resources/licenses/SPAN-CC-BY-4.0.txt"
+fi
 install -m 644 "$project_dir/Resources/REAL-ESRGAN-BSD-3-CLAUSE.txt" "$stage_app/Contents/Resources/licenses/REAL-ESRGAN-BSD-3-CLAUSE.txt"
 install -m 644 "$project_dir/Resources/VOSR-DINOV2-APACHE-2.0.txt" "$stage_app/Contents/Resources/licenses/VOSR-DINOV2-APACHE-2.0.txt"
 install -m 644 "$project_dir/Resources/STABLE-DIFFUSION-2.1-OPENRAIL++-M.txt" "$stage_app/Contents/Resources/licenses/STABLE-DIFFUSION-2.1-OPENRAIL++-M.txt"
@@ -319,6 +321,7 @@ ditto -c -k --norsrc --keepParent "$stage_app" "$stage_zip"
 verify_dir="$(mktemp -d /tmp/jgv-app-verify.XXXXXX)"
 ditto -x -k "$stage_zip" "$verify_dir"
 codesign --verify --deep --strict "$verify_dir/$app_name"
+check_coreml_upscale_models "$verify_dir/$app_name/Contents/Resources/models/coreml"
 for nested_code in \
   "$verify_dir/$app_name/Contents/Resources/jgv-cli" \
   "$verify_dir/$app_name/Contents/Resources/tools/ffmpeg" \

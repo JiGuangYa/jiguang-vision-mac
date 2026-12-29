@@ -42,3 +42,29 @@ Real-ESRGAN 主仓库权重的版权声明和 BSD 3-Clause 许可证全文随应
 | realesr-general-wdn-x4v3 | [realesr-general-wdn-x4v3.pth](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-wdn-x4v3.pth) | `1641f8c4464b9f097c9fdda5589273713f67cf59f3d909e0bd688f0cee269dca` |
 
 x2plus 的 pixel-unshuffle 在导出时等价改写为固定卷积，并检查结果一致性；运行时把边缘分块补齐到偶数尺寸。WDN x4v3 保留官方弱降噪 SRVGGNetCompact 结构。两条导出路径均检查动态输入尺寸下 TorchScript 与原模型的误差。
+
+## 内置忠实超分模型的 Core ML 转换
+
+JiGuang Vision 将下列权重转换为 macOS 13 及以上版本的 FP16 Core ML MLProgram，采用固定尺寸的 RGB 多维数组，输出限制在 [0, 1]，并编译为 `.mlmodelc`。原始权重未经重新训练。`scripts/build-coreml-models.sh` 与 `scripts/export-coreml-models.py` 校验原始文件的 SHA-256，并将编译产物的大小、哈希和实测结果写入 `manifest.json`。
+
+- [2xNomosUni_span_multijpg_ldl](https://huggingface.co/Phips/2xNomosUni_span_multijpg_ldl) 由 [Philip Hofmann](https://github.com/Phhofm/models/releases/tag/2xNomosUni_span_multijpg_ldl) 训练并按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 发布。转换时将训练分支合并为推理卷积，固定输入为 512 × 512 像素。
+- [SPAN](https://github.com/hongyuanyu/SPAN) 架构由 Cheng Wan、Hongyuan Yu 等人提出，上游实现采用 [Apache-2.0](https://github.com/hongyuanyu/SPAN/blob/main/LICENSE.txt)。署名、修改说明及两份许可证全文见 `SPAN-CC-BY-4.0.txt`。
+- 其余八个模型来自 [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)（BSD-3-Clause，Copyright (c) 2021, Xintao Wang）。[AnimeVideo v3](https://github.com/xinntao/Real-ESRGAN/blob/master/docs/model_zoo.md) 只有一个原生 4× 网络。官方 [ncnn macOS 发行包](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-macos.zip) 的三个倍率共用相同的卷积权重，2× 和 3× 分别在残差相加后做 0.5 倍和 0.75 倍双三次重采样。转换脚本从对应的 ncnn 文件还原这两条计算路径，并对三个倍率分别运行原版 ncnn 图核对结果。
+
+| Core ML 模型 | 原始权重 | 权重 SHA-256 |
+| --- | --- | --- |
+| span-photo-x2 | [2xNomosUni_span_multijpg_ldl.safetensors](https://huggingface.co/Phips/2xNomosUni_span_multijpg_ldl/resolve/main/2xNomosUni_span_multijpg_ldl.safetensors) | `a3d35e01b8b71b4b3041ad1686f8ebd7bc4e1f3a10378319c2ac61c78b67012a` |
+| realesr-general-wdn-x4v3 | [realesr-general-wdn-x4v3.pth](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-wdn-x4v3.pth) | `1641f8c4464b9f097c9fdda5589273713f67cf59f3d909e0bd688f0cee269dca` |
+| realesrgan-x2plus | [RealESRGAN_x2plus.pth](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth) | `49fafd45f8fd7aa8d31ab2a22d14d91b536c34494a5cfe31eb5d89c2fa266abb` |
+| realesrnet-x4plus | [RealESRNet_x4plus.pth](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.1/RealESRNet_x4plus.pth) | `a820b9bde89a874d7599d545567308ce6c128fc8754a53208eda016d40aa81df` |
+| realesrgan-x4plus | [RealESRGAN_x4plus.pth](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth) | `4fa0d38905f75ac06eb49a7951b426670021be3018265fd191d2125df9d682f1` |
+| realesrgan-x4plus-anime | [RealESRGAN_x4plus_anime_6B.pth](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth) | `f872d837d3c90ed2e05227bed711af5671a6fd1c9f7d7e91c911a61f155e99da` |
+| realesr-animevideov3-x2 | [realesr-animevideov3-x2.bin](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-macos.zip) | `548a36f9c3f4ab8da56cd3b13badf23968bee207b396dad14d04b830e5f2ab2d` |
+| realesr-animevideov3-x3 | [realesr-animevideov3-x3.bin](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-macos.zip) | `548a36f9c3f4ab8da56cd3b13badf23968bee207b396dad14d04b830e5f2ab2d` |
+| realesr-animevideov3-x4 | [realesr-animevideov3.pth](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-animevideov3.pth) | `b8a8376811077954d82ca3fcf476f1ac3da3e8a68a4f4d71363008000a18b75d` |
+
+| AnimeVideo v3 官方 ncnn 计算图 | SHA-256 |
+| --- | --- |
+| realesr-animevideov3-x2.param | `b88ff4f00ebf019a7fdac17fdd45a7fd3665d37509efc5baf2e4da2e24420a04` |
+| realesr-animevideov3-x3.param | `d1a5755008791d09b57e3425fc9dd0bd26b00fdf79c606210bc0e693f8230881` |
+| realesr-animevideov3-x4.param | `850a248e7c14c27e5bd8cf7265113a9441036a7db63963bb8aa5169d788a435e` |

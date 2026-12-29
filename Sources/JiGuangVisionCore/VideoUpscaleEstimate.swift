@@ -7,15 +7,14 @@ public struct AIUpscaleCostKey: Hashable, Sendable {
     public let customModelName: String?
     public let inferenceScale: Int
     public let usesTTA: Bool
+    public let usesCoreML: Bool
 
-    public init(model: UpscaleModel, requestedScale: Int, usesTTA: Bool) {
-        self.model = model
-        self.customModelName = nil
-        self.inferenceScale = model.inferenceScale(for: requestedScale)
-        self.usesTTA = usesTTA
+    public init(model: UpscaleModel, requestedScale: Int, usesTTA: Bool, usesCoreML: Bool = true) {
+        self.init(currentModel: CurrentUpscaleModel(source: .builtin(model)),
+                  requestedScale: requestedScale, usesTTA: usesTTA, usesCoreML: usesCoreML)
     }
 
-    public init(currentModel: CurrentUpscaleModel, requestedScale: Int, usesTTA: Bool) {
+    public init(currentModel: CurrentUpscaleModel, requestedScale: Int, usesTTA: Bool, usesCoreML: Bool = true) {
         switch currentModel.source {
         case .builtin(let model):
             self.model = model
@@ -26,14 +25,24 @@ public struct AIUpscaleCostKey: Hashable, Sendable {
         }
         self.inferenceScale = currentModel.inferenceScale(for: requestedScale)
         self.usesTTA = usesTTA
+        self.usesCoreML = usesCoreML && !currentModel.isCustom
+    }
+
+    /// With no discovery snapshot, use the bundled Core ML reference speeds.
+    init(options: ProcessingOptions, scale: Int, tools: ToolchainStatus?) {
+        let nativeScale = options.model.inferenceScale(for: scale)
+        let coreML = tools.map { $0.coreMLModelURL(for: options, inferenceScale: nativeScale) != nil } ?? true
+        self.init(currentModel: options.currentModel, requestedScale: scale, usesTTA: options.useTTA, usesCoreML: coreML)
     }
 
     public var storageKey: String {
-        "\(customModelName ?? model.rawValue)-x\(inferenceScale)\(usesTTA ? "-tta" : "")"
+        let backend = usesCoreML ? "coreml" : "ncnn"
+        let name = customModelName.map { "custom-\($0)" } ?? model.rawValue
+        return "\(backend)-\(name)-x\(inferenceScale)\(usesTTA ? "-tta" : "")"
     }
 }
 
-/// Real-ESRGAN time per input megapixel of each frame, measured during a run.
+/// Upscaling time per input megapixel measured during a run.
 public struct AIUpscaleCostSample: Sendable, Equatable {
     public let key: AIUpscaleCostKey
     public let secondsPerInputMegapixel: Double
@@ -85,28 +94,27 @@ public struct VideoUpscaleEstimateSummary: Sendable, Equatable {
 }
 
 public enum VideoUpscaleEstimate {
-    /// Seconds per input megapixel measured on an Apple M4 (10-core GPU) with
-    /// the bundled backend on 640×360 frames, excluding model loading; photoFast
-    /// uses the measured speed ratios noted below. Used
-    /// until this Mac records its own speed; other Macs can differ several-fold.
+    /// M4 reference times, excluding model loading. Keep separate ncnn
+    /// estimates for third-party models and machines without compiled models.
     public static func referenceSecondsPerInputMegapixel(for key: AIUpscaleCostKey) -> Double {
         let base: Double
-        switch key.model {
-        case .general, .fidelity:
-            base = ReferenceSpeed.photo
-        case .photoFast:
-            // 2026-10-18, Apple M4: 32 testsrc2 frames at 640×360, bundled engine
-            // called directly with -g 0 -f png in one comparison run. x4plus x4:
-            // 308.75 s; x2plus x2: 95.67 s; WDN x4v3 x4: 18.88 s.
-            // Use only the 3.2× / 16.4× ratios: concurrent load may explain why
-            // the absolute 41.88 s/MP baseline differs from ReferenceSpeed.photo.
-            base = ReferenceSpeed.photo / (key.inferenceScale == 2 ? 3.2 : 16.4)
-        case .animeDetailed:
-            base = ReferenceSpeed.illustration
-        case .anime:
-            base = key.inferenceScale >= 4 ? ReferenceSpeed.animeVideoX4 : ReferenceSpeed.animeVideoX2
+        if key.usesCoreML {
+            switch key.model {
+            case .photoFast: base = key.inferenceScale == 2 ? 0.16 : 0.26
+            case .anime: base = 0.15
+            case .animeDetailed: base = 1
+            case .fidelity where key.inferenceScale == 2: base = 0.82
+            case .fidelity, .general: base = 3.2
+            }
+        } else {
+            switch key.model {
+            case .photoFast: base = ReferenceSpeed.photo / (key.inferenceScale == 2 ? 3.2 : 16.4)
+            case .fidelity where key.inferenceScale == 2: base = ReferenceSpeed.photo / 3.2
+            case .general, .fidelity: base = ReferenceSpeed.photo
+            case .animeDetailed: base = ReferenceSpeed.illustration
+            case .anime: base = key.inferenceScale >= 4 ? ReferenceSpeed.animeVideoX4 : ReferenceSpeed.animeVideoX2
+            }
         }
-        // TTA runs eight transformed passes per tile.
         return key.usesTTA ? base * 8 : base
     }
 
@@ -120,6 +128,7 @@ public enum VideoUpscaleEstimate {
     public static func summary(
         for workloads: [VideoWorkload],
         options: ProcessingOptions,
+        tools: ToolchainStatus? = nil,
         measured: (AIUpscaleCostKey) -> Double?
     ) -> VideoUpscaleEstimateSummary? {
         let usable = workloads.filter { $0.frameMegapixels > 0 }
@@ -130,14 +139,15 @@ public enum VideoUpscaleEstimate {
             guard !overflow else { return nil }
             frameCount = total
         }
-        let key = AIUpscaleCostKey(currentModel: options.currentModel, requestedScale: options.scale, usesTTA: options.useTTA)
+        let key = AIUpscaleCostKey(options: options, scale: options.scale, tools: tools)
         let measuredCost = measured(key)
         let cost = measuredCost ?? referenceSecondsPerInputMegapixel(for: key)
         let estimatedSeconds = seconds(for: usable, secondsPerInputMegapixel: cost)
         guard roundedMinutes(estimatedSeconds) != nil else { return nil }
         var fastSeconds: Double?
         if !options.currentModel.isCustom && options.model != .anime {
-            let fastKey = AIUpscaleCostKey(model: .anime, requestedScale: options.scale, usesTTA: options.useTTA)
+            let fastKey = AIUpscaleCostKey(options: ProcessingOptions(model: .anime, useTTA: options.useTTA),
+                                           scale: options.scale, tools: tools)
             let fastCost = measured(fastKey) ?? referenceSecondsPerInputMegapixel(for: fastKey)
             let comparison = seconds(for: usable, secondsPerInputMegapixel: fastCost)
             guard roundedMinutes(comparison) != nil else { return nil }
@@ -225,7 +235,7 @@ public enum VideoUpscaleEstimate {
 /// This Mac's measured AI upscaling speeds, keyed by configuration. Isolated
 /// UI tests pass nil defaults and keep measurements in memory only.
 public final class AIUpscaleCalibrationStore: @unchecked Sendable {
-    private static let defaultsKey = "JiGuangVisionMac.aiUpscaleSecondsPerMegapixel.v1"
+    private static let defaultsKey = "JiGuangVisionMac.aiUpscaleSecondsPerMegapixel.v2"
 
     private let defaults: (any SettingsBackend)?
     private let lock = NSLock()

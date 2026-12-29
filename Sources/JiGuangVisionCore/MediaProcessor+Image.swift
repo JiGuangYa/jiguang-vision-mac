@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 import ImageIO
 
-// Single images and batches: faithful Real-ESRGAN upscaling and the generative engine.
+// Single images and batches: faithful Core ML / ncnn upscaling and the generative engine.
 extension MediaProcessor {
     /// Real-ESRGAN ignores ICC profiles. Rotated, wide-gamut and non-native
     /// inputs are rewritten by ImageIO as an upright PNG in the selected
@@ -19,8 +19,8 @@ extension MediaProcessor {
         return info.nonSRGB || (colorSpace == .source && info.space.name != CGColorSpace.sRGB)
     }
 
-    /// Real-ESRGAN can consume a directory, so images that share an output
-    /// volume reuse one model/GPU initialization. Preparation and validation
+    /// Both faithful backends can consume a directory, so images that share
+    /// an output volume reuse one model. Preparation and validation
     /// stay per-file: malformed inputs and missing/bad outputs are isolated in
     /// the same report rather than aborting valid neighbors.
     func processFaithfulImageBatch(
@@ -32,9 +32,7 @@ extension MediaProcessor {
         progress: @escaping ProgressHandler
     ) async throws -> BatchProcessingReport {
         assert(options.imageOutputSizing == .scale, "合并推理只支持按倍率输出")
-        guard let realESRGAN = tools.realESRGAN,
-              let realESRGANModels = tools.modelDirectory(for: options),
-              let ffmpeg = tools.ffmpeg else {
+        guard let ffmpeg = tools.ffmpeg, tools.upscaleReady(for: options) else {
             throw ProcessorError.missingTools(tools.missingSummary(for: .imageUpscale, options: options))
         }
         var inspected: [Result<ImageMetadata.Input, Error>] = []
@@ -190,7 +188,6 @@ extension MediaProcessor {
             try checkCancellation()
             let groupedItems = items.filter { !$0.isolated }
             var singleItems = items.filter(\.isolated)
-            let costKey = AIUpscaleCostKey(currentModel: options.currentModel, requestedScale: options.scale, usesTTA: options.useTTA)
             if let first = groupedItems.first {
                 let uniform = groupedItems.allSatisfy {
                     $0.inputWidth == first.inputWidth && $0.inputHeight == first.inputHeight
@@ -201,19 +198,17 @@ extension MediaProcessor {
                     detail: "一次加载 \(options.currentModel.title) · \(groupedItems.count) 张 · \(options.scale)x"
                 ))
                 do {
-                    try await runRealESRGAN(
-                        executable: realESRGAN,
+                    try await runFaithfulUpscale(
+                        tools: tools,
                         input: preparedDirectory,
                         output: inferenceDirectory,
                         outputIsDirectory: true,
-                        models: realESRGANModels,
                         options: options,
                         inferenceScale: inferenceScale,
                         start: 0.1,
                         end: 0.78,
                         stage: "AI 批量图片超分",
                         expectedItemCount: groupedItems.count,
-                        costKey: uniform ? costKey : nil,
                         inputMegapixels: uniform ? first.features.megapixels : nil,
                         longestEdge: groupedItems.map { $0.features.longestEdge }.max(),
                         measureWholeBatch: true,
@@ -221,15 +216,21 @@ extension MediaProcessor {
                     )
                 } catch {
                     try rethrowIfBatchAbort(error)
-                    if case ProcessorError.processFailed = error {
-                        // One file can make the engine exit for the whole
-                        // folder (a decoder crash, or memory errors after
-                        // every tile size). Infer each file on its own so
-                        // only the file that really fails is reported.
+                    // Core ML reports decode, prediction and write errors directly.
+                    // Retry each picture individually unless the model itself failed to load.
+                    let coreML = tools.coreMLModelURL(for: options, inferenceScale: inferenceScale) != nil
+                    let shouldIsolate: Bool
+                    switch error {
+                    case ProcessorError.missingTools: shouldIsolate = false
+                    case ProcessorError.processFailed: shouldIsolate = true
+                    default: shouldIsolate = coreML
+                    }
+                    if shouldIsolate {
                         progress(ProgressUpdate(
                             fraction: 0.1,
                             stage: "AI 批量图片超分",
-                            detail: "合并推理进程异常退出，正在逐文件定位并隔离问题",
+                            detail: coreML ? "合并推理失败，正在逐文件定位并隔离问题"
+                                : "合并推理进程异常退出，正在逐文件定位并隔离问题",
                             kind: .log
                         ))
                         singleItems = (groupedItems + singleItems).sorted { $0.index < $1.index }
@@ -253,17 +254,16 @@ extension MediaProcessor {
                     try checkCancellation()
                     let stage = "AI 逐张图片超分 · \(offset + 1)/\(singleItems.count)"
                     do {
-                        try await runRealESRGAN(
-                            executable: realESRGAN,
+                        try await runFaithfulUpscale(
+                            tools: tools,
                             input: item.preparedInput,
                             output: item.inferenceOutput,
-                            models: realESRGANModels,
                             options: options,
                             inferenceScale: inferenceScale,
                             start: 0.1 + 0.68 * Double(offset) / Double(singleItems.count),
                             end: 0.1 + 0.68 * Double(offset + 1) / Double(singleItems.count),
                             stage: stage,
-                            costKey: costKey, inputMegapixels: item.features.megapixels,
+                            inputMegapixels: item.features.megapixels,
                             longestEdge: item.features.longestEdge,
                             progress: progress
                         )
@@ -617,9 +617,7 @@ extension MediaProcessor {
         recoveryCheckpointHandler: RecoveryCheckpointHandler?,
         progress: @escaping ProgressHandler
     ) async throws -> URL {
-        guard let realESRGAN = tools.realESRGAN,
-              let realESRGANModels = tools.modelDirectory(for: options),
-              let ffmpeg = tools.ffmpeg else {
+        guard let ffmpeg = tools.ffmpeg, tools.upscaleReady(for: options) else {
             throw ProcessorError.missingTools(tools.missingSummary(for: .imageUpscale, options: options))
         }
         let processingDate = Date()
@@ -696,10 +694,9 @@ extension MediaProcessor {
                 let inferenceOutput = workRoot.appendingPathComponent("native-\(inferenceScale)x.png")
                 progress(ProgressUpdate(fraction: 0.1, stage: "AI 图片超分",
                     detail: "\(options.currentModel.title) · 推理倍率 \(inferenceScale)x", kind: .log))
-                try await runRealESRGAN(executable: realESRGAN, input: preparedInput, output: inferenceOutput,
-                    models: realESRGANModels, options: options, inferenceScale: inferenceScale,
+                try await runFaithfulUpscale(tools: tools, input: preparedInput, output: inferenceOutput,
+                    options: options, inferenceScale: inferenceScale,
                     start: 0.1, end: 0.9, stage: "AI 图片超分",
-                    costKey: AIUpscaleCostKey(currentModel: options.currentModel, requestedScale: requestedScale, usesTTA: options.useTTA),
                     inputMegapixels: inputMegapixels, longestEdge: max(width, height), progress: progress)
                 resizeInput = inferenceOutput
             } else {
@@ -731,19 +728,19 @@ extension MediaProcessor {
                         checkCancellation: { try self.checkCancellation() })
                 }.value
             } else {
-                try await runRealESRGAN(
-                    executable: realESRGAN,
+                let finishPNG = options.imageOutputFormat == .png && inferenceScale == options.scale
+                    && !options.requiresPhotoFidelityProcessing(for: input)
+                finalizedPNG = try await runFaithfulUpscale(
+                    tools: tools,
                     input: preparedInput,
                     output: inferenceOutput,
-                    models: realESRGANModels,
                     options: options,
                     inferenceScale: inferenceScale,
                     start: 0.1,
                     end: inferenceScale == options.scale ? (options.requiresPhotoFidelityProcessing(for: input) ? 0.93 : 0.96) : 0.9,
                     stage: "AI 图片超分",
-                    costKey: AIUpscaleCostKey(currentModel: options.currentModel, requestedScale: options.scale, usesTTA: options.useTTA),
                     inputMegapixels: inputMegapixels, longestEdge: max(width, height),
-                    progress: progress
+                    finalPNG: finishPNG ? features : nil, progress: progress
                 )
 
                 if inferenceScale != options.scale {

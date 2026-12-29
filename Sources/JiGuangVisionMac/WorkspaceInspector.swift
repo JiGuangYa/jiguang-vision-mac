@@ -142,6 +142,8 @@ private struct InspectorForm: View, Equatable {
         quality = mode.performsUpscale ? InspectorQuality(
             actions: actions, faithfulImage: images && !generative, generative: generative,
             sizing: options.imageOutputSizing, scale: options.scale, tileSize: options.tileSize,
+            usesCoreML: model.toolStatus.coreMLModelURL(
+                for: options, inferenceScale: options.model.inferenceScale(for: options.scale)) != nil,
             customName: options.customModelName, customModels: model.customModels,
             seed: options.generativeSeed, alignment: options.generativeColorAlignment,
             strength: options.imageAIStrength, protectText: options.protectImageText,
@@ -457,9 +459,14 @@ private struct InspectorEnvironment: InspectorSection {
     var environmentRows: some View {
         environmentStatusRow("FFmpeg", identifier: "environment.ffmpeg", ready: tools.ffmpeg != nil)
         environmentStatusRow(
-            "Real-ESRGAN",
+            "Core ML 超分（神经引擎）",
+            identifier: "environment.coreMLUpscale",
+            ready: tools.coreMLUpscaleReady
+        )
+        environmentStatusRow(
+            "Real-ESRGAN（自定义模型）",
             identifier: "environment.realESRGAN",
-            ready: tools.realESRGAN != nil && tools.realESRGANModels != nil
+            ready: tools.realESRGAN != nil
         )
         environmentStatusRow(
             "RIFE 4.6",
