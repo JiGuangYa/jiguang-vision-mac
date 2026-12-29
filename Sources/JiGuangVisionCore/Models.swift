@@ -942,7 +942,7 @@ public enum ProcessorError: LocalizedError {
 public enum SupportedMedia {
     public static let imageExtensions: Set<String> = Set([
         "jpg", "jpeg", "png", "webp", "heic", "heif", "tif", "tiff", "bmp", "gif", "apng", "avif",
-    ] + (readsJPEGXL ? ["jxl"] : []))
+    ] + (readsJPEGXL ? ["jxl"] : [])).union(CameraRAW.extensions)
     /// macOS 13 cannot read JPEG XL.
     static let readsJPEGXL = (CGImageSourceCopyTypeIdentifiers() as? [String] ?? []).contains(ImageOutputFormat.jpegXL.typeIdentifier)
     public static let nativeUpscaleExtensions: Set<String> = ["jpg", "jpeg", "png", "webp"]

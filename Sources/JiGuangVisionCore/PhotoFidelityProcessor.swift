@@ -240,6 +240,7 @@ public enum PhotoFidelityProcessor {
     public static func orientedImage(at url: URL) throws -> CGImage {
         let size = try ImageQualityAuditor.orientedPixelSize(at: url)
         try validateSize(width: size.width, height: size.height)
+        if CameraRAW.isCandidate(url) { return try CameraRAW.render(at: url).image }
         guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             throw ProcessorError.invalidMedia("无法打开保真处理素材")
         }

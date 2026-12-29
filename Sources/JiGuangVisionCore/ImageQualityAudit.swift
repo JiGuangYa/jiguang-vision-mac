@@ -273,6 +273,7 @@ public enum ImageQualityAuditor {
     }
 
     public static func orientation(at url: URL) -> Int {
+        if CameraRAW.isCandidate(url) { return (try? CameraRAW.Negative(url).orientation) ?? 1 }
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
             return 1
@@ -281,6 +282,7 @@ public enum ImageQualityAuditor {
     }
 
     public static func orientedPixelSize(at url: URL) throws -> (width: Int, height: Int) {
+        if CameraRAW.isCandidate(url) { return try CameraRAW.Negative(url).orientedSize }
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? NSNumber,
@@ -311,6 +313,9 @@ public enum ImageQualityAuditor {
         from sourceURL: URL, to destinationURL: URL,
         colorSpace: CGColorSpace? = nil
     ) throws {
+        if CameraRAW.isCandidate(sourceURL) {
+            return try CameraRAW.writePNG(from: sourceURL, to: destinationURL, colorSpace: colorSpace)
+        }
         guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let rawWidth = properties[kCGImagePropertyPixelWidth] as? NSNumber,
@@ -360,6 +365,9 @@ public enum ImageQualityAuditor {
     }
 
     private static func orientedThumbnail(at url: URL) throws -> CGImage {
+        if CameraRAW.isCandidate(url) {
+            return try CameraRAW.render(at: url, maximumPixelDimension: sampleMaximum).image
+        }
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
             throw ImageQualityAuditError.cannotDecode(url.lastPathComponent)
         }

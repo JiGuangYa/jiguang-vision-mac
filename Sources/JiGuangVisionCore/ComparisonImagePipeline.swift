@@ -97,6 +97,10 @@ public actor ComparisonImagePipeline {
     }
 
     public nonisolated static func pixelSize(at url: URL) -> ComparisonPixelSize? {
+        if CameraRAW.isCandidate(url) {
+            guard let size = try? ImageQualityAuditor.orientedPixelSize(at: url) else { return nil }
+            return ComparisonPixelSize(width: size.width, height: size.height)
+        }
         guard let source = CGImageSourceCreateWithURL(url as CFURL,
             [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
         return ComparisonPixelSize.read(from: source)
@@ -219,6 +223,10 @@ public actor ComparisonImagePipeline {
         url: URL,
         maximumPixelDimension: Int
     ) -> ComparisonRaster? {
+        if CameraRAW.isCandidate(url) {
+            guard let frame = try? CameraRAW.render(at: url, maximumPixelDimension: maximumPixelDimension) else { return nil }
+            return ComparisonRaster(image: frame.image, pixelSize: ComparisonPixelSize(width: frame.width, height: frame.height))
+        }
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else {
             return nil

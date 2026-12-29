@@ -100,7 +100,10 @@ extension MediaProcessor {
                 }
                 let sourceInput = try frozenFidelitySource(input, in: workRoot, options: options)
                 if options.requiresPhotoFidelityProcessing(for: input) { fidelitySources[index] = sourceInput }
-                let features = try inspected[index].get()
+                let header = try inspected[index].get()
+                let features = try header.isCameraRAW && sourceInput != input
+                    ? ImageMetadata.Input(at: input, options: options, rawSnapshot: sourceInput)
+                    : header
                 let orientedSize = features.orientedSize
                 guard orientedSize.width > 0, orientedSize.height > 0 else {
                     throw ProcessorError.invalidMedia("无法读取图片尺寸：\(input.lastPathComponent)")
@@ -118,7 +121,10 @@ extension MediaProcessor {
                 let itemDirectory = isolated ? isolatedDirectory : preparedDirectory
                 let orientation = features.orientation
                 let preparedInput: URL
-                if features.requiresNormalization {
+                if features.isCameraRAW {
+                    preparedInput = itemDirectory.appendingPathComponent(identifier).appendingPathExtension("png")
+                    try prepareCameraRAW(from: sourceInput, to: preparedInput, features: features, fraction: fraction, progress: progress)
+                } else if features.requiresNormalization {
                     progress(ProgressUpdate(
                         fraction: fraction,
                         stage: "准备批量图片 · \(index + 1)/\(inputs.count)",
@@ -558,9 +564,21 @@ extension MediaProcessor {
         try FileManager.default.createDirectory(at: workRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: workRoot) }
         let stagedOutput = workRoot.appendingPathComponent("generated.png")
+        let raw = try CameraRAW.isCandidate(input) ? ImageMetadata.Input(at: input, options: options) : nil
+        let prepared: URL
+        if let raw {
+            guard GenerativeImageProcessor.workingCanvas(sourceWidth: raw.orientedSize.width,
+                                                         sourceHeight: raw.orientedSize.height) != nil else {
+                throw ProcessorError.invalidMedia("生成式工作画布过大，请先裁切图片或选择忠实超分。")
+            }
+            prepared = workRoot.appendingPathComponent("oriented-input.png")
+            try prepareCameraRAW(from: input, to: prepared, features: raw, fraction: 0, progress: progress)
+        } else {
+            prepared = input
+        }
         do {
             try await generativeProcessor.process(
-                input: input,
+                input: prepared,
                 output: stagedOutput,
                 modelDirectory: modelDirectory,
                 seed: options.generativeSeed,
@@ -579,7 +597,7 @@ extension MediaProcessor {
                 detail: "检查空白、透明、结构失配与重复拼块"
             ))
             let quality = try await Task.detached(priority: .utility) {
-                try ImageQualityAuditor.audit(input: input, output: stagedOutput, profile: .generative)
+                try ImageQualityAuditor.audit(input: prepared, output: stagedOutput, profile: .generative)
             }.value
             progress(ProgressUpdate(
                 fraction: 0.995,
@@ -590,13 +608,13 @@ extension MediaProcessor {
         } catch {
             throw error
         }
-        let sourceSize = try ImageQualityAuditor.orientedPixelSize(at: input)
+        let sourceSize = try ImageQualityAuditor.orientedPixelSize(at: prepared)
         output = outputDirectory.appendingPathComponent(outputBaseName(for: input, mode: .imageUpscale, options: options, width: sourceSize.width * 4, height: sourceSize.height * 4, date: processingDate))
             .appendingPathExtension(options.imageOutputFormat.fileExtension)
         let encoded = try await encodeImageOutput(
             stagedOutput, in: workRoot, options: options,
             expectedWidth: sourceSize.width * 4, expectedHeight: sourceSize.height * 4,
-            input: input, ffmpeg: tools.ffmpeg, progress: progress
+            input: input, ffmpeg: tools.ffmpeg, features: raw, progress: progress
         )
         let committedOutput = try commitValidatedOutput(
             stagedOutput: encoded.url,
@@ -629,8 +647,8 @@ extension MediaProcessor {
         defer { PhotoPerformance.record("total", since: started) }
         let processingDate = Date()
         let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory, options: options)
-        let features = try ImageMetadata.Input(at: input, options: options)
-        try preflightFaithfulImageSpace(inputs: [features], options: options, outputDirectory: outputDirectory)
+        let inspected = try ImageMetadata.Input(at: input, options: options)
+        try preflightFaithfulImageSpace(inputs: [inspected], options: options, outputDirectory: outputDirectory)
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-\(UUID().uuidString)", isDirectory: true)
         try checkpointWorkingDirectory(
             workRoot,
@@ -643,13 +661,19 @@ extension MediaProcessor {
         let stagedOutput = workRoot.appendingPathComponent("output.png")
 
         let sourceInput = try frozenFidelitySource(input, in: workRoot, options: options)
+        let features = try inspected.isCameraRAW && sourceInput != input
+            ? ImageMetadata.Input(at: input, options: options, rawSnapshot: sourceInput)
+            : inspected
         if options.requiresPhotoFidelityProcessing(for: input) {
             let sourceSize = features.orientedSize
             try PhotoFidelityProcessor.validateScaledSize(width: sourceSize.width, height: sourceSize.height, scale: options.scale)
         }
         let normalizedInput: URL
         let orientation = features.orientation
-        if features.requiresNormalization {
+        if features.isCameraRAW {
+            normalizedInput = workRoot.appendingPathComponent("oriented-input.png")
+            try prepareCameraRAW(from: sourceInput, to: normalizedInput, features: features, fraction: 0.04, progress: progress)
+        } else if features.requiresNormalization {
             progress(orientation != 1
                 ? ProgressUpdate(fraction: 0.04, stage: "规范图片方向", detail: "应用 EXIF 方向 \(orientation)，避免竖拍图片旋转")
                 : ProgressUpdate(fraction: 0.05, stage: "转换图片格式", detail: input.lastPathComponent))

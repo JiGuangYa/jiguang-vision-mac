@@ -91,9 +91,7 @@ public enum PreviewComparisonGenerator {
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             progress("寻找人脸或画面主体")
-            let crop = try await Task.detached(priority: .userInitiated) {
-                try SmartPreviewCropper.makeCrop(from: input, in: root)
-            }.value
+            let crop = try await SmartPreviewCropper.prepare(from: input, in: root)
 
             let models: (UpscaleModel, UpscaleModel) = family == .illustration
                 ? (.general, .animeDetailed)
@@ -165,9 +163,7 @@ public enum EnginePreviewComparisonGenerator {
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             progress("寻找人脸或画面主体")
-            let crop = try await Task.detached(priority: .userInitiated) {
-                try SmartPreviewCropper.makeCrop(from: input, in: root, targetSize: cropSize)
-            }.value
+            let crop = try await SmartPreviewCropper.prepare(from: input, in: root, targetSize: cropSize)
 
             let faithfulDirectory = root.appendingPathComponent("faithful", isDirectory: true)
             let generativeDirectory = root.appendingPathComponent("generative", isDirectory: true)
@@ -229,12 +225,17 @@ public enum EnginePreviewComparisonGenerator {
 }
 
 public enum SmartPreviewCropper {
-    public static func makeCrop(
-        from input: URL,
-        in directory: URL,
-        targetSize: Int = 320
-    ) throws -> (url: URL, kind: String) {
-        guard (64...512).contains(targetSize) else { throw PreviewError.invalidCropSize }
+    fileprivate static func prepare(from input: URL, in directory: URL, targetSize: Int = 320) async throws -> (url: URL, kind: String) {
+        let worker = Task.detached(priority: .userInitiated) {
+            try makeCrop(from: input, in: directory, targetSize: targetSize)
+        }
+        return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+    }
+
+    private static func previewImage(at input: URL) throws -> CGImage {
+        if CameraRAW.isCandidate(input) {
+            return try CameraRAW.render(at: input, maximumPixelDimension: 2048).image
+        }
         guard let source = CGImageSourceCreateWithURL(input as CFURL, nil) else {
             throw PreviewError.cannotReadImage
         }
@@ -247,8 +248,19 @@ public enum SmartPreviewCropper {
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
             throw PreviewError.cannotReadImage
         }
+        return cgImage
+    }
 
+    public static func makeCrop(
+        from input: URL,
+        in directory: URL,
+        targetSize: Int = 320
+    ) throws -> (url: URL, kind: String) {
+        guard (64...512).contains(targetSize) else { throw PreviewError.invalidCropSize }
+        let cgImage = try previewImage(at: input)
+        try Task.checkCancellation()
         let focus = focusRegion(in: cgImage)
+        try Task.checkCancellation()
         let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
         // Vision coordinates are normalized independently on each axis. A square
         // there is not a pixel square in a landscape or portrait image.
@@ -260,6 +272,11 @@ public enum SmartPreviewCropper {
             imageSize: image.size,
             margin: focus.margin
         )
+        if CameraRAW.isCandidate(input) {
+            let output = directory.appendingPathComponent("preview-source.png")
+            try CameraRAW.writeCrop(cgImage, sourceRect: sourceRect, side: targetSize, to: output)
+            return (output, focus.kind)
+        }
         guard let bitmap = NSBitmapImageRep(
             bitmapDataPlanes: nil,
             pixelsWide: targetSize,
