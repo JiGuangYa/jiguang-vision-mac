@@ -16,10 +16,16 @@ extension AppModel {
         NSWorkspace.shared.activateFileViewerSelecting([output])
     }
 
+    private var diagnosticPasteboard: NSPasteboard {
+        guard let session = GUISmokeSession.current else { return .general }
+        return NSPasteboard(name: .init(session.diagnosticPasteboardName))
+    }
+
     func copyLog() {
         let report = diagnosticReport()
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(report, forType: .string)
+        let pasteboard = diagnosticPasteboard
+        pasteboard.clearContents()
+        pasteboard.setString(report, forType: .string)
         alertMessage = "已复制脱敏诊断摘要。文件名、路径、工具命令与原始日志均未进入剪贴板。"
     }
 
@@ -32,8 +38,9 @@ extension AppModel {
             escapeButton: 1
         )) == 0 else { return }
 
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(live.logLines.joined(separator: "\n"), forType: .string)
+        let pasteboard = diagnosticPasteboard
+        pasteboard.clearContents()
+        pasteboard.setString(live.logLines.joined(separator: "\n"), forType: .string)
         alertMessage = "已按你的选择复制完整日志。"
     }
 

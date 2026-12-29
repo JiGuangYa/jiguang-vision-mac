@@ -10,6 +10,7 @@ app_executable=""
 current_uid="$(id -u)"
 lsregister_path="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 test_home=""
+test_parent="$(cd "$(getconf DARWIN_USER_TEMP_DIR)" && pwd -P)"
 test_token=""
 pid_file=""
 fixture_good=""
@@ -42,9 +43,6 @@ unregister_temporary_app() {
   [[ -d "$temporary_app_path" && -x "$lsregister_path" ]] || return 0
   for attempt in 1 2 3; do
     if "$lsregister_path" -u "$temporary_app_path" >/dev/null 2>&1; then
-      if [[ -d "$source_app_path" ]]; then
-        "$lsregister_path" -f "$source_app_path" >/dev/null 2>&1 || true
-      fi
       return 0
     fi
     sleep 0.1
@@ -60,9 +58,9 @@ owns_test_process() {
   [[ "$candidate_pid" =~ ^[0-9]+$ ]] || return 1
   (( candidate_pid > 1 )) || return 1
   process_uid="$(ps -p "$candidate_pid" -o uid= 2>/dev/null | tr -d '[:space:]')"
-  process_command="$(ps -p "$candidate_pid" -o command= 2>/dev/null || true)"
+  process_command="$(ps -ww -p "$candidate_pid" -o command= 2>/dev/null || true)"
   [[ "$process_uid" == "$current_uid" ]] || return 1
-  [[ "$process_command" == "$app_executable"* ]] || return 1
+  [[ "$process_command" == "$app_executable "* || "$process_command" == "/private$app_executable "* ]] || return 1
   [[ "$process_command" == *"--jgv-ui-smoke-token=$test_token"* ]]
 }
 
@@ -122,7 +120,20 @@ cleanup() {
     done
   fi
 
+  # Only a failed shutdown test can leave this deliberately TERM-resistant
+  # child behind. Require its unique argv marker as well as the recorded PID.
+  if [[ -n "$test_token" && -f "$stubborn_pid_file" ]]; then
+    candidate_pid="$(cat "$stubborn_pid_file")"
+    if [[ "$candidate_pid" =~ ^[0-9]+$ ]] && (( candidate_pid > 1 )) &&
+       [[ "$(ps -p "$candidate_pid" -o command= 2>/dev/null || true)" == "jgv-stubborn-$test_token 60" ]]; then
+      kill -KILL "$candidate_pid" 2>/dev/null || true
+    fi
+  fi
+
   unregister_temporary_app
+  if [[ -n "$test_token" ]]; then
+    rmdir "$test_parent/com.jiguang.visionmac.smoke-$test_token.savedState" 2>/dev/null || true
+  fi
 
   if [[ "$exit_status" != "0" && "${JGV_UI_SMOKE_KEEP_FAILURE:-0}" == "1" ]]; then
     echo "已保留失败现场：$test_home" >&2
@@ -130,7 +141,7 @@ cleanup() {
   fi
 
   case "$test_home" in
-    /tmp/jgv-ui-smoke-home.*)
+    "$test_parent"/jgv-ui-smoke-home.*)
       [[ -d "$test_home" ]] && rm -rf -- "$test_home"
       ;;
   esac
@@ -146,18 +157,34 @@ if pgrep -x -U "$current_uid" JiGuangVisionMac >/dev/null; then
   fail "检测到 JiGuang Vision 已在运行；为避免干扰当前任务，请退出应用后重试"
 fi
 
-test_home="$(mktemp -d /tmp/jgv-ui-smoke-home.XXXXXX)"
+source "$script_dir/coreml-upscale-models.sh"
+check_coreml_upscale_models "$source_app_path/Contents/Resources/models/coreml" || fail "缺少打包的 Core ML 模型"
+ncnn_models="${JGV_UI_NCNN_MODELS:-$project_dir/vendor/models/realesrgan}"
+for suffix in param bin; do
+  [[ -s "$ncnn_models/realesrgan-x4plus.$suffix" ]] || fail "确定性慢任务需要本地 ncnn 权重：$ncnn_models/realesrgan-x4plus.$suffix"
+done
+
+test_home="$(mktemp -d "$test_parent/jgv-ui-smoke-home.XXXXXX")"
 test_token="$(uuidgen)"
 pid_file="$test_home/test-app.pid"
 temporary_app_path="$test_home/JiGuang Vision.app"
 app_path="$temporary_app_path"
 ditto --noextattr "$source_app_path" "$app_path"
+# Release bundles contain only the compiled built-ins. The second launch uses
+# an actual ncnn model and executable behind the cancellation gates.
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.jiguang.visionmac.smoke-$test_token" "$app_path/Contents/Info.plist"
+mkdir -p "$app_path/Contents/Resources/models/realesrgan"
+for suffix in param bin; do
+  install -m 644 "$ncnn_models/realesrgan-x4plus.$suffix" "$app_path/Contents/Resources/models/realesrgan/"
+done
 mv \
   "$app_path/Contents/Resources/tools/realesrgan-ncnn-vulkan" \
   "$app_path/Contents/Resources/tools/realesrgan-ncnn-vulkan.real"
 install -m 755 \
   "$project_dir/scripts/fixtures/realesrgan-ui-smoke-wrapper.sh" \
   "$app_path/Contents/Resources/tools/realesrgan-ncnn-vulkan"
+mv "$app_path/Contents/Resources/tools/ffprobe" "$app_path/Contents/Resources/tools/ffprobe.real"
+install -m 755 "$script_dir/fixtures/ffprobe-ui-smoke-wrapper.sh" "$app_path/Contents/Resources/tools/ffprobe"
 xattr -cr "$app_path"
 codesign --force --deep --sign - "$app_path" >/dev/null
 codesign --verify --deep --strict "$app_path"
@@ -184,6 +211,7 @@ isolated_data="$test_home/data"
 [[ -x "$fixture_ffmpeg" ]] || fail "打包应用缺少可执行 FFmpeg，无法创建隔离 GUI 回归夹具"
 mkdir -p \
   "$fixture_dir" \
+  "$fixture_dir/coreml" \
   "$(dirname "$fixture_cancel_fast")" \
   "$(dirname "$fixture_cancel_slow")" \
   "$(dirname "$fixture_shutdown_stubborn")" \
@@ -199,8 +227,17 @@ XDG_CACHE_HOME="$isolated_cache" \
 XDG_CONFIG_HOME="$isolated_config" \
 XDG_DATA_HOME="$isolated_data" \
 CFFIXED_USER_HOME="$isolated_home" \
-"$fixture_ffmpeg" -hide_banner -loglevel error -y \
-  -f lavfi -i "testsrc2=size=24x20:rate=1" -frames:v 1 "$fixture_good"
+"$fixture_ffmpeg" -nostdin -hide_banner -loglevel error -y \
+  -f lavfi -i "testsrc2=size=24x20:rate=1" -frames:v 1 "$fixture_good" </dev/null
+HOME="$isolated_home" CFFIXED_USER_HOME="$isolated_home" TMPDIR="$isolated_tmp/" \
+"$fixture_ffmpeg" -nostdin -hide_banner -loglevel error -y \
+  -f lavfi -i "testsrc2=size=6048x4032:rate=1" -frames:v 1 -threads 2 "$fixture_dir/coreml/camera.png" </dev/null
+for frames in 10 20; do
+  HOME="$isolated_home" CFFIXED_USER_HOME="$isolated_home" TMPDIR="$isolated_tmp/" \
+  "$fixture_ffmpeg" -nostdin -hide_banner -loglevel error -y \
+    -f lavfi -i "testsrc2=size=160x90:rate=10" -frames:v "$frames" -threads 2 \
+    -c:v libx264 -pix_fmt yuv420p "$fixture_dir/coreml/$frames.mp4" </dev/null
+done
 cp "$fixture_good" "$fixture_repair"
 cp "$fixture_good" "$fixture_cancel_fast"
 cp "$fixture_good" "$fixture_cancel_slow"
@@ -240,6 +277,22 @@ import AppKit
 import ApplicationServices
 import Darwin
 import ImageIO
+import os
+
+// NSWorkspace may deliver completion off the polling thread.
+struct OpenResult: Sendable {
+    let application: NSRunningApplication?
+    let error: Error?
+}
+
+func waitForOpen(_ result: OSAllocatedUnfairLock<OpenResult?>, timeout: TimeInterval) -> OpenResult? {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if let outcome = result.withLock({ $0 }) { return outcome }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+    }
+    return result.withLock { $0 }
+}
 
 enum SmokeFailure: Error, CustomStringConvertible {
     case message(String)
@@ -434,24 +487,6 @@ func imageHasPixelSize(_ url: URL, width: Int, height: Int) -> Bool {
     return image.width == width && image.height == height
 }
 
-func snapshotGeneralPasteboard() -> [[NSPasteboard.PasteboardType: Data]] {
-    (NSPasteboard.general.pasteboardItems ?? []).map { item in
-        Dictionary(uniqueKeysWithValues: item.types.compactMap { type in
-            item.data(forType: type).map { (type, $0) }
-        })
-    }
-}
-
-func restoreGeneralPasteboard(_ snapshot: [[NSPasteboard.PasteboardType: Data]]) {
-    _ = NSPasteboard.general.clearContents()
-    let items = snapshot.map { values -> NSPasteboardItem in
-        let item = NSPasteboardItem()
-        for (type, data) in values { item.setData(data, forType: type) }
-        return item
-    }
-    if !items.isEmpty { _ = NSPasteboard.general.writeObjects(items) }
-}
-
 func sendKey(
     _ keyCode: CGKeyCode,
     flags: CGEventFlags = [],
@@ -478,18 +513,16 @@ func sendKey(
     usleep(150_000)
 }
 
-func runSmokeTest() -> Int32 {
+func runSmokeTest(coreML: Bool) -> Int32 {
     guard AXIsProcessTrusted() else {
         fputs("界面冒烟测试失败：当前终端没有“辅助功能”权限，请在系统设置 → 隐私与安全性 → 辅助功能中授权后重试\n", stderr)
         return 1
     }
-    let originalPasteboard = snapshotGeneralPasteboard()
-    defer { restoreGeneralPasteboard(originalPasteboard) }
-
     let environment = ProcessInfo.processInfo.environment
     guard let appPath = environment["JGV_UI_TEST_APP_PATH"],
-          let testHome = environment["JGV_UI_TEST_HOME"],
+          let testHome = environment["JGV_UI_TEST_HOME"], !testHome.isEmpty,
           let testToken = environment["JGV_UI_TEST_TOKEN"],
+          let token = UUID(uuidString: testToken), token.uuid.6 >> 4 == 4, token.uuid.8 >> 6 == 2,
           let pidFile = environment["JGV_UI_TEST_PID_FILE"],
           let goodInputPath = environment["JGV_UI_TEST_GOOD_INPUT"],
           let brokenInputPath = environment["JGV_UI_TEST_BROKEN_INPUT"],
@@ -511,7 +544,18 @@ func runSmokeTest() -> Int32 {
         return 1
     }
 
+    let stateRoot = testHome + (coreML ? "/coreml-state" : "/ncnn-state")
+    for kind: FileManager.SearchPathDirectory in [.applicationSupportDirectory, .cachesDirectory] {
+        guard let directory = FileManager.default.urls(for: kind, in: .userDomainMask).first,
+              directory.resolvingSymlinksInPath().path.hasPrefix(
+                URL(fileURLWithPath: isolatedHome).resolvingSymlinksInPath().path + "/"
+              ) else {
+            fputs("界面冒烟测试失败：系统未使用隔离家目录\n", stderr)
+            return 1
+        }
+    }
     let isolatedEnvironment = [
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
         "HOME": isolatedHome,
         "TMPDIR": isolatedTmp + "/",
         "XDG_CACHE_HOME": isolatedCache,
@@ -519,38 +563,68 @@ func runSmokeTest() -> Int32 {
         "XDG_DATA_HOME": isolatedData,
         "CFFIXED_USER_HOME": isolatedHome,
         "CFPREFERENCES_AVOID_DAEMON": "1",
-        "JGV_UI_SMOKE_TEST_ROOT": testHome,
+        "JGV_UI_SMOKE_TEST_ROOT": stateRoot,
+        "JGV_UI_SMOKE_TOKEN": testToken,
+        "JGV_DISABLE_COREML_UPSCALE": coreML ? "0" : "1",
+        "JGV_UI_SMOKE_NCNN_LOG": testHome + "/ncnn-calls",
+        "JGV_UI_SMOKE_PROBE_LOG": testHome + "/probe-calls",
         "JGV_UI_SMOKE_COMPLETION_GATE": testHome + "/completion-gate",
         "JGV_UI_SMOKE_SLOW_READY": slowReadyPath,
         "JGV_UI_SMOKE_SLOW_RELEASE": slowReleasePath,
         "JGV_UI_SMOKE_STUBBORN_PID": stubbornPIDPath,
         "JGV_UI_TEST_APPEARANCE": environment["JGV_UI_TEST_APPEARANCE"] ?? "",
     ]
-    let configuration = NSWorkspace.OpenConfiguration()
-    configuration.createsNewApplicationInstance = true
-    configuration.environment = isolatedEnvironment
-    configuration.arguments = ["--jgv-ui-smoke-token=\(testToken)"]
-
-    var launchedApplication: NSRunningApplication?
-    var launchError: Error?
-    var launchFinished = false
-    NSWorkspace.shared.openApplication(
-        at: URL(fileURLWithPath: appPath),
-        configuration: configuration
-    ) { application, error in
-        launchedApplication = application
-        launchError = error
-        launchFinished = true
-    }
-
-    let launchDeadline = Date().addingTimeInterval(15)
-    while !launchFinished && Date() < launchDeadline {
-        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-    }
-    guard let application = launchedApplication else {
-        fputs("界面冒烟测试失败：\(launchError.map(String.init(describing:)) ?? "应用启动超时")\n", stderr)
+    // A direct child gives us the actual app PID before LaunchServices can
+    // route anything to a registered copy, and keeps both streams in a file.
+    let executable = URL(fileURLWithPath: appPath).appendingPathComponent("Contents/MacOS/JiGuangVisionMac")
+    let arguments = ["-ApplePersistenceIgnoreState", "YES", "--jgv-ui-smoke-token=\(testToken)"]
+    let process = Process()
+    process.executableURL = executable
+    process.currentDirectoryURL = URL(fileURLWithPath: testHome)
+    process.environment = isolatedEnvironment
+    process.arguments = arguments
+    process.standardInput = FileHandle.nullDevice
+    let appLog = URL(fileURLWithPath: testHome).appendingPathComponent(coreML ? "coreml.log" : "ncnn.log")
+    do {
+        try Data().write(to: appLog)
+        let output = try FileHandle(forWritingTo: appLog)
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+    } catch {
+        fputs("界面冒烟测试失败：无法启动测试副本 \(error)\n", stderr)
         return 1
     }
+    defer {
+        if process.isRunning { _ = Darwin.kill(process.processIdentifier, SIGKILL) }
+        process.waitUntilExit()
+        if process.terminationStatus != 0, let log = try? String(contentsOf: appLog, encoding: .utf8) {
+            print("测试进程退出码 \(process.terminationStatus)：\(log.suffix(1200))")
+        }
+    }
+    func requireNormalExit() throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while process.isRunning && ContinuousClock.now < deadline { pumpRunLoop(0.05) }
+        guard !process.isRunning, process.terminationReason == .exit, process.terminationStatus == 0 else {
+            throw SmokeFailure.message("隔离应用退出超时、异常退出或被强制终止")
+        }
+        print("\(coreML ? "Core ML" : "ncnn") 测试进程正常退出，退出码 0")
+    }
+    let launchDeadline = Date().addingTimeInterval(15)
+    var child: NSRunningApplication?
+    while process.isRunning && Date() < launchDeadline {
+        if let app = NSRunningApplication(processIdentifier: process.processIdentifier),
+           app.isFinishedLaunching, app.bundleIdentifier == "com.jiguang.visionmac.smoke-" + testToken {
+            child = app
+            break
+        }
+        pumpRunLoop(0.05)
+    }
+    guard let application = child else {
+        fputs("界面冒烟测试失败：测试副本没有按隔离标识完成启动\n", stderr)
+        return 1
+    }
+    _ = application.activate(options: [])
 
     do {
         try "\(application.processIdentifier)\n".write(
@@ -608,7 +682,7 @@ func runSmokeTest() -> Int32 {
     let cancelSlowOutput = cancelSlowInput.deletingLastPathComponent()
         .appendingPathComponent("JiGuang Vision Output/slow-AI-2x.png")
     let scanOutput = scanRoot.appendingPathComponent("JiGuang Vision Output/rescan-source-AI-2x.png")
-    let recoveryFile = URL(fileURLWithPath: testHome, isDirectory: true)
+    let recoveryFile = URL(fileURLWithPath: stateRoot, isDirectory: true)
         .appendingPathComponent("Library/Application Support/JiGuang Vision Mac/recovery", isDirectory: true)
         .appendingPathComponent("pending-session.json")
     let recoveryDirectory = recoveryFile.deletingLastPathComponent()
@@ -709,6 +783,26 @@ func runSmokeTest() -> Int32 {
         try scrollMainContent(to: 0)
     }
 
+    // The processing panel has its own scroll view. Its result and failure
+    // rows are lazy, so they have no AX elements until scrolled into view.
+    func scrollProcessingDetails(to position: Double) throws {
+        var node = try element("processing.failureCount")
+        for _ in 0..<24 {
+            if attribute(node, kAXRoleAttribute as CFString) as? String == kAXScrollAreaRole as String,
+               let value = attribute(node, kAXVerticalScrollBarAttribute as CFString) {
+                guard AXUIElementSetAttributeValue(value as! AXUIElement, kAXValueAttribute as CFString,
+                                                   NSNumber(value: position)) == .success else {
+                    throw SmokeFailure.message("无法滚动处理详情")
+                }
+                pumpRunLoop(0.25)
+                return
+            }
+            guard let parent = attribute(node, kAXParentAttribute as CFString) else { break }
+            node = parent as! AXUIElement
+        }
+        throw SmokeFailure.message("找不到处理详情滚动条")
+    }
+
     func isSelected(_ identifier: String) -> Bool {
         guard let target = find(root, identifier: identifier) else { return false }
         if (attribute(target, kAXSelectedAttribute as CFString) as? NSNumber)?.boolValue == true {
@@ -722,29 +816,27 @@ func runSmokeTest() -> Int32 {
     func openDocuments(_ urls: [URL]) throws {
         let openConfiguration = NSWorkspace.OpenConfiguration()
         openConfiguration.createsNewApplicationInstance = false
+        openConfiguration.addsToRecentItems = false
         openConfiguration.environment = isolatedEnvironment
-        openConfiguration.arguments = ["--jgv-ui-smoke-token=\(testToken)"]
-        var openedApplication: NSRunningApplication?
-        var openError: Error?
-        var openFinished = false
+        openConfiguration.arguments = arguments
+        let opened = OSAllocatedUnfairLock<OpenResult?>(initialState: nil)
         NSWorkspace.shared.open(
             urls,
             withApplicationAt: URL(fileURLWithPath: appPath),
             configuration: openConfiguration
         ) { result, error in
-            openedApplication = result
-            openError = error
-            openFinished = true
+            opened.withLock { $0 = OpenResult(application: result, error: error) }
         }
-        let deadline = Date().addingTimeInterval(10)
-        while !openFinished && Date() < deadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-        }
-        guard openFinished else {
+        guard let result = waitForOpen(opened, timeout: 10) else {
             throw SmokeFailure.message("无法向测试实例发送素材：打开文稿超时")
         }
+        let openedApplication = result.application
         if let openedApplication,
            openedApplication.processIdentifier != application.processIdentifier {
+            guard openedApplication.bundleURL?.resolvingSymlinksInPath() == application.bundleURL?.resolvingSymlinksInPath(),
+                  openedApplication.bundleIdentifier == application.bundleIdentifier else {
+                throw SmokeFailure.message("素材没有路由到隔离应用，已停止操作")
+            }
             let terminated = terminate(openedApplication)
             throw SmokeFailure.message(
                 terminated
@@ -752,8 +844,8 @@ func runSmokeTest() -> Int32 {
                     : "素材被发送到意外的新实例，且该实例无法安全终止"
             )
         }
-        guard openError == nil else {
-            throw SmokeFailure.message("无法向测试实例发送素材：\(openError.map(String.init(describing:)) ?? "打开文稿超时")")
+        if let error = result.error {
+            throw SmokeFailure.message("无法向测试实例发送素材：\(error)")
         }
         guard openedApplication?.processIdentifier == application.processIdentifier else {
             throw SmokeFailure.message("素材没有发送到令牌绑定的测试实例")
@@ -792,9 +884,151 @@ func runSmokeTest() -> Int32 {
         }
     }
 
+    func verifyProbeCache() throws {
+        let directory = goodInput.deletingLastPathComponent().appendingPathComponent("coreml")
+        let video = directory.appendingPathComponent("cache-probe.mp4")
+        func probes() -> Int {
+            let log = try? String(contentsOfFile: testHome + "/probe-calls", encoding: .utf8)
+            return log?.split(separator: "\n").count ?? 0
+        }
+        func showsFrames(_ frames: Int) -> Bool {
+            guard let estimate = find(root, identifier: "settings.videoUpscaleEstimate") else { return false }
+            return containsAccessibleText(estimate, "\(frames) 帧")
+        }
+        try press("mode.videoUpscale")
+        try waitFor("视频超分模式", application: application) { isSelected("mode.videoUpscale") }
+        try Data(contentsOf: directory.appendingPathComponent("10.mp4")).write(to: video, options: .atomic)
+        try openDocuments([video])
+        try waitFor("视频检查与估时共享探测", application: application) { showsFrames(10) && probes() == 1 }
+        try press("mode.videoInterpolate")
+        try waitFor("切出视频估时", application: application) {
+            isSelected("mode.videoInterpolate") && find(root, identifier: "settings.videoUpscaleEstimate") == nil
+        }
+        try press("mode.videoUpscale")
+        try waitFor("切回后从缓存恢复 10 帧估时", application: application) { showsFrames(10) }
+        guard probes() == 1 else { throw SmokeFailure.message("同一版本视频被重复探测") }
+        try press("queue.clear")
+        try waitFor("移除旧视频", application: application) { find(root, identifier: "queue.list") == nil }
+        try Data(contentsOf: directory.appendingPathComponent("20.mp4")).write(to: video, options: .atomic)
+        try openDocuments([video])
+        try waitFor("同路径新版本重新探测为 20 帧", application: application) { showsFrames(20) && probes() == 2 }
+        print("视频元数据缓存通过：切换模式仍只探测 1 次，原路径 10 → 20 帧后探测共 \(probes()) 次")
+    }
+
+    func verifyCoreML() throws {
+        let camera = goodInput.deletingLastPathComponent().appendingPathComponent("coreml/camera.png")
+        let output = camera.deletingLastPathComponent().appendingPathComponent("JiGuang Vision Output/camera-AI-2x.png")
+        let counts = URL(fileURLWithPath: stateRoot).appendingPathComponent("image-cache-counts-\(token.uuidString)")
+        func cache() -> (reads: Int, hits: Int) {
+            let values = (try? String(contentsOf: counts, encoding: .utf8))?.split(separator: " ").compactMap { Int($0) }
+            guard let values, values.count == 2 else { return (-1, -1) }
+            return (values[0], values[1])
+        }
+        func estimate() -> String {
+            guard let target = find(root, identifier: "settings.imageUpscaleEstimate") else { return "" }
+            return attribute(target, kAXValueAttribute as CFString) as? String ?? ""
+        }
+        guard let window = (attribute(root, kAXWindowsAttribute as CFString) as? [AXUIElement])?.first,
+              setElementSize(window, CGSize(width: 1180, height: 820)) else {
+            throw SmokeFailure.message("无法显示大图估时检查器")
+        }
+        try waitFor("图片检查器", application: application) {
+            find(root, identifier: "settings.presets") != nil
+        }
+        try openDocuments([camera])
+        try waitFor("大图按参考速度估时及轻量模型建议", application: application) {
+            let value = estimate()
+            return value.contains("24.4 MP") && value.contains("1 张图片") && value.contains("参考速度")
+                && find(root, identifier: "settings.useFastImageModel") != nil
+        }
+        let initial = estimate()
+        try require("settings.imageUpscaleEstimate", label: "预计 AI 超分耗时", role: kAXStaticTextRole as String)
+        try require("settings.useFastImageModel", label: "改用照片快速（轻量）模型", enabled: true)
+        try waitFor("预览与估时复用一次动图头读取", application: application) {
+            cache().reads == 1 && cache().hits > 0
+        }
+        let hits = cache().hits
+        try press("settings.useFastImageModel")
+        try waitFor("改用原生 2× 轻量模型并更新耗时", application: application) {
+            estimate().contains("24.4 MP") && estimate() != initial
+                && find(root, identifier: "settings.useFastImageModel") == nil
+                && cache().reads == 1 && cache().hits > hits
+        }
+        let fast = estimate()
+        try press("settings.restoreDefaults")
+        try waitFor("恢复默认估时和提速建议", application: application) {
+            estimate() == initial && find(root, identifier: "settings.useFastImageModel") != nil
+        }
+        try press("settings.presets")
+        let name = "照片 2× 极速"
+        try waitFor("内置极速预设", application: application) {
+            find(root, role: kAXMenuItemRole as String, name: name) != nil
+        }
+        guard let item = find(root, role: kAXMenuItemRole as String, name: name) else {
+            throw SmokeFailure.message("找不到极速预设菜单项")
+        }
+        try press(item, description: name)
+        try waitFor("预设与改用按钮的模型、耗时一致", application: application) {
+            guard let presets = find(root, identifier: "settings.presets"),
+                  let model = find(root, identifier: "settings.upscaleModel") else { return false }
+            return containsAccessibleText(presets, name) && containsAccessibleText(model, "照片快速（轻量）")
+                && estimate() == fast && cache().reads == 1
+        }
+        print("大图估时通过：\(initial) → \(fast)，读取/命中 \(cache())")
+        try press("processing.start")
+        try waitFor("Core ML 实际完成大图超分", application: application, timeout: 180) {
+            description("processing.stage") == "全部完成" && FileManager.default.fileExists(atPath: output.path)
+                && find(root, identifier: "queue.list") == nil
+        }
+        guard imageHasPixelSize(output, width: 12096, height: 8064),
+              !FileManager.default.fileExists(atPath: testHome + "/ncnn-calls") else {
+            throw SmokeFailure.message("极速预设未使用 Core ML 或输出非 12096×8064")
+        }
+        let reads = cache().reads
+        try Data(contentsOf: goodInput).write(to: camera, options: .atomic)
+        try openDocuments([camera])
+        try waitFor("同路径源文件替换后刷新缓存和估时", application: application) {
+            guard let dimensions = find(root, identifier: "workspace.preview.dimensions") else { return false }
+            return containsAccessibleText(dimensions, "24 × 20") && cache().reads == reads + 1
+                && estimate().contains("0.0 MP") && find(root, identifier: "settings.useFastImageModel") == nil
+        }
+        print("默认 Core ML 极速预设通过：6048×4032 → 12096×8064，同路径改写后为 24×20，读取/命中 \(cache())")
+        try press("queue.clear")
+        try waitFor("清空极速预设现场", application: application) { find(root, identifier: "queue.list") == nil }
+    }
+
     do {
+        // AppKit sometimes finishes launching with an empty window list.
+        // Deliver the ordinary reopen event to the same disposable bundle.
+        let firstWindowDeadline = Date().addingTimeInterval(2)
+        while (attribute(root, kAXWindowsAttribute as CFString) as? [AXUIElement] ?? []).isEmpty,
+              Date() < firstWindowDeadline {
+            pumpRunLoop(0.05)
+        }
+        if (attribute(root, kAXWindowsAttribute as CFString) as? [AXUIElement] ?? []).isEmpty {
+            let reopen = NSWorkspace.OpenConfiguration()
+            reopen.createsNewApplicationInstance = false
+            reopen.addsToRecentItems = false
+            reopen.environment = isolatedEnvironment
+            reopen.arguments = arguments
+            let result = OSAllocatedUnfairLock<OpenResult?>(initialState: nil)
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: appPath), configuration: reopen) { app, error in
+                result.withLock { $0 = OpenResult(application: app, error: error) }
+            }
+            guard waitForOpen(result, timeout: 10)?.application?.processIdentifier == application.processIdentifier else {
+                throw SmokeFailure.message("重新打开未返回同一隔离实例")
+            }
+            print("已向同一测试实例发送重新打开事件")
+        }
         try waitFor("主窗口可访问", application: application) {
             find(root, identifier: "mode.imageUpscale") != nil
+        }
+        if coreML {
+            try verifyCoreML()
+            try verifyProbeCache()
+            guard terminate(application) else { throw SmokeFailure.message("Core ML 测试实例无法退出") }
+            try requireNormalExit()
+            return 0
         }
 
         guard let mainWindow = (attribute(root, kAXWindowsAttribute as CFString) as? [AXUIElement])?.first,
@@ -1111,21 +1345,14 @@ func runSmokeTest() -> Int32 {
         try waitFor("完成提醒夹具就绪", application: application) {
             FileManager.default.fileExists(atPath: completionGate.path + ".ready")
         }
-        // On macOS 27.3 hide() can return false even when it takes effect, so
-        // judge by the observed activation state and fall back to Finder.
-        _ = application.hide()
-        if try !waitForActivity("应用进入后台", application: application, active: false) {
-            guard let finder = NSRunningApplication.runningApplications(
-                withBundleIdentifier: "com.apple.finder"
-            ).first else {
-                throw SmokeFailure.message("找不到正在运行的 Finder，无法通过激活 Finder 将测试应用切到后台")
-            }
-            print("测试应用 3 秒后仍处于活跃状态，回退到激活 Finder 以切到后台")
-            _ = finder.activate(options: [])
+        guard try String(contentsOfFile: testHome + "/ncnn-calls", encoding: .utf8).hasPrefix("ncnn\n") else {
+            throw SmokeFailure.message("慢任务未经过受控 ncnn 路径")
         }
+        // Judge hide() by the observed state. Never activate another app.
+        _ = application.hide()
         try waitFor("应用进入后台", application: application) { !application.isActive }
         try FileManager.default.removeItem(at: completionGate)
-        let badgeLog = URL(fileURLWithPath: testHome).appendingPathComponent("completion-badge.log")
+        let badgeLog = URL(fileURLWithPath: stateRoot).appendingPathComponent("completion-badge.log")
         try waitFor("后台部分失败 Dock 角标", application: application, timeout: 180) {
             guard let log = try? String(contentsOf: badgeLog, encoding: .utf8) else { return false }
             return log.contains("finished:!\n")
@@ -1153,6 +1380,11 @@ func runSmokeTest() -> Int32 {
         try require("processing.successCount", label: "成功 1 个")
         try require("processing.failureCount", label: "失败 1 个")
         try require("processing.retryFailures", label: "仅重试失败项", enabled: true)
+        try scrollProcessingDetails(to: 1)
+        try waitFor("失败明细行进入可见区域", application: application) {
+            find(root, identifier: "processing.failure.0.filename") != nil
+                && find(root, identifier: "processing.failure.0.message") != nil
+        }
         try require("processing.failure.0.filename", label: "broken.png")
         try require(
             "processing.failure.0.message",
@@ -1166,16 +1398,21 @@ func runSmokeTest() -> Int32 {
             throw SmokeFailure.message("找不到处理日志折叠按钮")
         }
         try press(logDisclosure, description: "处理日志")
+        try scrollProcessingDetails(to: 1)
         try waitFor("脱敏与完整复制入口", application: application) {
             find(root, identifier: "processing.copyLog") != nil
                 && find(root, identifier: "processing.copyFullLog") != nil
         }
-        NSPasteboard.general.clearContents()
+        guard FileManager.default.fileExists(atPath: stateRoot + "/image-cache-counts-" + token.uuidString) else {
+            throw SmokeFailure.message("测试应用未确认本轮专属剪贴板，已停止复制")
+        }
+        let pasteboard = NSPasteboard(name: .init("com.jiguang.visionmac.diagnostics.\(token.uuidString)"))
+        defer { pasteboard.releaseGlobally() }
         try press("processing.copyLog")
         try waitFor("脱敏摘要复制完成", application: application) {
             find(root, role: kAXButtonRole as String, name: "好") != nil
         }
-        let redactedClipboard = NSPasteboard.general.string(forType: .string) ?? ""
+        let redactedClipboard = pasteboard.string(forType: .string) ?? ""
         guard redactedClipboard.contains("JiGuang Vision 脱敏诊断报告"),
               redactedClipboard.contains("隐私级别：脱敏（默认）"),
               !redactedClipboard.contains(testHome),
@@ -1196,9 +1433,27 @@ func runSmokeTest() -> Int32 {
             throw SmokeFailure.message("找不到完整日志复制取消按钮")
         }
         try press(cancelFullCopy, description: "取消完整日志复制")
-        guard NSPasteboard.general.string(forType: .string) == redactedClipboard else {
-            throw SmokeFailure.message("取消完整日志复制后仍改写了系统剪贴板")
+        guard pasteboard.string(forType: .string) == redactedClipboard else {
+            throw SmokeFailure.message("取消完整日志复制后仍改写了测试剪贴板")
         }
+        try press("processing.copyFullLog")
+        try waitFor("再次显示完整日志确认框", application: application) {
+            find(root, role: kAXButtonRole as String, name: "复制完整日志") != nil
+        }
+        guard let confirmCopy = find(root, role: kAXButtonRole as String, name: "复制完整日志") else {
+            throw SmokeFailure.message("找不到完整日志确认按钮")
+        }
+        try press(confirmCopy, description: "确认复制测试日志")
+        try waitFor("完整日志仅写入本轮专属剪贴板", application: application) {
+            guard let raw = pasteboard.string(forType: .string) else { return false }
+            return raw != redactedClipboard && raw.contains("broken.png")
+                && find(root, role: kAXButtonRole as String, name: "好") != nil
+        }
+        guard let dismissFullCopy = find(root, role: kAXButtonRole as String, name: "好") else {
+            throw SmokeFailure.message("找不到完整复制完成提示")
+        }
+        try press(dismissFullCopy, description: "关闭完整复制提示")
+        print("专属剪贴板通过：脱敏、取消确认后保持原值、确认后写入夹具原始日志")
         try require("processing.start", label: "仅重试失败 1 项", enabled: true)
         try requireRemoval("broken.png", enabled: true)
         guard FileManager.default.fileExists(atPath: goodOutput.path),
@@ -1224,6 +1479,7 @@ func runSmokeTest() -> Int32 {
 
         let firstOutputData = try Data(contentsOf: goodOutput)
         try Data(contentsOf: repairInput).write(to: brokenInput, options: .atomic)
+        try scrollProcessingDetails(to: 0)
         try press("processing.retryFailures")
         try waitFor("失败项修复后累计成功", application: application, timeout: 180) {
             description("processing.stage") == "全部完成" &&
@@ -1432,7 +1688,7 @@ func runSmokeTest() -> Int32 {
             try JSONSerialization.data(withJSONObject: recoveryGeometry, options: [.prettyPrinted, .sortedKeys])
                 .write(to: evidence.appendingPathComponent("compact-recovery-geometry.json"))
             let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], 0) as? [[String: Any]] ?? []
-            if let number = windows.first(where: {
+            if CGPreflightScreenCaptureAccess(), let number = windows.first(where: {
                 ($0[kCGWindowOwnerPID as String] as? Int32) == application.processIdentifier && ($0[kCGWindowLayer as String] as? Int) == 0
             })?[kCGWindowNumber as String] as? UInt32 {
                 let capture = Process(); capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
@@ -1570,23 +1826,42 @@ func runSmokeTest() -> Int32 {
         guard !(try recoveryResidue()).isEmpty else {
             throw SmokeFailure.message("处理期间退出没有保留剩余队列恢复点")
         }
+        try requireNormalExit()
     } catch {
         failure = String(describing: error)
+        var rawWindows: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(root, kAXWindowsAttribute as CFString, &rawWindows)
+        let windowCount = (rawWindows as? [AXUIElement])?.count ?? 0
+        print("失败现场：\(coreML ? "Core ML" : "ncnn")，进程 \(application.processIdentifier)，前台 \(application.isActive)，窗口数 \(windowCount)，AX \(status.rawValue)")
+        let ownedWindows = (CGWindowListCopyWindowInfo(.optionAll, 0) as? [[String: Any]] ?? []).filter {
+            ($0[kCGWindowOwnerPID as String] as? Int32) == application.processIdentifier
+                && ($0[kCGWindowLayer as String] as? Int) == 0
+        }
+        print("测试进程的普通窗口数：\(ownedWindows.count)")
+        if let log = try? String(contentsOf: appLog, encoding: .utf8) {
+            print("隔离应用日志：\(log.suffix(1200))")
+        }
         if let window = (attribute(root, kAXWindowsAttribute as CFString) as? [AXUIElement])?.first {
             print("失败现场窗口尺寸：\(String(describing: elementSize(window)))")
         }
-        for identifier in ["toolbar.inspector", "mode.group", "workspace.inspector", "workspace.inspector.close", "workspace.queue.resize", "queue.list"] {
+        for identifier in [
+            "toolbar.inspector", "mode.group", "workspace.inspector", "workspace.inspector.close",
+            "workspace.queue.resize", "queue.list", "workspace.preview.dimensions", "settings.presets",
+            "settings.upscaleModel", "settings.imageUpscaleEstimate", "settings.useFastImageModel",
+            "settings.videoUpscaleEstimate", "processing.stage", "processing.stageDetail",
+        ] {
             if let target = find(root, identifier: identifier) {
                 print("失败现场 \(identifier)：focused=\(String(describing: attribute(target, kAXFocusedAttribute as CFString))) value=\(String(describing: attribute(target, kAXValueAttribute as CFString))) description=\(String(describing: attribute(target, kAXValueDescriptionAttribute as CFString)))")
             } else { print("失败现场 \(identifier)：不存在") }
         }
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], 0) as? [[String: Any]] ?? []
-        if let window = windows.first(where: { ($0[kCGWindowOwnerPID as String] as? Int32) == application.processIdentifier }),
+        if CGPreflightScreenCaptureAccess(),
+           let window = windows.first(where: { ($0[kCGWindowOwnerPID as String] as? Int32) == application.processIdentifier }),
            let number = window[kCGWindowNumber as String] as? UInt32 {
             let capture = Process()
             capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
             capture.arguments = ["-x", "-o", "-l", String(number), URL(fileURLWithPath: testHome).appendingPathComponent("failure.png").path]
-            try? capture.run(); capture.waitUntilExit()
+            if (try? capture.run()) != nil { capture.waitUntilExit() }
         }
     }
 
@@ -1615,5 +1890,10 @@ func runSmokeTest() -> Int32 {
     return 0
 }
 
-exit(runSmokeTest())
+alarm(600)
+let coreMLResult = runSmokeTest(coreML: true)
+let ncnnResult = runSmokeTest(coreML: false)
+exit(coreMLResult == 0 && ncnnResult == 0 ? 0 : 1)
 SWIFT
+
+"$script_dir/update-local-test.sh" "$source_app_path" </dev/null
