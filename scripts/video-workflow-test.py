@@ -150,13 +150,13 @@ def exercise(build, root):
         ff("audio", "-i", video, "-map", "0:a:0", "-ac", "1", "-ar", "8000", "-f", "s16le", raw)
         return array.array("h", raw.read_bytes())
 
-    def compare_audio(original, video, start):
+    def compare_audio(original, video, start, duration=2):
         samples = sound(video)
-        need(abs(len(samples) / 8000 - 2) < 0.055, "音轨长度异常")
+        need(abs(len(samples) / 8000 - duration) < 0.055, "音轨长度异常")
         drifts = []
-        for offset in (1600, 8000, 12800):
+        for offset in (1600, round(duration * 4000), round(duration * 8000) - 3200):
             snippet = samples[offset:offset + 1024]
-            place = start * 8000 + offset
+            place = round(start * 8000) + offset
             def error(lag):
                 return sum(abs(x - y) for x, y in zip(snippet, original[place + lag:place + lag + len(snippet)]))
             drifts.append(min(range(-480, 481, 2), key=error))
@@ -191,6 +191,13 @@ def exercise(build, root):
     old = root / "legacy/sample-AI-2x.mp4"
     numbers(old, range(24, 72))
     need(sound(old) == sound(outputs[0]), "单段和多段的音轨不同")
+    precise = run(command("precise", "--range", "0-1.0004", "--range", "1.0004-2.0004"),
+                  root, env, "precise")
+    a, b = [Path(line[3:]) for line in precise.splitlines() if line.startswith("输出：")]
+    numbers(a, range(25))
+    numbers(b, range(25, 49))
+    compare_audio(original, a, 0, 25 / 24)
+    compare_audio(original, b, 25 / 24, 1)
     for index, options in enumerate([
         ["--range", "1-2", "--start", "1"], ["--range", "1-2", "--range", "1.5-4"],
         ["--range", "4-5", "--range", "1-2"], ["--range", "2-2"], ["--range", "NaN-2"],
@@ -236,6 +243,13 @@ def exercise(build, root):
             numbers(root / f"samples/out/sample-AI-2x-试做{length}秒.mp4", range(start * 24, (start + length) * 24))
         numbers(root / "samples/out/short-AI-2x-试做10秒.mp4", range(36))
         numbers(root / "samples/out/short-AI-2x-试做3秒.mkv", range(36))
+
+    def markers():
+        gui("markers", "markers")
+        files = sorted((root / "markers/out").iterdir())
+        need(len(files) == 3, "运行中编辑队列未生成三个独立成品或遗留缓存")
+        for path, frames in zip(files, [range(24, 72), range(96, 144), range(36)]):
+            numbers(path, frames)
 
     def resume():
         gui("accept", "cancel")
@@ -288,7 +302,7 @@ def exercise(build, root):
         gui("media", "retry")
 
     errors = []
-    for scenario in (trials, resume, cleanup, mux, boundary, journal, failure):
+    for scenario in (markers, trials, resume, cleanup, mux, boundary, journal, failure):
         try:
             scenario()
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

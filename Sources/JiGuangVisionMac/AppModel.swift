@@ -202,6 +202,7 @@ final class AppModel: ObservableObject {
     @Published var videoSegmentRecoverySummary: String?
     @Published var activeVideoSegmentSummary: String?
     @Published var invalidVideoRangeInput: URL?
+    var pendingVideoRangeEdit: (input: URL, original: [VideoRange], updated: [VideoRange])?
     var videoRecoveryCheck: Task<Void, Never>?
     @Published var takeoverPreflightFailed = false
     @Published var recoveryPersistenceWarning: String?
@@ -271,7 +272,6 @@ final class AppModel: ObservableObject {
     var restoredSessionPendingTakeover: PendingProcessingSession?
     var completedOutputPaths = Set<String>()
     /// Samples own a player and never enter the batch or its recovery journal.
-    var sampleOutputs = Set<URL>()
     @Published var sampleSeconds = 5
     lazy var sampleComparison = VideoSampleComparison()
     var processingActivity: NSObjectProtocol?

@@ -65,6 +65,19 @@ enum VideoWorkflow {
         }
     }
 
+    private static func shortcut(_ key: String, code: UInt16, flags: NSEvent.ModifierFlags, model: AppModel) async throws {
+        guard let window = model.queueStatusItem.mainWindow else { throw TestFailure("没有主窗口") }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        try await wait("主窗口焦点") { window.isKeyWindow && window.attachedSheet == nil }
+        try await Task.sleep(for: .milliseconds(180))
+        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code)
+        else { throw TestFailure("无法生成快捷键") }
+        NSApp.sendEvent(event)
+    }
+
     private static func configure(_ model: AppModel, input: URL, output: URL, ranges: [VideoRange]) async throws {
         model.mode = .videoUpscale
         model.selectedFiles = [input]
@@ -85,6 +98,39 @@ enum VideoWorkflow {
         let ranges = [VideoRange(start: 0, end: 1), VideoRange(start: 1, end: 30)]
         let shortRanges = [VideoRange(start: 1, end: 3), VideoRange(start: 4, end: 6)]
         switch scenario {
+        case "markers":
+            let short = sample.deletingLastPathComponent().appendingPathComponent("short.mp4")
+            model.queueStatusItem.mainWindow?.setContentSize(NSSize(width: 1180, height: 820))
+            try await configure(model, input: sample, output: output, ranges: [shortRanges[0]])
+            model.browsingVideoTime = 4
+            try await shortcut("n", code: 45, flags: [.command, .option], model: model)
+            try await wait("主窗口添加标记") { model.options.videoRanges(for: sample).count == 2 }
+            let markers = model.options.videoRanges(for: sample)
+            try require(markers == [shortRanges[0], .init(start: 4, end: 9)] && model.queuePresetLocks[sample] != nil,
+                        "键盘添加区间后原标记、光标或单项锁错误 \(markers)")
+            try require(model.commitVideoRanges(shortRanges, for: sample) &&
+                        !model.commitVideoRanges([shortRanges[0], shortRanges[0]], for: sample),
+                        "视频标记无法修改或重叠标记覆写了合法区间")
+            try require(await model.beginProcessing(preservingCompletedOutputs: false), "带标记队列没有启动")
+            try await wait("启动首个区间") { model.runningQueue?.activeInputs == [sample] }
+            model.addURLs([long, short])
+            model.moveQueueItem(short, .first)
+            model.remove(long)
+            model.selectQueueItems([short])
+            model.lockQueueSelection(to: .init(name: "排队中锁定", mode: .videoUpscale,
+                                                options: .init(scale: 2, model: .anime, videoCodec: .h264)))
+            try require(!model.canEditQueueItem(sample) && model.runningQueue?.unstartedInputs == [short]
+                        && model.runningQueue?.session.presetLocks[short]?.name == "排队中锁定",
+                        "运行中增删、排序或配方锁失败")
+            await model.processingTask?.value
+            let history = try await model.historyStore.load().reversed()
+            try require(try history.map(\.input) == [sample, sample, short]
+                        && history.map(\.presetName) == ["已锁视频", "已锁视频", "排队中锁定"]
+                        && history.flatMap { $0.options.videoRanges(for: $0.input) } == shortRanges
+                        && model.completedOutputs.count == 3 && model.completionCounts.completed == 2
+                        && model.failedItems.isEmpty && model.selectedFiles.isEmpty && model.processingSessionStore.load() == nil,
+                        "运行中调整队列导致区间输出、历史或计数不一致")
+            print("实测主窗口 ⌥⌘N 新增标记、运行中追加/排序/移除/锁配方 · 2 个来源、3 个成品、3 条独立历史")
         case "samples":
             try await configure(model, input: sample, output: output, ranges: shortRanges)
             for (length, cursor, start) in [(3, 2.0, 2), (5, 11.99, 7), (10, 1.0, 1)] {
@@ -103,6 +149,8 @@ enum VideoWorkflow {
             model.options.model = .anime
             model.options.videoContainerSettings.container = .mkv
             try await trial(model, seconds: 3, cursor: 0.5, start: 0, duration: 1.5)
+            try await checkPlayerTermination(model, input: short,
+                                           output: output.appendingPathComponent("short-AI-2x-试做3秒.mkv"))
             try require(try await model.historyStore.load().isEmpty, "试做污染正式历史")
             model.sampleSeconds = 5
             model.startSample()
@@ -110,6 +158,13 @@ enum VideoWorkflow {
             await model.processingTask?.value
             try require(model.live.stage == "试做已取消" && model.sampleComparison.window == nil
                         && model.completedOutputs.isEmpty && model.selectedFiles == [short], "取消试做后仍打开播放器或改动队列")
+            model.isWaitingForTermination = false
+            model.startSample()
+            model.isWaitingForTermination = true
+            try require(await model.prepareForRecoveryTermination(), "退出时无法取消试做")
+            try require(try !model.isProcessing && model.processingSessionStore.load() == nil
+                        && model.sampleComparison.window == nil && model.completedOutputs.isEmpty,
+                        "试做退出污染续做记录或留下窗口")
         case "cancel", "quit":
             try await configure(model, input: long, output: output, ranges: ranges)
             try require(await model.beginProcessing(preservingCompletedOutputs: false), "分段任务没有启动")
@@ -214,7 +269,8 @@ enum VideoWorkflow {
                 try require(summary.contains("1/2 段") && summary.contains("第 2 段"), summary)
             }
             try require(model.interruptedSession != nil && !model.isTaskConfigurationLocked, "重启未发现原始卡片")
-            model.continueInterruptedVideo()
+            if scenario == "resume" { try await shortcut("r", code: 15, flags: [.command, .option], model: model) }
+            else { model.continueInterruptedVideo() }
             try await wait("一键接管") { model.isProcessing || model.interruptedSession == nil }
             await model.processingTask?.value
             let log = model.live.logLines.joined(separator: "\n")
@@ -236,6 +292,29 @@ enum VideoWorkflow {
             print("实测 \(scenario) 重启接管 · \(summary) · 成品和历史各 \(count) 条，无遗留")
         default: throw TestFailure("未知场景")
         }
+    }
+
+    private static func checkPlayerTermination(_ model: AppModel, input: URL, output: URL) async throws {
+        let center = NotificationCenter()
+        weak var released: VideoSampleComparison?
+        let plan = try VideoSamplePlan(probe: try await MediaProcessor().probe(input), cursor: 0, seconds: 3,
+                                       mode: .videoUpscale, options: model.options)
+        do {
+            let player = VideoSampleComparison(notifications: center)
+            released = player
+            player.show(input: input, output: output, plan: plan, ffmpeg: model.toolStatus.ffmpeg)
+            player.close()
+            player.show(input: input, output: output, plan: plan, ffmpeg: model.toolStatus.ffmpeg)
+            try await wait("重开试做窗口") { player.playing && player.elapsed > 0 }
+            center.post(name: NSApplication.willTerminateNotification, object: NSApp)
+            try require(player.window == nil && player.player.currentItem == nil && player.player.rate == 0,
+                        "退出通知未停止试做播放")
+        }
+        try await wait("释放播放器和临时副本") {
+            let names = try? manager.contentsOfDirectory(atPath: manager.temporaryDirectory.path)
+            return released == nil && names?.contains(where: { $0.hasPrefix("jgv-sample-") }) == false
+        }
+        print("实测播放准备中关闭、重开、退出通知后释放播放器与临时副本")
     }
 
     private static func cleanup(_ model: AppModel) async throws {
@@ -302,7 +381,10 @@ enum VideoWorkflow {
         model.browsingVideoTime = cursor
         model.sampleSeconds = seconds
         try require(model.canStartSample, "当前锁定配方不能试做")
-        model.startSample()
+        if cursor == 2 {
+            try await shortcut("t", code: 17, flags: [.command, .shift], model: model)
+            try await wait("主窗口 ⇧⌘T 开始试做") { model.isRunningSample || model.sampleComparison.window != nil }
+        } else { model.startSample() }
         await model.processingTask?.value
         let player = model.sampleComparison
         try await wait("同步播放") { player.issue != nil || (player.playing && player.elapsed > 0) }

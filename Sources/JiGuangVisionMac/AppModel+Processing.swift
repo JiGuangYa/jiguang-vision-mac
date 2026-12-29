@@ -64,6 +64,10 @@ extension AppModel {
         await historyRecoveryTask?.value
         let inputs = retry?.inputs ?? selectedFiles
         guard isReadyForProcessing, !inputs.isEmpty else { return false }
+        if !mode.expectsImages, let edit = pendingVideoRangeEdit, inputs.contains(edit.input),
+           edit.original == options.videoRanges(for: edit.input), !isTaskConfigurationFrozen {
+            commitVideoRanges(edit.updated, for: edit.input)
+        }
         if !mode.expectsImages, let invalidVideoRangeInput, inputs.contains(invalidVideoRangeInput) {
             alertMessage = "请先修正处理范围，或清除无效的区间标记。"
             return false
@@ -133,7 +137,7 @@ extension AppModel {
         }
 
         let existingOutputs = resumedSession == nil
-            ? (preservingCompletedOutputs ? completedOutputs.filter { !sampleOutputs.contains($0) } : [])
+            ? (preservingCompletedOutputs ? completedOutputs : [])
             : completedOutputs
         let retryContext = resumedSession?.retryPlan ?? retry
         activeProcessingSession = PendingProcessingSession(

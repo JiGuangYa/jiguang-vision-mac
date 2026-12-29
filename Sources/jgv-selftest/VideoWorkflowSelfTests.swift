@@ -77,6 +77,23 @@ extension SelfTest {
         let windows = try ranges.compactMap { try $0.window(in: probe) }
         check(windows.map(\.firstFrame) == [24, 60, 216] && windows.map(\.frameCount) == [36, 36, 72],
               "相邻区间在帧网格上不重叠", into: &failures)
+        let precise = try [VideoRange(start: 0, end: 1.0004), VideoRange(start: 1.0004, end: 2.0004)]
+            .compactMap { try $0.window(in: probe) }
+        check(precise.map(\.firstFrame) == [0, 25] && precise.map(\.frameCount) == [25, 24],
+              "比毫秒更精确的相邻标记不回吸到前一帧", into: &failures)
+        let ntsc = MediaProbe(width: 96, height: 64, fps: 30_000 / 1_001.0, duration: 12.012,
+                              frameCount: 360, audioStreamCount: 1)
+        for seconds in VideoSamplePlan.durations {
+            let plan = try VideoSamplePlan(probe: ntsc, cursor: 12, seconds: seconds, mode: .videoUpscale, options: options)
+            let window = try plan.range.window(in: ntsc)
+            check(window?.firstFrame == 360 - seconds * 30 && window?.frameCount == seconds * 30
+                  && abs(plan.sourceDuration - Double(seconds)) <= 0.5 / ntsc.fps,
+                  "29.97 帧片尾试做 \(seconds) 秒对齐实际画面，误差不超过半帧", into: &failures)
+        }
+        let malformed = MediaProbe(width: 96, height: 64, fps: .greatestFiniteMagnitude, duration: 15,
+                                   frameCount: 0, audioStreamCount: 1, frameCountIsReported: false)
+        check((try? VideoSamplePlan(probe: malformed, cursor: 1, seconds: 5, mode: .videoUpscale, options: options)) == nil,
+              "异常帧率不允许溢出试做时间轴", into: &failures)
         let excessive = (0...VideoRangeSelection.maximumCount).map { VideoRange(start: Double($0), end: Double($0 + 1)) }
         for invalid in [excessive, [ranges[1], ranges[0]], [ranges[0], ranges[0]], [ranges[2], .init(start: 10)],
                         [.init(start: .nan)], [.init(start: 0, end: .infinity)], [.init(start: 2, end: 1)]] {

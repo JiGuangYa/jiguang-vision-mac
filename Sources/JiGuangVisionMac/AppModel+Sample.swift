@@ -42,7 +42,7 @@ extension AppModel {
         processingTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let source = try await processor.probe(input)
+                let source = try await processor.probeForVideoSample(input)
                 try Task.checkCancellation()
                 let plan = try VideoSamplePlan(probe: source, cursor: cursor, seconds: seconds, mode: recipe.mode, options: recipe.options)
                 var sampleOptions = recipe.options.scopedToQueueInputs([input])
@@ -64,7 +64,6 @@ extension AppModel {
                     }
                 }
                 self.drainProgressUpdates(from: mailbox)
-                self.sampleOutputs.formUnion(outputs.map(\.standardizedFileURL))
                 self.live.progress = 1
                 self.live.stage = "试做完成"
                 self.live.stageDetail = outputs.first?.lastPathComponent ?? ""

@@ -19,6 +19,12 @@ final class VideoSampleComparison: NSObject, NSWindowDelegate, ObservableObject 
     private var timeObserver: Any?
     private var preparation: Task<Void, Never>?
     private var scratch: URL?
+    private let notifications: NotificationCenter
+
+    init(notifications: NotificationCenter = .default) {
+        self.notifications = notifications
+        super.init()
+    }
 
     func show(input: URL, output: URL, plan: VideoSamplePlan, ffmpeg: URL?) {
         close()
@@ -36,12 +42,15 @@ final class VideoSampleComparison: NSObject, NSWindowDelegate, ObservableObject 
         window.contentMinSize = NSSize(width: 560, height: 260)
         window.center()
         window.makeKeyAndOrderFront(nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(terminate),
-                                                name: NSApplication.willTerminateNotification, object: nil)
+        notifications.addObserver(self, selector: #selector(terminate(_:)),
+                                  name: NSApplication.willTerminateNotification, object: nil)
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("jgv-sample-\(UUID())", isDirectory: true)
         scratch = temporary
         preparation = Task { [weak self] in
-            defer { if Task.isCancelled { try? FileManager.default.removeItem(at: temporary) } }
+            defer {
+                if Task.isCancelled { try? FileManager.default.removeItem(at: temporary) }
+                if self?.scratch == temporary { self?.preparation = nil }
+            }
             do {
                 let (item, length) = try await VideoSampleComposition.make(input: input, output: output, plan: plan,
                                                                  temporary: temporary, ffmpeg: ffmpeg)
@@ -53,7 +62,9 @@ final class VideoSampleComparison: NSObject, NSWindowDelegate, ObservableObject 
                     forInterval: CMTime(value: 1, timescale: 15), queue: .main
                 ) { [weak self] time in
                     MainActor.assumeIsolated {
-                        guard let self, self.window != nil else { return }
+                        // A time callback can already be queued when an old
+                        // player closes and the next sample opens.
+                        guard let self, self.scratch == temporary else { return }
                         self.elapsed = time.seconds.isFinite ? min(self.duration, max(0, time.seconds)) : 0
                         self.playing = self.player.rate != 0
                         if self.player.currentItem?.status == .failed {
@@ -63,7 +74,9 @@ final class VideoSampleComparison: NSObject, NSWindowDelegate, ObservableObject 
                 }
                 self.player.play()
             } catch {
-                if !Task.isCancelled { self?.issue = "暂时无法同步播放，请在访达中查看试做成品。\n\(error.localizedDescription)" }
+                if !Task.isCancelled, self?.scratch == temporary {
+                    self?.issue = "暂时无法同步播放，请在访达中查看试做成品。"
+                }
             }
         }
     }
@@ -84,11 +97,12 @@ final class VideoSampleComparison: NSObject, NSWindowDelegate, ObservableObject 
         player.seek(to: CMTime(seconds: elapsed, preferredTimescale: 60_000), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
-    @objc private func terminate() { close() }
+    @objc private func terminate(_ notification: Notification) { close() }
     func close() { window?.close() }
 
     func windowWillClose(_ notification: Notification) {
-        NotificationCenter.default.removeObserver(self)
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
+        notifications.removeObserver(self, name: NSApplication.willTerminateNotification, object: nil)
         preparation?.cancel()
         preparation = nil
         if let timeObserver { player.removeTimeObserver(timeObserver) }
@@ -101,6 +115,7 @@ final class VideoSampleComparison: NSObject, NSWindowDelegate, ObservableObject 
         window = nil
         plan = nil
         output = nil
+        issue = nil
         duration = 0
         elapsed = 0
         playing = false
@@ -249,7 +264,7 @@ private enum VideoSampleComposition {
         let video = AVMutableVideoComposition()
         video.instructions = [instruction]
         video.renderSize = CGSize(width: cell.width * 2, height: cell.height)
-        video.frameDuration = CMTime(seconds: 1 / plan.outputFPS, preferredTimescale: 600_000)
+        video.frameDuration = CMTime(seconds: 1 / plan.outputFPS, preferredTimescale: 60_000_000)
         let item = AVPlayerItem(asset: composition)
         item.videoComposition = video
         return (item, span.duration.seconds)

@@ -111,7 +111,7 @@ public struct VideoRangeSelection: Codable, Sendable, Equatable, Hashable {
 
 extension ProcessingOptions {
     /// Ranges are kept per file; the oldest go first when there are more.
-    static let maximumVideoRangeSelections = 128
+    package static let maximumVideoRangeSelections = 128
 
     public func videoRange(for input: URL) -> VideoRange? {
         videoRangeSelections.last { $0.input.standardizedFileURL == input.standardizedFileURL }?.range
@@ -160,16 +160,34 @@ package struct VideoRangeWindow: Sendable, Equatable {
 }
 
 extension VideoRange {
+    static func frameCount(in probe: MediaProbe) throws -> Int {
+        guard MediaProcessor.videoFrameRateRange.contains(probe.fps),
+              let count = Int(exactly: MediaProcessor.videoSourceFrameEstimate(for: probe).rounded()),
+              (0...MediaProcessor.videoFrameCountRange.upperBound).contains(count) else {
+            throw ProcessorError.invalidMedia("视频帧率或总帧数超出可处理范围")
+        }
+        return max(1, count)
+    }
+
+    /// A millisecond typed from the display should select the original
+    /// picture. Finer CLI times must keep their precision, including the
+    /// difference between a boundary and a point just after that boundary.
+    static func firstFrame(at seconds: Double, fps: Double, total: Int) -> Int {
+        let scaled = min(Double(total), max(0, seconds * fps))
+        let nearest = scaled.rounded()
+        if abs(nearest - scaled) <= max(scaled.ulp, nearest.ulp) * 2 { return Int(nearest) }
+        let milliseconds = seconds * 1000
+        if fps < 1000, abs(milliseconds - milliseconds.rounded()) <= milliseconds.ulp * 2,
+           (nearest / fps * 1000).rounded() == milliseconds.rounded() { return Int(nearest) }
+        return Int(scaled.rounded(.up))
+    }
+
     /// `nil` when the range covers every picture, which is then an ordinary
     /// run on the whole file.
     package func window(in probe: MediaProbe) throws -> VideoRangeWindow? {
         if let issue = issue(forDuration: probe.duration) { throw ProcessorError.invalidOptions(issue) }
-        let total = max(1, Int(MediaProcessor.videoSourceFrameEstimate(for: probe).rounded()))
-        // Times are shown and typed in milliseconds, so a picture at
-        // 41.666667 s must still belong to a range that starts at 41.667.
-        func frame(at seconds: Double) -> Int {
-            Int(min(Double(total), max(0, ((seconds - 0.0006) * probe.fps).rounded(.up))))
-        }
+        let total = try Self.frameCount(in: probe)
+        func frame(at seconds: Double) -> Int { Self.firstFrame(at: seconds, fps: probe.fps, total: total) }
         let first = frame(at: start), last = end.map(frame(at:)) ?? total
         guard first < last else {
             throw ProcessorError.invalidOptions("处理范围 \(displayString()) 内没有画面，请把范围设长一些")
