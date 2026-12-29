@@ -31,7 +31,8 @@ extension AppModel {
         live.previewStage = video == nil ? "准备智能裁切" : "准备提取参考帧"
         let handling = options.videoInputHandling
         let expectedRevision = workspacePreviewInput == input ? workspacePreviewSourceRevision : nil
-        let fallbackFamily = options.model.contentFamily
+        let execution = queuePresetLocks.recipe(for: input, mode: mode, options: options).options
+        let fallbackFamily = execution.model.contentFamily
         previewTask = Task { [weak self] in
             guard let self else { return }
             var unpresentedDirectory: URL?
@@ -66,7 +67,8 @@ extension AppModel {
                     guard let advice else { throw WorkspaceMediaError.sourceChanged }
                     revision = advice.sourceRevision
                     comparison = try await PreviewComparisonGenerator.generate(input: input,
-                        family: advice.decision?.family ?? fallbackFamily, processor: previewProcessor, progress: progress)
+                        family: advice.decision?.family ?? fallbackFamily, processor: previewProcessor,
+                        options: execution, progress: progress)
                 }
                 unpresentedDirectory = comparison.workingDirectory
                 try Task.checkCancellation()
@@ -97,10 +99,11 @@ extension AppModel {
         previewGeneration += 1
         let generation = previewGeneration
         live.previewStage = "准备双引擎局部对比"
-        let faithfulModel = options.model
-        let faithfulCustomModelName = options.customModelName
-        let seed = options.generativeSeed
-        let colorAlignment = options.generativeColorAlignment
+        let execution = queuePresetLocks.recipe(for: input, mode: mode, options: options).options
+        let faithfulModel = execution.model
+        let faithfulCustomModelName = execution.customModelName
+        let seed = execution.generativeSeed
+        let colorAlignment = execution.generativeColorAlignment
         previewTask = Task { [weak self] in
             guard let self else { return }
             var unpresentedDirectory: URL?
@@ -122,7 +125,7 @@ extension AppModel {
                     faithfulCustomModelName: faithfulCustomModelName,
                     seed: seed,
                     colorAlignment: colorAlignment,
-                    processor: previewProcessor
+                    processor: previewProcessor, options: execution
                 ) { detail in
                     Task { @MainActor in
                         guard self.previewGeneration == generation, self.isGeneratingPreview, !self.isCancellingPreview else { return }

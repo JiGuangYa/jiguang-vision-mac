@@ -83,6 +83,7 @@ public enum PreviewComparisonGenerator {
         input: URL,
         family: VisualContentFamily,
         processor: MediaProcessor,
+        options: ProcessingOptions? = nil,
         parentDirectory: URL? = nil,
         progress: @escaping @Sendable (String) -> Void
     ) async throws -> PreviewComparison {
@@ -91,9 +92,8 @@ public enum PreviewComparisonGenerator {
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             progress("寻找人脸或画面主体")
-            let crop = try await Task.detached(priority: .userInitiated) {
-                try SmartPreviewCropper.makeCrop(from: input, in: root)
-            }.value
+            let crop = try await PhotoPreview.make(input: input, directory: root, processor: processor, options: options)
+            defer { crop.removeSnapshot() }
 
             let models: (UpscaleModel, UpscaleModel) = family == .illustration
                 ? (.general, .animeDetailed)
@@ -105,17 +105,17 @@ public enum PreviewComparisonGenerator {
 
             progress("生成左侧：\(models.0.title)")
             let left = try await processor.process(
-                inputs: [crop.url],
+                inputs: [crop.inferenceInput],
                 mode: .imageUpscale,
-                options: previewOptions(model: models.0, outputDirectory: leftDirectory)
+                options: crop.options(model: models.0, directory: leftDirectory)
             ) { _ in }
             guard let leftURL = left.first else { throw PreviewError.noOutput }
 
             progress("生成右侧：\(models.1.title)")
             let right = try await processor.process(
-                inputs: [crop.url],
+                inputs: [crop.inferenceInput],
                 mode: .imageUpscale,
-                options: previewOptions(model: models.1, outputDirectory: rightDirectory)
+                options: crop.options(model: models.1, directory: rightDirectory)
             ) { _ in }
             guard let rightURL = right.first else { throw PreviewError.noOutput }
 
@@ -123,7 +123,7 @@ public enum PreviewComparisonGenerator {
             return PreviewComparison(
                 inputName: input.lastPathComponent,
                 cropKind: crop.kind,
-                originalURL: crop.url,
+                originalURL: crop.original,
                 leftURL: leftURL,
                 rightURL: rightURL,
                 leftModel: models.0,
@@ -136,15 +136,6 @@ public enum PreviewComparisonGenerator {
         }
     }
 
-    private static func previewOptions(model: UpscaleModel, outputDirectory: URL) -> ProcessingOptions {
-        ProcessingOptions(
-            scale: 4,
-            model: model,
-            tileSize: 0,
-            outputDirectory: outputDirectory,
-            useTTA: false
-        )
-    }
 }
 
 public enum EnginePreviewComparisonGenerator {
@@ -157,6 +148,7 @@ public enum EnginePreviewComparisonGenerator {
         seed: Int,
         colorAlignment: GenerativeColorAlignment,
         processor: MediaProcessor,
+        options: ProcessingOptions? = nil,
         parentDirectory: URL? = nil,
         progress: @escaping @Sendable (String) -> Void
     ) async throws -> EnginePreviewComparison {
@@ -165,9 +157,9 @@ public enum EnginePreviewComparisonGenerator {
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             progress("寻找人脸或画面主体")
-            let crop = try await Task.detached(priority: .userInitiated) {
-                try SmartPreviewCropper.makeCrop(from: input, in: root, targetSize: cropSize)
-            }.value
+            let crop = try await PhotoPreview.make(input: input, directory: root, processor: processor,
+                                                   options: options, limit: cropSize, engineComparison: true)
+            defer { crop.removeSnapshot() }
 
             let faithfulDirectory = root.appendingPathComponent("faithful", isDirectory: true)
             let generativeDirectory = root.appendingPathComponent("generative", isDirectory: true)
@@ -177,23 +169,15 @@ public enum EnginePreviewComparisonGenerator {
             let faithfulTitle = faithfulCustomModelName.map { "\($0)（自定义模型）" } ?? faithfulModel.title
             progress("生成忠实超分：\(faithfulTitle)")
             let faithful = try await processor.process(
-                inputs: [crop.url],
+                inputs: [crop.inferenceInput],
                 mode: .imageUpscale,
-                options: ProcessingOptions(
-                    imageEngine: .faithful,
-                    scale: 4,
-                    model: faithfulModel,
-                    customModelName: faithfulCustomModelName,
-                    tileSize: 0,
-                    outputDirectory: faithfulDirectory,
-                    useTTA: false
-                )
+                options: crop.options(model: faithfulModel, directory: faithfulDirectory, custom: faithfulCustomModelName)
             ) { _ in }
             guard let faithfulURL = faithful.first else { throw PreviewError.noOutput }
 
             progress("生成式重绘：种子 \(seed)")
             let generative = try await processor.process(
-                inputs: [crop.url],
+                inputs: [crop.original],
                 mode: .imageUpscale,
                 options: ProcessingOptions(
                     imageEngine: .generative,
@@ -212,7 +196,7 @@ public enum EnginePreviewComparisonGenerator {
             return EnginePreviewComparison(
                 inputName: input.lastPathComponent,
                 cropKind: crop.kind,
-                originalURL: crop.url,
+                originalURL: crop.original,
                 faithfulURL: faithfulURL,
                 generativeURL: generativeURL,
                 faithfulModel: faithfulModel,
@@ -298,7 +282,7 @@ public enum SmartPreviewCropper {
         return (output, focus.kind)
     }
 
-    private static func focusRegion(in image: CGImage) -> (rect: CGRect, margin: CGFloat, kind: String) {
+    static func focusRegion(in image: CGImage) -> (rect: CGRect, margin: CGFloat, kind: String) {
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
         let faceRequest = VNDetectFaceRectanglesRequest()
         if (try? handler.perform([faceRequest])) != nil,

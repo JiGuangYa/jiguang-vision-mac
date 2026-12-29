@@ -103,6 +103,10 @@ struct WorkspaceInspectorModifier<Panel: View>: ViewModifier {
 struct WorkspaceCanvas: View, Equatable {
     let url: URL
     var outputSizing: ImageOutputSizing = .scale
+    var crop = PhotoCrop()
+    var scale = 2
+    var canPoint = false
+    var onFocus: (CGPoint) -> Void = { _ in }
     var isProcessing: Bool = false
     let onLoadStarted: () -> Void
     /// The moment of a video that is shown, in seconds from its first picture.
@@ -122,14 +126,15 @@ struct WorkspaceCanvas: View, Equatable {
     // Callbacks capture only model, url and ContentView's @State storage, so equal inputs preserve their behavior.
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.url == rhs.url && lhs.outputSizing == rhs.outputSizing && lhs.isProcessing == rhs.isProcessing
+            && lhs.crop == rhs.crop && lhs.scale == rhs.scale && lhs.canPoint == rhs.canPoint
     }
 
     private func showsPlannedCrop(for media: WorkspaceMedia) -> Bool {
         guard !media.isVideo, !isProcessing,
               media.pixelWidth > 0, media.pixelHeight > 0,
-              media.image.width > 0, media.image.height > 0,
-              case .display(_, .fill) = outputSizing else { return false }
-        return true
+              media.image.width > 0, media.image.height > 0 else { return false }
+        if case .display(_, .fill) = outputSizing { return true }
+        return crop.isActive
     }
 
     var body: some View {
@@ -180,8 +185,13 @@ struct WorkspaceCanvas: View, Equatable {
                             .overlay {
                                 if showsCrop {
                                     let plan = ImageTargetPlan.plan(sourceWidth: media.pixelWidth, sourceHeight: media.pixelHeight,
-                                        sizing: outputSizing, scale: 2)
-                                    PlannedCropOverlay(plan: plan)
+                                        sizing: outputSizing, scale: scale, crop: crop)
+                                    if !plan.outputLimitExceeded {
+                                        PlannedCropOverlay(plan: plan)
+                                        if crop.isActive && crop.position == .focus {
+                                            PhotoFocusOverlay(crop: crop, canPoint: canPoint, onFocus: onFocus)
+                                        }
+                                    }
                                 }
                             }
                             .accessibilityLabel("\(url.lastPathComponent)，\(media.dimensions)")

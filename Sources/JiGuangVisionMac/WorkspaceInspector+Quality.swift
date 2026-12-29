@@ -14,6 +14,8 @@ struct InspectorQuality: InspectorSection {
     let seed: Int
     let alignment: GenerativeColorAlignment
     let strength: Double
+    let photo: PhotoAdjustments
+    let lockedPhoto: ProcessingOptions?
     let protectText: Bool
     let protectFaces: Bool
     let featherRadius: Int
@@ -26,16 +28,31 @@ struct InspectorQuality: InspectorSection {
     var body: some View {
         Section {
             if faithfulImage {
+                if let lockedPhoto {
+                    Text("当前素材已锁定预设。下方设置用于未锁定素材，尺寸和文件名预览按当前素材的锁定参数显示。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if lockedPhoto.photoAdjustments.isActive {
+                        Text(lockedPhoto.photoAdjustments.summary).font(.caption)
+                    }
+                }
                 photoFidelityRows.disabled(sizing != .scale)
                 if sizing != .scale {
                     Text("按倍率输出时可使用低 AI 感预设和区域保护")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                PhotoAdjustmentRows(photo: actions.options.photoAdjustments, sizing: sizing, strength: strength)
                 DisplaySizingRows(model: model, displayCatalog: actions.displayCatalog,
                                   sizing: sizing, scale: scale, pixelSize: pixelSize,
+                                  crop: photo.crop, lockedPhoto: lockedPhoto,
                                   hasFidelity: model.options.hasDisplaySizingConflict(for: files))
             }
             if generative {
+                if photo.isActive {
+                    Button("关闭照片调整和裁切以使用生成式重绘") {
+                        model.options.photoAdjustments = PhotoAdjustments()
+                    }
+                    .accessibilityIdentifier("settings.photo.disableForGenerative")
+                }
                 LabeledContent("放大倍率") {
                     Label("4x · VOSR 固定", systemImage: "lock.fill")
                         .foregroundStyle(.secondary)
@@ -83,7 +100,7 @@ struct InspectorQuality: InspectorSection {
             Text("质量")
         } footer: {
             if faithfulImage {
-                Text("局部模型对比显示原始模型结果，不含此处的融合和区域保护。")
+                Text("局部模型对比在保留画面内取样，应用当前照片调整和区域保护。")
             }
         }
     }
@@ -152,6 +169,8 @@ private struct DisplaySizingRows: View {
     let sizing: ImageOutputSizing
     let scale: Int
     let pixelSize: CGSize?
+    let crop: PhotoCrop
+    let lockedPhoto: ProcessingOptions?
     let hasFidelity: Bool
     @State private var targetPixelsDraft = ""
     @State private var targetPixelsError: String?
@@ -192,7 +211,7 @@ private struct DisplaySizingRows: View {
         )
         Picker("输出尺寸", selection: kind) {
             Text("按倍率").tag("scale")
-            Text("适配显示器").tag("display").disabled(hasFidelity)
+            Text("适配显示器").tag("display").disabled(hasFidelity || crop.isActive)
             Text("长边像素").tag("longEdge").disabled(hasFidelity)
             Text("短边像素").tag("shortEdge").disabled(hasFidelity)
             Text("宽度像素").tag("width").disabled(hasFidelity)
@@ -241,12 +260,25 @@ private struct DisplaySizingRows: View {
             }
         }
         if let size = pixelSize, size.width > 0, size.height > 0 {
-            let plan = ImageTargetPlan.plan(sourceWidth: Int(size.width), sourceHeight: Int(size.height), sizing: sizing, scale: scale)
-            Text("当前素材结果：\(plan.pixelSizeText)").font(.caption).foregroundStyle(.secondary)
-            if plan.requestedScale == nil, model.options.imageOutputSizing != .scale {
+            let effective = lockedPhoto?.imageOutputSizing ?? sizing
+            let plan = ImageTargetPlan.plan(sourceWidth: Int(size.width), sourceHeight: Int(size.height),
+                                            sizing: effective, scale: lockedPhoto?.scale ?? scale,
+                                            crop: lockedPhoto?.photoAdjustments.crop ?? crop)
+            if let region = plan.sourceCrop {
+                Text("保留范围从左上 \(region.x), \(region.y) 开始，宽 \(region.width) 高 \(region.height) 像素。")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("settings.photo.retained")
+            }
+            if plan.finalWidth > 0 {
+                Text("当前素材结果：\(plan.pixelSizeText)").font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("settings.photo.dimensions")
+            }
+            if plan.requestedScale == nil, effective != .scale, !plan.outputLimitExceeded {
                 Text("原图已覆盖目标尺寸，将直接缩放、不经过 AI").font(.caption).foregroundStyle(.secondary)
             }
-            if plan.outputLimitExceeded {
+            if plan.finalWidth == 0 {
+                Text("原图太小，无法保留所选画幅，请改用自由裁切。").font(.caption).foregroundStyle(.red)
+            } else if plan.outputLimitExceeded {
                 Text("目标尺寸超出限制（\(ImageTargetPlan.outputLimitText)），这张图片会处理失败。")
                     .font(.caption).foregroundStyle(.red)
             } else if plan.exceedsModel {

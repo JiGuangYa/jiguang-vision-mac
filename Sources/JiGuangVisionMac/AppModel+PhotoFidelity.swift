@@ -2,6 +2,21 @@ import Foundation
 import JiGuangVisionCore
 
 extension AppModel {
+    func setPhotoFocus(_ point: CGPoint, for input: URL) {
+        guard canPointPhotoFocus(for: input), point.x.isFinite, point.y.isFinite else { return }
+        var updated = options.photoAdjustments
+        updated.crop.x = min(1, max(0, point.x))
+        updated.crop.y = min(1, max(0, point.y))
+        options.photoAdjustments = updated
+    }
+
+    func canPointPhotoFocus(for input: URL) -> Bool {
+        mode.expectsImages && browsingURL == input && queuePresetLocks[input] == nil &&
+            options.imageEngine == .faithful && options.photoAdjustments.crop.isActive &&
+            options.photoAdjustments.crop.position == .focus && !isTaskConfigurationFrozen &&
+            !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isScanningFiles
+    }
+
     var canEditPhotoFidelity: Bool {
         mode == .imageUpscale && options.imageEngine == .faithful && options.imageOutputSizing == .scale && !isProcessing && !isGeneratingPreview &&
         !isInstallingGenerativeModels && !isScanningFiles && !isTaskConfigurationFrozen && !isEditingImageProtection

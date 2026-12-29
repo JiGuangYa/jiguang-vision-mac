@@ -263,7 +263,8 @@ extension AppModel {
                                 ?? ComparisonImagePipeline.pixelSize(at: completion.input)
                             let region = source.map {
                                 ImageTargetPlan.plan(sourceWidth: $0.width, sourceHeight: $0.height,
-                                    sizing: executionSizing, scale: executionScale).normalizedSourceRegion
+                                    sizing: executionSizing, scale: executionScale,
+                                    crop: effective.options.photoAdjustments.crop).normalizedSourceRegion
                             } ?? CGRect(x: 0, y: 0, width: 1, height: 1)
                             return ImageResult(input: completion.input, output: completion.output,
                                 sizing: executionSizing, sourceRegion: region, completedAt: Date(),

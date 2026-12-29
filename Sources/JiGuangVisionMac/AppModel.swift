@@ -99,6 +99,7 @@ final class AppModel: ObservableObject {
             if mode.expectsImages {
                 // Strength only changes the final blend, unless it reaches zero.
                 if costChanged || oldValue.imageEngine != options.imageEngine || oldValue.imageOutputSizing != options.imageOutputSizing
+                    || oldValue.photoAdjustments.crop != options.photoAdjustments.crop
                     || (oldValue.imageAIStrength > 0) != (options.imageAIStrength > 0) {
                     refreshImageUpscaleEstimate()
                 }

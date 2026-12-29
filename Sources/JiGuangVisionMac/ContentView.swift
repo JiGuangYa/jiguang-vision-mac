@@ -276,7 +276,14 @@ struct ContentView: View {
                                 .id(result.id)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else if let url = model.browsingURL {
-                            WorkspaceCanvas(url: url, outputSizing: model.options.imageOutputSizing, isProcessing: model.isProcessing, onLoadStarted: { model.workspacePreviewDidStart(url) }, onTimeChanged: { model.browsingVideoTime = $0 }) { media in
+                            let execution = model.queuePresetLocks.recipe(for: url, mode: model.mode, options: model.options).options
+                            WorkspaceCanvas(url: url, outputSizing: execution.imageOutputSizing,
+                                            crop: execution.photoAdjustments.crop, scale: execution.scale,
+                                            canPoint: model.canPointPhotoFocus(for: url),
+                                            onFocus: { model.setPhotoFocus($0, for: url) },
+                                            isProcessing: model.isProcessing,
+                                            onLoadStarted: { model.workspacePreviewDidStart(url) },
+                                            onTimeChanged: { model.browsingVideoTime = $0 }) { media in
                                 // Refresh the selected thumbnail after a new
                                 // decode or retry, including missing sources.
                                 guard model.browsingURL == url else { return }

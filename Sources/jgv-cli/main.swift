@@ -385,13 +385,28 @@ struct JiGuangVisionCLI {
         guard video || SupportedMedia.accepts(input, for: .imageUpscale) else { throw CLIError("不支持的对比素材格式") }
         var parent = input.deletingLastPathComponent().appendingPathComponent("JiGuang Vision Preview", isDirectory: true)
         var request = ComparisonVideoRequest()
+        var photoArguments: [String] = []
         var seen: Set<String> = []
         var index = 1
         while index < arguments.count {
             let flag = arguments[index]
             if flag == "--strip-metadata" { throw imageMetadataError }
             guard seen.insert(flag).inserted else { throw CLIError("请勿重复指定 \(flag)") }
-            guard video || flag == "--output" else { throw CLIError("图片 compare 仅支持 --output 目录，\(flag) 不可用") }
+            if !video && flag != "--output" {
+                let switches = ["--protect-text", "--protect-faces"]
+                let values = ["--pre-denoise", "--grain", "--grain-seed", "--sharpen", "--crop", "--crop-focus",
+                              "--crop-size", "--ai-strength", "--protection-feather"]
+                guard switches.contains(flag) || values.contains(flag) else {
+                    throw CLIError("图片 compare 不支持 \(flag)，请使用照片调整选项")
+                }
+                photoArguments.append(flag)
+                index += 1
+                if switches.contains(flag) { continue }
+                guard index < arguments.count, !arguments[index].hasPrefix("--") else { throw CLIError("\(flag) 缺少值") }
+                photoArguments.append(arguments[index])
+                index += 1
+                continue
+            }
             index += 1
             switch flag {
             case "--left-deblock": request.left.deblock = true; continue
@@ -427,9 +442,11 @@ struct JiGuangVisionCLI {
             comparison = try await PreviewComparisonGenerator.generateVideo(input: input, request: request,
                 processor: MediaProcessor(), parentDirectory: parent) { print("[视频局部对比] \($0)") }
         } else {
+            var photo = try parseOptions(photoArguments, mode: .imageUpscale, input: input)
+            photo.scale = 4
             let recommendation = await VisualContentAnalyzer.analyze(urls: [input], expectsImages: true, sampleLimit: 1)
             comparison = try await PreviewComparisonGenerator.generate(input: input, family: recommendation?.family ?? .photo,
-                processor: MediaProcessor(), parentDirectory: parent) { print("[局部对比] \($0)") }
+                processor: MediaProcessor(), options: photo, parentDirectory: parent) { print("[局部对比] \($0)") }
         }
         print("裁切区域：\(comparison.cropKind)")
         print("原始局部：\(comparison.originalURL.path)")
@@ -808,7 +825,8 @@ struct JiGuangVisionCLI {
           jgv-cli install-generative-models <VOSR ZIP 或目录>
           jgv-cli probe <视频>
           jgv-cli recommend <图片或视频> [更多同类素材…]
-          jgv-cli compare <图片> [--output 目录]
+          jgv-cli compare <图片> [--output 目录] [照片调整、裁切、--ai-strength 与自动保护选项]
+            两个模型均使用所选照片配方，展示保留区域内的 4 倍局部。
           jgv-cli compare <视频> [--at 秒] [--scale 2|3|4] [--output 目录]
             [--left-model 模型] [--right-model 模型] [--center-x 0...1] [--center-y 0...1]
             [--left-denoise off|light|medium|strong] [--right-denoise off|light|medium|strong]

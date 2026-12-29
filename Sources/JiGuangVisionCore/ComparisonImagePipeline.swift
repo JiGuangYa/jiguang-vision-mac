@@ -34,9 +34,16 @@ extension ComparisonRaster {
         guard let region, region != unit else { return self }
         let kept = region.intersection(unit)
         guard !kept.isNull, kept.width > 0, kept.height > 0 else { return self }
-        let pixels = CGRect(x: kept.minX * CGFloat(image.width), y: kept.minY * CGFloat(image.height),
-                            width: kept.width * CGFloat(image.width), height: kept.height * CGFloat(image.height))
-            .integral
+        // Round only arithmetic drift around integer edges. For a reduced
+        // overview true fractional pixels must still be covered outwards.
+        func edge(_ value: CGFloat, _ dimension: Int, _ rule: FloatingPointRoundingRule) -> CGFloat {
+            let pixel = value * CGFloat(dimension)
+            if abs(pixel - pixel.rounded()) <= 4 * CGFloat(dimension).ulp { return pixel.rounded() }
+            return pixel.rounded(rule)
+        }
+        let left = edge(kept.minX, image.width, .down), top = edge(kept.minY, image.height, .down)
+        let pixels = CGRect(x: left, y: top, width: edge(kept.maxX, image.width, .up) - left,
+                            height: edge(kept.maxY, image.height, .up) - top)
             .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
         guard let cropped = image.cropping(to: pixels) else { return self }
         return ComparisonRaster(image: cropped, pixelSize: ComparisonPixelSize(
