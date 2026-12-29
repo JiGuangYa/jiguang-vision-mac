@@ -234,7 +234,7 @@ struct ResultComparisonView: View {
         let label = (showingSource ? "原图" : "结果") + (mode == .grid ? " · \(name)" : "")
         return ZStack(alignment: .topLeading) {
             if !original {
-                image(item, original: false, size: size)
+                image(item, original: false, size: size, overviewOnly: showingSource)
                     .opacity(showingSource ? 0 : 1)
             }
             // Keep a bounded source overview for instant press-and-hold. The

@@ -139,7 +139,8 @@ extension MediaProcessor {
         // Start slightly before this picture and after its predecessor. This
         // avoids ambiguity when FFprobe's six-decimal PTS is rounded up.
         let threshold = timestamps[frame] - min(0.000_1, (timestamps[frame] - timestamps[frame - 1]) / 2)
-        let preroll = handling.cleanupSummary() == nil ? videoChunkSeekPreroll : videoCleanupSeekPreroll
+        let cleaning = handling.denoise != .off || handling.deblock || handling.deband
+        let preroll = cleaning ? videoCleanupSeekPreroll : videoChunkSeekPreroll
         let seek = min(threshold - preroll, timestamps[max(0, frame - 2)] - 0.001) - probe.containerStartTime
         let start = seek > 0 ? ["-ss", decimalArgument(seek)] : []
         return (start + source.input, source.filters + ["select=gte(t\\,\(decimalArgument(threshold)))"])

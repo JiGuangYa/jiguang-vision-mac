@@ -52,6 +52,10 @@ extension SelfTest {
                 return viewport.offset == offset && abs(2 * crop.frame.width / crop.pixels.width - CGFloat(scale)) < 0.0001
             }, "四个不同尺寸结果同步平移，物理像素倍率 \(scale)", into: &failures)
         }
+        state.actualPixels(2)
+        check(state.pan == CGSize(width: 17.5, height: -30), "从四倍回到两倍时保持同一处画面居中", into: &failures)
+        state.magnify(by: 2)
+        check(state.pan == offset && state.pixelMultiplier == 4, "触控缩放和预设倍率联动保持中心点", into: &failures)
         check(state.key(code: 49, down: true) == .consume && state.holdingOriginal,
               "按住空格显示对应原图", into: &failures)
         _ = state.key(code: 49, down: true, repeated: true)

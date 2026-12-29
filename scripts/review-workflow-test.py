@@ -170,13 +170,14 @@ class Workflow:
         select = "+".join(rf"eq(n\,{n})" for n in times)
         self.media("-f", "lavfi", "-i", "testsrc2=size=384x192:rate=20:duration=2", "-vf", "select=" + select,
                    "-fps_mode", "vfr", "-c:v", "libx264", "-bf", "0", "-video_track_timescale", "1000", raw)
-        self.media("-i", raw, "-c", "copy", "-metadata:s:v:0", "rotate=90", "-output_ts_offset", "2.75", rotated)
+        self.media("-display_rotation", "90", "-i", raw, "-c", "copy", "-output_ts_offset", "2.75", rotated)
         info = json.loads(self.run("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                                    "frame=best_effort_timestamp_time:stream=duration:stream_side_data=rotation",
                                    "-of", "json", rotated))
         stamps = [float(frame["best_effort_timestamp_time"]) for frame in info["frames"]]
         track = info["streams"][0]
-        require(stamps == [2.75 + n / 20 for n in times] and track["side_data_list"][0]["rotation"] == 90
+        require(stamps == [2.75 + n / 20 for n in times] and any(
+                side.get("rotation") == 90 for side in track.get("side_data_list", []))
                 and float(track["duration"]) == 2, f"变帧率测试片时间戳或旋转不符 {info}")
         cases = [(rotated, "0.05", 1, 0, 192), (rotated, "0.349999", 2, 0, 192),
                  (rotated, "1.999999", 8, 0, 192), (self.movie, "0.24999999", 2, 192, 0),

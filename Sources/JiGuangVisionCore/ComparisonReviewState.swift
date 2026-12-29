@@ -38,6 +38,7 @@ public struct ComparisonReviewState: Equatable, Sendable {
 
     public mutating func actualPixels(_ multiplier: Int) {
         guard [1, 2, 4].contains(multiplier) else { return }
+        if let pixelMultiplier { rescalePan(CGFloat(multiplier) / pixelMultiplier) }
         pixelMultiplier = CGFloat(multiplier)
         relativeZoom = 1
     }
@@ -45,10 +46,20 @@ public struct ComparisonReviewState: Equatable, Sendable {
     public mutating func magnify(by factor: CGFloat) {
         guard factor.isFinite, factor > 0 else { return }
         if let pixelMultiplier {
-            self.pixelMultiplier = min(16, max(0.01, pixelMultiplier * factor))
+            let clamped = min(16, max(0.01, pixelMultiplier * factor))
+            rescalePan(clamped / pixelMultiplier)
+            self.pixelMultiplier = clamped
         } else {
-            relativeZoom = min(32, max(1, relativeZoom * factor))
+            let clamped = min(32, max(1, relativeZoom * factor))
+            rescalePan(clamped / relativeZoom)
+            relativeZoom = clamped
         }
+    }
+
+    private mutating func rescalePan(_ factor: CGFloat) {
+        // The point under the center crosshair stays fixed while inspecting
+        // a detail at successively higher physical resolutions.
+        pan = CGSize(width: pan.width * factor, height: pan.height * factor)
     }
 
     public func paneSize(in canvas: CGSize) -> CGSize {

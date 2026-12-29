@@ -200,7 +200,7 @@ private struct DisplaySizingRows: View {
         }
         .accessibilityIdentifier("settings.imageOutputSizing")
         if hasFidelity {
-            Text("当前低 AI 感或文字保护设置与指定尺寸冲突，请先切换到按倍率并调整。")
+            Text("使用指定尺寸前，请恢复 100% AI 强度并关闭文字、人脸和手动区域保护。")
                 .font(.caption).foregroundStyle(.secondary)
         }
         if case .display(let target, _) = model.options.imageOutputSizing {
