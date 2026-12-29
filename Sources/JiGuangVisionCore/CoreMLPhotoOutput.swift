@@ -88,7 +88,8 @@ extension MediaProcessor {
                 return true
             }
             try ImageOutputEncoder.write(image, to: output, format: format, quality: options.imageOutputQuality,
-                                         capture: features.capture, preserveLocation: options.preserveLocation)
+                                         capture: features.capture, preserveLocation: options.preserveLocation,
+                                         compression: options.imageCompression)
             return false
         }
         let encodedAt = PhotoPerformance.now

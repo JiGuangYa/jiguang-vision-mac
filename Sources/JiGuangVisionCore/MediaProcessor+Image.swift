@@ -892,6 +892,9 @@ extension MediaProcessor {
         progress: ProgressHandler
     ) async throws -> EncodedImageOutput {
         try checkCancellation()
+        if let issue = options.imageCompression.validationIssue(for: options.imageOutputFormat) {
+            throw ProcessorError.invalidOptions(issue)
+        }
         let features = cached ?? (try? ImageMetadata.Input(at: input, options: options))
         if options.preserveMetadata && !options.preserveLocation, features?.hasLocationData == true {
             progress(ProgressUpdate(fraction: 0.994, stage: "拍摄信息", detail: "原图包含位置，但未写入位置字段；可开启“包含位置”。", kind: .log, input: input))
@@ -917,13 +920,21 @@ extension MediaProcessor {
                 try ImageQualityAuditor.writeOrientationNormalizedPNG(from: stagedPNG, to: encodingInput)
             }
             try checkCancellation()
-            let result = options.imageOutputFormat == .jpegXL
-                ? try await encodeJPEGXL(encodingInput, into: workDirectory, quality: options.imageOutputQuality, ffmpeg: ffmpeg)
-                : try ImageOutputEncoder.encode(
+            let result: EncodedImageOutput
+            switch options.imageOutputFormat {
+            case .webp, .jpegXL:
+                result = try await encodeFFmpegImage(
+                    encodingInput, into: workDirectory, options: options, ffmpeg: ffmpeg, colorSpace: selected,
+                    capture: features?.capture, width: expectedWidth, height: expectedHeight
+                )
+            default:
+                result = try ImageOutputEncoder.encode(
                     stagedPNG: encodingInput, into: workDirectory,
                     format: options.imageOutputFormat, quality: options.imageOutputQuality,
-                    capture: features?.capture, preserveLocation: options.preserveLocation, colorSpace: outputSpace
+                    capture: features?.capture, preserveLocation: options.preserveLocation, colorSpace: outputSpace,
+                    compression: options.imageCompression
                 )
+            }
             PhotoPerformance.record("encode", since: encodeStart)
             try checkCancellation()
             if options.imageOutputFormat != .png {
@@ -942,24 +953,6 @@ extension MediaProcessor {
                 detail: "含透明像素，JPEG 已改存 PNG", kind: .log, input: input))
         }
         return encoded
-    }
-
-    /// The system reads JPEG XL but cannot write it.
-    private func encodeJPEGXL(
-        _ png: URL, into workDirectory: URL, quality: ImageOutputQuality, ffmpeg: URL?
-    ) async throws -> EncodedImageOutput {
-        guard let ffmpeg else { throw ProcessorError.outputValidationFailed("缺少 FFmpeg，无法编码 JPEG XL") }
-        let output = workDirectory.appendingPathComponent("encoded-\(UUID().uuidString)")
-            .appendingPathExtension(ImageOutputFormat.jpegXL.fileExtension)
-        // The pipe formats take a percent sign in the path literally.
-        _ = try await runner.run(executable: ffmpeg, arguments: [
-            "-hide_banner", "-loglevel", "error", "-y", "-f", "png_pipe", "-i", png.path, "-frames:v", "1",
-            "-c:v", "libjxl", "-distance", String(quality.jpegXLDistance), "-f", "image2pipe", output.path,
-        ], maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes)
-        return EncodedImageOutput(
-            url: output, format: .jpegXL, fellBackToPNGForTransparency: false,
-            sourceHasTransparentPixels: try ImageOutputEncoder.hasTransparentPixels(at: png)
-        )
     }
 
     func validateImageOutput(

@@ -210,7 +210,7 @@ public enum VideoQuality: String, CaseIterable, Codable, Identifiable, Sendable 
 }
 
 public enum ImageOutputFormat: String, CaseIterable, Codable, Identifiable, Sendable {
-    case png, heic, jpeg, avif, tiff
+    case png, heic, jpeg, webp, avif, tiff
     case jpegXL = "jpegxl"
 
     public var id: String { rawValue }
@@ -219,6 +219,7 @@ public enum ImageOutputFormat: String, CaseIterable, Codable, Identifiable, Send
         case .png: "PNG（无损）"
         case .heic: "HEIC（高效）"
         case .jpeg: "JPEG（兼容）"
+        case .webp: "WebP（静态）"
         case .avif: "AVIF（高效）"
         case .jpegXL: "JPEG XL（高效）"
         case .tiff: "TIFF（16 位，无损）"
@@ -235,19 +236,25 @@ public enum ImageOutputFormat: String, CaseIterable, Codable, Identifiable, Send
     public var typeIdentifier: String {
         switch self {
         case .jpegXL: return "public.jpeg-xl"
+        case .webp: return "org.webmproject.webp"
         case .tiff: return "public.tiff"
         default: return "public.\(rawValue)"
         }
     }
     public var isLossy: Bool { ![.png, .tiff].contains(self) }
+    public var supportsLosslessOption: Bool { self == .webp || self == .jpegXL }
+    package var usesFFmpeg: Bool { self == .webp || self == .jpegXL }
     public var supportsAlpha: Bool { self != .jpeg }
 
-    /// The system writes every format but JPEG XL. FFmpeg writes that one, and
-    /// the system only has to read it back.
-    public static let available: [ImageOutputFormat] = supportedFormats(
-        typeIdentifiers: (CGImageDestinationCopyTypeIdentifiers() as? [String] ?? [])
-            + (SupportedMedia.readsJPEGXL ? [ImageOutputFormat.jpegXL.typeIdentifier] : [])
-    )
+    /// FFmpeg writes static WebP and JPEG XL. ImageIO must still be able to
+    /// decode the result for the same integrity gate as the system codecs.
+    public static let available: [ImageOutputFormat] = {
+        let readable = CGImageSourceCopyTypeIdentifiers() as? [String] ?? []
+        let writable = CGImageDestinationCopyTypeIdentifiers() as? [String] ?? []
+        return allCases.filter {
+            readable.contains($0.typeIdentifier) && ($0.usesFFmpeg || writable.contains($0.typeIdentifier))
+        }
+    }()
     public var isAvailable: Bool { Self.available.contains(self) }
 
     public static func supportedFormats(typeIdentifiers: [String]) -> [ImageOutputFormat] {
@@ -277,14 +284,7 @@ public enum ImageOutputQuality: String, CaseIterable, Codable, Identifiable, Sen
         case .maximum: 0.97
         }
     }
-    /// Distance 1 is visually lossless.
-    var jpegXLDistance: Double {
-        switch self {
-        case .standard: 2
-        case .high: 1
-        case .maximum: 0.3
-        }
-    }
+    public var percent: Int { Int((compressionQuality * 100).rounded()) }
     public init(from decoder: any Decoder) throws {
         self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .high
     }
@@ -303,6 +303,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     public var imageOutputSizing: ImageOutputSizing
     public var imageOutputFormat: ImageOutputFormat
     public var imageOutputQuality: ImageOutputQuality
+    public var imageCompression: ImageCompression
     /// The container for animations; nil keeps the one of each input.
     public var animatedImageFormat: AnimatedImage.Format?
     public var scale: Int
@@ -345,6 +346,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         imageOutputSizing: ImageOutputSizing = .scale,
         imageOutputFormat: ImageOutputFormat = .png,
         imageOutputQuality: ImageOutputQuality = .high,
+        imageCompression: ImageCompression = .init(),
         scale: Int = 2,
         interpolationFactor: Int = 2,
         interpolationSettings: InterpolationSettings = InterpolationSettings(),
@@ -375,6 +377,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.imageOutputSizing = imageOutputSizing
         self.imageOutputFormat = imageOutputFormat
         self.imageOutputQuality = imageOutputQuality
+        self.imageCompression = imageCompression
         self.scale = scale
         self.interpolationFactor = interpolationFactor
         self.interpolationSettings = interpolationSettings
@@ -423,6 +426,12 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         }
         if mode == .imageUpscale, imageOutputFormat == .avif, !availableImageFormats.contains(.avif) {
             return "此 Mac 不支持 AVIF 编码，请改选 HEIC 或 PNG"
+        }
+        if mode == .imageUpscale, imageOutputFormat == .webp, !availableImageFormats.contains(.webp) {
+            return "此 Mac 无法验证 WebP 成品，请改选 PNG"
+        }
+        if mode == .imageUpscale, let issue = imageCompression.validationIssue(for: imageOutputFormat) {
+            return issue
         }
         if mode == .imageUpscale, imageOutputFormat == .jpegXL, !availableImageFormats.contains(.jpegXL) {
             return "JPEG XL 需要 macOS 14 或更新版本，请改选 HEIC 或 PNG"
@@ -480,7 +489,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     }
 
     public enum CodingKeys: String, CodingKey, CaseIterable {
-        case imageOutputSizing, imageOutputFormat, imageOutputQuality, animatedImageFormat
+        case imageOutputSizing, imageOutputFormat, imageOutputQuality, imageCompression, animatedImageFormat
         case imageEngine, scale, interpolationFactor, interpolationSettings, model, customModelName, tileSize, outputDirectory
         case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata, preserveLocation, imageColorSpace, videoContainerSettings
         case generativeSeed, generativeColorAlignment
@@ -493,6 +502,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         imageOutputSizing = (try? values.decodeIfPresent(ImageOutputSizing.self, forKey: .imageOutputSizing)) ?? .scale
         imageOutputFormat = try values.decodeIfPresent(ImageOutputFormat.self, forKey: .imageOutputFormat) ?? .png
         imageOutputQuality = try values.decodeIfPresent(ImageOutputQuality.self, forKey: .imageOutputQuality) ?? .high
+        imageCompression = try values.decodeIfPresent(ImageCompression.self, forKey: .imageCompression) ?? .init()
         animatedImageFormat = (try? values.decodeIfPresent(AnimatedImage.Format.self, forKey: .animatedImageFormat)) ?? nil
         imageEngine = try values.decodeIfPresent(ImageProcessingEngine.self, forKey: .imageEngine) ?? .faithful
         scale = try values.decodeIfPresent(Int.self, forKey: .scale) ?? 2
