@@ -161,7 +161,6 @@ struct ContentView: View {
         .onAppear {
             fullscreen.hasComparison = { [weak model = model] in model?.selectedImageResult != nil }
             fullscreen.requiresTerminationReview = { [weak model = model] in model.map { !$0.canRestartForUpdate } ?? false }
-            model.refreshTools()
             accessibility.recordIsolatedTestConfiguration()
         }
         .onChange(of: fullscreen.isComparingFullscreen) { active in

@@ -10,8 +10,8 @@ extension AppModel {
 
     var canStartSample: Bool {
         guard !mode.expectsImages, let input = browsingURL, selectedFiles.contains(input), browsingVideoDuration != nil else { return false }
-        return isReadyForProcessing && !isTaskConfigurationFrozen
-            && options.validationIssue(for: mode, inputs: [input]) == nil
+        // Video validation does not depend on the choice of input.
+        return !isTaskConfigurationFrozen && canStart
     }
 
     /// Processes the seconds after the picture on the canvas. The queue, the

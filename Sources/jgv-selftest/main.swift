@@ -133,6 +133,8 @@ struct SelfTest {
         await runCoreConcurrencyReviewTests(into: &failures)
         await runFaithfulGroupFailureTests(into: &failures)
         runVideoEstimateTests(into: &failures)
+        runImageEstimateTests(into: &failures)
+        runProcessingTimeTests(into: &failures)
         runUpdateTests(into: &failures)
         await runGenerativeTests(into: &failures)
 

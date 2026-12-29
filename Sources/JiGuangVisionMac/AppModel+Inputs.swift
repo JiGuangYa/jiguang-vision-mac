@@ -190,11 +190,7 @@ extension AppModel {
             return
         }
         closePreview()
-        recommendationTask?.cancel()
-        recommendationTask = nil
-        recommendationGeneration += 1
-        isAnalyzingRecommendation = false
-        modelRecommendation = nil
+        invalidateModelRecommendation()
         fileScanGeneration += 1
         let generation = fileScanGeneration
         let selectedMode = mode
@@ -290,14 +286,15 @@ extension AppModel {
 
     func cancelFileScan(resetStatus: Bool) {
         guard fileScanTask != nil || isScanningFiles else {
-            if resetStatus { fileScanDetail = "" }
+            if resetStatus && !fileScanDetail.isEmpty { fileScanDetail = "" }
             return
         }
         fileScanGeneration += 1
         fileScanTask?.cancel()
         fileScanTask = nil
-        isScanningFiles = false
-        fileScanDetail = resetStatus ? "" : "文件夹扫描已取消"
+        if isScanningFiles { isScanningFiles = false }
+        let detail = resetStatus ? "" : "文件夹扫描已取消"
+        if fileScanDetail != detail { fileScanDetail = detail }
     }
 
     var currentQueue: MediaQueueState {
@@ -373,7 +370,9 @@ extension AppModel {
         if isProcessing {
             moveInRunningQueue([url], after: target)
         } else if allowTaskConfigurationEditing() {
-            selectedFiles.insert(selectedFiles.remove(at: index), at: target)
+            var files = selectedFiles
+            files.insert(files.remove(at: index), at: target)
+            selectedFiles = files
         }
     }
 
@@ -445,17 +444,16 @@ extension AppModel {
     }
 
     func swapSelectedQueue(from oldMode: TaskMode, to newMode: TaskMode) {
-        guard oldMode.expectsImages != newMode.expectsImages else {
-            selectedFiles.removeAll { !SupportedMedia.accepts($0, for: newMode) }
-            retainFolderDiscoveryMarkersForCurrentQueue()
-            return
-        }
+        // All three video modes accept exactly the same media.
+        guard oldMode.expectsImages != newMode.expectsImages else { return }
 
         // Each media family has its own browsing cursor. An index in the
         // outgoing queue does not identify the user's choice in this queue.
         let incoming = parkedQueues.swap(outgoing: currentQueue, from: oldMode).supported(in: newMode)
-        selectedFiles = incoming.files
-        browsingURL = incoming.browsingURL
+        isSwappingQueues = true
+        defer { isSwappingQueues = false }
+        if selectedFiles != incoming.files { selectedFiles = incoming.files }
+        if browsingURL != incoming.browsingURL { browsingURL = incoming.browsingURL }
         folderDiscoveredInputPaths = incoming.folderDiscoveredInputPaths
     }
 
@@ -468,25 +466,29 @@ extension AppModel {
     func reconcileBrowsingSelection(previousFiles: [URL]) {
         guard browsingURL == nil || !selectedFiles.contains(browsingURL!) else { return }
         let index = browsingURL.flatMap { previousFiles.firstIndex(of: $0) } ?? 0
-        browsingURL = selectedFiles.isEmpty ? nil : selectedFiles[min(index, selectedFiles.count - 1)]
-        refreshModelRecommendation()
+        let next = selectedFiles.isEmpty ? nil : selectedFiles[min(index, selectedFiles.count - 1)]
+        if browsingURL != next { browsingURL = next }
     }
 
     func workspacePreviewDidStart(_ input: URL) {
         guard browsingURL == input else { return }
-        if workspacePreviewInput != input { workspacePreviewSourceRevision = nil }
+        if workspacePreviewInput != input, workspacePreviewSourceRevision != nil { workspacePreviewSourceRevision = nil }
         workspacePreviewInput = input
         unavailableWorkspacePreviewInput = nil
-        isLoadingWorkspacePreview = true
-        workspacePreviewPixelSize = nil
+        if !isLoadingWorkspacePreview { isLoadingWorkspacePreview = true }
     }
 
     func workspacePreviewDidFinish(_ input: URL, media: WorkspaceMedia?) {
-        guard browsingURL == input, workspacePreviewInput == input else { return }
-        isLoadingWorkspacePreview = false
-        workspacePreviewPixelSize = media.map { CGSize(width: $0.pixelWidth, height: $0.pixelHeight) }
-        browsingVideoDuration = media?.duration
-        workspacePreviewSourceRevision = media?.sourceRevision
+        guard browsingURL == input else { return }
+        workspacePreviewInput = input
+        unavailableWorkspacePreviewInput = nil
+        if isLoadingWorkspacePreview { isLoadingWorkspacePreview = false }
+        let size = media.map { CGSize(width: $0.pixelWidth, height: $0.pixelHeight) }
+        if workspacePreviewPixelSize != size { workspacePreviewPixelSize = size }
+        if browsingVideoDuration != media?.duration { browsingVideoDuration = media?.duration }
+        let sourceChanged = workspacePreviewSourceRevision != nil && workspacePreviewSourceRevision != media?.sourceRevision
+        if workspacePreviewSourceRevision != media?.sourceRevision { workspacePreviewSourceRevision = media?.sourceRevision }
+        if sourceChanged { refreshUpscaleEstimates() }
         guard let media else {
             unavailableWorkspacePreviewInput = input
             invalidateModelRecommendation()

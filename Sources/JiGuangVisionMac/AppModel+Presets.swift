@@ -16,7 +16,8 @@ extension AppModel {
 
     func markPresetModifiedIfNeeded() {
         guard !isApplyingPreset, let preset = selectedPreset else { return }
-        presetIsModified = mode != preset.mode || options.withoutPresetExcludedValues != preset.options
+        let modified = mode != preset.mode || options.withoutPresetExcludedValues != preset.options
+        if presetIsModified != modified { presetIsModified = modified }
     }
 
     func reloadPresets() {
@@ -34,13 +35,13 @@ extension AppModel {
 
     func applyPreset(_ preset: ProcessingPreset) {
         guard allowTaskConfigurationEditing(), !isProcessing else { return }
-        guard preset.validationIssue == nil else {
-            alertMessage = "预设无效：\(preset.validationIssue!)"
+        if let issue = preset.validationIssue {
+            alertMessage = "预设无效：\(issue)"
             return
         }
         presetUndoSnapshot = (mode, options, selectedPresetID)
         isApplyingPreset = true
-        mode = preset.mode
+        if mode != preset.mode { mode = preset.mode }
         options = preset.applying(to: options)
         isApplyingPreset = false
         selectedPresetID = preset.id
@@ -59,7 +60,7 @@ extension AppModel {
         restoredOptions.imageProtectionSelections = currentProtectionSelections
         restoredOptions.videoRangeSelections = currentVideoRanges
         isApplyingPreset = true
-        mode = snapshot.mode
+        if mode != snapshot.mode { mode = snapshot.mode }
         options = restoredOptions
         selectedPresetID = snapshot.selectedPresetID
         isApplyingPreset = false
