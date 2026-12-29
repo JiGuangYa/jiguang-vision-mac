@@ -3,7 +3,8 @@ import Foundation
 import JiGuangVisionCore
 import UniformTypeIdentifiers
 
-private let presetFileType = UTType(filenameExtension: "jgvpreset", conformingTo: .json) ?? .json
+// Match the dynamic type Finder assigns to an unregistered extension.
+private let presetFileType = UTType(filenameExtension: "jgvpreset") ?? .data
 
 extension AppModel {
     func selectMatchingPreset() {
@@ -141,18 +142,17 @@ extension AppModel {
     func importPreset(from url: URL) {
         guard allowTaskConfigurationEditing() else { return }
         do {
+            let incoming = try presetStore.readForImport(from: url)
             let preset: ProcessingPreset
             do {
-                preset = try presetStore.importPreset(from: url)
+                preset = try presetStore.importPreset(incoming)
             } catch ProcessingPresetError.duplicateName {
                 guard dialogs.choose(AppDialog(style: .informational, message: "已有同名预设",
                     detail: "保留两份会给导入的预设加上序号，已有预设和锁定的素材都将保持不变。",
                     buttons: ["取消", "保留两份"], escapeButton: 0)) == 1 else { return }
-                preset = try presetStore.importPreset(from: url, keepBoth: true)
+                preset = try presetStore.importPreset(incoming, keepBoth: true)
             }
             reloadPresets()
-            selectedPresetID = preset.id
-            markPresetModifiedIfNeeded()
             announcePreset("已导入预设“\(preset.name)”")
         } catch {
             alertMessage = error.localizedDescription

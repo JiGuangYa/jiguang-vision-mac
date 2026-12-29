@@ -9,8 +9,14 @@ enum ProcessingPresetFile {
     private static let invalid = ProcessingPresetError.invalid("预设结构或参数不符合当前版本，请重新导出预设")
 
     static func data(for preset: ProcessingPreset) throws -> Data {
-        let safe = ProcessingPreset(id: preset.id, name: preset.name, mode: preset.mode, options: preset.options,
+        var safe = ProcessingPreset(id: preset.id, name: preset.name, mode: preset.mode, options: preset.options,
                                     reason: preset.reason, schemaVersion: preset.schemaVersion)
+        // Only geometry is portable. The local display UUID and user-assigned
+        // hardware name must not leave this Mac with a shared preset.
+        if case .display(let target, let fit) = safe.options.imageOutputSizing, target.displayUUID != nil {
+            safe.options.imageOutputSizing = .display(.init(width: target.width, height: target.height,
+                                                            name: target.pixelSizeText), fit)
+        }
         try validate(safe)
         guard var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(safe)) as? [String: Any],
               var options = object["options"] as? [String: Any] else { throw invalid }
@@ -50,10 +56,10 @@ enum ProcessingPresetFile {
 
     private static func validate(_ preset: ProcessingPreset) throws {
         let options = preset.options
-        if let issue = preset.validationIssue { throw ProcessingPresetError.invalid(issue) }
         if let name = options.customModelName {
             guard (try? CustomModelStore.cleanedName(name)) == name else { throw invalid }
         }
+        if let issue = preset.validationIssue { throw ProcessingPresetError.invalid(issue) }
         guard (1...4).contains(options.scale), [2, 4].contains(options.interpolationFactor),
               [1, 2, 4, 8].contains(options.interpolationSettings.slowMotionFactor),
               options.tileSize == 0 || (32...32_768).contains(options.tileSize),

@@ -282,7 +282,9 @@ public struct ProcessingPresetStore {
     }
 
     private func writeCustom(_ incoming: ProcessingPreset, replacingID: UUID?, keepBoth: Bool) throws -> ProcessingPreset {
-        var preset = incoming
+        // Public options and names can have been changed since construction.
+        var preset = ProcessingPreset(id: incoming.id, name: incoming.name, mode: incoming.mode,
+                                      options: incoming.options, reason: incoming.reason, schemaVersion: incoming.schemaVersion)
         if let issue = preset.validationIssue { throw ProcessingPresetError.invalid(issue) }
         let lock = try acquireWriteLock()
         defer { lock.release() }
@@ -296,10 +298,11 @@ public struct ProcessingPresetStore {
         // Resolve conflicts under the same lock as the final atomic write.
         let names = loadNames(in: entries).union(builtInPresets().map { $0.name.folding(options: .caseInsensitive, locale: .current) })
         if keepBoth {
+            let base = preset.name
             var index = 2
             while names.contains(preset.name.folding(options: .caseInsensitive, locale: .current)) {
                 let suffix = "（\(index)）"
-                preset.name = String(incoming.name.prefix(80 - suffix.count)) + suffix
+                preset.name = String(base.prefix(80 - suffix.count)) + suffix
                 index += 1
             }
         }
@@ -346,7 +349,12 @@ public struct ProcessingPresetStore {
     }
 
     public func importPreset(from url: URL, keepBoth: Bool = false) throws -> ProcessingPreset {
-        let decoded = try ProcessingPresetFile.read(url)
+        try importPreset(readForImport(from: url), keepBoth: keepBoth)
+    }
+
+    package func readForImport(from url: URL) throws -> ProcessingPreset { try ProcessingPresetFile.read(url) }
+
+    package func importPreset(_ decoded: ProcessingPreset, keepBoth: Bool = false) throws -> ProcessingPreset {
         let preset = ProcessingPreset(name: decoded.name, mode: decoded.mode, options: decoded.options,
                                       reason: decoded.reason, schemaVersion: decoded.schemaVersion)
         return try writeCustom(preset, replacingID: nil, keepBoth: keepBoth)
