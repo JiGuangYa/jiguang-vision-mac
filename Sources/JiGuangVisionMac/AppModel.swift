@@ -472,8 +472,12 @@ final class AppModel: ObservableObject {
     }
 
     var canGeneratePreview: Bool {
-        mode == .imageUpscale && options.imageEngine == .faithful && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isInstallingGenerativeModels &&
-            !isScanningFiles && !isAnalyzingRecommendation && !isLoadingWorkspacePreview && environmentReady
+        let ready = mode.expectsImages
+            ? options.imageEngine == .faithful && environmentReady
+            : mode.performsUpscale && toolStatus.videoUpscaleReady
+        return ready && browsingURL != nil && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview &&
+            !isEditingImageProtection && !isInstallingGenerativeModels && !isScanningFiles &&
+            !isAnalyzingRecommendation && !isLoadingWorkspacePreview && !isTaskConfigurationFrozen
     }
 
     var canGenerateEnginePreview: Bool {

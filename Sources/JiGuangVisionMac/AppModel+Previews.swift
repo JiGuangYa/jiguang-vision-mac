@@ -2,58 +2,85 @@ import Foundation
 import JiGuangVisionCore
 
 extension AppModel {
+    func defaultVideoComparison() -> ComparisonVideoRequest {
+        let cleanup = options.videoInputHandling
+        let left = ComparisonVideoVariant(model: options.model, denoise: cleanup.denoise,
+                                          deblock: cleanup.deblock, deband: cleanup.deband)
+        var right = left
+        right.model = left.model == .fidelity ? .general : .fidelity
+        return ComparisonVideoRequest(seconds: browsingVideoTime, scale: max(2, options.scale), left: left, right: right)
+    }
+
     func generatePreview() {
-        guard canGeneratePreview, let input = browsingURL else { return }
+        launchComparison(video: mode.expectsImages ? nil : defaultVideoComparison())
+    }
+
+    func launchComparison(video: ComparisonVideoRequest?) {
+        guard canGeneratePreview, let input = browsingURL, mode.expectsImages == (video == nil) else { return }
+        if let video {
+            do { try video.validate() }
+            catch { alertMessage = error.localizedDescription; return }
+        }
         closePreview()
         isGeneratingPreview = true
         isCancellingPreview = false
         previewGeneration += 1
         let generation = previewGeneration
-        live.previewStage = "准备智能裁切"
+        live.previewStage = video == nil ? "准备智能裁切" : "准备提取参考帧"
+        let handling = options.videoInputHandling
+        let expectedRevision = workspacePreviewInput == input ? workspacePreviewSourceRevision : nil
         let fallbackFamily = options.model.contentFamily
         previewTask = Task { [weak self] in
             guard let self else { return }
             var unpresentedDirectory: URL?
             defer {
                 if let unpresentedDirectory { try? FileManager.default.removeItem(at: unpresentedDirectory) }
-                self.isGeneratingPreview = false
-                self.isCancellingPreview = false
-                self.previewTask = nil
+                if self.previewGeneration == generation {
+                    self.isGeneratingPreview = false
+                    self.isCancellingPreview = false
+                    self.previewTask = nil
+                }
             }
             do {
-                // Revalidate at launch: a source may have changed in another
-                // app since the advisory panel was last rendered.
-                let advice = await WorkspaceRecommendationService.shared.analyze(input, expectsImages: true)
-                try Task.checkCancellation()
-                guard let advice else { throw WorkspaceMediaError.sourceChanged }
-                let comparison = try await PreviewComparisonGenerator.generate(
-                    input: input,
-                    family: advice.decision?.family ?? fallbackFamily,
-                    processor: previewProcessor
-                ) { detail in
+                let progress: @Sendable (String) -> Void = { [weak self] detail in
                     Task { @MainActor in
-                        guard self.previewGeneration == generation, self.isGeneratingPreview, !self.isCancellingPreview else { return }
+                        guard let self, self.previewGeneration == generation, self.isGeneratingPreview,
+                              !self.isCancellingPreview else { return }
                         self.live.previewStage = detail
                     }
                 }
-                unpresentedDirectory = comparison.workingDirectory
-                guard !Task.isCancelled else {
-                    self.live.previewStage = "预览已取消"
-                    return
+                let revision: WorkspaceSourceRevision
+                let comparison: PreviewComparison
+                if let video {
+                    guard let current = await WorkspaceSourceRevision.read(input),
+                          expectedRevision == nil || expectedRevision == current else { throw WorkspaceMediaError.sourceChanged }
+                    revision = current
+                    try Task.checkCancellation()
+                    comparison = try await PreviewComparisonGenerator.generateVideo(input: input, request: video,
+                        processor: previewProcessor, handling: handling, progress: progress)
+                } else {
+                    let advice = await WorkspaceRecommendationService.shared.analyze(input, expectsImages: true)
+                    try Task.checkCancellation()
+                    guard let advice else { throw WorkspaceMediaError.sourceChanged }
+                    revision = advice.sourceRevision
+                    comparison = try await PreviewComparisonGenerator.generate(input: input,
+                        family: advice.decision?.family ?? fallbackFamily, processor: previewProcessor, progress: progress)
                 }
+                unpresentedDirectory = comparison.workingDirectory
+                try Task.checkCancellation()
                 let currentRevision = await WorkspaceSourceRevision.read(input)
                 try Task.checkCancellation()
-                guard currentRevision == advice.sourceRevision else {
-                    throw WorkspaceMediaError.sourceChanged
-                }
+                guard self.previewGeneration == generation, self.browsingURL == input else { return }
+                guard currentRevision == revision else { throw WorkspaceMediaError.sourceChanged }
                 self.previewComparison = comparison
                 unpresentedDirectory = nil
                 self.live.previewStage = "局部对比已完成"
-            } catch is CancellationError {
-                self.live.previewStage = "预览已取消"
-            } catch ProcessorError.cancelled {
-                self.live.previewStage = "预览已取消"
             } catch {
+                guard self.previewGeneration == generation else { return }
+                if error is CancellationError || Task.isCancelled || self.isCancellingPreview {
+                    self.live.previewStage = "预览已取消"
+                    return
+                }
                 self.live.previewStage = "预览失败"
                 self.alertMessage = "局部对比生成失败：\(error.localizedDescription)"
             }
@@ -77,9 +104,11 @@ extension AppModel {
             var unpresentedDirectory: URL?
             defer {
                 if let unpresentedDirectory { try? FileManager.default.removeItem(at: unpresentedDirectory) }
-                self.isGeneratingPreview = false
-                self.isCancellingPreview = false
-                self.previewTask = nil
+                if self.previewGeneration == generation {
+                    self.isGeneratingPreview = false
+                    self.isCancellingPreview = false
+                    self.previewTask = nil
+                }
             }
             do {
                 let sourceRevision = await WorkspaceSourceRevision.read(input)
@@ -105,17 +134,19 @@ extension AppModel {
                 }
                 let currentRevision = await WorkspaceSourceRevision.read(input)
                 try Task.checkCancellation()
+                guard self.previewGeneration == generation, self.browsingURL == input else { return }
                 guard currentRevision == sourceRevision else {
                     throw WorkspaceMediaError.sourceChanged
                 }
                 self.enginePreviewComparison = comparison
                 unpresentedDirectory = nil
                 self.live.previewStage = "双引擎局部对比已完成"
-            } catch is CancellationError {
-                self.live.previewStage = "预览已取消"
-            } catch ProcessorError.cancelled {
-                self.live.previewStage = "预览已取消"
             } catch {
+                guard self.previewGeneration == generation else { return }
+                if error is CancellationError || Task.isCancelled || self.isCancellingPreview {
+                    self.live.previewStage = "预览已取消"
+                    return
+                }
                 self.live.previewStage = "预览失败"
                 self.alertMessage = "双引擎局部对比生成失败：\(error.localizedDescription)"
             }
@@ -141,9 +172,19 @@ extension AppModel {
         closePreview()
     }
 
-    func choosePreviewModel(_ selectedModel: UpscaleModel) {
-        guard allowTaskConfigurationEditing() else { return }
-        options.model = selectedModel
+    func choosePreviewModel(left: Bool) {
+        guard let comparison = previewComparison, allowTaskConfigurationEditing() else { return }
+        if let video = comparison.video {
+            var selected = (left ? video.left : video.right).applying(to: options)
+            selected.scale = video.scale
+            options = selected
+        } else {
+            var selected = options
+            selected.customModelName = nil
+            selected.model = left ? comparison.leftModel : comparison.rightModel
+            selected.scale = max(2, selected.scale)
+            options = selected
+        }
         closePreview()
     }
 

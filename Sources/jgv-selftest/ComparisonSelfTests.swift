@@ -6,6 +6,7 @@ import JiGuangVisionCore
 extension SelfTest {
     static func runComparisonTests(into failures: inout [String]) async {
         checkComparisonGeometry(into: &failures)
+        checkVideoFrameComparison(into: &failures)
         let root = URL(fileURLWithPath: "/tmp/jgv-phase4/selftest-\(UUID().uuidString)", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -20,6 +21,25 @@ extension SelfTest {
                   "旧报告构造方式兼容", into: &failures)
             try await checkComparisonBatches(root: root, into: &failures)
         } catch { failures.append("结果对比自检异常：\(error)") }
+    }
+
+    private static func checkVideoFrameComparison(into failures: inout [String]) {
+        let probe = MediaProbe(width: 640, height: 480, fps: 12, duration: 2, frameCount: 24,
+                               audioStreamCount: 0, videoStartTime: 5)
+        var request = ComparisonVideoRequest(seconds: 1.25, center: CGPoint(x: 0, y: 1))
+        let frame = try? request.sample(in: probe)
+        check(frame?.frame == 15 && frame?.x == 0 && frame?.y == 160 && frame?.side == 320,
+              "视频对比按第一帧计时并裁切同一原生像素区域", into: &failures)
+        check([-1, .nan, .infinity, 2, 3].allSatisfy { seconds in
+            (try? ComparisonVideoRequest(seconds: seconds).sample(in: probe)) == nil
+        }, "视频参考帧拒绝越界和非有限秒数", into: &failures)
+        request.right = request.left
+        check((try? request.validate()) == nil, "对比拒绝完全相同的双侧设置", into: &failures)
+        request.right.denoise = .strong
+        let configuration = request.right.applying(to: ProcessingOptions(customModelName: "old", protectImageText: true))
+        check((try? request.validate()) != nil && configuration.customModelName == nil
+              && configuration.videoInputHandling.denoise == .strong && configuration.protectImageText,
+              "同模型不同降噪可选用，不覆盖其他图片配置", into: &failures)
     }
 
     private static func checkComparisonGeometry(into failures: inout [String]) {

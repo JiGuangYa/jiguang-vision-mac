@@ -135,7 +135,8 @@ private struct InspectorForm: View, Equatable {
             managing: model.isManagingCustomModels, importing: model.isImportingCustomModels,
             importProgress: model.customModelImportProgress, importDetail: model.customModelImportDetail,
             videoEstimate: model.videoUpscaleEstimate, imageEstimate: model.imageUpscaleEstimate,
-            hasInputs: !model.selectedFiles.isEmpty, generatingPreview: model.isGeneratingPreview,
+            hasInputs: !model.selectedFiles.isEmpty, videoInput: images ? nil : model.browsingURL,
+            generatingPreview: model.isGeneratingPreview,
             cancellingPreview: model.isCancellingPreview, canPreview: model.canGeneratePreview,
             canCompareEngines: model.canGenerateEnginePreview, generativeReady: model.toolStatus.generativeImageReady
         ) : nil
