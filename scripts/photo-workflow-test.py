@@ -194,8 +194,9 @@ class Workflow:
         require(sharp[0] < sharp[1] < sharp[2], f"锐化未提升微对比 {sharp}")
         print("三级锐化块缝局部对比", sharp)
         compressed = self.work / "强压缩.jpg"
-        self.run("ffmpeg", "-nostdin", "-v", "error", "-i", source, "-q:v", "18", "-pix_fmt", "yuvj444p",
-                 "-frames:v", 1, compressed)
+        # Use a native still JPEG. ImageIO can return a non-complete status
+        # for the FFmpeg MJPEG packet even when vImage has decoded its pixels.
+        self.run("/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "18", source, "--out", compressed)
         trial = [metrics(self.job("实压缩-" + level, "--pre-denoise", level, source=compressed))
                  for level in ["off", "standard"]]
         print("强压缩 JPEG 真实模型清理前后", trial)
