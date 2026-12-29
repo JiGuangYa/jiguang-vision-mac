@@ -34,6 +34,7 @@ public final class RunningQueue: @unchecked Sendable {
     private var sealed = false
     private let onCommit: (@Sendable (ProcessingHistoryEntry) -> Void)?
     private var waveClock: ProcessingTimeEstimate?
+    private var waveRecipe: QueueRecipe?
     private var grouped = false
     private var paused = false
 
@@ -195,10 +196,14 @@ public final class RunningQueue: @unchecked Sendable {
                     guard let waveClock else { return nil }
                     let elapsed = waveClock.elapsed(at: ProcessInfo.processInfo.systemUptime)
                     return ProcessingHistoryEntry(input: input, output: output, elapsed: elapsed,
-                                                  grouped: grouped, session: currentSession)
+                                                  grouped: grouped, session: currentSession, executed: waveRecipe)
                 }
             }
-            try store.append([change], to: session.identifier)
+            if let entry {
+                try store.appendCompletion(change, history: entry, to: session.identifier)
+            } else {
+                try store.append([change], to: session.identifier)
+            }
             stateLock.withLock {
                 switch change {
                 case .completed(let input, let output): currentSession.markCompleted(input: input, output: output)
@@ -216,7 +221,7 @@ public final class RunningQueue: @unchecked Sendable {
     /// Hands out the first `count` waiting inputs if they are still the ones
     /// the caller planned for. Returns nil when an edit changed them in the
     /// meantime, and an empty list, sealing the queue, when nothing waits.
-    package func claim(_ planned: [URL], revision: UInt64) -> [URL]? {
+    package func claim(_ planned: [URL], revision: UInt64, recipe: QueueRecipe? = nil) -> [URL]? {
         editLock.withLock {
             stateLock.withLock {
                 guard revision == currentSession.queueRevision else { return nil }
@@ -229,6 +234,7 @@ public final class RunningQueue: @unchecked Sendable {
                 if onCommit != nil {
                     let now = ProcessInfo.processInfo.systemUptime
                     waveClock = ProcessingTimeEstimate(start: now, estimatedSeconds: nil)
+                    waveRecipe = recipe
                     waveClock?.setPaused(paused, at: now)
                     grouped = planned.count > 1
                 }

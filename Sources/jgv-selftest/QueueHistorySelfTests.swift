@@ -61,7 +61,43 @@ extension SelfTest {
             let current = ProcessingOptions(outputDirectory: root.appendingPathComponent("elsewhere"))
             let restored = entry.reusing(on: current, inputs: [])
             check(restored.scale == 3 && restored.model == .anime && restored.outputDirectory == current.outputDirectory
-                  && entry.presetName == "锁定", "历史复用当时的锁定参数并保留当前输出目录", into: &failures)
+                  && entry.presetName == "锁定" && entry.options.outputDirectory == nil,
+                  "历史复用当时的锁定参数并保留当前输出目录", into: &failures)
+            guard let replay = try journal.load() else { throw CocoaError(.fileReadCorruptFile) }
+            let crashStore = ProcessingHistoryStore(fileURL: root.appendingPathComponent("after-crash.json"))
+            try await crashStore.recover(replay.pendingHistory, ffprobe: nil)
+            try journal.save(queue.session)
+            let compacted = try journal.load()
+            try await crashStore.recover(compacted?.pendingHistory ?? [], ffprobe: nil)
+            let recovered = try await crashStore.load()
+            check(recovered == records && replay.remainingInputs.isEmpty && replay.presetLocks.isEmpty
+                  && compacted?.pendingHistory.first?.id == entry.id,
+                  "崩溃后从完成日志补全锁定配方和耗时，快照重放不生成重复记录", into: &failures)
+            try await crashStore.clear(recoveryStore: journal)
+            let afterClear = try journal.load()
+            check(afterClear?.pendingHistory.isEmpty == true && afterClear?.completedOutputs == [output]
+                  && afterClear?.remainingInputs.isEmpty == true, "清空历史后重启不复活记录且不改变续跑点", into: &failures)
+            let marker = root.appendingPathComponent("keep/child")
+            try FileManager.default.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data([42]).write(to: marker)
+            let wrongPath = ProcessingHistoryStore(fileURL: marker.deletingLastPathComponent())
+            let deletedDirectory: Void? = try? await wrongPath.clear()
+            check(deletedDirectory == nil && FileManager.default.fileExists(atPath: marker.path),
+                  "历史路径误指向目录时不递归删除", into: &failures)
+            let brokenWriter = QueueHistoryWriter(store: wrongPath, ffprobe: nil)
+            brokenWriter.submit(entry)
+            let writeFailure = await brokenWriter.finish()
+            check(writeFailure != nil && FileManager.default.fileExists(atPath: output.path)
+                  && (try? journal.load())?.completedOutputs == [output],
+                  "历史写入失败不影响成品或恢复状态", into: &failures)
+            let unrelated = root.appendingPathComponent("not-in-history.mov")
+            var privateOptions = ProcessingOptions(outputDirectory: root)
+            privateOptions.setVideoRange(.init(start: 2), for: unrelated)
+            privateOptions.outputNaming.folderRoots = [root]
+            let scoped = ProcessingHistoryEntry(input: input, output: output, elapsed: 1, grouped: false,
+                session: .init(mode: .imageUpscale, options: privateOptions, remainingInputs: [input]))
+            check(scoped.options.videoRangeSelections.isEmpty && scoped.options.outputNaming.folderRoots.isEmpty,
+                  "历史只保存当前文件的专属设置", into: &failures)
             for i in 1...ProcessingHistoryStore.limit {
                 try await store.append(ProcessingHistoryEntry(input: input, output: output, elapsed: Double(i),
                                                               grouped: false, session: session))

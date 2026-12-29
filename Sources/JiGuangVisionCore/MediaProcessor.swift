@@ -304,7 +304,7 @@ public final class MediaProcessor: @unchecked Sendable {
             var planningOptions = recipe.options
             planningOptions.resolvedCurrentModel = validated.model
             let planned = candidates.count > 1 ? nextFaithfulWave(of: candidates, options: planningOptions) : candidates
-            guard let inputs = queue.claim(planned, revision: snapshot.revision) else { continue }
+            guard let inputs = queue.claim(planned, revision: snapshot.revision, recipe: recipe) else { continue }
             // A running edit may introduce a recipe or file after preflight.
             try recipe.validate(inputs: inputs)
             let mode = recipe.mode

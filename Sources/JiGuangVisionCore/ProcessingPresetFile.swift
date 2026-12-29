@@ -23,7 +23,10 @@ enum ProcessingPresetFile {
 
     static func read(_ url: URL) throws -> ProcessingPreset {
         do {
-            let bytes = try readBounded(url)
+            let bytes: Data
+            do { bytes = try QueueLocalFile.read(url, limit: ProcessingPresetStore.maximumFileBytes) }
+            catch CocoaError.fileReadTooLarge { throw ProcessingPresetError.tooLarge }
+            catch CocoaError.fileReadCorruptFile { throw invalid }
             let strict = url.pathExtension.lowercased() == fileExtension
             if strict { try checkStructure(bytes) }
             let preset = try JSONDecoder().decode(ProcessingPreset.self, from: bytes)
@@ -56,26 +59,6 @@ enum ProcessingPresetFile {
               options.tileSize == 0 || (32...32_768).contains(options.tileSize),
               (1...64).contains(options.chunkStorageLimitGB), (0...1).contains(options.imageAIStrength),
               (0...999_999).contains(options.generativeSeed) else { throw invalid }
-    }
-
-    /// Check the opened descriptor itself. A FIFO, oversized file, or a file
-    /// which grows between the stat and read cannot block or exhaust the GUI.
-    private static func readBounded(_ url: URL) throws -> Data {
-        guard url.isFileURL else { throw invalid }
-        let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
-        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? handle.close() }
-        var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { throw invalid }
-        let limit = ProcessingPresetStore.maximumFileBytes
-        guard info.st_size <= limit else { throw ProcessingPresetError.tooLarge }
-        var data = Data()
-        while let chunk = try handle.read(upToCount: limit + 1 - data.count), !chunk.isEmpty {
-            data.append(chunk)
-            guard data.count <= limit else { throw ProcessingPresetError.tooLarge }
-        }
-        return data
     }
 
     /// Foundation accepts duplicate keys and trailing commas. Check just
@@ -114,5 +97,26 @@ enum ProcessingPresetFile {
             previous = byte
         }
         guard scopes.isEmpty else { throw invalid }
+    }
+}
+
+/// Check the opened descriptor itself. A FIFO, oversized file, or a file
+/// which grows between the stat and read cannot block or exhaust the GUI.
+enum QueueLocalFile {
+    static func read(_ url: URL, limit: Int) throws -> Data {
+        guard url.isFileURL else { throw CocoaError(.fileReadCorruptFile) }
+        let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw DurableFileSystem.posixError(errno) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { throw CocoaError(.fileReadCorruptFile) }
+        guard info.st_size <= limit else { throw CocoaError(.fileReadTooLarge) }
+        var data = Data()
+        while let chunk = try handle.read(upToCount: limit + 1 - data.count), !chunk.isEmpty {
+            data.append(chunk)
+            guard data.count <= limit else { throw CocoaError(.fileReadTooLarge) }
+        }
+        return data
     }
 }

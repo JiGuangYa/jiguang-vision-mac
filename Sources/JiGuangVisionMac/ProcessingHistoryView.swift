@@ -5,10 +5,19 @@ import SwiftUI
 extension AppModel {
     func reuseHistory(_ item: ProcessingHistoryEntry) {
         guard allowTaskConfigurationEditing(), !isScanningFiles, !isGeneratingPreview else { return }
-        let inputs = item.mode.expectsImages == mode.expectsImages ? selectedFiles : parkedQueues.files
+        let sameFamily = item.mode.expectsImages == mode.expectsImages
+        let inputs = sameFamily ? selectedFiles : parkedQueues.files
         let restored = item.reusing(on: options, inputs: inputs)
-        if let issue = restored.validationIssue(for: item.mode, inputs: inputs) {
-            alertMessage = "无法复用参数，\(issue)"
+        var queues = parkedQueues
+        let locks = sameFamily ? queuePresetLocks : queues.swap(outgoing: currentQueue, from: mode).locks
+        do {
+            if inputs.isEmpty, let issue = restored.scopedToQueueInputs([]).validationIssue(for: item.mode) {
+                throw ProcessorError.invalidOptions(issue)
+            }
+            _ = try locks.recipes(for: inputs, mode: item.mode, options: restored)
+        } catch {
+            alertMessage = "无法复用参数，\(error.localizedDescription)"
+            showsProcessingHistory = false
             return
         }
         closePreview()
@@ -49,6 +58,8 @@ struct ProcessingHistoryView: View {
                             .lineLimit(1).truncationMode(.middle).help(item.input.path)
                         Text(summary(item)).font(.caption).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
+                        Text(parameters(item)).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
                     Button("在访达中显示") {
@@ -80,6 +91,7 @@ struct ProcessingHistoryView: View {
         .padding(20)
         .frame(width: 690, height: 450)
         .task(id: model.isProcessing) {
+            await model.historyRecoveryTask?.value
             do { records = try await model.historyStore.load() }
             catch { issue = "无法读取历史记录，原文件已保留。" }
         }
@@ -87,7 +99,9 @@ struct ProcessingHistoryView: View {
             Button("清空记录", role: .destructive) {
                 Task {
                     do {
-                        try await model.historyStore.clear()
+                        await model.historyRecoveryTask?.value
+                        guard !model.isProcessing, !model.isCleaningRecoveryArtifacts else { return }
+                        try await model.historyStore.clear(recoveryStore: model.processingSessionStore)
                         records = []
                         issue = nil
                     } catch { issue = "无法清空历史记录，请检查文件权限。" }
@@ -105,5 +119,28 @@ struct ProcessingHistoryView: View {
         let time = item.grouped ? "同组开始至提交 \(duration) 秒" : "耗时 \(duration) 秒"
         let recipe = item.presetName ?? item.mode.title
         return "\(date) · \(recipe) · \(time)"
+    }
+
+    private func parameters(_ item: ProcessingHistoryEntry) -> String {
+        let options = item.options
+        var details = [item.mode.title]
+        if item.mode.performsUpscale {
+            if options.usesGenerativeImageEngine(for: item.mode) {
+                details += ["生成式 4×", "种子 \(options.generativeSeed)"]
+            } else {
+                details.append(options.customModelName ?? options.model.title)
+                details.append(item.mode.expectsImages && options.imageOutputSizing != .scale
+                    ? options.imageOutputSizing.diagnosticSummary : "\(options.scale)×")
+            }
+        }
+        if item.mode.performsInterpolation {
+            let settings = options.interpolationSettings
+            details.append(settings.engine.title)
+            details.append(settings.isSlowMotion ? "\(settings.slowMotionFactor)× 慢动作"
+                : settings.target == .factor ? "\(options.interpolationFactor)× 补帧" : settings.target.title)
+        }
+        if let range = options.videoRange(for: item.input) { details.append(range.displayString()) }
+        details.append(item.output.pathExtension.uppercased())
+        return details.joined(separator: " · ")
     }
 }

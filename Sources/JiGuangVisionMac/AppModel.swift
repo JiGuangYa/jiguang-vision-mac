@@ -248,6 +248,8 @@ final class AppModel: ObservableObject {
     }
     var parkedFailures: [BatchProcessingFailure] = []
     let historyStore: ProcessingHistoryStore
+    var historyRecoveryTask: Task<Void, Never>?
+    @Published var isFinishingQueue = false
     @Published var showsProcessingHistory = false
     let presetStore: ProcessingPresetStore
     @Published var availablePresets: [ProcessingPreset] = []
@@ -368,6 +370,13 @@ final class AppModel: ObservableObject {
         case .session(let session):
             interruptedSession = session
             videoSegmentRecoverySummary = readVideoSegmentRecoverySummary(for: session)
+            if !session.pendingHistory.isEmpty {
+                historyRecoveryTask = Task(priority: .utility) { [weak self, historyStore, ffprobe = toolStatus.ffprobe] in
+                    defer { self?.historyRecoveryTask = nil }
+                    do { try await historyStore.recover(session.pendingHistory, ffprobe: ffprobe) }
+                    catch { self?.alertMessage = "未能补全上次的任务历史，已完成的文件和恢复记录仍然保留。" }
+                }
+            }
         case .corruptFilesArchived(let archive):
             alertMessage = """
             检测到上次任务的恢复记录已损坏，未自动继续，以免错误清理或覆盖文件。

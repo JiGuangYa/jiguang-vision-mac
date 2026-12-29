@@ -215,6 +215,7 @@ extension AppModel {
     }
 
     func dismissInterruptedSession() async {
+        await historyRecoveryTask?.value
         guard let session = interruptedSession else { return }
         let discardingPreparedContinuation = hasPreparedSessionIdentity
         let retainedOutputCount = completedOutputs.count
@@ -391,6 +392,10 @@ extension AppModel {
 
     func prepareForRecoveryTermination() async -> Bool {
         guard isProcessing else { return !continuationSavePending }
+        if isFinishingQueue || runningQueue?.isSealed == true {
+            await processingTask?.value
+            return !continuationSavePending && !recoveryCleanupPending
+        }
         if let activeProgressMailbox { drainProgressUpdates(from: activeProgressMailbox) }
         guard persistActiveProcessingSession(
             failureContext: "无法保存退出恢复点，已取消退出"

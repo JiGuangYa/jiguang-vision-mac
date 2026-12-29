@@ -55,6 +55,7 @@ extension AppModel {
 
     @discardableResult
     func beginProcessing(retry: FailedRetryPlan? = nil, preservingCompletedOutputs: Bool) async -> Bool {
+        await historyRecoveryTask?.value
         let inputs = retry?.inputs ?? selectedFiles
         guard isReadyForProcessing, !inputs.isEmpty else { return false }
         let selectedMode = mode
@@ -192,6 +193,17 @@ extension AppModel {
         processingTask = Task(priority: activeQueuePolicy.priority) { [weak self] in
             guard let self else { return }
             var finishedWithFailures: Bool?
+            // Do not drop the last durable copy of a commit before history
+            // has consumed it. The queue must be sealed even if metadata
+            // loading threw before processQueue took ownership.
+            @MainActor func finishHistory() async {
+                queue.seal()
+                self.isFinishingQueue = true
+                if let issue = await history.finish() {
+                    self.appendLog(issue)
+                    self.alertMessage = issue
+                }
+            }
             do {
                 let sourceSizes = selectedMode.expectsImages
                     ? try await WorkspaceImageMetadata.shared.sourceSizes(for: inputs) : [:]
@@ -230,6 +242,7 @@ extension AppModel {
                     }
                 }
                 self.drainProgressUpdates(from: progressMailbox)
+                await finishHistory()
                 // Batch quality review (#9) receives the complete report here,
                 // before the finished inputs and their queue locks are pruned.
                 self.completedOutputs = Array(Set(existingOutputs + self.completedOutputs + report.outputs)).sorted {
@@ -284,14 +297,16 @@ extension AppModel {
                 finishedWithFailures = !report.failures.isEmpty
                 await self.finishActiveProcessingSession()
             } catch is CancellationError {
-                queue.seal()
                 self.drainProgressUpdates(from: progressMailbox)
+                await finishHistory()
                 await self.applyInterruptedSessionState(terminalStage: "任务已取消")
             } catch ProcessorError.cancelled {
                 self.drainProgressUpdates(from: progressMailbox)
+                await finishHistory()
                 await self.applyInterruptedSessionState(terminalStage: "任务已取消")
             } catch ProcessorError.encoderFallbackDeclined {
                 self.drainProgressUpdates(from: progressMailbox)
+                await finishHistory()
                 self.appendLog("硬件视频编码不可用，用户取消了本次 CPU 编码回退")
                 await self.applyInterruptedSessionState(terminalStage: "任务已取消")
             } catch ProcessorError.recoveryCheckpointFailed(let change, let detail) {
@@ -318,9 +333,11 @@ extension AppModel {
                 // remaining-is-empty cleanup branch until a full snapshot has
                 // replaced the failed journal append. Otherwise a crash during
                 // record cleanup could resurrect the just-committed input.
-                if self.persistActiveProcessingSession(
+                let repaired = self.persistActiveProcessingSession(
                     failureContext: "恢复检查点写入失败，且无法改写包含已发布输出的完整续跑点"
-                ) {
+                )
+                await finishHistory()
+                if repaired {
                     await self.applyInterruptedSessionState(
                         terminalStage: "处理已暂停",
                         failureDetail: safeSummary
@@ -338,6 +355,7 @@ extension AppModel {
                 }
             } catch {
                 self.drainProgressUpdates(from: progressMailbox)
+                await finishHistory()
                 if let processorError = error as? ProcessorError,
                    case .missingTools = processorError {
                     self.refreshTools()
@@ -352,12 +370,9 @@ extension AppModel {
                     failureDetail: safeSummary
                 )
             }
-            if let issue = await history.finish() {
-                self.appendLog(issue)
-                self.alertMessage = issue
-            }
             if self.isPaused { self.processor.resume() }
             self.isProcessing = false
+            self.isFinishingQueue = false
             self.isPaused = false
             self.processingTask = nil
             self.activeProgressMailbox = nil

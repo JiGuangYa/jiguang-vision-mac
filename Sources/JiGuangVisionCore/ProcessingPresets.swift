@@ -199,9 +199,9 @@ public struct ProcessingPresetStore {
     private func readRawFile() throws -> RawFile {
         guard fileManager.fileExists(atPath: fileURL.path) else { return RawFile(entries: [], wasCorrupt: false) }
         let data: Data
-        do { data = try Data(contentsOf: fileURL) }
+        do { data = try QueueLocalFile.read(fileURL, limit: Self.maximumFileBytes) }
+        catch CocoaError.fileReadTooLarge { return RawFile(entries: [], wasCorrupt: true) }
         catch { throw ProcessingPresetError.cannotRead(error.localizedDescription) }
-        guard data.count <= Self.maximumFileBytes else { return RawFile(entries: [], wasCorrupt: true) }
         guard let object = try? JSONSerialization.jsonObject(with: data), let entries = object as? [Any] else {
             return RawFile(entries: [], wasCorrupt: true)
         }
