@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 // Starting, retrying and cancelling runs, and applying their progress.
 extension AppModel {
     func start() {
-        if isRetryingFailedQueue {
+        if isRetryingFailedQueue && !hasPreparedSessionIdentity {
             retryFailed()
             return
         }
@@ -58,6 +58,10 @@ extension AppModel {
         await historyRecoveryTask?.value
         let inputs = retry?.inputs ?? selectedFiles
         guard isReadyForProcessing, !inputs.isEmpty else { return false }
+        if !mode.expectsImages, let invalidVideoRangeInput, inputs.contains(invalidVideoRangeInput) {
+            alertMessage = "请先修正处理范围，或清除无效的区间标记。"
+            return false
+        }
         let selectedMode = mode
         let recipe = queueOptionsWithRoots
         let locks = queuePresetLocks.keeping(inputs)
@@ -102,6 +106,7 @@ extension AppModel {
             do {
                 isCleaningRecoveryArtifacts = true
                 defer { isCleaningRecoveryArtifacts = false }
+                await stopVideoRecoveryCheck()
                 let cleanupFailures = try await recoveryStoreWork {
                     try $0.prepareSessionForResume(resumedSession, preserveVideoCheckpoints: !selectedMode.expectsImages)
                 }
@@ -132,6 +137,7 @@ extension AppModel {
             options: recipe,
             remainingInputs: inputs,
             completedOutputs: existingOutputs,
+            publishedVideoRanges: resumedSession?.publishedVideoRanges ?? [],
             workDirectories: resumedSession?.workDirectories ?? [],
             presetLocks: locks,
             retryPlan: retryContext,
@@ -156,6 +162,7 @@ extension AppModel {
         }
         if resumedSession != nil {
             interruptedSession = nil
+            videoSegmentRecoverySummary = nil
             restoredSessionPendingTakeover = nil
             takeoverPreflightFailed = false
         } else {
@@ -178,6 +185,7 @@ extension AppModel {
         completionNotifier.updateBadge(remaining: completionCounts.remaining)
         beginProcessingActivity()
         live.progress = 0
+        activeVideoSegmentSummary = nil
         live.stage = "准备处理"
         live.stageDetail = inputs.first?.lastPathComponent ?? ""
         live.logLines.removeAll()
@@ -277,26 +285,36 @@ extension AppModel {
                         self.selectedImageResultID = results.first?.id
                     }
                 }
-                self.failedItems = report.failures
-                self.finishProcessingQueue(failures: report.failures)
-                self.live.progress = 1
-                if report.failures.isEmpty {
-                    self.live.stage = hasDeferredInputs ? "重试完成" : "全部完成"
-                    self.live.stageDetail = hasDeferredInputs
-                        ? "还有 \(self.selectedFiles.count) 个素材未参与本次重试，已留在队列中"
-                        : "累计完成 \(self.completedOutputs.count) 个文件"
-                } else if report.outputs.isEmpty {
-                    self.live.stage = "本批文件均未完成"
-                    self.live.stageDetail = "\(report.failedCount) 个失败；可展开原因后只重试失败项"
+                if !selectedMode.expectsImages, report.failures.contains(where: {
+                    !queue.session.publishedRanges(for: $0.input).isEmpty
+                }) {
+                    // Preserve the cursor even across relaunch after a media
+                    // failure. The next retry must skip the committed prefix.
+                    await self.applyInterruptedSessionState(terminalStage: "部分区间未完成",
+                                                            failureDetail: report.failures.first?.message)
+                    self.failedItems = report.failures
                 } else {
-                    self.live.stage = "批量处理完成，部分文件失败"
-                    self.live.stageDetail = "成功 \(report.succeededCount) 个，失败 \(report.failedCount) 个"
+                    self.failedItems = report.failures
+                    self.finishProcessingQueue(failures: report.failures)
+                    self.live.progress = 1
+                    if report.failures.isEmpty {
+                        self.live.stage = hasDeferredInputs ? "重试完成" : "全部完成"
+                        self.live.stageDetail = hasDeferredInputs
+                            ? "还有 \(self.selectedFiles.count) 个素材未参与本次重试，已留在队列中"
+                            : "累计完成 \(self.completedOutputs.count) 个文件"
+                    } else if report.outputs.isEmpty {
+                        self.live.stage = "本批文件均未完成"
+                        self.live.stageDetail = "\(report.failedCount) 个失败；可展开原因后只重试失败项"
+                    } else {
+                        self.live.stage = "批量处理完成，部分文件失败"
+                        self.live.stageDetail = "成功 \(report.succeededCount) 个，失败 \(report.failedCount) 个"
+                    }
+                    self.appendLog("[批量汇总] 尝试 \(report.attemptedCount) 个，成功 \(report.succeededCount) 个，失败 \(report.failedCount) 个")
+                    if !self.preservesSessionForTermination { self.announceTerminalState() }
+                    self.notifyBatchFinished(report.failures.isEmpty ? .succeeded : .failed)
+                    finishedWithFailures = !report.failures.isEmpty
+                    await self.finishActiveProcessingSession()
                 }
-                self.appendLog("[批量汇总] 尝试 \(report.attemptedCount) 个，成功 \(report.succeededCount) 个，失败 \(report.failedCount) 个")
-                if !self.preservesSessionForTermination { self.announceTerminalState() }
-                self.notifyBatchFinished(report.failures.isEmpty ? .succeeded : .failed)
-                finishedWithFailures = !report.failures.isEmpty
-                await self.finishActiveProcessingSession()
             } catch is CancellationError {
                 self.drainProgressUpdates(from: progressMailbox)
                 await finishHistory()
@@ -316,7 +334,8 @@ extension AppModel {
                 // linearized. Fold it into memory before rewriting the full
                 // snapshot so retry can never process that input again.
                 self.applyRecoveryCheckpointChange(change)
-                if case .completed = change {
+                if case .completed(let input, _) = change,
+                   self.activeProcessingSession?.nextVideoRange(for: input) == nil {
                     // Commit succeeded, but the checkpoint error prevented
                     // the normal completedFile event from being emitted.
                     self.completionCounts.receive(ProgressUpdate(fraction: 0, stage: "", kind: .completedFile))
@@ -380,6 +399,7 @@ extension AppModel {
             self.runningQueue = nil
             self.activeQueuePolicy = .standard
             self.startedInputs = []
+            self.activeVideoSegmentSummary = nil
             self.endProcessingActivity()
             // The choice belongs to this batch, however it ended.
             let completionAction = self.completionAction
@@ -540,6 +560,12 @@ extension AppModel {
         var newLogEntries: [String] = []
 
         for update in updates {
+            if let segment = update.videoSegments, let input = update.input, !isRunningSample {
+                let position = update.videoRange.map { "\($0.title) · " } ?? ""
+                activeVideoSegmentSummary = "《\(input.lastPathComponent)》\(position)\(segment.activeSummary)"
+                if update.fraction > live.progress { live.progress = update.fraction }
+            }
+            if update.finishesInput { activeVideoSegmentSummary = nil }
             switch update.kind {
             case .stage:
                 if let sample = update.aiCostSample { aiCalibration.record(sample) }
@@ -550,10 +576,12 @@ extension AppModel {
             case .log:
                 newLogEntries.append("[\(update.stage)] \(update.detail)")
             case .completedFile:
-                completionCounts.receive(update)
-                completionNotifier.updateBadge(remaining: completionCounts.remaining)
+                if update.finishesInput {
+                    completionCounts.receive(update)
+                    completionNotifier.updateBadge(remaining: completionCounts.remaining)
+                }
                 newLogEntries.append("[完成] \(update.detail)")
-                if let input = update.input {
+                if !isRunningSample, let input = update.input {
                     applyRecoveryCheckpointChange(.completed(
                         input: input,
                         output: URL(fileURLWithPath: update.detail)
@@ -564,6 +592,7 @@ extension AppModel {
                 completionNotifier.updateBadge(remaining: completionCounts.remaining)
                 newLogEntries.append("[失败] \(update.detail)")
             case .workingDirectory:
+                guard !isRunningSample else { continue }
                 applyRecoveryCheckpointChange(.workDirectory(
                     URL(fileURLWithPath: update.detail)
                 ))

@@ -28,7 +28,13 @@ extension AppModel {
                 if let workload = await WorkspaceVideoMetadata.shared.workload(
                     for: url, ffprobe: ffprobe, inspectingWith: url == input ? ffmpeg : nil
                 ) {
-                    workloads.append(workload.limited(to: options.videoRange(for: url)))
+                    let ranges = options.videoRanges(for: url)
+                    if ranges.count <= 1 { workloads.append(workload.limited(to: ranges.first)) }
+                    else {
+                        let clips = ranges.map { workload.limited(to: $0) }
+                        workloads.append(VideoWorkload(frameCount: clips.reduce(0) { $0 + $1.frameCount },
+                            width: workload.width, height: workload.height, duration: clips.reduce(0) { $0 + $1.duration }))
+                    }
                 }
             }
             guard !Task.isCancelled else { return }

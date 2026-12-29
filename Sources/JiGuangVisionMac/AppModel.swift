@@ -200,6 +200,9 @@ final class AppModel: ObservableObject {
     @Published var modelInstallDetail = ""
     @Published var interruptedSession: PendingProcessingSession?
     @Published var videoSegmentRecoverySummary: String?
+    @Published var activeVideoSegmentSummary: String?
+    @Published var invalidVideoRangeInput: URL?
+    var videoRecoveryCheck: Task<Void, Never>?
     @Published var takeoverPreflightFailed = false
     @Published var recoveryPersistenceWarning: String?
     @Published var recoveryRecordCleanupWarning: String?
@@ -369,7 +372,7 @@ final class AppModel: ObservableObject {
             break
         case .session(let session):
             interruptedSession = session
-            videoSegmentRecoverySummary = readVideoSegmentRecoverySummary(for: session)
+            refreshVideoRecoverySummary(for: session)
             if !session.pendingHistory.isEmpty {
                 historyRecoveryTask = Task(priority: .utility) { [weak self, historyStore, ffprobe = toolStatus.ffprobe] in
                     defer { self?.historyRecoveryTask = nil }

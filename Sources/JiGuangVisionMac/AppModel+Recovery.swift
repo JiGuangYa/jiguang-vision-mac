@@ -9,20 +9,56 @@ extension AppModel {
         RecoveryCardAction.available(isPrepared: isTaskConfigurationLocked, preflightFailed: takeoverPreflightFailed)
     }
 
-    func readVideoSegmentRecoverySummary(for session: PendingProcessingSession) -> String? {
-        guard !session.mode.expectsImages else { return nil }
-        let inputPaths = Set(session.remainingInputs.map { $0.standardizedFileURL.path })
-        for directory in session.workDirectories {
-            let checkpointURL = VideoSegmentCheckpointStore.fileURL(in: directory)
-            guard let data = try? Data(contentsOf: checkpointURL),
-                  let checkpoint = try? JSONDecoder().decode(VideoSegmentCheckpoint.self, from: data),
-                  inputPaths.contains(checkpoint.signature.input.path), checkpoint.signature.chunkCount > 1 else { continue }
-            let completed = min(checkpoint.completedCount, checkpoint.signature.chunkCount)
-            let percent = Int((Double(completed) / Double(checkpoint.signature.chunkCount) * 100).rounded())
-            let name = session.remainingInputs.first { $0.standardizedFileURL.path == checkpoint.signature.input.path }?.lastPathComponent ?? "视频"
-            return "《\(name)》已完成 \(percent)%，会接着做"
+    func refreshVideoRecoverySummary(for session: PendingProcessingSession) {
+        videoRecoveryCheck?.cancel()
+        videoSegmentRecoverySummary = nil
+        guard !session.mode.expectsImages, !session.remainingInputs.isEmpty else { return }
+        videoSegmentRecoverySummary = "正在核对素材、参数和分段…"
+        videoRecoveryCheck = Task(priority: .utility) { [weak self, tools = toolStatus] in
+            let summary = await MediaProcessor().videoRecoverySummary(for: session, tools: tools)
+            guard !Task.isCancelled, let self, self.interruptedSession?.identifier == session.identifier else { return }
+            self.videoSegmentRecoverySummary = summary
+            self.videoRecoveryCheck = nil
         }
-        return nil
+    }
+
+    func stopVideoRecoveryCheck() async {
+        videoRecoveryCheck?.cancel()
+        await videoRecoveryCheck?.value
+        videoRecoveryCheck = nil
+    }
+
+    func continueInterruptedVideo() {
+        guard !isProcessing, !isCleaningRecoveryArtifacts, !takeoverPreflightFailed,
+              let session = interruptedSession, !session.mode.expectsImages, !session.remainingInputs.isEmpty else { return }
+        if !isTaskConfigurationLocked {
+            guard prepareInterruptedSession(session, action: .restore) else { return }
+        }
+        guard isTaskConfigurationLocked, !selectedFiles.isEmpty else { return }
+        start()
+    }
+
+    func requestClearVideoCaches() {
+        guard let session = interruptedSession, !session.mode.expectsImages, !isProcessing, !isCleaningRecoveryArtifacts else { return }
+        guard dialogs.choose(AppDialog(style: .warning, message: "清理本任务未完成的视频缓存？",
+            detail: "只移除本任务的临时帧和已编码分段。队列、原片和已发布的成品都会保留，未完成区间将从第一段重新计算。",
+            buttons: ["保留缓存", "清理未完成缓存"])) == 1 else { return }
+        performRecoveryAction {
+            await self.stopVideoRecoveryCheck()
+            defer { self.refreshVideoRecoverySummary(for: session) }
+            do {
+                let failures = try await self.recoveryStoreWork { try $0.clearVideoCaches(for: session) }
+                guard failures.isEmpty else {
+                    self.reportRecoveryWorkDirectoryCleanupFailure(failures, context: "缓存被占用或无法安全清理，已保留恢复记录")
+                    return
+                }
+                self.recoveryWorkDirectoryWarning = nil
+                self.live.stageDetail = "已清理未完成缓存，队列和已发布成品仍保留"
+                self.appendLog(self.live.stageDetail)
+            } catch {
+                self.reportRecoveryCleanupFailure("未完成缓存清理失败，已保留恢复记录", error: error)
+            }
+        }
     }
 
     func reportTakeoverPreflightFailure(_ reason: String, path: URL, error: Error? = nil) {
@@ -53,7 +89,8 @@ extension AppModel {
         }
     }
 
-    private func prepareInterruptedSession(_ session: PendingProcessingSession, action: RecoveryCardAction) {
+    @discardableResult
+    private func prepareInterruptedSession(_ session: PendingProcessingSession, action: RecoveryCardAction) -> Bool {
         let mountedVolumes = FileManager.default.mountedVolumeURLs(
             includingResourceValuesForKeys: nil,
             options: []
@@ -69,7 +106,7 @@ extension AppModel {
 
             \(paths)
             """
-            return
+            return false
         }
 
         var remaining: [URL] = []
@@ -89,7 +126,7 @@ extension AppModel {
                 \(input.path)
                 \(error.localizedDescription)
                 """
-                return
+                return false
             }
         }
         var outputs: [URL] = []
@@ -108,7 +145,7 @@ extension AppModel {
                 \(output.path)
                 \(error.localizedDescription)
                 """
-                return
+                return false
             }
         }
 
@@ -119,6 +156,7 @@ extension AppModel {
             options: session.options,
             remainingInputs: remaining,
             completedOutputs: outputs,
+            publishedVideoRanges: session.publishedVideoRanges,
             workDirectories: session.workDirectories,
             presetLocks: session.presetLocks,
             retryPlan: session.retryPlan,
@@ -151,7 +189,7 @@ extension AppModel {
         completedOutputs = outputs
         completedOutputPaths = Set(outputs.map { $0.standardizedFileURL.path })
         interruptedSession = preparedSession
-        videoSegmentRecoverySummary = readVideoSegmentRecoverySummary(for: preparedSession)
+        refreshVideoRecoverySummary(for: preparedSession)
         restoredSessionPendingTakeover = preparedSession
         preservesRecoveredOutputsOnNextStart = !outputs.isEmpty
         failedItems.removeAll()
@@ -172,6 +210,7 @@ extension AppModel {
         }
         if !notices.isEmpty { alertMessage = notices.joined(separator: "\n\n") }
         refreshModelRecommendation()
+        return notices.isEmpty
     }
 
     func requestDismissInterruptedSession() {
@@ -216,6 +255,7 @@ extension AppModel {
 
     func dismissInterruptedSession() async {
         await historyRecoveryTask?.value
+        await stopVideoRecoveryCheck()
         guard let session = interruptedSession else { return }
         let discardingPreparedContinuation = hasPreparedSessionIdentity
         let retainedOutputCount = completedOutputs.count
@@ -361,7 +401,7 @@ extension AppModel {
         continuationSavePending = false
         interruptedSession = session
         activeRetryPlan = session.retryPlan
-        videoSegmentRecoverySummary = readVideoSegmentRecoverySummary(for: session)
+        refreshVideoRecoverySummary(for: session)
         restoredSessionPendingTakeover = session
         selectedFiles = remaining
         queuePresetLocks = session.presetLocks
@@ -392,6 +432,14 @@ extension AppModel {
 
     func prepareForRecoveryTermination() async -> Bool {
         guard isProcessing else { return !continuationSavePending }
+        if isRunningSample {
+            let task = processingTask
+            processor.cancel()
+            task?.cancel()
+            await processor.cancelAndWait()
+            await task?.value
+            return true
+        }
         if isFinishingQueue || runningQueue?.isSealed == true {
             await processingTask?.value
             return !continuationSavePending && !recoveryCleanupPending
