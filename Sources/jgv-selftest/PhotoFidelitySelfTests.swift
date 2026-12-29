@@ -92,6 +92,11 @@ extension SelfTest {
             sanitized.undo()
             check(sanitized.radius == 4 && sanitized.regions == [box] && sanitized.selected == box.id,
                   "异常草稿不生成重复或越界保护框", into: &failures)
+            let fullDraft = (0..<33).map { index in
+                ImageProtectionRectangle(x: Double(index) / 50, y: 0, width: 0.1, height: 0.25)
+            }
+            check(ImageProtectionHistory(regions: fullDraft).regions == Array(fullDraft.prefix(32)),
+                  "载入草稿按顺序保留前 32 个有效且身份独立的区域", into: &failures)
             // Include a short final strip. Each AI row carries its own
             // value so a flipped or re-used conversion buffer cannot pass.
             let bandWidth = 17, bandHeight = 531

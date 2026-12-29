@@ -14,7 +14,11 @@ public struct ImageProtectionHistory: Sendable {
 
     public init(regions: [ImageProtectionRectangle] = [], radius: Int = 4) {
         var ids = Set<UUID>()
-        let valid = Array(regions.lazy.filter { $0.isValid && ids.insert($0.id).inserted }.prefix(32))
+        var valid = [ImageProtectionRectangle]()
+        for box in regions where box.isValid && ids.insert(box.id).inserted {
+            valid.append(box)
+            if valid.count == 32 { break }
+        }
         current = Draft(regions: valid, selected: valid.first?.id,
                         radius: PhotoFidelityProcessor.featherRange.contains(radius) ? radius : 4)
     }
