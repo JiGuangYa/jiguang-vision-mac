@@ -34,7 +34,13 @@ extension AppModel {
         if interruptedSession != nil || continuationSavePending {
             // Recovery must explicitly load the watch recipe before takeover.
             // A manual Start must never apply the foreground settings to it.
-            restoredSessionPendingTakeover = nil
+            if interruptedSession != nil {
+                restoredSessionPendingTakeover = nil
+                // The unprepared recovery card owns this input now. Leaving
+                // it in the foreground would park it in the wrong media
+                // family when the user explicitly restores a video recipe.
+                selectedFiles.removeAll { $0 == input }
+            }
             failure = "监视任务已中断，请先在主窗口恢复或忽略任务。"
         } else if failure != nil {
             // Keep any manually appended items and failures in the real queue.

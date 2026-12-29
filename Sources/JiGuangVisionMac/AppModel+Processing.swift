@@ -167,7 +167,7 @@ extension AppModel {
         recoveryRecordCleanupWarning = nil
         let history = QueueHistoryWriter(store: historyStore, ffprobe: toolStatus.ffprobe)
         let queue = RunningQueue(session: activeProcessingSession!, store: processingSessionStore,
-                                 onCommit: { [store = watchFolder.store] in history.submit($0); store.committed(input: $0.input) })
+                                 onCommit: watchFolder.commitHandler(history))
         activeQueuePolicy = energySaving ? .energySaving : .standard
         runningQueue = queue
         startedInputs = []

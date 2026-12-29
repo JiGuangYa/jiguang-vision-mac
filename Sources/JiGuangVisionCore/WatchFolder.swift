@@ -59,6 +59,7 @@ package struct WatchFolderConfiguration: Codable, Equatable, Sendable {
     package var enabled: Bool
     package var input: URL { source.url }
     package var output: URL { destination.url }
+    fileprivate var sourceVolume: String { source.volume }
     package var options: ProcessingOptions {
         var options = preset.options.withoutPresetExcludedValues
         options.outputDirectory = output
@@ -107,20 +108,39 @@ package struct WatchFolderFile: Codable, Hashable, Sendable {
     private let changedNanos: Int
 
     fileprivate init?(_ url: URL, device: dev_t, volume: String) {
-        let flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY | O_SHLOCK
-        let fd = open(url.path, flags)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
         var info = stat()
-        var byte: UInt8 = 0
-        guard fstat(fd, &info) == 0, info.st_dev == device, info.st_mode & S_IFMT == S_IFREG,
-              info.st_size > 0, read(fd, &byte, 1) == 1 else { return nil }
+        guard lstat(url.path, &info) == 0, info.st_dev == device, info.st_mode & S_IFMT == S_IFREG,
+              info.st_flags & UInt32(SF_DATALESS | UF_HIDDEN) == 0, info.st_size > 0 else { return nil }
         self.url = url
         changed = info.st_ctimespec.tv_sec
         changedNanos = info.st_ctimespec.tv_nsec
-        fingerprint = Fingerprint(volume: volume, inode: info.st_ino,
+        fingerprint = Self.identity(info, volume: volume)
+    }
+
+    private static func identity(_ info: stat, volume: String) -> Fingerprint {
+        Fingerprint(volume: volume, inode: info.st_ino,
             birth: info.st_birthtimespec.tv_sec, birthNanos: info.st_birthtimespec.tv_nsec,
             size: info.st_size, modified: info.st_mtimespec.tv_sec, modifiedNanos: info.st_mtimespec.tv_nsec)
+    }
+
+    // Read only potential candidates, never all previously completed media.
+    // Check the opened descriptor as well as lstat so an intervening rename,
+    // FIFO or symlink substitution cannot pass the admission check.
+    fileprivate func readable(device: dev_t) -> Bool {
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY | O_SHLOCK)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var info = stat()
+        var byte: UInt8 = 0
+        return fstat(fd, &info) == 0 && info.st_dev == device && info.st_mode & S_IFMT == S_IFREG
+            && info.st_flags & UInt32(SF_DATALESS | UF_HIDDEN) == 0
+            && info.st_ctimespec.tv_sec == changed && info.st_ctimespec.tv_nsec == changedNanos
+            && Self.identity(info, volume: fingerprint.volume) == fingerprint && read(fd, &byte, 1) == 1
+    }
+
+    package func stillReady(in configuration: WatchFolderConfiguration) throws -> Bool {
+        let device = try configuration.validate()
+        return fingerprint.volume == configuration.sourceVolume && readable(device: device)
     }
 }
 
@@ -145,8 +165,6 @@ package struct WatchFolderScanner {
     package mutating func scan(_ configuration: WatchFolderConfiguration, store: WatchFolderStore) throws -> WatchFolderFile? {
         guard configuration.enabled else { observations.removeAll(); return nil }
         let device = try configuration.validate()
-        let volume = try configuration.input.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
-        guard let volume else { throw WatchFolderIssue("本地磁盘已断开。") }
         let found = try MediaFileDiscovery.discover(in: [configuration.input], mode: configuration.preset.mode,
                                                     excludingSubtrees: [configuration.output])
         let excluded = try store.exclusions()
@@ -155,10 +173,11 @@ package struct WatchFolderScanner {
         for url in found.files {
             try Task.checkCancellation()
             guard !temporary(url), !url.pathComponents.dropLast().contains(where: Self.generatedDirectory),
+                  let file = WatchFolderFile(url, device: device, volume: configuration.sourceVolume),
+                  !excluded.contains(file.fingerprint),
                   let values = try? url.resourceValues(forKeys: [.isUbiquitousItemKey, .isHiddenKey]),
                   values.isUbiquitousItem != true, values.isHidden != true,
-                  let file = WatchFolderFile(url, device: device, volume: volume),
-                  !excluded.contains(file.fingerprint) else { continue }
+                  file.readable(device: device) else { continue }
             let previous = observations[url]
             let count = previous?.file == file ? min(3, (previous?.count ?? 0) + 1) : 1
             next[url] = (file, count)
@@ -167,8 +186,7 @@ package struct WatchFolderScanner {
         observations = next
         // A single admission per poll keeps a waiting file from changing
         // for minutes behind a long video without another stability check.
-        guard let candidate, try configuration.validate() == device,
-              WatchFolderFile(candidate.url, device: device, volume: volume) == candidate else { return nil }
+        guard let candidate, try candidate.stillReady(in: configuration) else { return nil }
         return candidate
     }
 }

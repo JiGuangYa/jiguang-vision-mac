@@ -19,6 +19,7 @@ final class WatchFolderService: ObservableObject {
     @Published private(set) var configuration: WatchFolderConfiguration?
     @Published private(set) var status = "已停用"
     @Published private(set) var issue: String?
+    @Published private(set) var scanFailed = false
     @Published private(set) var isSaving = false
     @Published private(set) var heldCount = 0
     var enabled: Bool { configuration?.enabled == true }
@@ -74,6 +75,7 @@ final class WatchFolderService: ObservableObject {
         stop()
         configuration = value
         issue = nil
+        scanFailed = false
         startPolling()
     }
 
@@ -111,7 +113,13 @@ final class WatchFolderService: ObservableObject {
                     try Task.checkCancellation()
                     if await self?.ready(file, held: store.heldCount, token: token) == true,
                        let file, try store.reserve(file) {
-                        let accepted = await self?.submit(file, configuration: configuration, token: token)
+                        let valid: Bool
+                        do { valid = try file.stillReady(in: configuration) }
+                        catch {
+                            try store.release(file)
+                            throw error
+                        }
+                        let accepted = valid ? await self?.submit(file, configuration: configuration, token: token) : false
                         if accepted != true { try store.release(file) }
                     }
                 } catch is CancellationError { return }
@@ -126,12 +134,14 @@ final class WatchFolderService: ObservableObject {
 
     private func report(_ error: Error, token: Int) {
         guard generation == token else { return }
+        if !scanFailed { scanFailed = true }
         let detail = "无法扫描，请检查本地记录、磁盘或重新授权目录。\(error.localizedDescription)"
         if status != detail { status = detail }
     }
 
     private func ready(_ file: WatchFolderFile?, held: Int, token: Int) -> Bool {
         guard generation == token, let model else { return false }
+        if scanFailed { scanFailed = false }
         if heldCount != held { heldCount = held }
         let next: String
         if let run {
@@ -157,6 +167,14 @@ final class WatchFolderService: ObservableObject {
         await model.beginWatchFolderRun(file, preset: configuration.preset)
         // A preflight failure is also held for an explicit retry.
         return true
+    }
+
+    func commitHandler(_ history: QueueHistoryWriter) -> @Sendable (ProcessingHistoryEntry) -> Void {
+        let records = configuration == nil ? nil : store
+        return { entry in
+            history.submit(entry)
+            records?.committed(input: entry.input)
+        }
     }
 
     func finished(failure: String?) {

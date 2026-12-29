@@ -9,10 +9,10 @@ struct WatchFolderEntry: View {
         HStack {
             Label("监视文件夹", systemImage: "folder.badge.gearshape")
             Spacer()
-            Text(service.issue != nil ? "需要检查" : (service.enabled ? "已启用" : "已停用"))
+            Text(service.issue != nil || service.scanFailed ? "需要检查" : (service.enabled ? "已启用" : "已停用"))
                 .foregroundStyle(.secondary)
             Button("设置…", action: open)
-                .keyboardShortcut("w", modifiers: [.command, .option])
+                .keyboardShortcut("w", modifiers: [.command, .control])
                 .accessibilityLabel("设置监视文件夹")
                 .accessibilityHint("选择监视目录、处理预设和输出目录，或停止自动处理")
                 .accessibilityIdentifier("settings.watchFolder")
