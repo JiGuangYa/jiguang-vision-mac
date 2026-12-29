@@ -43,18 +43,18 @@ private func require(_ success: Bool, _ detail: @autoclosure () -> String) throw
 private final class QueueObservation: @unchecked Sendable {
     private let lock = NSLock()
     private var maximum = 0
-    private var policyObserved = false
-    private var priorityObserved = false
-    private var utilityQoS = false
+    private var policyObserved = 0
+    private var priorityObserved = 0
+    private var utilityQoS = 0
     private var terminal: [URL] = []
 
     func record(_ update: ProgressUpdate, queue: RunningQueue, policy: QueueExecutionPolicy) {
         lock.withLock {
             maximum = max(maximum, queue.activeInputs.count)
-            if QueueExecutionPolicy.current == policy { policyObserved = true }
             if update.kind == .completedFile, let input = update.input {
-                if Task.currentPriority == policy.priority { priorityObserved = true }
-                if qos_class_self() == QOS_CLASS_UTILITY { utilityQoS = true }
+                if QueueExecutionPolicy.current == policy { policyObserved += 1 }
+                if Task.currentPriority == policy.priority { priorityObserved += 1 }
+                if qos_class_self() == QOS_CLASS_UTILITY { utilityQoS += 1 }
                 terminal.append(input)
             }
         }
@@ -62,8 +62,8 @@ private final class QueueObservation: @unchecked Sendable {
 
     func check(limit: Int, files: [URL]) throws {
         try lock.withLock {
-            try require(maximum == limit && policyObserved && priorityObserved && terminal == files
-                        && (limit > 1 || utilityQoS),
+            try require(maximum == limit && policyObserved == files.count && priorityObserved == files.count
+                        && terminal == files && (limit > 1 || utilityQoS == files.count),
                         "调度错误，并发 \(maximum)，策略 \(policyObserved)，优先级 \(priorityObserved)，低优先级线程 \(utilityQoS)，终态 \(terminal.count)")
         }
     }
