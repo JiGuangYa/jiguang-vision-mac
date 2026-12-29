@@ -223,6 +223,10 @@ extension AppModel {
                     return result.files.filter { existing.insert($0.standardizedFileURL).inserted }
                 }
                 guard let self, isCurrent(self) else { return }
+                guard !self.isTaskConfigurationFrozen, !self.isWaitingForTermination else {
+                    self.cancelFileScan(resetStatus: false)
+                    return
+                }
                 var filesToAdd = newFiles(self)
                 var joinsRunningBatch = false
                 if self.isProcessing, !filesToAdd.isEmpty {
@@ -336,8 +340,7 @@ extension AppModel {
         }
         let added = try runningQueue.append(inputs).added
         activeProcessingSession = runningQueue.session
-        completionCounts.changeTotal(by: added.count)
-        completionNotifier.updateBadge(remaining: completionCounts.remaining)
+        updateQueueTotal(by: added.count)
         return added
     }
 

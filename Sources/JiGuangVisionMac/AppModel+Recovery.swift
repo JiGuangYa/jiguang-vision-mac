@@ -301,6 +301,9 @@ extension AppModel {
         terminalStage: String,
         failureDetail: String? = nil
     ) async {
+        // An in-flight scan must never append to the frozen continuation
+        // after a cancellation, even if its directory walk finishes late.
+        if isScanningFiles { cancelFileScan(resetStatus: false) }
         guard let session = activeProcessingSession else {
             finishProcessingQueue()
             preservesRecoveredOutputsOnNextStart = false

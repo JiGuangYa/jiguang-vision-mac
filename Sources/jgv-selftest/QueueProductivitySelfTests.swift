@@ -33,8 +33,14 @@ extension SelfTest {
                   "未使用全局配方不阻塞，实际使用非法配方则拒绝", into: &failures)
             let state = MediaQueueState(files: files, browsingURL: b, locks: locks)
             let retry = FailedRetryPlan(queue: state, failures: [.init(input: a, message: "失败")], mode: .imageUpscale)
+            let retrySession = PendingProcessingSession(mode: .imageUpscale, options: normal, remainingInputs: [a],
+                                                        presetLocks: locks, retryPlan: retry)
+            var resumed = try JSONDecoder().decode(PendingProcessingSession.self, from: JSONEncoder().encode(retrySession))
+            check(resumed.retryPlan == retry && resumed.retryPlan?.remainingQueue(after: []).locks[b] == locks[b]
+                  && resumed.appendPendingInputs([b, c, d]).isEmpty && resumed.remainingInputs == [a],
+                  "重试恢复保留延后素材与配方，防止重复追加", into: &failures)
             let session = PendingProcessingSession(mode: .imageUpscale, options: normal, remainingInputs: files,
-                                                   presetLocks: locks, retryPlan: retry)
+                                                   presetLocks: locks)
             let store = ProcessingSessionStore(fileURL: root.appendingPathComponent("pending.json"))
             try store.save(session)
             let queue = RunningQueue(session: session, store: store)
@@ -54,9 +60,8 @@ extension SelfTest {
             try queue.record(.completed(input: a, output: root.appendingPathComponent("done.png")))
             try store.save(queue.session)
             let saved = try store.load()
-            check(saved?.remainingInputs == [d, b, c] && saved?.presetLocks[a] == nil && saved?.retryPlan == retry
-                  && saved?.retryPlan?.remainingQueue(after: []).locks[b] == locks[b],
-                  "合并日志保留重试范围外的锁，不复活已提交项", into: &failures)
+            check(saved?.remainingInputs == [d, b, c] && saved?.presetLocks[a] == nil && saved?.presetLocks[d] == locks[d],
+                  "合并日志保留未完成的锁，不复活已提交项", into: &failures)
             try store.clear()
             check((try? queue.assign(nil, to: [d])) == nil && queue.session.presetLocks[d] == locks[d],
                   "日志写失败不发布配方变更", into: &failures)
@@ -74,6 +79,11 @@ extension SelfTest {
             let prefs = SavedAppSettings(mode: .imageUpscale, options: normal, showsMenuBarProgress: true, energySaving: true)
             check(try JSONDecoder().decode(SavedAppSettings.self, from: JSONEncoder().encode(prefs)) == prefs,
                   "菜单栏和节能开关往返", into: &failures)
+            let backend = InMemorySettingsBackend()
+            let settings = AppSettingsStore(backend: backend, key: "test", legacyKey: nil)
+            settings.save(prefs)
+            check(AppSettingsStore(backend: backend, key: "test", legacyKey: nil).load() == prefs,
+                  "低打扰和菜单栏开关写入隔离设置库并跨实例恢复", into: &failures)
             let policy = QueueExecutionPolicy.energySaving
             let limit = await policy.run { await Task { QueueExecutionPolicy.current.concurrency(8) }.value }
             check(limit == 1 && policy.priority == .utility && QueueExecutionPolicy.current.concurrency(8) == 8,

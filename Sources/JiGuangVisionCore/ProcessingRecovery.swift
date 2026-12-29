@@ -30,6 +30,11 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
     @discardableResult
     public mutating func appendPendingInputs(_ inputs: [URL]) -> [URL] {
         var known = Set(pendingInputs.map { $0.standardizedFileURL.path })
+        // A resumed retry displays just its remaining work. Its deferred
+        // inputs still belong to the original queue and must not join twice.
+        if let retryPlan, !retryPlan.coversQueue {
+            known.formUnion(retryPlan.remainingQueue(after: []).files.map { $0.standardizedFileURL.path })
+        }
         let additions = inputs.compactMap { input -> URL? in
             let normalized = input.standardizedFileURL
             guard known.insert(normalized.path).inserted else { return nil }

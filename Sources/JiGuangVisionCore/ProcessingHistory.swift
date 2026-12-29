@@ -49,7 +49,9 @@ public struct ProcessingHistoryEntry: Codable, Equatable, Sendable, Identifiable
                 result.imageProtectionSelections.removeAll { $0.input.standardizedFileURL == input.standardizedFileURL }
                 result.imageProtectionSelections += options.imageProtectionSelections
             } else {
-                result.setVideoRange(options.videoRange(for: input), for: input)
+                result.videoRangeSelections.removeAll { $0.input.standardizedFileURL == input.standardizedFileURL }
+                result.videoRangeSelections += options.videoRangeSelections
+                result.videoRangeSelections = Array(result.videoRangeSelections.suffix(ProcessingOptions.maximumVideoRangeSelections))
             }
         }
         return result

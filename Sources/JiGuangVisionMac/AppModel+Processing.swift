@@ -352,6 +352,7 @@ extension AppModel {
                 self.appendLog(issue)
                 self.alertMessage = issue
             }
+            if self.isPaused { self.processor.resume() }
             self.isProcessing = false
             self.isPaused = false
             self.processingTask = nil
@@ -468,8 +469,16 @@ extension AppModel {
         if pendingCompletionAction != .none { pendingCompletionAction = .none }
     }
 
+    func updateQueueTotal(by count: Int) {
+        guard count != 0 else { return }
+        let completedShare = live.progress * Double(completionCounts.total)
+        completionCounts.changeTotal(by: count)
+        completionNotifier.updateBadge(remaining: completionCounts.remaining)
+        live.progress = min(1, completedShare / Double(max(1, completionCounts.total)))
+    }
+
     func togglePause() {
-        guard isProcessing else { return }
+        guard isProcessing, runningQueue?.isSealed != true, processingTask?.isCancelled != true else { return }
         isPaused.toggle()
         runningQueue?.setTimingPaused(isPaused)
         if isPaused {
@@ -533,6 +542,11 @@ extension AppModel {
                     URL(fileURLWithPath: update.detail)
                 ))
             }
+        }
+        if completionCounts.total > 0 {
+            let done = completionCounts.completed + completionCounts.failed
+            let floor = Double(done) / Double(completionCounts.total)
+            if floor > live.progress { live.progress = floor }
         }
         appendLogs(newLogEntries)
         if recoverySnapshotNeedsRewrite {

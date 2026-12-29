@@ -63,6 +63,8 @@ extension AppModel {
         if isProcessing {
             guard let runningQueue else { return }
             do {
+                _ = try processor.preflightQueue(inputs: items, locks: locks, mode: mode,
+                                                 options: runningQueue.session.options)
                 try runningQueue.assign(preset, to: items)
                 activeProcessingSession = runningQueue.session
             } catch {
@@ -100,8 +102,7 @@ extension AppModel {
                 return
             }
             activeProcessingSession = runningQueue.session
-            completionCounts.changeTotal(by: -chosen.count)
-            completionNotifier.updateBadge(remaining: completionCounts.remaining)
+            updateQueueTotal(by: -chosen.count)
         } else {
             guard !isScanningFiles, allowTaskConfigurationEditing() else { return }
         }
