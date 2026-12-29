@@ -14,6 +14,8 @@ extension SelfTest {
             let input = root.appendingPathComponent("透明 100%.png")
             try writeOutputFormatFixture(to: input, transparent: true, p3: true)
             try checkSystemQualityExtremes(in: root, into: &failures)
+            try await checkEncodingFailures(input, root: root, into: &failures)
+            try checkAlphaCorners(into: &failures)
             for compression in TIFFCompression.allCases {
                 let recipe = ProcessingOptions(imageOutputFormat: .tiff, imageCompression: .init(tiff: compression))
                 let output = try await MediaProcessor().encodeImageOutput(
@@ -51,6 +53,17 @@ extension SelfTest {
                     check(try encoded.format == format && encoded.sourceHasTransparentPixels == true
                           && ImageOutputEncoder.hasTransparentPixels(at: encoded.url),
                           "\(format.title) 在质量端点及无损模式保留透明像素，路径含百分号", into: &failures)
+                    let damaged = root.appendingPathComponent("损坏.\(format.fileExtension)")
+                    var damagedBytes = try Data(contentsOf: encoded.url)
+                    if format == .webp {
+                        damagedBytes[20] |= 2 // Reserved for animation; pixels still decode as a single frame.
+                    } else {
+                        damagedBytes.removeLast(damagedBytes.count / 2)
+                    }
+                    try damagedBytes.write(to: damaged)
+                    check((try? ImageOutputEncoder.validateEncoded(
+                        damaged, expectedWidth: 64, expectedHeight: 48, expectsAlpha: true
+                    )) == nil, "\(format.title) 拒绝与静态图不符的头或损坏的像素流", into: &failures)
                     if format == .webp {
                         let data = try Data(contentsOf: encoded.url)
                         let truncated = root.appendingPathComponent("short.webp")
@@ -89,6 +102,13 @@ extension SelfTest {
                   "旧 \(preset.title) 档 JPEG 和 JPEG XL 参数不变", into: &failures)
         }
         let values = (60...100).map { ImageCompression(qualityPercent: $0).jpegXLDistance(.high) }
+        let highest = ImageCompression(qualityPercent: 100)
+        check(highest.fractionalQuality(.high, format: .avif) == 0.999
+              && highest.fractionalQuality(.high, format: .heic) == 1
+              && highest.fractionalQuality(.high, format: .jpeg) == 1
+              && ImageCompression(qualityPercent: 99).fractionalQuality(.high, format: .avif) == 0.99
+              && ImageCompression().fractionalQuality(.high, format: .avif) == 0.9,
+              "仅 AVIF 的 100 档避开 ImageIO 无法写入的精确 1.0", into: &failures)
         check(zip(values, values.dropFirst()).allSatisfy { $0 > $1 && $1 > 0 }
               && ImageCompression(lossless: true).jpegXLDistance(.high) == 0,
               "JPEG XL 全部 41 个档位单调，只有无损开关使用零距离", into: &failures)
@@ -188,5 +208,66 @@ extension SelfTest {
                                   provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
         else { throw ProcessorError.invalidMedia("无法构造 16 位透明度夹具") }
         check(try ImageOutputEncoder.containsTransparentPixels(image), "65534 的 alpha 不得降成不透明", into: &failures)
+    }
+
+    private static func checkEncodingFailures(_ input: URL, root: URL, into failures: inout [String]) async throws {
+        let shallow = root.appendingPathComponent("8-bit.tif")
+        try writeOutputFormatFixture(to: shallow, transparent: false, type: "public.tiff")
+        check((try? ImageOutputEncoder.validateEncoded(shallow, expectedWidth: 64, expectedHeight: 48,
+                                                       expectsAlpha: false)) == nil,
+              "拒绝声称 16 位的 8 位 TIFF", into: &failures)
+        let lowSpace = MediaProcessor(runner: ProcessRunner(), generativeProcessor: GenerativeImageProcessor(),
+                                      faithfulInferenceConcurrencyOverride: nil, availableSpaceOverride: { _ in 0 })
+        for format in [ImageOutputFormat.webp, .jpegXL, .tiff] {
+            let recipe = ProcessingOptions(imageOutputFormat: format)
+            let disguised = root.appendingPathComponent("伪装.\(format.fileExtension)")
+            try FileManager.default.copyItem(at: input, to: disguised)
+            check((try? ImageOutputEncoder.validateEncoded(disguised, expectedWidth: 64, expectedHeight: 48,
+                                                           expectsAlpha: true)) == nil,
+                  "\(format.title) 拒绝伪装后缀的 PNG", into: &failures)
+            let before = try FileManager.default.contentsOfDirectory(atPath: root.path).sorted()
+            do {
+                _ = try await lowSpace.encodeImageOutput(input, in: root, options: recipe, expectedWidth: 64,
+                    expectedHeight: 48, input: input, ffmpeg: nil, progress: { _ in })
+                check(false, "空间不足时不得生成 \(format.title)", into: &failures)
+            } catch ProcessorError.insufficientSpace {
+                check(true, "在分配像素和调用编码器之前拦截 \(format.title) 空间不足", into: &failures)
+            }
+            if format.usesFFmpeg {
+                do {
+                    _ = try await MediaProcessor().encodeImageOutput(input, in: root, options: recipe, expectedWidth: 64,
+                        expectedHeight: 48, input: input, ffmpeg: URL(fileURLWithPath: "/usr/bin/true"), progress: { _ in })
+                    check(false, "没有生成 \(format.title) 不得视作成功", into: &failures)
+                } catch ProcessorError.outputValidationFailed {
+                    check(true, "\(format.title) 拒绝退出码为零但未写文件的工具", into: &failures)
+                }
+            }
+            check(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted() == before,
+                  "\(format.title) 错误路径没有遗留临时配置文件或成品", into: &failures)
+        }
+        let raw = ProcessingOptions(imageOutputFormat: .tiff, imageCompression: .init(tiff: .none))
+        check(ImageOutputSizeEstimate(sourceWidth: 16_384, sourceHeight: 16_384, options: raw) == nil,
+              "不对超过普通 TIFF 偏移容量的无压缩目标报出乐观估算", into: &failures)
+    }
+
+    private static func checkAlphaCorners(into failures: inout [String]) throws {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { throw ProcessorError.invalidMedia("缺少 sRGB") }
+        for (depth, first, order) in [(8, true, CGBitmapInfo.byteOrder32Little), (8, false, .byteOrder32Big),
+                                      (16, true, .byteOrder16Big), (16, false, .byteOrder16Little)] {
+            let bytes = depth / 8, stride = 16 * bytes + 8
+            let offset = first != (order == .byteOrder32Little) ? 0 : 3 * bytes
+            for (x, y) in [(0, 0), (3, 0), (0, 2), (3, 2)] {
+                var data = Data(repeating: 255, count: stride * 3)
+                data[y * stride + x * 4 * bytes + offset] = 254
+                let alpha: CGImageAlphaInfo = first ? .first : .last
+                guard let provider = CGDataProvider(data: data as CFData),
+                      let image = CGImage(width: 4, height: 3, bitsPerComponent: depth, bitsPerPixel: depth * 4,
+                          bytesPerRow: stride, space: space, bitmapInfo: [order, .init(rawValue: alpha.rawValue)],
+                          provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+                else { throw ProcessorError.invalidMedia("无法生成带行间距的 alpha 夹具") }
+                check(try ImageOutputEncoder.containsTransparentPixels(image),
+                      "\(depth) 位 \(first ? "前置" : "后置") alpha 单点位于 (\(x),\(y)) 仍可检出", into: &failures)
+            }
+        }
     }
 }

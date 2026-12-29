@@ -37,7 +37,7 @@ public struct ImageCompression: Codable, Equatable, Sendable {
 
     public func percent(_ preset: ImageOutputQuality) -> Int { qualityPercent ?? preset.percent }
 
-    func fractionalQuality(_ preset: ImageOutputQuality, format: ImageOutputFormat) -> Double {
+    package func fractionalQuality(_ preset: ImageOutputQuality, format: ImageOutputFormat) -> Double {
         // ImageIO rejects AVIF at exactly 1.0 for both RGB and RGBA. Stay
         // in its highest lossy quantizer band without requesting that mode.
         if format == .avif, qualityPercent == 100 { return 0.999 }
@@ -61,6 +61,17 @@ public struct ImageCompression: Codable, Equatable, Sendable {
         if format != .tiff && tiff != .lzw { return "TIFF 压缩方式仅适用于 TIFF 静态图片" }
         return nil
     }
+
+    func dimensionIssue(for format: ImageOutputFormat, width: Int, height: Int) -> String? {
+        guard width > 0, height > 0 else { return "无法确定成品的像素尺寸" }
+        if format == .webp, max(width, height) > Self.webPMaximumDimension {
+            return "WebP 每边最多 16383 像素，请减小输出尺寸或改选 PNG"
+        }
+        if format == .tiff, tiff == .none, width > Int(UInt32.max) / 6 / height {
+            return "未压缩的 16 位 TIFF 超出 4 GB 文件限制，请减小输出尺寸或选择压缩方式"
+        }
+        return nil
+    }
 }
 
 public extension ProcessingOptions {
@@ -75,8 +86,7 @@ public extension ProcessingOptions {
         } else {
             requiredEdge = imageOutputSizing.customPixels ?? 0
         }
-        return requiredEdge > ImageCompression.webPMaximumDimension
-            ? "WebP 每边最多 16383 像素，请减小输出尺寸或改选 PNG" : nil
+        return requiredEdge > 0 ? imageCompression.dimensionIssue(for: .webp, width: requiredEdge, height: 1) : nil
     }
 
     /// A format chosen in the inspector or overriding a preset should not
@@ -86,5 +96,36 @@ public extension ProcessingOptions {
         if !format.supportsLosslessOption { imageCompression.lossless = false }
         if !format.isLossy { imageCompression.qualityPercent = nil }
         if format != .tiff { imageCompression.tiff = .lzw }
+    }
+}
+
+extension MediaProcessor {
+    /// The queue budgets four bytes per final pixel. Check the remaining
+    /// space again at the encoder, after any staged rasters are on disk.
+    /// LZW can expand an incompressible stream to 12 bits per input byte.
+    func checkImageEncodingSpace(
+        in directory: URL, width: Int, height: Int, options: ProcessingOptions, retagJPEGXL: Bool
+    ) throws {
+        let format = options.imageOutputFormat
+        if let issue = options.imageCompression.dimensionIssue(for: format, width: width, height: height) {
+            throw ProcessorError.invalidOptions(issue)
+        }
+        let count: Int64
+        switch format {
+        case .tiff: count = options.imageCompression.tiff == .lzw ? 13 : 9
+        case .webp: count = 10 // VP8L can use up to 39 bits per pixel. Two RIFF files coexist.
+        case .jpegXL: count = retagJPEGXL ? 10 : 5
+        default: return
+        }
+        let (pixels, overflow) = Int64(width).multipliedReportingOverflow(by: Int64(height))
+        let margin: Int64 = 16 << 20
+        guard !overflow, pixels <= (Int64.max - margin) / count else {
+            throw ProcessorError.invalidOptions("成品像素过多，请减小输出尺寸")
+        }
+        let required = pixels * count + margin
+        let available = availableSpace(at: directory)
+        if required > available {
+            throw ProcessorError.insufficientSpace(requiredGB: Double(required) / 1e9, availableGB: Double(available) / 1e9)
+        }
     }
 }

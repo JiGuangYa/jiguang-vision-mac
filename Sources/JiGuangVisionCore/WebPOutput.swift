@@ -12,9 +12,9 @@ enum WebPOutput {
         _ url: URL, width: Int, height: Int, hasAlpha: Bool, lossless: Bool, space: CGColorSpace,
         capture: ImageMetadata.Capture?, preserveLocation: Bool, check: () throws -> Void
     ) throws {
-        let bytes = try Data(contentsOf: url, options: .mappedIfSafe)
-        let frame = try payload(bytes)
-        guard lossless == frame.lossless else { throw malformed }
+        let bytes = try contents(url)
+        let frame = try payload(bytes, width: width, height: height)
+        guard lossless == frame.lossless, !hasAlpha || frame.alpha else { throw malformed }
         guard let icc = space.copyICCData() as Data?, !icc.isEmpty else {
             throw ProcessorError.outputValidationFailed("无法嵌入 WebP 色彩配置")
         }
@@ -33,8 +33,8 @@ enum WebPOutput {
         let size = 4 + header.count + frame.range.count + tags.count
         guard size <= UInt32.max else { throw malformed }
         let temp = url.appendingPathExtension("tmp")
-        defer { try? FileManager.default.removeItem(at: temp) }
         try (Data("RIFF".utf8) + little(size) + Data("WEBP".utf8) + header).write(to: temp, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: temp) }
         let file = try FileHandle(forWritingTo: temp)
         defer { try? file.close() }
         try file.seekToEnd()
@@ -48,40 +48,74 @@ enum WebPOutput {
         _ = try FileManager.default.replaceItemAt(url, withItemAt: temp)
     }
 
-    static func validate(_ url: URL) throws {
-        _ = try payload(Data(contentsOf: url, options: .mappedIfSafe))
+    static func validate(_ url: URL, width: Int, height: Int) throws {
+        _ = try payload(contents(url), width: width, height: height)
     }
 
-    private static func payload(_ bytes: Data) throws -> (range: Range<Int>, lossless: Bool, alpha: Bool) {
+    private static func contents(_ url: URL) throws -> Data {
+        let info = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        guard info.isRegularFile == true, let size = info.fileSize, size <= Int(UInt32.max) + 8 else { throw malformed }
+        return try Data(contentsOf: url, options: .mappedIfSafe)
+    }
+
+    private static func payload(
+        _ bytes: Data, width: Int, height: Int
+    ) throws -> (range: Range<Int>, lossless: Bool, alpha: Bool) {
         guard bytes.count >= 20, bytes.starts(with: "RIFF".utf8),
               bytes[8..<12].elementsEqual("WEBP".utf8),
+              (1...ImageCompression.webPMaximumDimension).contains(width),
+              (1...ImageCompression.webPMaximumDimension).contains(height),
               bytes.count == 8 + word(bytes, at: 4, littleEndian: true) else { throw malformed }
         var start = 12
         var alpha: Range<Int>?
         var frame: Range<Int>?
+        var flags: UInt8?
+        var found: UInt8 = 0
         var lossless = false
         while start < bytes.count {
+            try Task.checkCancellation()
             guard start <= bytes.count - 8 else { throw malformed }
             let length = word(bytes, at: start + 4, littleEndian: true)
-            let end = start + 8 + length + length % 2
-            guard end <= bytes.count else { throw malformed }
+            let body = start + 8, end = body + length + length % 2
+            guard length > 0, end <= bytes.count, length.isMultiple(of: 2) || bytes[end - 1] == 0 else { throw malformed }
             let type = String(decoding: bytes[start..<(start + 4)], as: UTF8.self)
             switch type {
-            case "VP8X", "ICCP", "EXIF", "XMP ": break
+            case "VP8X":
+                guard start == 12, length == 10, bytes[body] & 0xc3 == 0,
+                      bytes[(body + 1)..<(body + 4)].allSatisfy({ $0 == 0 }),
+                      bytes[(body + 4)..<(body + 7)].elementsEqual(little(width - 1, count: 3)),
+                      bytes[(body + 7)..<end].elementsEqual(little(height - 1, count: 3)) else { throw malformed }
+                flags = bytes[body]
+            case "ICCP", "EXIF", "XMP ":
+                let bit: UInt8 = type == "ICCP" ? 0x20 : type == "EXIF" ? 0x08 : 0x04
+                guard flags != nil, found & bit == 0, (type == "ICCP") == (frame == nil) else { throw malformed }
+                found |= bit
             case "ALPH":
-                guard alpha == nil, frame == nil else { throw malformed }
+                guard flags != nil, alpha == nil, frame == nil else { throw malformed }
+                found |= 0x10
                 alpha = start..<end
             case "VP8 ", "VP8L":
                 lossless = type == "VP8L"
                 guard frame == nil, length >= 5,
                       alpha == nil || (!lossless && alpha?.upperBound == start) else { throw malformed }
+                if lossless {
+                    let header = word(bytes, at: body + 1, littleEndian: true)
+                    guard bytes[body] == 0x2f, header >> 29 == 0,
+                          (header & 0x3fff) + 1 == width, ((header >> 14) & 0x3fff) + 1 == height else { throw malformed }
+                    if header & (1 << 28) != 0 { found |= 0x10 }
+                } else {
+                    guard length >= 10, bytes[body] & 1 == 0,
+                          bytes[(body + 3)..<(body + 6)].elementsEqual([0x9d, 0x01, 0x2a]) else { throw malformed }
+                    let dimensions = word(bytes, at: body + 6, littleEndian: true)
+                    guard dimensions & 0x3fff == width, (dimensions >> 16) & 0x3fff == height else { throw malformed }
+                }
                 frame = (alpha?.lowerBound ?? start)..<end
             default: throw malformed // No animations or unknown pixel layouts.
             }
             start = end
         }
-        guard let frame else { throw malformed }
-        return (frame, lossless, alpha != nil)
+        guard let frame, flags == nil || flags == found else { throw malformed }
+        return (frame, lossless, found & 0x10 != 0)
     }
 
     /// Use ImageIO's own PNG metadata writer for the EXIF TIFF block and

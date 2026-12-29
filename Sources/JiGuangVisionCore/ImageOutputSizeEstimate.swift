@@ -24,7 +24,7 @@ public struct ImageOutputSizeEstimate: Equatable, Sendable {
         guard (1...4).contains(scale) else { return nil }
         let plan = ImageTargetPlan.plan(sourceWidth: sourceWidth, sourceHeight: sourceHeight, sizing: sizing, scale: scale)
         guard !plan.outputLimitExceeded, plan.finalWidth > 0, plan.finalHeight > 0,
-              !(format == .webp && max(plan.finalWidth, plan.finalHeight) > ImageCompression.webPMaximumDimension) else { return nil }
+              compression.dimensionIssue(for: format, width: plan.finalWidth, height: plan.finalHeight) == nil else { return nil }
         width = plan.finalWidth
         height = plan.finalHeight
         let perPixel: ClosedRange<Double>

@@ -109,6 +109,9 @@ extension MediaProcessor {
                 guard !plan.outputLimitExceeded else {
                     throw ProcessorError.invalidMedia("目标图片尺寸超出限制（\(ImageTargetPlan.outputLimitText)）")
                 }
+                if let issue = options.imageCompression.dimensionIssue(
+                    for: options.imageOutputFormat, width: plan.finalWidth, height: plan.finalHeight
+                ) { throw ProcessorError.invalidOptions(issue) }
                 let identifier = String(format: "%08d", index)
                 let isolated = FaithfulEngineFailureMemory.shared.contains(input)
                 let itemDirectory = isolated ? isolatedDirectory : preparedDirectory
@@ -668,6 +671,9 @@ extension MediaProcessor {
         guard !plan.outputLimitExceeded else {
             throw ProcessorError.invalidMedia("目标图片尺寸超出限制（\(ImageTargetPlan.outputLimitText)）")
         }
+        if let issue = options.imageCompression.dimensionIssue(
+            for: options.imageOutputFormat, width: plan.finalWidth, height: plan.finalHeight
+        ) { throw ProcessorError.invalidOptions(issue) }
         let output = outputDirectory.appendingPathComponent(outputBaseName(for: input, mode: .imageUpscale, options: options, width: plan.finalWidth, height: plan.finalHeight, date: processingDate))
             .appendingPathExtension(options.imageOutputFormat.fileExtension)
         let preparedInput: URL
@@ -905,6 +911,8 @@ extension MediaProcessor {
         }
         let selected = features?.workingColorSpace ?? ImageMetadata.workingColorSpace(at: input, preference: options.imageColorSpace)
         let outputSpace = options.imageColorSpace == .sRGB || selected.name != CGColorSpace.sRGB ? selected : nil
+        try checkImageEncodingSpace(in: workDirectory, width: expectedWidth, height: expectedHeight,
+                                    options: options, retagJPEGXL: selected.name != CGColorSpace.sRGB)
         if options.imageOutputFormat == .jpegXL && options.preserveMetadata {
             progress(ProgressUpdate(fraction: 0.994, stage: "拍摄信息", detail: "JPEG XL 格式暂不写入拍摄信息，需要保留时请改选 HEIC、JPEG 或 TIFF。", kind: .log, input: input))
         }
@@ -914,9 +922,10 @@ extension MediaProcessor {
             // VOSR keeps its source RGB space. Convert narrow non-sRGB images
             // before the lossy encoder attaches an sRGB tag.
             var encodingInput = stagedPNG
+            defer { if encodingInput != stagedPNG { try? FileManager.default.removeItem(at: encodingInput) } }
             if options.imageOutputFormat.isLossy, options.imageEngine == .generative, outputSpace == nil,
                ImageQualityAuditor.hasNonSRGBColorProfile(at: stagedPNG) {
-                encodingInput = workDirectory.appendingPathComponent("srgb-generated.png")
+                encodingInput = workDirectory.appendingPathComponent("srgb-\(UUID().uuidString).png")
                 try ImageQualityAuditor.writeOrientationNormalizedPNG(from: stagedPNG, to: encodingInput)
             }
             try checkCancellation()
@@ -935,6 +944,12 @@ extension MediaProcessor {
                     compression: options.imageCompression
                 )
             }
+            // A JPEG transparency fallback can publish the normalized PNG itself.
+            if result.url == encodingInput { encodingInput = stagedPNG }
+            var valid = false
+            defer {
+                if !valid, result.url != stagedPNG { try? FileManager.default.removeItem(at: result.url) }
+            }
             PhotoPerformance.record("encode", since: encodeStart)
             try checkCancellation()
             if options.imageOutputFormat != .png {
@@ -945,6 +960,7 @@ extension MediaProcessor {
                 )
                 PhotoPerformance.record("validate", since: validateStart)
             }
+            valid = true
             return result
         }
         // CLI interruption cancels the parent Task. Forward that signal to

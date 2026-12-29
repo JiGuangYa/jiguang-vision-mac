@@ -222,15 +222,17 @@ public enum ImageOutputEncoder {
         defer { if reclaim > 0 { _ = malloc_zone_pressure_relief(nil, reclaim) } }
         try autoreleasepool {
             let ext = url.pathExtension.lowercased()
-            let expectedFormat = ext == "jpeg" ? .jpeg : ImageOutputFormat.allCases.first { $0.fileExtension == ext }
+            let expectedFormat = ext == "jpeg" ? .jpeg : ext == "tiff" ? .tiff
+                : ImageOutputFormat.allCases.first { $0.fileExtension == ext }
             if expectedFormat == .jpeg || expectedFormat == .heic || expectedFormat == .avif {
                 try verifyContainer(url, isHEIF: expectedFormat != .jpeg)
             } else if expectedFormat == .webp {
-                try WebPOutput.validate(url)
+                try WebPOutput.validate(url, width: expectedWidth, height: expectedHeight)
             } else if expectedFormat == .png && !checkedPNG {
                 _ = try StagedPNG.validate(url, checkCancellation: { try Task.checkCancellation() })
             }
-            let (source, image) = try decodedImage(at: url)
+            let (source, image) = try decodedImage(at: url, expectedFormat: expectedFormat,
+                                                   width: expectedWidth, height: expectedHeight)
             defer { CGImageSourceRemoveCacheAtIndex(source, CGImageSourceGetPrimaryImageIndex(source)) }
             if (expectedFormat == .jpeg || expectedFormat == .heic),
                image.width > 0, image.height > 0, image.width <= Int.max / 4 / image.height,
@@ -414,13 +416,34 @@ public enum ImageOutputEncoder {
         guard media, metadata else { throw corrupt }
     }
 
-    private static func decodedImage(at url: URL) throws -> (CGImageSource, CGImage) {
+    private static func decodedImage(
+        at url: URL, expectedFormat: ImageOutputFormat? = nil, width: Int? = nil, height: Int? = nil
+    ) throws -> (CGImageSource, CGImage) {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
             throw ProcessorError.outputValidationFailed("无法完整读取编码图片")
         }
         // Use the HEIF primary item even when index zero is an auxiliary
         // image. Decode all its pixels now, with no thumbnail or size hint.
         let index = CGImageSourceGetPrimaryImageIndex(source)
+        if let expectedFormat, expectedFormat.usesFFmpeg || expectedFormat == .tiff {
+            // Check the header before allocating a raster. Also reject a
+            // multi-page TIFF or animation masquerading as a still image.
+            guard CGImageSourceGetType(source) as String? == expectedFormat.typeIdentifier,
+                  CGImageSourceGetCount(source) == 1, index == 0,
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
+                  properties[kCGImagePropertyPixelWidth] as? Int == width,
+                  properties[kCGImagePropertyPixelHeight] as? Int == height else {
+                throw ProcessorError.outputValidationFailed("成品格式、帧数或像素尺寸不符")
+            }
+            if expectedFormat == .tiff {
+                let directory = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+                guard properties[kCGImagePropertyDepth] as? Int == 16,
+                      let compression = directory?[kCGImagePropertyTIFFCompression] as? Int,
+                      TIFFCompression.allCases.contains(where: { $0.tag == compression }) else {
+                    throw ProcessorError.outputValidationFailed("TIFF 位深或压缩方式不符")
+                }
+            }
+        }
         guard index < CGImageSourceGetCount(source),
               let image = CGImageSourceCreateImageAtIndex(source, index, [
                 kCGImageSourceShouldCache: true,
