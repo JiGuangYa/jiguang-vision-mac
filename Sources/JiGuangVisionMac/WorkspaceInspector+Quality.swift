@@ -15,6 +15,8 @@ struct InspectorQuality: InspectorSection {
     let alignment: GenerativeColorAlignment
     let strength: Double
     let protectText: Bool
+    let protectFaces: Bool
+    let featherRadius: Int
     let selections: [ImageProtectionSelection]
     let canEdit: Bool
     let files: [URL]
@@ -26,7 +28,7 @@ struct InspectorQuality: InspectorSection {
             if faithfulImage {
                 photoFidelityRows.disabled(sizing != .scale)
                 if sizing != .scale {
-                    Text("适配显示器暂不能与低 AI 感预设或文字保护同时使用")
+                    Text("按倍率输出时可使用低 AI 感预设和区域保护")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 DisplaySizingRows(model: model, displayCatalog: actions.displayCatalog,
@@ -81,7 +83,7 @@ struct InspectorQuality: InspectorSection {
             Text("质量")
         } footer: {
             if faithfulImage {
-                Text("局部模型对比显示原始模型结果，不含此处的融合和文字保护。")
+                Text("局部模型对比显示原始模型结果，不含此处的融合和区域保护。")
             }
         }
     }
@@ -116,6 +118,18 @@ struct InspectorQuality: InspectorSection {
         .help("检测文字位置并保留原图插值，不使用识别结果重画文字。模糊小字可能漏检。")
         .accessibilityLabel("自动保护文字")
         .accessibilityIdentifier("settings.protectImageText")
+        Toggle(isOn: actions.options.protectImageFaces) {
+            Text("自动保护人脸")
+            Text("在本机查找人脸并保留原图插值。侧脸或遮挡处可手动补框。")
+        }
+        .accessibilityLabel("自动保护人脸")
+        .accessibilityIdentifier("settings.protectImageFaces")
+        Stepper("保护区羽化 \(featherRadius) 像素", value: actions.options.imageProtectionFeatherRadius,
+                in: PhotoFidelityProcessor.featherRange)
+            .help("在保护框外侧平滑过渡，按输出像素计算。0 表示硬边。")
+            .accessibilityLabel("保护区外侧羽化半径")
+            .accessibilityValue("\(featherRadius) 个输出像素")
+            .accessibilityIdentifier("settings.protectionFeather")
         HStack {
             Button("框选保护区域…", action: actions.openImageProtectionEditor)
                 .disabled(!canEdit || input == nil)

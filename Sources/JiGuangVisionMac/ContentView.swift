@@ -75,6 +75,8 @@ struct ContentView: View {
         .sheet(item: $imageProtectionRequest, onDismiss: { model.isEditingImageProtection = false }) { request in
             ImageProtectionEditor(request: request, parentSize: windowSize,
                 automaticProtection: model.options.protectImageText,
+                automaticFaces: model.options.protectImageFaces,
+                featherRadius: model.options.imageProtectionFeatherRadius,
                 existing: model.options.imageProtectionSelections.first { $0.input == request.input.standardizedFileURL },
                 save: model.saveImageProtection,
                 close: { imageProtectionRequest = nil; model.isEditingImageProtection = false })

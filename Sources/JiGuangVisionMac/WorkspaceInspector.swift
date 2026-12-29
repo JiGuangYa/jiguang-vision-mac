@@ -147,6 +147,7 @@ private struct InspectorForm: View, Equatable {
             customName: options.customModelName, customModels: model.customModels,
             seed: options.generativeSeed, alignment: options.generativeColorAlignment,
             strength: options.imageAIStrength, protectText: options.protectImageText,
+            protectFaces: options.protectImageFaces, featherRadius: options.imageProtectionFeatherRadius,
             selections: options.imageProtectionSelections, canEdit: model.canEditPhotoFidelity,
             files: images ? model.selectedFiles : [], input: images ? input : nil, pixelSize: images ? model.workspacePreviewPixelSize : nil
         ) : nil

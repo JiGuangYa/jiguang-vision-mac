@@ -430,9 +430,10 @@ struct JiGuangVisionCLI {
         var index = 0
         while index < optionArguments.count {
             let flag = optionArguments[index]
-            if flag == "--protect-text" {
+            if flag == "--protect-text" || flag == "--protect-faces" {
                 usedPhotoFidelityOption = flag
-                options.protectImageText = true
+                if flag == "--protect-text" { options.protectImageText = true }
+                else { options.protectImageFaces = true }
                 usedFaithfulOnlyOption = usedFaithfulOnlyOption ?? flag
                 index += 1
                 continue
@@ -544,6 +545,10 @@ struct JiGuangVisionCLI {
                 let format = AnimatedImage.Format(rawValue: value)
                 guard value == "auto" || format != nil else { throw CLIError("未知动图格式：\(value)") }
                 options.animatedImageFormat = format
+            case "--protection-feather":
+                usedPhotoFidelityOption = flag
+                options.imageProtectionFeatherRadius = try integer(value, for: flag, in: PhotoFidelityProcessor.featherRange)
+                usedFaithfulOnlyOption = usedFaithfulOnlyOption ?? flag
             case "--ai-strength":
                 usedPhotoFidelityOption = flag
                 options.imageAIStrength = try decimal(value, for: flag, in: 0...1)
@@ -732,6 +737,8 @@ struct JiGuangVisionCLI {
         其他选项：
           --ai-strength 0...1（忠实图片：原图插值与 AI 输出的融合比例）
           --protect-text（忠实图片：自动检测文字区域，仅保留原图插值）
+          --protect-faces（忠实图片：在本机检测人脸并保留原图插值）
+          --protection-feather 0...64（保护框外侧的输出像素数，默认 4，0 为硬边）
           --tile 0 或 32...32768（0 为自动，仅显存不足时递减重试）
           --seed 0...999999
           --color-alignment adaptive|none

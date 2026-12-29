@@ -23,17 +23,20 @@ extension MediaProcessor {
                 detail: "AI 强度 0%，未执行神经网络推理；整张图保留原图字形与结构。", kind: .log, input: selectionInput))
             return
         }
-        progress(ProgressUpdate(fraction: fraction, stage: "低 AI 感与文字保护",
-                                detail: "融合原图插值；检测文字区域，不识别后重画。", input: selectionInput))
+        progress(ProgressUpdate(fraction: fraction, stage: "低 AI 感与区域保护",
+                                detail: "融合原图插值，在本机检测已启用的保护区域。", input: selectionInput))
         let fused = stagedOutput.deletingLastPathComponent().appendingPathComponent("fidelity-\(UUID().uuidString).png")
         defer { try? FileManager.default.removeItem(at: fused) }
-        let report = try await Task.detached(priority: .userInitiated) {
+        let work = Task.detached(priority: .userInitiated) {
             try autoreleasepool {
                 try PhotoFidelityProcessor.process(input: input, selectionInput: selectionInput,
                     aiOutput: stagedOutput, output: fused, options: options, colorSpace: colorSpace,
                     checkCancellation: { try self.checkCancellation() })
             }
-        }.value
+        }
+        let report = try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: { work.cancel() }
         try checkCancellation()
         // Both files are unpublished, owned by this exact processing work root.
         _ = try FileManager.default.replaceItemAt(stagedOutput, withItemAt: fused)

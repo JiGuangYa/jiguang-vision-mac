@@ -49,6 +49,34 @@ extension SelfTest {
                   "左上坐标保护完整上方区域，内边界不羽化", into: &failures)
             check(protected[(23 * 24 + 12) * 4 + 2] == 255,
                   "保护框不错误镜像到底部", into: &failures)
+            let hard = pixels(try PhotoFidelityProcessor.compose(source: source, ai: ai, strength: 1,
+                rectangles: [box], featherRadius: 0))
+            let soft = pixels(try PhotoFidelityProcessor.compose(source: source, ai: ai, strength: 1,
+                rectangles: [box, box], featherRadius: 9))
+            let edge = (6 * 24 + 12) * 4 + 2
+            check(hard[edge] == 255 && protected[edge] == 51 && abs(Int(soft[edge]) - 25) <= 1
+                  && soft[edge - 24 * 4] == 0, "关闭、默认和扩大羽化只影响保护区外部，叠加不重复融合", into: &failures)
+            let face = PhotoFidelityProcessor.faceProtectionRect(CGRect(x: 0, y: 0.8, width: 0.4, height: 0.2))
+            check(face?.isValid == true && face?.x == 0 && face?.y == 0 && (face?.width ?? 0) < 0.45,
+                  "Vision 人脸框从左下原点映射到左上并裁去越界余量", into: &failures)
+            do {
+                _ = try PhotoFidelityProcessor.detectFaces(in: source, checkCancellation: { throw CancellationError() })
+                check(false, "已取消的人脸检测不得继续", into: &failures)
+            } catch is CancellationError { check(true, "人脸检测响应取消", into: &failures) }
+            var draft = ImageProtectionHistory(regions: [box])
+            let second = ImageProtectionRectangle(x: 0.2, y: 0.4, width: 0.5, height: 0.5)
+            draft.put(second)
+            draft.select(at: CGPoint(x: 0.1, y: 0.1))
+            draft.deleteSelected()
+            check(draft.regions == [second], "点选后只移除选中保护框", into: &failures)
+            draft.undo()
+            check(draft.regions == [box, second] && draft.selected == box.id, "撤销恢复原顺序和选中项", into: &failures)
+            draft.redo()
+            draft.setRadius(64)
+            draft.undo()
+            check(draft.regions == [second] && draft.radius == 4 && draft.canRedo, "重做删除，撤销半径调整", into: &failures)
+            draft.clear()
+            check(draft.regions.isEmpty && !draft.canRedo, "新操作舍弃过期的重做记录", into: &failures)
             let transparent = try fixture(128)
             let mixed16 = try PhotoFidelityProcessor.compose16Bit(
                 source: transparent, ai: ai, strength: 0.25, rectangles: [box]
@@ -111,6 +139,17 @@ extension SelfTest {
             check(legacy.imageAIStrength == 1 && !legacy.protectImageText && legacy.imageProtectionSelections.isEmpty,
                   "旧设置与续跑记录保留旧行为", into: &failures)
             check(!legacy.requiresPhotoFidelityProcessing(for: input), "默认旧配置不改变处理路径", into: &failures)
+            check(!legacy.protectImageFaces && legacy.imageProtectionFeatherRadius == 4, "旧配置不检测人脸，沿用四像素羽化", into: &failures)
+            var faceOptions = ProcessingOptions(imageProtectionFeatherRadius: 32)
+            check(!faceOptions.requiresPhotoFidelityProcessing(for: input) && !faceOptions.hasDisplaySizingConflict(for: nil),
+                  "单改羽化不触发保护或尺寸冲突", into: &failures)
+            faceOptions.protectImageFaces = true
+            let restored = try JSONDecoder().decode(ProcessingOptions.self, from: JSONEncoder().encode(faceOptions))
+            check(restored == faceOptions && restored.requiresPhotoFidelityProcessing(for: input)
+                  && restored.hasDisplaySizingConflict(for: nil) && restored.animatedImageIssue(for: input) != nil,
+                  "人脸保护与羽化可往返，触发融合及尺寸、动图保护检查", into: &failures)
+            faceOptions.imageProtectionFeatherRadius = 65
+            check(faceOptions.validationIssue(for: .imageUpscale) != nil, "拒绝过大的羽化半径", into: &failures)
             let report = try PhotoFidelityProcessor.process(input: input, selectionInput: input, aiOutput: aiURL,
                 output: root.appendingPathComponent("result.png"), options: options)
             check(report.manualRegionCount == 1, "保真处理完成并报告手动区域", into: &failures)
