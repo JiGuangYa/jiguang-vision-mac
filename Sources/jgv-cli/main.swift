@@ -468,6 +468,7 @@ struct JiGuangVisionCLI {
         var usedFaithfulOnlyOption: String?
         var usedGenerativeOnlyOption: String?
         var usedPhotoFidelityOption: String?
+        var photoFlags: Set<String> = []
         var explicitInterpolationEngine: InterpolationEngine?
         var sawTargetFPS = false
         var sawSlowMotion = false
@@ -601,6 +602,43 @@ struct JiGuangVisionCLI {
                 usedPhotoFidelityOption = flag
                 options.imageAIStrength = try decimal(value, for: flag, in: 0...1)
                 usedFaithfulOnlyOption = usedFaithfulOnlyOption ?? flag
+            case "--pre-denoise", "--grain", "--grain-seed", "--sharpen", "--crop", "--crop-focus", "--crop-size":
+                guard mode == .imageUpscale else { throw CLIError("\(flag) 仅支持静态图片任务") }
+                guard photoFlags.insert(flag).inserted else { throw CLIError("请勿重复指定 \(flag)") }
+                usedFaithfulOnlyOption = usedFaithfulOnlyOption ?? flag
+                switch flag {
+                case "--pre-denoise", "--sharpen":
+                    guard let level = PhotoFilterLevel(rawValue: value) else {
+                        throw CLIError("\(flag) 仅支持 off、light 或 standard")
+                    }
+                    if flag == "--pre-denoise" { options.photoAdjustments.preDenoise = level }
+                    else { options.photoAdjustments.sharpen = level }
+                case "--grain":
+                    options.photoAdjustments.grainPercent = try integer(value, for: flag, in: 0...100)
+                case "--grain-seed":
+                    options.photoAdjustments.grainSeed = try integer(value, for: flag, in: PhotoAdjustments.seedRange)
+                case "--crop":
+                    guard let ratio = PhotoCrop.Ratio(rawValue: value) else {
+                        throw CLIError("--crop 仅支持 off、free、16:9、3:2、4:3、1:1、9:16、2:3 或 3:4")
+                    }
+                    options.photoAdjustments.crop.ratio = ratio
+                case "--crop-focus" where value == "center":
+                    options.photoAdjustments.crop.position = .center
+                default:
+                    let pair = value.split(separator: ",", omittingEmptySubsequences: false)
+                    guard pair.count == 2 else { throw CLIError("\(flag) 需要两个以逗号分隔的数值") }
+                    let a = try decimal(String(pair[0]), for: flag, in: 0...1)
+                    let b = try decimal(String(pair[1]), for: flag, in: 0...1)
+                    if flag == "--crop-size" {
+                        guard a > 0, b > 0 else { throw CLIError("--crop-size 宽高比例必须大于 0") }
+                        options.photoAdjustments.crop.width = a
+                        options.photoAdjustments.crop.height = b
+                    } else {
+                        options.photoAdjustments.crop.position = .focus
+                        options.photoAdjustments.crop.x = a
+                        options.photoAdjustments.crop.y = b
+                    }
+                }
             case "--scale":
                 let scale: Int
                 if mode.performsUpscale && options.customModelName == nil {
@@ -731,6 +769,12 @@ struct JiGuangVisionCLI {
         if mode != .imageUpscale && (options.imageEngine == .generative || usedGenerativeOnlyOption != nil) {
             throw CLIError("生成式引擎和参数仅支持 image 图片任务")
         }
+        if photoFlags.contains("--crop-focus"), !options.photoAdjustments.crop.isActive {
+            throw CLIError("--crop-focus 需要启用 --crop")
+        }
+        if photoFlags.contains("--crop-size"), options.photoAdjustments.crop.ratio != .free {
+            throw CLIError("--crop-size 仅支持 --crop free")
+        }
         if mode != .imageUpscale && usedPhotoFidelityOption != nil {
             throw CLIError("AI 强度与文字保护仅支持 image 图片任务")
         }
@@ -791,6 +835,15 @@ struct JiGuangVisionCLI {
           含透明像素的图片选择 JPEG 时自动改存 PNG。
         其他选项：
           --ai-strength 0...1（忠实图片：原图插值与 AI 输出的融合比例）
+          以下照片调整默认关闭，仅用于忠实超分静态图片，保护框内保留原图插值。
+          --pre-denoise off|light|standard（推理前降噪与去压缩块，强度为零时先清理再插值）
+          --sharpen off|light|standard（融合后轻量锐化）
+          --grain 0...100（自然微颗粒百分比） --grain-seed 0...4294967295（默认 42）
+          --crop off|free|16:9|3:2|4:3|1:1|9:16|2:3|3:4（先裁切，再按倍率或像素输出，与适配显示器互斥）
+          --crop-focus center|X,Y（默认居中，定向原图左上角为 0,0，右下角为 1,1，靠边时自动限位）
+          --crop-size W,H（仅自由裁切，宽高占比均大于 0 且不超过 1，默认 0.8,0.8）
+          例：jgv-cli image 照片.tif --crop 3:2 --crop-focus 0.8,0.5 --pre-denoise light --grain 20 --format tiff
+          照片调整使用高精度原图，超分网络输入和输出为 8 位 RGB。保留原图低位请用 TIFF 和原图插值或混合。
           --protect-text（忠实图片：自动检测文字区域，仅保留原图插值）
           --protect-faces（忠实图片：在本机检测人脸并保留原图插值）
           --protection-feather 0...64（保护框外侧的输出像素数，默认 4，0 为硬边）
