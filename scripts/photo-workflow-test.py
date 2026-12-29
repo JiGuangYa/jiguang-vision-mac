@@ -193,6 +193,14 @@ class Workflow:
                  for level in ["off", "light", "standard"]]
         require(sharp[0] < sharp[1] < sharp[2], f"锐化未提升微对比 {sharp}")
         print("三级锐化块缝局部对比", sharp)
+        compressed = self.work / "强压缩.jpg"
+        self.run("ffmpeg", "-nostdin", "-v", "error", "-i", source, "-q:v", "18", "-pix_fmt", "yuvj444p",
+                 "-frames:v", 1, compressed)
+        trial = [metrics(self.job("实压缩-" + level, "--pre-denoise", level, source=compressed))
+                 for level in ["off", "standard"]]
+        print("强压缩 JPEG 真实模型清理前后", trial)
+        require(trial[1][1] < trial[0][1] * .8 and trial[1][2] > trial[0][2] * .94,
+                "真实 JPEG 的块缝未改善或强边缘损失")
 
     def crop(self):
         for a, b in [(16, 9), (3, 2), (4, 3), (1, 1), (9, 16), (2, 3), (3, 4)]:
@@ -290,7 +298,10 @@ class Workflow:
         single = self.job("P3 单图", *common, source=self.rotated)
         batch = self.job("P3 批量", *common, batch=[self.rotated, self.work / "P3-8.tiff"])
         sample = self.pixels(single, "rgb48le")
-        require(all(self.pixels(path, "rgb48le") == sample for path in batch), "P3 两种旋转或单批 16 位结果不一致")
+        for path in batch:
+            result = self.pixels(path, "rgb48le")
+            differences = sum(a != b for a, b in zip(result, sample))
+            require(result == sample, f"{path.name} 与 EXIF 6 单张 16 位结果相差 {differences} 字节")
         require(any(value[0] % 257 for value in struct.iter_unpack("<H", sample)), "16 位 TIFF 仅有 8 位填充")
         print("真实 P3 融合单批一致，RGB48 SHA256", hashlib.sha256(sample).hexdigest())
 
@@ -308,6 +319,9 @@ class Workflow:
             result = next((primary.parent / side).glob("*.png"))
             require(self.pixels(result) == full, f"{side} 预览调整与同区域成品不符")
         require(not list(parent.rglob("source-*")), "局部预览遗留完整原件副本")
+        files = [p for p in parent.rglob("*") if p.is_file()]
+        require(len(files) == 3 and not any(p.read_bytes() == self.image.read_bytes() for p in files),
+                f"局部比较仅应留下原始局部与两个成品 {files}")
         normal = self.work / "照片调整预览"
         self.run(self.cli, "compare", self.image, "--grain", "52", "--pre-denoise", "light",
                  "--ai-strength", "0.52", "--output", normal, timeout=140)

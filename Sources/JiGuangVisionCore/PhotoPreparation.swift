@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import UniformTypeIdentifiers
 
 extension PhotoAdjustments {
     func plan(for image: CGImage, options: ProcessingOptions) throws -> ImageTargetPlan {
@@ -39,8 +40,12 @@ extension PhotoAdjustments {
             canvas.setBlendMode(.copy)
             canvas.interpolationQuality = .none
             try PhotoFidelityProcessor.drawSource(image, into: canvas, space: space, checkCancellation: checkCancellation)
+            // Only a JPEG's stored orientation defines its encoded 8×8 grid.
+            // A lossless file may contain a previously exported, blocked
+            // photo, but rotating its storage must not move the visible grid.
+            let jpeg = UTType(filenameExtension: snapshot.pathExtension)?.conforms(to: .jpeg) == true
             let grid = PhotoFilters.BlockGrid(crop: expected.sourceCrop, width: original.width, height: original.height,
-                                              orientation: features.orientation)
+                                              orientation: jpeg ? features.orientation : 1)
             try PhotoFilters.clean(data.assumingMemoryBound(to: UInt16.self), width: width, height: height,
                                    level: preDenoise, grid: grid, checkCancellation: checkCancellation)
             guard let image = canvas.makeImage() else { throw ProcessorError.invalidMedia("无法生成照片预处理结果") }

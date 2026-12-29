@@ -72,7 +72,9 @@ struct PhotoPreview: Sendable {
         if engineComparison { options.scale = 4 }
         else { options.scale = max(2, options.scale) }
         options.imageOutputFormat = options.imageOutputFormat == .tiff ? .tiff : .png
-        options.outputNaming = OutputNaming()
+        // Snapshot names are private implementation details. Never present
+        // the UUID of a full-size source as the name of a local comparison.
+        options.outputNaming = OutputNaming(nameTemplate: "preview-{model}")
         options.preserveMetadata = false
         options.preserveLocation = false
         return Self(original: url, inferenceInput: snapshot, kind: area.1, recipe: options)
