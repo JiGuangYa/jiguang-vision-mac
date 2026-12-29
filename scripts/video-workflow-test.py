@@ -230,32 +230,56 @@ def exercise(build, root):
             need("VIDEO_WORKFLOW_OK" in report, report[-2000:])
         print("\n".join(line for line in report.splitlines() if line.startswith("实测")), flush=True)
 
-    gui("samples", "samples")
-    for length, start in ((3, 2), (5, 7), (10, 1)):
-        numbers(root / f"samples/out/sample-AI-2x-试做{length}秒.mp4", range(start * 24, (start + length) * 24))
-    numbers(root / "samples/out/short-AI-2x-试做10秒.mp4", range(36))
-    gui("accept", "cancel")
-    one, = (root / "accept/out").glob("*.mp4")
-    stamp = one.stat()
-    gui("accept", "resume")
-    need(one.stat().st_ino == stamp.st_ino and one.stat().st_mtime_ns == stamp.st_mtime_ns, "GUI 首区间被重复写入")
-    for video, expected in zip(sorted((root / "accept/out").glob("*.mp4")), (range(24), range(24, 720))):
-        numbers(video, expected)
-    gui("clean", "quit")
-    gui("clean", "cleanup")
-    gui("crash", "crash", 83)
-    gui("crash", "mux")
-    numbers(next((root / "crash/out").glob("*.mp4")), range(720))
-    gui("boundary", "renamed", 84)
-    renamed, = (root / "boundary/out").glob("*.mp4")
-    stamp = renamed.stat()
-    gui("boundary", "retry")
-    need(renamed.stat().st_ino == stamp.st_ino and renamed.stat().st_mtime_ns == stamp.st_mtime_ns,
-         "改名与日志之间退出后首个成品发生变化")
-    gui("disk", "journal")
-    gui("disk", "retry")
-    gui("media", "failure")
-    gui("media", "retry")
+    def trials():
+        gui("samples", "samples")
+        for length, start in ((3, 2), (5, 7), (10, 1)):
+            numbers(root / f"samples/out/sample-AI-2x-试做{length}秒.mp4", range(start * 24, (start + length) * 24))
+        numbers(root / "samples/out/short-AI-2x-试做10秒.mp4", range(36))
+        numbers(root / "samples/out/short-AI-2x-试做3秒.mkv", range(36))
+
+    def resume():
+        gui("accept", "cancel")
+        one, = (root / "accept/out").glob("*.mp4")
+        stamp = one.stat()
+        gui("accept", "resume")
+        need(one.stat().st_ino == stamp.st_ino and one.stat().st_mtime_ns == stamp.st_mtime_ns, "GUI 首区间被重复写入")
+        first, second = sorted((root / "accept/out").glob("*.mp4"))
+        numbers(first, range(24))
+        numbers(second, range(24, 720))
+
+    def cleanup():
+        gui("clean", "quit")
+        gui("clean", "cleanup")
+
+    def mux():
+        gui("crash", "crash", 83)
+        gui("crash", "mux")
+        numbers(next((root / "crash/out").glob("*.mp4")), range(720))
+
+    def boundary():
+        gui("boundary", "renamed", 84)
+        renamed, = (root / "boundary/out").glob("*.mp4")
+        stamp = renamed.stat()
+        gui("boundary", "retry")
+        need(renamed.stat().st_ino == stamp.st_ino and renamed.stat().st_mtime_ns == stamp.st_mtime_ns,
+             "改名与日志之间退出后首个成品发生变化")
+
+    def journal():
+        gui("disk", "journal")
+        gui("disk", "retry")
+
+    def failure():
+        gui("media", "failure")
+        gui("media", "retry")
+
+    errors = []
+    for scenario in (trials, resume, cleanup, mux, boundary, journal, failure):
+        try:
+            scenario()
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            print(f"{scenario.__name__} 失败，{error}", flush=True)
+            errors.append(scenario.__name__)
+    need(not errors, "、".join(errors))
     print("视频工作流实测通过", flush=True)
 
 

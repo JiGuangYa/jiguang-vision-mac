@@ -285,7 +285,7 @@ enum VideoWorkflow {
         let image = try await generator.image(at: CMTime(value: 1, timescale: 2)).image
         let frame = start * 24 + 12 / slow
         let sides = try readBars(image)
-        try require(sides == [frame, frame], "同步对比的第 0.5 秒不是原片对应帧 \(sides)，期望 \(frame)")
+        try require(sides == [frame, frame], "同步对比的第 0.5 秒不是原片对应帧 \(sides)，期望 \(frame)，播放时长 \(player.duration) 秒，配方 \(plan)")
         player.player.pause()
         player.seek(0.25)
         try await wait("同步跳转") { abs(player.player.currentTime().seconds - 0.25) < 0.03 }

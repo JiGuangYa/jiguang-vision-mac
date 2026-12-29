@@ -9,6 +9,7 @@ public struct VideoSamplePlan: Sendable, Equatable {
     public let sourceDuration: Double
     public let containerSeek: Double
     public let slowMotion: Int
+    public let outputFPS: Double
 
     public init(probe: MediaProbe, cursor: Double, seconds: Int, mode: TaskMode, options: ProcessingOptions) throws {
         guard Self.durations.contains(seconds), !mode.expectsImages, cursor.isFinite,
@@ -22,6 +23,9 @@ public struct VideoSamplePlan: Sendable, Equatable {
         sourceDuration = window.map { probe.cut(to: $0, subtitleTracks: [], attachments: []).duration } ?? probe.duration
         containerSeek = max(0, (probe.source.timeline?.timestamps.first ?? probe.videoStartTime) - probe.containerStartTime + sourceStart)
         slowMotion = mode.performsInterpolation ? options.interpolationSettings.slowMotionFactor : 1
+        outputFPS = mode.performsInterpolation && slowMotion == 1
+            ? options.interpolationSettings.effectiveTargetFPS(sourceFPS: probe.fps, interpolationFactor: options.interpolationFactor)
+            : probe.fps
     }
 
     public var sourceRange: VideoRange { VideoRange(start: sourceStart, end: sourceStart + sourceDuration) }

@@ -199,7 +199,10 @@ private enum VideoSampleComposition {
         args += ["-i", url.path, "-map", "0:V:0"]
         if let plan { args += ["-t", String(plan.sourceDuration), "-an"] }
         else { args += ["-map", "0:a:0?", "-c:a", "aac"] }
-        args += ["-vf", "scale=w='min(1920,iw)':h=-2:force_original_aspect_ratio=decrease:force_divisible_by=2",
+        // Matroska may put the first picture one AAC packet after time
+        // zero. An implicit CFR conversion can duplicate it and lengthen
+        // both sides of the comparison by a frame.
+        args += ["-fps_mode", "passthrough", "-vf", "setpts=PTS-STARTPTS,scale=w='min(1920,iw)':h=-2:force_original_aspect_ratio=decrease:force_divisible_by=2",
                  "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "13", "-pix_fmt", "yuv420p", proxy.path]
         try await ProcessRunner().run(executable: ffmpeg, arguments: args, maximumCapturedOutputBytes: 65536)
         return try await clip(proxy, plan: nil, ffmpeg: nil, temporary: temporary)
@@ -246,8 +249,7 @@ private enum VideoSampleComposition {
         let video = AVMutableVideoComposition()
         video.instructions = [instruction]
         video.renderSize = CGSize(width: cell.width * 2, height: cell.height)
-        let rate = try await result.track.load(.nominalFrameRate)
-        video.frameDuration = CMTime(seconds: 1 / (rate > 0 ? Double(rate) : 30), preferredTimescale: 600_000)
+        video.frameDuration = CMTime(seconds: 1 / plan.outputFPS, preferredTimescale: 600_000)
         let item = AVPlayerItem(asset: composition)
         item.videoComposition = video
         return (item, span.duration.seconds)
