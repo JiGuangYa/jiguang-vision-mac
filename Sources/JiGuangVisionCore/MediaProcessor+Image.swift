@@ -128,7 +128,7 @@ extension MediaProcessor {
                         input: input
                     ))
                     preparedInput = itemDirectory.appendingPathComponent(identifier).appendingPathExtension("png")
-                    try await Task.detached(priority: .userInitiated) {
+                    try await QueueExecutionPolicy.detached {
                         try ImageQualityAuditor.writeOrientationNormalizedPNG(from: sourceInput, to: preparedInput, colorSpace: features.workingColorSpace)
                     }.value
                 } else {
@@ -381,7 +381,7 @@ extension MediaProcessor {
                         scale: options.scale
                     )
                 },
-                maximumConcurrentTasks: processorConcurrency
+                maximumConcurrentTasks: QueueExecutionPolicy.current.concurrency(processorConcurrency)
             )
             let concurrency = auditWaves.map(\.count).max() ?? 1
             progress(ProgressUpdate(
@@ -394,6 +394,7 @@ extension MediaProcessor {
             var pending: [Int: FaithfulImageAuditOutcome] = [:]
             for wave in auditWaves {
                 try checkCancellation()
+                QueueExecutionPolicy.observe?(.auditWave, wave.count)
                 try await withThrowingTaskGroup(of: FaithfulImageAuditOutcome.self) { group in
                     for position in wave {
                         let item = qualityItems[position]
@@ -578,7 +579,7 @@ extension MediaProcessor {
                 stage: "质量闸门",
                 detail: "检查空白、透明、结构失配与重复拼块"
             ))
-            let quality = try await Task.detached(priority: .utility) {
+            let quality = try await QueueExecutionPolicy.detached(priority: .utility) {
                 try ImageQualityAuditor.audit(input: input, output: stagedOutput, profile: .generative)
             }.value
             progress(ProgressUpdate(
@@ -654,7 +655,7 @@ extension MediaProcessor {
                 ? ProgressUpdate(fraction: 0.04, stage: "规范图片方向", detail: "应用 EXIF 方向 \(orientation)，避免竖拍图片旋转")
                 : ProgressUpdate(fraction: 0.05, stage: "转换图片格式", detail: input.lastPathComponent))
             normalizedInput = workRoot.appendingPathComponent("oriented-input.png")
-            try await Task.detached(priority: .userInitiated) {
+            try await QueueExecutionPolicy.detached {
                 try ImageQualityAuditor.writeOrientationNormalizedPNG(from: sourceInput, to: normalizedInput, colorSpace: features.workingColorSpace)
             }.value
         } else if options.requiresPhotoFidelityProcessing(for: input) {
@@ -680,7 +681,7 @@ extension MediaProcessor {
             try checkCancellation()
             preparedInput = workRoot.appendingPathComponent("cropped-input.png")
             let cropOutput = preparedInput
-            try await Task.detached(priority: .userInitiated) {
+            try await QueueExecutionPolicy.detached {
                 try plan.writeCroppedPNG(from: normalizedInput, to: cropOutput)
             }.value
         } else {
@@ -736,7 +737,7 @@ extension MediaProcessor {
                 ? stagedOutput
                 : workRoot.appendingPathComponent("native-\(inferenceScale)x.png")
             if options.imageAIStrength == 0 {
-                try await Task.detached(priority: .userInitiated) {
+                try await QueueExecutionPolicy.detached {
                     try PhotoFidelityProcessor.writeInterpolatedPNG(
                         from: options.imageOutputFormat == .tiff ? sourceInput : preparedInput, to: stagedOutput, scale: options.scale,
                         bitsPerComponent: options.imageOutputFormat == .tiff ? 16 : 8,
@@ -790,7 +791,7 @@ extension MediaProcessor {
             // lossless 8-bit view so the existing structural metrics do
             // not interpret TIFF sample bytes as a different channel order.
             auditOutput = workRoot.appendingPathComponent("quality-audit.png")
-            try await Task.detached(priority: .userInitiated) {
+            try await QueueExecutionPolicy.detached {
                 try ImageMetadata.resizePNG(
                     from: stagedOutput, to: auditOutput,
                     width: plan.finalWidth, height: plan.finalHeight,
@@ -912,7 +913,7 @@ extension MediaProcessor {
             progress(ProgressUpdate(fraction: 0.994, stage: "拍摄信息", detail: "JPEG XL 格式暂不写入拍摄信息，需要保留时请改选 HEIC、JPEG 或 TIFF。", kind: .log, input: input))
         }
 
-        let encoded = try await Task.detached(priority: .userInitiated) { [self] in
+        let encoded = try await QueueExecutionPolicy.detached { [self] in
             let encodeStart = PhotoPerformance.now
             // VOSR keeps its source RGB space. Convert narrow non-sRGB images
             // before the lossy encoder attaches an sRGB tag.
@@ -982,7 +983,7 @@ extension MediaProcessor {
             expectedHeight: expectedHeight
         )
         try await validateImageDecodability(output, ffmpeg: ffmpeg)
-        return try await Task.detached(priority: .utility) {
+        return try await QueueExecutionPolicy.detached(priority: .utility) {
             try ImageQualityAuditor.auditDecoded(input: input, output: output, profile: profile)
         }.value
     }

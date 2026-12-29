@@ -204,7 +204,8 @@ package actor CoreMLUpscaleRunner {
                                    tileHeight: useTTA ? side : network.height).tiles
         let passes = useTTA ? 8 : 1
         let count = tiles.count * passes
-        let batch = Self.photoBatching && !useTTA && count >= 4 && network.width == 512 && network.height == 512
+        let overlap = QueueExecutionPolicy.current.allowsOverlap
+        let batch = overlap && Self.photoBatching && !useTTA && count >= 4 && network.width == 512 && network.height == 512
             && network.scale == 2 && modelURL.deletingPathExtension().lastPathComponent == "span-photo-x2" ? 4 : 1
         let inputs = try network.inputBanks(batch: batch)
         @Sendable func prepare(_ first: Int) {
@@ -220,12 +221,16 @@ package actor CoreMLUpscaleRunner {
         let pending = DispatchGroup()
         let writing = DispatchGroup()
         defer { pending.wait(); writing.wait() }
-        prepare(0)
+        if overlap { prepare(0) }
         for first in stride(from: 0, to: count, by: batch) {
             try checkCancellation()
             pending.wait()
             let end = min(count, first + batch)
-            if end < count {
+            if !overlap {
+                // Stay on the caller's utility lane, with no speculative tile
+                // preparation or composition on the interactive queues.
+                prepare(first)
+            } else if end < count {
                 preparation.async(group: pending) { prepare(end) }
             }
             try autoreleasepool {
@@ -237,6 +242,7 @@ package actor CoreMLUpscaleRunner {
                     }
                 }
                 let results: [any MLFeatureProvider]
+                QueueExecutionPolicy.observe?(.prediction, features.count)
                 if features.count == 1 {
                     let start = PhotoPerformance.now
                     results = [try network.model.prediction(from: features[0])]
@@ -263,7 +269,7 @@ package actor CoreMLUpscaleRunner {
                         throw ProcessorError.outputValidationFailed("Core ML 超分模型返回的张量与模型描述不符")
                     }
                     let tensor = OSAllocatedUnfairLock(uncheckedState: output)
-                    composition.async(group: writing) {
+                    let compose: @Sendable () -> Void = {
                         autoreleasepool {
                             tensor.withLockUnchecked { output in
                                 canvas.withLockUnchecked { target in
@@ -276,6 +282,8 @@ package actor CoreMLUpscaleRunner {
                             }
                         }
                     }
+                    if overlap { composition.async(group: writing, execute: compose) }
+                    else { compose() }
                 }
             }
             progress(Double(end) / Double(count))
@@ -416,11 +424,15 @@ package actor CoreMLUpscaleRunner {
             files = [input]
         }
         guard let first = files.first else { throw ProcessorError.noFrames }
+        let prefetch = QueueExecutionPolicy.current.allowsOverlap
         func decode(_ file: URL) -> Task<CoreMLUpscaleImage, Error> {
-            Task.detached(priority: .userInitiated) {
+            QueueExecutionPolicy.detached {
                 try Task.checkCancellation()
                 let start = PhotoPerformance.now
-                defer { PhotoPerformance.record("decode", since: start) }
+                defer {
+                    PhotoPerformance.record("decode", since: start)
+                    QueueExecutionPolicy.observe?(.decode, 1)
+                }
                 return try autoreleasepool { try CoreMLUpscaleImage.decode(file, scale: scale) }
             }
         }
@@ -433,7 +445,7 @@ package actor CoreMLUpscaleRunner {
                 try checkCancellation()
                 let source = try await next.value
                 let hasNext = index + 1 < files.count
-                if hasNext { next = decode(files[index + 1]) }
+                if hasNext && prefetch { next = decode(files[index + 1]) }
                 let result = try await shared.infer(source, modelURL: modelURL, expectedScale: scale,
                                                     useTTA: useTTA, checkCancellation: checkCancellation) { fraction in
                     progress((Double(index) + fraction) / Double(files.count))
@@ -445,18 +457,23 @@ package actor CoreMLUpscaleRunner {
                 let destination = directory
                     ? output.appendingPathComponent(file.deletingPathExtension().lastPathComponent).appendingPathExtension("png")
                     : output
-                encoding = Task.detached(priority: .userInitiated) {
+                encoding = QueueExecutionPolicy.detached {
                     try Task.checkCancellation()
                     try autoreleasepool {
                         let start = PhotoPerformance.now
                         try result.image.writePNG(to: destination, finalPNG: finalPNG, preserveLocation: preserveLocation)
                         PhotoPerformance.record("png", since: start)
+                        QueueExecutionPolicy.observe?(.encode, 1)
                     }
                 }
                 // For very large photos, never keep two output canvases alive.
                 if !EnginePerformanceProfile.current.mayOverlapImageEncoding(bytes: result.image.rgba.count) {
                     try await encoding?.value
                     encoding = nil
+                }
+                if hasNext && !prefetch {
+                    try checkCancellation()
+                    next = decode(files[index + 1])
                 }
             }
             try await encoding?.value

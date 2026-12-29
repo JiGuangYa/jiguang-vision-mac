@@ -160,10 +160,10 @@ extension MediaProcessor {
     }
 
     var faithfulInferenceTaskLimit: Int {
-        faithfulInferenceConcurrencyOverride ?? Self.faithfulImageInferenceConcurrency(
+        QueueExecutionPolicy.current.concurrency(faithfulInferenceConcurrencyOverride ?? Self.faithfulImageInferenceConcurrency(
             activeProcessorCount: ProcessInfo.processInfo.activeProcessorCount,
             physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory
-        )
+        ))
     }
 
     /// Runs faithful image subprocesses in deterministic, resource-bounded
@@ -696,7 +696,7 @@ extension MediaProcessor {
         var failures: [Int: String] = [:]
         let groups = Self.imageSubprocessBatchRanges(pixelCounts: items.map {
             Self.scaledPixelCount(for: $0, scale: max(inferenceScale, requestedScale))
-        })
+        }, maximumItems: QueueExecutionPolicy.current.concurrency(32))
         let batchCount = groups.count
         for (groupOffset, range) in groups.enumerated() {
             try checkCancellation()

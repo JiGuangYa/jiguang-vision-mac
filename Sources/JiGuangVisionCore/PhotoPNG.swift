@@ -35,12 +35,13 @@ package enum PhotoPNG {
         try file.seekToEnd()
         let rows = max(1, (2 * 1024 * 1024) / (frame.width * 3 + 1))
         let bands = (frame.height + rows - 1) / rows
-        let workers = min(6, max(1, ProcessInfo.processInfo.activeProcessorCount / 2))
+        let workers = QueueExecutionPolicy.current.concurrency(min(6, ProcessInfo.processInfo.activeProcessorCount / 2))
         var checksum: uLong = 1
         try file.write(contentsOf: chunk(0x49444154, Data([0x78, 0x01])))
         for first in stride(from: 0, to: bands, by: workers) {
             try check()
             let count = min(workers, bands - first)
+            QueueExecutionPolicy.observe?(.compress, count)
             let results = (0..<count).map { _ in OSAllocatedUnfairLock<Result<Band, Error>?>(initialState: nil) }
             DispatchQueue.concurrentPerform(iterations: count) { offset in
                 let index = first + offset

@@ -541,7 +541,8 @@ public enum PhotoFidelityProcessor {
         count: Int, weight: Int, boxes: [PixelBox], radius: Int
     ) {
         let buffers = BlendBuffers(base: base, detail: detail)
-        let workers = min(count, max(1, ProcessInfo.processInfo.activeProcessorCount))
+        let workers = QueueExecutionPolicy.current.concurrency(min(count, ProcessInfo.processInfo.activeProcessorCount))
+        QueueExecutionPolicy.observe?(.blend, workers)
         DispatchQueue.concurrentPerform(iterations: workers) { worker in
             let start = worker * count / workers, end = (worker + 1) * count / workers
             blendRows(start..<end, width: width, globalWeight: weight, buffers: buffers,

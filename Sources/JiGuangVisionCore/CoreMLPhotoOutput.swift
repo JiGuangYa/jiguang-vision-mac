@@ -76,6 +76,9 @@ extension MediaProcessor {
             progress(ProgressUpdate(fraction: 0.93, stage: "图片编码", detail: "含透明像素，JPEG 已改存 PNG", kind: .log, input: input))
         }
         async let quality = auditPhoto(prepared, frame: result.image, space: features.workingColorSpace)
+        // Await the same structured child before starting the encode clock
+        // when CPU overlap is disabled, including on pre-15.4 systems.
+        if !QueueExecutionPolicy.current.allowsOverlap { _ = try await quality }
         progress(ProgressUpdate(fraction: 0.95, stage: "图片编码", detail: format.title))
         try checkCancellation()
         let encoding = PhotoPerformance.now
@@ -119,6 +122,7 @@ extension MediaProcessor {
     ) async throws -> (ImageQualityMetrics, Range<TimeInterval>) {
         try checkCancellation()
         let start = PhotoPerformance.now
+        QueueExecutionPolicy.observe?(.audit, 1)
         let metrics = try autoreleasepool {
             try ImageQualityAuditor.audit(input: input, rendered: frame.cgImage(in: space), profile: .faithful)
         }
