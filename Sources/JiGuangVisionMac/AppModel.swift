@@ -441,9 +441,10 @@ final class AppModel: ObservableObject {
 
     var isTaskConfigurationLocked: Bool {
         guard hasPreparedSessionIdentity, let interruptedSession else { return false }
+        let watched = currentWatchClaim?.configuration
         return interruptedSession.matchesPreparedResume(
-            mode: mode,
-            options: queueOptionsWithRoots,
+            mode: watched?.preset.mode ?? mode,
+            options: watched?.options ?? queueOptionsWithRoots,
             remainingInputs: selectedFiles,
             presetLocks: queuePresetLocks
         )

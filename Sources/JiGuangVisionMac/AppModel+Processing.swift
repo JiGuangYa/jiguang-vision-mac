@@ -58,8 +58,9 @@ extension AppModel {
         await historyRecoveryTask?.value
         let inputs = retry?.inputs ?? selectedFiles
         guard isReadyForProcessing, !inputs.isEmpty else { return false }
-        let selectedMode = watchFolder.run?.configuration.preset.mode ?? mode
-        let recipe = watchFolder.run?.configuration.options ?? queueOptionsWithRoots
+        let watched = currentWatchClaim
+        let selectedMode = watched?.configuration.preset.mode ?? mode
+        let recipe = watched?.configuration.options ?? queueOptionsWithRoots
         let locks = queuePresetLocks.keeping(inputs)
         var executionOptions = recipe
         executionOptions.resumeVideoSegments = !selectedMode.expectsImages
@@ -69,6 +70,10 @@ extension AppModel {
                                                        options: executionOptions,
                                                        revision: restoredSessionPendingTakeover?.queueRevision ?? 0)
         } catch {
+            if watchFolder.run != nil {
+                finishWatchFolderRun(startIssue: error.localizedDescription)
+                return false
+            }
             alertMessage = "无法开始处理，\(error.localizedDescription)"
             return false
         }
@@ -103,7 +108,8 @@ extension AppModel {
                 isCleaningRecoveryArtifacts = true
                 defer { isCleaningRecoveryArtifacts = false }
                 let cleanupFailures = try await recoveryStoreWork {
-                    try $0.prepareSessionForResume(resumedSession, preserveVideoCheckpoints: !selectedMode.expectsImages)
+                    try watched?.verifyForProcessing()
+                    return try $0.prepareSessionForResume(resumedSession, preserveVideoCheckpoints: !selectedMode.expectsImages)
                 }
                 guard cleanupFailures.isEmpty else {
                     reportRecoveryWorkDirectoryCleanupFailure(
@@ -126,7 +132,7 @@ extension AppModel {
             : completedOutputs
         let retryContext = resumedSession?.retryPlan ?? retry
         activeProcessingSession = PendingProcessingSession(
-            identifier: resumedSession?.identifier ?? UUID(),
+            identifier: resumedSession?.identifier ?? watched?.identifier ?? UUID(),
             startedAt: resumedSession?.startedAt ?? Date(),
             mode: selectedMode,
             options: recipe,
@@ -167,7 +173,7 @@ extension AppModel {
         recoveryRecordCleanupWarning = nil
         let history = QueueHistoryWriter(store: historyStore, ffprobe: toolStatus.ffprobe)
         let queue = RunningQueue(session: activeProcessingSession!, store: processingSessionStore,
-                                 onCommit: watchFolder.commitHandler(history))
+                                 onCommit: watchFolder.commitHandler(history, session: activeProcessingSession!))
         activeQueuePolicy = energySaving ? .energySaving : .standard
         runningQueue = queue
         startedInputs = []
@@ -206,6 +212,7 @@ extension AppModel {
                 }
             }
             do {
+                if let watched { try await Task.detached(priority: .utility) { try watched.verifyForProcessing() }.value }
                 let sourceSizes = selectedMode.expectsImages
                     ? try await WorkspaceImageMetadata.shared.sourceSizes(for: inputs) : [:]
                 let report = try await processor.processQueue(
@@ -270,7 +277,7 @@ extension AppModel {
                         }
                     }.value
                     self.imageResults.append(contentsOf: results)
-                    if report.failures.isEmpty, !results.isEmpty, !hasDeferredInputs {
+                    if report.failures.isEmpty, !results.isEmpty, !hasDeferredInputs, watched == nil {
                         self.selectedImageResultID = results.first?.id
                         self.showsImageResults = true
                     } else if self.selectedImageResultID == nil {

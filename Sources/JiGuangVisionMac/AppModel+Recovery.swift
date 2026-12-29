@@ -54,6 +54,7 @@ extension AppModel {
     }
 
     private func prepareInterruptedSession(_ session: PendingProcessingSession, action: RecoveryCardAction) {
+        guard allowWatchRecovery(session) else { return }
         let mountedVolumes = FileManager.default.mountedVolumeURLs(
             includingResourceValuesForKeys: nil,
             options: []
@@ -134,7 +135,7 @@ extension AppModel {
         closePreview()
         // Reload keeps the prepared configuration locked. Reassigning even
         // identical options would trigger the settings-store observers.
-        if action == .restore {
+        if action == .restore, watchFolder.owner(of: session) == nil {
             restoredSessionPendingTakeover = nil
             mode = session.mode
             var restored = session.options
@@ -143,7 +144,7 @@ extension AppModel {
             options = restored
             folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
         }
-        selectedFiles = remaining
+        setRecoveryInputs(remaining, session: session)
         queuePresetLocks = preparedSession.presetLocks
         activeRetryPlan = preparedSession.retryPlan
         retainFolderDiscoveryMarkersForCurrentQueue()
@@ -363,7 +364,7 @@ extension AppModel {
         activeRetryPlan = session.retryPlan
         videoSegmentRecoverySummary = readVideoSegmentRecoverySummary(for: session)
         restoredSessionPendingTakeover = session
-        selectedFiles = remaining
+        setRecoveryInputs(remaining, session: session)
         queuePresetLocks = session.presetLocks
         if session.options.outputNaming.preserveFolderStructure {
             folderRoots = session.options.outputNaming.folderRoots

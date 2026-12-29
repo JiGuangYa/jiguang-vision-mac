@@ -9,9 +9,10 @@ struct WatchFolderEntry: View {
         HStack {
             Label("监视文件夹", systemImage: "folder.badge.gearshape")
             Spacer()
-            Text(service.issue != nil || service.scanFailed ? "需要检查" : (service.enabled ? "已启用" : "已停用"))
+            Text(service.issue != nil || service.scanFailed || (service.heldCount > 0 && service.run == nil)
+                 ? "需要检查" : (service.enabled ? "已启用" : "已停用"))
                 .foregroundStyle(.secondary)
-            Button("设置…", action: open)
+            Button("设置…", action: open).disabled(service.isLoading)
                 .keyboardShortcut("w", modifiers: [.command, .control])
                 .accessibilityLabel("设置监视文件夹")
                 .accessibilityHint("选择监视目录、处理预设和输出目录，或停止自动处理")
@@ -36,7 +37,16 @@ struct WatchFolderSettingsView: View {
         return list
     }
 
-    private var preset: ProcessingPreset? { presets.first { $0.id == presetID } }
+    private var changedSnapshot: ProcessingPreset? {
+        guard let saved = service.configuration?.preset,
+              presets.contains(where: { $0.id == saved.id && $0 != saved }) else { return nil }
+        return saved
+    }
+
+    private var preset: ProcessingPreset? {
+        if presetID == nil { return changedSnapshot }
+        return presets.first { $0.id == presetID }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -45,6 +55,11 @@ struct WatchFolderSettingsView: View {
                 Section("本地自动处理") {
                     directoryRow("监视目录", selection: $input, isOutput: false)
                     Picker("处理预设", selection: $presetID) {
+                        if let snapshot = changedSnapshot {
+                            Text("保存时的\(snapshot.name) · \(snapshot.mode.title)").tag(UUID?.none)
+                        } else if presetID == nil {
+                            Text("请选择预设").tag(UUID?.none)
+                        }
                         ForEach(presets) { item in
                             Text("\(item.name) · \(item.mode.title)").tag(Optional(item.id))
                         }
@@ -71,7 +86,7 @@ struct WatchFolderSettingsView: View {
                         .accessibilityIdentifier("watch.retry")
                     }
                     if service.enabled {
-                        Button("停用监视") { service.disable() }
+                        Button("停用监视") { Task { await service.disable() } }
                             .keyboardShortcut("d", modifiers: [.command, .shift])
                             .accessibilityHint("停止后续扫描，保留当前队列、结果和监视设置")
                             .accessibilityIdentifier("watch.disable")
@@ -81,6 +96,7 @@ struct WatchFolderSettingsView: View {
             .formStyle(.grouped)
             HStack {
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("watch.close")
                 Spacer()
                 Button("保存并停用") { save(enabled: false) }
                     .disabled(!canSave).accessibilityIdentifier("watch.save")
@@ -94,7 +110,7 @@ struct WatchFolderSettingsView: View {
         .onAppear {
             input = service.configuration?.input
             output = service.configuration?.output
-            presetID = service.configuration?.preset.id ?? presets.first?.id
+            presetID = changedSnapshot == nil ? (service.configuration?.preset.id ?? presets.first?.id) : nil
         }
     }
 
