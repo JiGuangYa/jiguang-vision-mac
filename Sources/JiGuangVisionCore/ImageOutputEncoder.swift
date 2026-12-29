@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 import os
@@ -198,6 +199,12 @@ public enum ImageOutputEncoder {
     static func validateEncoded(
         _ url: URL, expectedWidth: Int, expectedHeight: Int, expectsAlpha: Bool, checkedPNG: Bool
     ) throws {
+        // After a large lossy decode the system codec can return an entire
+        // surface to malloc without returning its pages to the kernel. Drain
+        // the source and autorelease pool first, then request one raster's
+        // worth of unused pages. Never trim per video frame or small image.
+        var reclaim = 0
+        defer { if reclaim > 0 { _ = malloc_zone_pressure_relief(nil, reclaim) } }
         try autoreleasepool {
             let ext = url.pathExtension.lowercased()
             let expectedFormat = ext == "jpeg" ? .jpeg : ImageOutputFormat.allCases.first { $0.fileExtension == ext }
@@ -207,6 +214,12 @@ public enum ImageOutputEncoder {
                 _ = try StagedPNG.validate(url, checkCancellation: { try Task.checkCancellation() })
             }
             let (source, image) = try decodedImage(at: url)
+            defer { CGImageSourceRemoveCacheAtIndex(source, CGImageSourceGetPrimaryImageIndex(source)) }
+            if (expectedFormat == .jpeg || expectedFormat == .heic),
+               image.width > 0, image.height > 0, image.width <= Int.max / 4 / image.height,
+               image.width * image.height >= 32 << 20 {
+                reclaim = image.width * image.height * 4
+            }
             guard image.width == expectedWidth, image.height == expectedHeight else {
                 throw ProcessorError.outputValidationFailed("编码后的图片尺寸不符")
             }

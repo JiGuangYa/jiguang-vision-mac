@@ -81,6 +81,8 @@ def check(root, cli, sample, rounds):
         require(len(records.get("verifiedRGB", [])) == (images if name.endswith("png") else 0),
                 "默认大图 PNG 未逐行恢复并核对全部原生 RGB")
         require("png" not in records, "发生多余 PNG 中转")
+        hits = [item == "Hit" for item in re.findall(r"JGV_PROFILE cache(Hit|Miss) ", stderr)]
+        require(len(hits) == images and not hits[0], "新进程首次推理未记录实际模型加载")
         peak = int(re.search(r"(\d+)\s+peak memory footprint", stderr)[1])
         rss = int(re.search(r"(\d+)\s+maximum resident set size", stderr)[1])
         wall = round(float(re.search(r"([\d.]+)\s+real\s", stderr)[1]) * 1000)
@@ -94,7 +96,7 @@ def check(root, cli, sample, rounds):
         require(abs(sum(sum(times[k]) for k in stages + ("other",)) + outside - wall) < 0.1,
                 "阶段、其他和进程启动退出未能还原墙钟")
         if name.startswith("burst-"):
-            warm[name[6:]] = times["total"][1:]
+            warm[name[6:]] = [ms for ms, hit in zip(times["total"], hits) if hit]
         elif name != "61MP":
             cold.setdefault(name, []).append(wall)
         if not (0 < peak <= budget * MIB and 0 < rss <= budget * MIB):
@@ -105,7 +107,7 @@ def check(root, cli, sample, rounds):
             memory_failures.append("连续处理后仍持有前一张大图")
         physical = {k: [round(v[2] / MIB, 1) for v in values] for k, values in records.items()}
         print(json.dumps(dict(name=name, wall_ms=wall, peak_bytes=peak, rss_bytes=rss, end_MiB=after,
-                              footprint_MiB=physical, process_overhead_ms=outside,
+                              footprint_MiB=physical, process_overhead_ms=outside, model_cache_hits=hits,
                               audit_overlapped_ms=[v[0] for v in records["auditParallel"]], ms=times)), flush=True)
         files = list(out.iterdir())
         require(len(files) == images and all(path.is_file() for path in files), "文件数量异常或暂存目录残留")
@@ -192,7 +194,8 @@ def check(root, cli, sample, rounds):
             "原始样片发生变化")
     for fmt, _, _ in formats:
         print(json.dumps(dict(format=fmt, cold_wall_ms=cold[fmt], median_cold_ms=statistics.median(cold[fmt]),
-                              warm_item_ms=warm[fmt], median_warm_ms=statistics.median(warm[fmt]))))
+                              warm_item_ms=warm[fmt],
+                              median_warm_ms=statistics.median(warm[fmt]) if warm[fmt] else None)))
     require(not memory_failures, "，".join(memory_failures))
 
 

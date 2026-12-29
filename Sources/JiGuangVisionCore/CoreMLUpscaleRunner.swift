@@ -176,6 +176,7 @@ package actor CoreMLUpscaleRunner {
     ) throws -> (image: CoreMLUpscaleImage, seconds: Double) {
         try checkCancellation()
         defer { if Self.memory.withLock({ $0.constrained }) { purge() } }
+        PhotoPerformance.record(cache.contains { $0.url == modelURL } ? "cacheHit" : "cacheMiss", seconds: 0)
         let loading = PhotoPerformance.now
         let network = try network(at: modelURL)
         PhotoPerformance.record("load", since: loading)
