@@ -572,7 +572,9 @@ extension MediaProcessor {
             throw ProcessorError.missingTools(tools.missingSummary)
         }
         let wholeProbe = try await probe(input, ffprobe: ffprobe)
-        guard wholeProbe.width > 0, wholeProbe.height > 0, wholeProbe.fps > 0, wholeProbe.duration > 0 else {
+        guard wholeProbe.width > 0, wholeProbe.height > 0, Self.videoFrameRateRange.contains(wholeProbe.fps),
+              wholeProbe.duration > 0, Self.videoFrameCountRange.contains(wholeProbe.frameCount),
+              Self.estimatedFrameCount(duration: wholeProbe.duration, fps: wholeProbe.fps) != nil else {
             throw ProcessorError.invalidMedia("分辨率、帧率或时长无效")
         }
         if let issue = options.videoInputHandling.rejection(of: wholeProbe.source) { throw ProcessorError.invalidMedia(issue) }
@@ -682,7 +684,7 @@ extension MediaProcessor {
         } else { upscaler = nil }
         let outputScale = mode.performsUpscale ? options.scale : 1
         let direct = route.isDirect && interpolationEnabled
-            ? try DirectInterpolationPipeline(processor: self, width: probe.width * outputScale, height: probe.height * outputScale,
+            ? try DirectInterpolationPipeline(width: probe.width * outputScale, height: probe.height * outputScale,
                 dynamicRange: keepsColor ? wholeProbe.source.color.dynamicRange : .sdr, upscaler: upscaler) : nil
         let plan = try makeChunkPlan(probe: probe, mode: mode, options: options, outputDirectory: outputDirectory, streaming: route.isDirect)
         let segmentResumeEnabled = options.resumeVideoSegments && plan.chunkCount > 1

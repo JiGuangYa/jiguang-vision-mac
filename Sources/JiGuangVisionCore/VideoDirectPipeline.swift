@@ -51,7 +51,6 @@ package final class DirectInterpolationPipeline: Sendable {
     }
     private struct UncheckedBuffer: @unchecked Sendable { let value: CVPixelBuffer }
 
-    private let processor: MediaProcessor
     private let upscaler: VideoCoreMLStream?
     private let width: Int
     private let height: Int
@@ -62,11 +61,10 @@ package final class DirectInterpolationPipeline: Sendable {
     private let pool: UncheckedPool
     private struct UncheckedPool: @unchecked Sendable { let value: CVPixelBufferPool }
 
-    init(processor: MediaProcessor, width: Int, height: Int, dynamicRange: VideoDynamicRange, upscaler: VideoCoreMLStream? = nil) throws {
+    init(width: Int, height: Int, dynamicRange: VideoDynamicRange, upscaler: VideoCoreMLStream? = nil) throws {
         guard width > 0, height > 0, width <= 8192, height <= 4320 else {
             throw ProcessorError.invalidMedia("系统补帧尺寸上限为 8192×4320")
         }
-        self.processor = processor
         self.upscaler = upscaler
         self.width = width
         self.height = height
@@ -131,16 +129,23 @@ package final class DirectInterpolationPipeline: Sendable {
         let session = VTFrameProcessor()
         do { try session.startSession(configuration: configuration) }
         catch { throw ProcessorError.outputValidationFailed("系统补帧会话启动失败：\(error.localizedDescription)") }
-        defer { session.endSession() }
+        defer {
+            session.endSession()
+            CVPixelBufferPoolFlush(pool.value, .excessBuffers)
+        }
 
-        // One picture is read ahead and one group is written while the engine
-        // works. Neither can run further, so memory stays bounded.
+        // Overlap at most one read and one group write. Once even a pair
+        // of destinations exceeds the surface budget, don't retain an extra
+        // canvas or a previous destination while allocating the next one.
+        let limit = Self.destinationBatchLimit(width: width, height: height)
+        let overlap = limit > 1
         var writing: Task<Void, Error>?
         var reading: Task<Source?, Error>?
         func read(_ index: Int) -> Task<Source?, Error> {
             Task { try await self.nextSource(from: pipes, index: index, progress: inferenceProgress) }
         }
         func write(count: Int, _ make: @escaping @Sendable (Int) throws -> Data) async throws {
+            if !overlap { return try await pipes.write(count: count, make) }
             try await writing?.value
             writing = Task { try await pipes.write(count: count, make) }
         }
@@ -154,15 +159,14 @@ package final class DirectInterpolationPipeline: Sendable {
             var previousPair: Int?
             reading = read(1)
             while var following = try await reading?.value {
-                try processor.checkCancellation()
+                try pipes.check()
                 seconds += following.inferenceSeconds
-                reading = read(position - decodedFirst + 2)
+                reading = overlap ? read(position - decodedFirst + 2) : nil
                 let isCut = MediaProcessor.isInterpolationSceneCut(current.signature, following.signature)
                 if isCut { cutCount += 1 }
                 if isCut { previousPair = nil }
                 // A low source rate can put many destinations between two
                 // anchors. Never allocate a whole second of 4K/8K surfaces.
-                let limit = Self.destinationBatchLimit(width: width, height: height)
                 while plan.sourcePosition(forOutputIndex: output).left == position {
                     try pipes.check()
                     var repeats = 0
@@ -194,6 +198,7 @@ package final class DirectInterpolationPipeline: Sendable {
                 progress(min(output - plan.outputStart, expectedOutputCount), expectedOutputCount)
                 current = following
                 position += 1
+                if !overlap { reading = read(position - decodedFirst + 1) }
             }
             if let failure = try await pipes.decoderFailure() { throw failure }
             let sourceFrameCount = position + 1 - part.firstFrame
@@ -241,14 +246,12 @@ package final class DirectInterpolationPipeline: Sendable {
             return Source(picture: frame.rgba, signature: signature, inferenceSeconds: frame.seconds)
         }
         guard let picture = try await pipes.read(byteCount: width * height * 8) else { return nil }
-        return try autoreleasepool {
-            Source(picture: picture, buffer: UncheckedBuffer(value: try halfFloatBuffer(from: picture)),
-                   signature: sceneSignature(of: picture), inferenceSeconds: 0)
-        }
+        return Source(picture: picture, signature: sceneSignature(of: picture), inferenceSeconds: 0)
     }
 
     package static func destinationBatchLimit(width: Int, height: Int) -> Int {
-        max(1, min(8, 128 * 1_024 * 1_024 / 8 / width / height))
+        guard width > 0, height > 0 else { return 0 }
+        return max(1, min(8, 128 * 1_024 * 1_024 / 8 / width / height))
     }
 
     /// Preserve the same references when a large pair spans multiple requests.
@@ -467,7 +470,9 @@ final class DirectPipePair: @unchecked Sendable {
         private let saidEverything = DispatchGroup()
         private let lock = NSLock()
         private let text = LockedOutput(maximumBytes: ProcessRunner.maximumDiagnosticOutputBytes)
-        private var started = false
+        // A wrapper can exit before its descendants close stdout or stdin.
+        // Remember the private process group while the leader still exists.
+        private var signalTarget: pid_t?
 
         init(name: String, executable: URL, arguments: [String]) {
             self.name = name
@@ -480,7 +485,12 @@ final class DirectPipePair: @unchecked Sendable {
         func start() throws {
             exited.enter()
             do { try process.run() } catch { exited.leave(); throw error }
-            lock.withLock { started = true }
+            let pid = process.processIdentifier
+            if pid > 0 {
+                let group = getpgid(pid)
+                let ownsGroup = group == pid || (group == -1 && errno == ESRCH && kill(-pid, 0) == 0)
+                lock.withLock { signalTarget = ownsGroup && pid != getpgrp() ? -pid : pid }
+            }
             saidEverything.enter()
             errors.fileHandleForReading.readabilityHandler = { [weak self, saidEverything] handle in
                 let data = handle.availableData
@@ -491,16 +501,19 @@ final class DirectPipePair: @unchecked Sendable {
 
         func waitForExit(milliseconds: Int) -> Bool { exited.wait(timeout: .now() + .milliseconds(milliseconds)) == .success }
 
-        /// Asks the process to end, and makes it end if it does not listen.
-        func stop() {
-            guard lock.withLock({ started }), process.isRunning else { return }
-            let pid = process.processIdentifier
-            guard pid > 0 else { return }
-            let target = getpgid(pid) == pid ? -pid : pid
-            kill(target, SIGTERM)
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.25) { [self] in
-                if process.isRunning { kill(target, SIGKILL) }
-            }
+        @discardableResult
+        func signal(_ number: Int32) -> Bool {
+            guard let target = lock.withLock({ signalTarget }), target < 0 || process.isRunning else { return false }
+            return kill(target, number) == 0
+        }
+
+        func join() {
+            exited.wait()
+            // Orphaned helpers are reaped by launchd. Allow the kernel time
+            // to remove the group before reporting cancellation to the UI.
+            let deadline = DispatchTime.now() + .milliseconds(200)
+            while signal(0), DispatchTime.now() < deadline { usleep(5_000) }
+            lock.withLock { signalTarget = nil }
         }
 
         /// Call after the process has ended. nil when it succeeded.
@@ -520,6 +533,7 @@ final class DirectPipePair: @unchecked Sendable {
     private let writeQueue = DispatchQueue(label: "com.jiguang.vision.direct.write", qos: .userInitiated)
     private let lock = NSLock()
     private var stopped = false
+    private var firstFailure: Error?
 
     init(ffmpeg: URL, decoderArguments: [String], encoderArguments: [String], processor: MediaProcessor) {
         decoder = Child(name: "FFmpeg（解码）", executable: ffmpeg, arguments: decoderArguments)
@@ -545,16 +559,18 @@ final class DirectPipePair: @unchecked Sendable {
             stop()
             await close()
             if processor.isCancellationRequested || Task.isCancelled { throw ProcessorError.cancelled }
-            throw error
+            throw lock.withLock { firstFailure } ?? error
         }
     }
 
     private func start() throws {
         // A dead encoder must show up as an error, not as a signal.
         let descriptor = results.fileHandleForWriting.fileDescriptor
+        let input = pictures.fileHandleForReading.fileDescriptor
         guard fcntl(descriptor, F_SETNOSIGPIPE, 1) == 0,
+              fcntl(input, F_SETFL, fcntl(input, F_GETFL, 0) | O_NONBLOCK) == 0,
               fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL, 0) | O_NONBLOCK) == 0 else {
-            throw ProcessorError.outputValidationFailed("无法建立视频编码管道")
+            throw ProcessorError.outputValidationFailed("无法建立视频直连管道")
         }
         try encoder.start()
         try? results.fileHandleForReading.close()
@@ -565,14 +581,16 @@ final class DirectPipePair: @unchecked Sendable {
 
     /// Safe from any thread. The pipes stay open until `close`, so no thread
     /// can meet a descriptor that already belongs to something else.
-    func stop() {
-        let first = lock.withLock {
-            defer { stopped = true }
-            return !stopped
+    func stop(failure: Error? = nil) {
+        lock.withLock {
+            guard !stopped else { return }
+            stopped = true
+            firstFailure = failure
+            for child in [decoder, encoder] {
+                child.signal(SIGCONT)
+                child.signal(SIGTERM)
+            }
         }
-        guard first else { return }
-        decoder.stop()
-        encoder.stop()
     }
 
     /// Returns after both processes have ended.
@@ -581,7 +599,11 @@ final class DirectPipePair: @unchecked Sendable {
             writeQueue.async { [self] in
                 try? results.fileHandleForWriting.close()
                 try? pictures.fileHandleForReading.close()
-                while !decoder.waitForExit(milliseconds: 1_000) || !encoder.waitForExit(milliseconds: 1_000) {}
+                let deadline = DispatchTime.now() + .milliseconds(200)
+                while DispatchTime.now() < deadline, decoder.signal(0) || encoder.signal(0) { usleep(5_000) }
+                for child in [decoder, encoder] where child.signal(0) { child.signal(SIGKILL) }
+                decoder.join()
+                encoder.join()
                 continuation.resume()
             }
         }
@@ -591,7 +613,10 @@ final class DirectPipePair: @unchecked Sendable {
     /// Stop at a tile or pipe boundary. Backpressure then pauses both tools.
     func check() throws {
         while true {
-            if lock.withLock({ stopped }) || processor.isCancellationRequested || Task.isCancelled { throw ProcessorError.cancelled }
+            if processor.isCancellationRequested || Task.isCancelled { throw ProcessorError.cancelled }
+            try lock.withLock {
+                if stopped { throw firstFailure ?? ProcessorError.cancelled }
+            }
             if !processor.isPaused { return }
             Thread.sleep(forTimeInterval: 0.025)
         }
@@ -599,7 +624,16 @@ final class DirectPipePair: @unchecked Sendable {
 
     private func perform<T: Sendable>(on queue: DispatchQueue, _ body: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
-            queue.async { continuation.resume(with: Swift.Result { try autoreleasepool { try body() } }) }
+            queue.async { [self] in
+                do {
+                    continuation.resume(returning: try autoreleasepool { try body() })
+                } catch {
+                    // The other queue may be blocked waiting for another
+                    // frame. Wake it now, before anyone awaits this task.
+                    stop(failure: error)
+                    continuation.resume(throwing: error)
+                }
+            }
         }
     }
 
@@ -607,10 +641,20 @@ final class DirectPipePair: @unchecked Sendable {
     private func wait(for descriptor: Int32, events: Int32) throws {
         while true {
             try check()
+            let end = events == POLLIN ? decoder : encoder
+            let exited = end.waitForExit(milliseconds: 0)
             var entry = pollfd(fd: descriptor, events: Int16(events), revents: 0)
             let ready = poll(&entry, 1, 50)
             if ready > 0 { return }
-            if ready < 0, errno != EINTR { throw ProcessorError.outputValidationFailed("画面管道出错：\(String(cString: strerror(errno)))") }
+            if ready < 0 {
+                if errno == EINTR { continue }
+                throw ProcessorError.outputValidationFailed("画面管道出错：\(String(cString: strerror(errno)))")
+            }
+            if exited {
+                // The child was already gone before poll, yet the pipe
+                // still has neither data nor EOF. A helper inherited it.
+                throw end.failure ?? ProcessorError.outputValidationFailed("\(end.name)提前结束，管道未关闭")
+            }
             if events == POLLIN, encoder.waitForExit(milliseconds: 0) {
                 throw encoder.failure ?? ProcessorError.outputValidationFailed("编码器提前结束")
             }
@@ -669,7 +713,12 @@ final class DirectPipePair: @unchecked Sendable {
     }
 
     private func waitForDecoder() throws -> ProcessorError? {
-        while !decoder.waitForExit(milliseconds: 100) { try check() }
+        while !decoder.waitForExit(milliseconds: 50) {
+            try check()
+            if encoder.waitForExit(milliseconds: 0) {
+                throw encoder.failure ?? ProcessorError.outputValidationFailed("编码器提前结束")
+            }
+        }
         return decoder.failure
     }
 

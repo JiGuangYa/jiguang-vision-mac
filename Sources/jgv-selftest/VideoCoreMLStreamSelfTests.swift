@@ -23,6 +23,27 @@ extension SelfTest {
             check(DirectInterpolationPipeline.destinationBatchLimit(width: 3840, height: 2160) == 2 &&
                   DirectInterpolationPipeline.destinationBatchLimit(width: 7680, height: 4320) == 1,
                   "高倍率系统补帧限制同时生成的 4K 和 8K 画面数", into: &failures)
+            check(VideoCoreMLStream.canAllocate(width: 4096, height: 2160, scale: 4) &&
+                  !VideoCoreMLStream.canAllocate(width: 16384, height: 8192, scale: 2) &&
+                  !VideoCoreMLStream.canAllocate(width: Int.max, height: 1, scale: 4) &&
+                  !VideoCoreMLStream.canAllocate(width: 0, height: 0, scale: 2),
+                  "在申请画布前拦截异常视频尺寸，保留 4K 原生 4 倍推理", into: &failures)
+            let updates = OSAllocatedUnfairLock(initialState: [Double]())
+            let relay = OSAllocatedUnfairLock(initialState: VideoStreamProgress?.none)
+            let combined = VideoStreamProgress(stage: "并发进度", start: 0, span: 1) { update in
+                updates.withLock { $0.append(update.fraction) }
+                let reentrant = relay.withLock { value in
+                    defer { value = nil }
+                    return value
+                }
+                reentrant?.generated(1, total: 1, upscales: true)
+            }
+            relay.withLock { $0 = combined }
+            combined.inferred(1, total: 1, interpolates: true)
+            combined.inferred(0, total: 1, interpolates: true)
+            let fractions = updates.withLock { $0 }
+            check(fractions.count == 2 && fractions[0] < fractions[1] && abs(fractions[1] - 0.89) < 0.0001,
+                  "系统补帧与超分进度允许回调重入，重试不倒退", into: &failures)
             let input = root.appendingPathComponent("source.mp4")
             let chunk = MediaProcessor.videoChunkFrameRange(index: 1, chunkCount: 3, framesPerChunk: 8)!
             let handling = VideoInputHandling(denoise: .light, deblock: true, deband: true)
@@ -64,8 +85,10 @@ extension SelfTest {
             let samples = OSAllocatedUnfairLock(initialState: [AIUpscaleCostSample]())
             let paused = OSAllocatedUnfairLock(initialState: false)
             let leaked = OSAllocatedUnfairLock(initialState: false)
+            let advanced = OSAllocatedUnfairLock(initialState: false)
             let outputs = try await processor.process(inputs: [input], mode: .videoUpscale, options: options) { update in
                 if let sample = update.aiCostSample { samples.withLock { $0.append(sample) } }
+                if processor.isPaused && update.detail.contains("Core ML · 已处理") { advanced.withLock { $0 = true } }
                 if update.detail.contains("Core ML · 已处理"), paused.withLock({ flag in
                     defer { flag = true }
                     return !flag
@@ -81,12 +104,30 @@ extension SelfTest {
             guard let output = outputs.first else { throw ProcessorError.noFrames }
             let result = try await processor.probe(output)
             let measurement = samples.withLock { $0 }
-            check(paused.withLock { $0 } && !leaked.withLock { $0 } && result.frameCount == 12 &&
+            check(paused.withLock { $0 } && !leaked.withLock { $0 } && !advanced.withLock { $0 } && result.frameCount == 12 &&
                   result.width == 320 && result.height == 192 && result.fps == 24, "真实直连暂停、恢复、无 PNG 和分段帧数", into: &failures)
             check(measurement.count == 2 && measurement.allSatisfy {
                 $0.key == AIUpscaleCostKey(model: .photoFast, requestedScale: 2, usesTTA: false)
                     && $0.secondsPerInputMegapixel > 0 && $0.secondsPerInputMegapixel.isFinite
             }, "每段成功后按 Core ML 原生倍率和真实推理耗时校准", into: &failures)
+            let cancelled = MediaProcessor()
+            let stoppedAt = OSAllocatedUnfairLock(initialState: Date?.none)
+            do {
+                _ = try await cancelled.process(inputs: [input], mode: .videoUpscale, options: options) { update in
+                    guard update.detail.contains("Core ML · 已处理"), !cancelled.isPaused else { return }
+                    cancelled.pause()
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) {
+                        stoppedAt.withLock { $0 = Date() }
+                        cancelled.cancel()
+                    }
+                }
+                check(false, "已暂停的视频直连仍可取消", into: &failures)
+            } catch ProcessorError.cancelled {
+                let latency = stoppedAt.withLock { $0.map { -$0.timeIntervalSinceNow } ?? .infinity }
+                let entries = try FileManager.default.contentsOfDirectory(atPath: root.path)
+                check(latency <= 1 && !entries.contains { $0.hasPrefix(".jgv-") },
+                      "暂停时直接取消在一秒内回收视频工作目录", into: &failures)
+            }
         } catch {
             failures.append("Core ML 视频直连自检：\(error.localizedDescription)")
         }

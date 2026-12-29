@@ -5,11 +5,13 @@ import os
 
 /// Read-ahead can report tiles while VideoToolbox is still processing the
 /// previous pair. Combine both fractions monotonically, including retries.
-struct VideoStreamProgress: Sendable {
+package struct VideoStreamProgress: Sendable {
     private struct State: Sendable {
         var inferred = 0.0
         var generated = 0.0
         var coalescer = PercentProgressCoalescer()
+        var delivering = false
+        var pending: ProgressUpdate?
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
     let stage: String
@@ -17,24 +19,48 @@ struct VideoStreamProgress: Sendable {
     let span: Double
     let progress: MediaProcessor.ProgressHandler
 
-    func inferred(_ frames: Double, total: Int, interpolates: Bool) {
-        state.withLock { value in
+    package init(stage: String, start: Double, span: Double, progress: @escaping MediaProcessor.ProgressHandler) {
+        self.stage = stage
+        self.start = start
+        self.span = span
+        self.progress = progress
+    }
+
+    package func inferred(_ frames: Double, total: Int, interpolates: Bool) {
+        update(detail: "Core ML · 已处理 \(Int(frames))/\(total) 帧") { value in
             value.inferred = min(1, frames / Double(max(1, total))) * (interpolates ? 0.75 : 1)
-            emit(&value, detail: "Core ML · 已处理 \(Int(frames))/\(total) 帧")
         }
     }
 
-    func generated(_ frames: Int, total: Int, upscales: Bool) {
-        state.withLock { value in
+    package func generated(_ frames: Int, total: Int, upscales: Bool) {
+        update(detail: "已生成 \(frames)/\(total) 帧") { value in
             value.generated = min(1, Double(frames) / Double(max(1, total))) * (upscales ? 0.25 : 1)
-            emit(&value, detail: "已生成 \(frames)/\(total) 帧")
         }
     }
 
-    private func emit(_ value: inout State, detail: String) {
-        guard let percent = value.coalescer.consume(reportedPercent: (value.inferred + value.generated) * 100) else { return }
-        progress(ProgressUpdate(fraction: start + span * 0.89 * percent / 100, stage: stage,
-                                detail: String(format: "%.1f%% · ", percent) + detail))
+    private func update(detail: String, change: @Sendable (inout State) -> Void) {
+        // Only one caller drains updates. Coalesce while a callback is busy,
+        // and never invoke arbitrary client code under the state lock.
+        var next: ProgressUpdate? = state.withLock { value in
+            change(&value)
+            guard let percent = value.coalescer.consume(reportedPercent: (value.inferred + value.generated) * 100) else { return nil }
+            let event = ProgressUpdate(fraction: start + span * 0.89 * percent / 100, stage: stage,
+                                       detail: String(format: "%.1f%% · ", percent) + detail)
+            if value.delivering {
+                value.pending = event
+                return nil
+            }
+            value.delivering = true
+            return event
+        }
+        while let event = next {
+            progress(event)
+            next = state.withLock { value in
+                defer { value.pending = nil }
+                value.delivering = value.pending != nil
+                return value.pending
+            }
+        }
     }
 }
 
@@ -99,7 +125,7 @@ extension CoreMLUpscaleRunner {
 
 /// An immutable, per-job transform. It holds neither a network nor any pixels.
 /// All predictions go through the same actor, model cache and tile loop as photos.
-struct VideoCoreMLStream: Sendable {
+package struct VideoCoreMLStream: Sendable {
     let width: Int
     let height: Int
     let modelURL: URL
@@ -124,10 +150,17 @@ struct VideoCoreMLStream: Sendable {
         self.interpolates = interpolates
         costKey = AIUpscaleCostKey(currentModel: options.currentModel, requestedScale: inferenceScale,
                                   usesTTA: useTTA, usesCoreML: true)
-        let scale = max(inferenceScale, requestedScale)
-        guard width > 0, height > 0, (2...4).contains(scale), width <= Int.max / 4 / height / scale / scale else {
-            throw ProcessorError.invalidMedia("视频尺寸过大，无法分配超分画面内存")
+        guard Self.canAllocate(width: width, height: height, scale: max(inferenceScale, requestedScale)) else {
+            throw ProcessorError.invalidMedia("超分画面过大，请降低放大倍率或先缩小视频尺寸")
         }
+    }
+
+    // Bound the largest single RGBA canvas before allocating any frame or
+    // launching the encoder probe. Covers UHD and DCI 4K even at native 4×.
+    package static func canAllocate(width: Int, height: Int, scale: Int) -> Bool {
+        (2...4).contains(scale) && width > 0 && height > 0
+            && max(width, height) <= 32_768 / scale
+            && width <= (16_384 * 9_216) / height / scale / scale
     }
 
     func infer(_ pixels: Data, pipes: DirectPipePair, progress: @Sendable (Double) -> Void) async throws -> (rgba: Data, seconds: Double) {

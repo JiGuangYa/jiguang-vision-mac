@@ -157,6 +157,18 @@ case "$ACTION:$role" in
     dead:encoder) echo $$ >> "$FLAG"; echo "encoder failure 4771" >&2; exit 71;;
     short:decoder) echo $$ >> "$FLAG"; printf 'partial frame'; exit 0;;
     stalled:encoder|paused:decoder) echo $$ >> "$FLAG"; trap '' TERM; exec /bin/sleep 180;;
+    tree:encoder)
+        trap 'exit 0' TERM
+        (trap '' TERM; exec /bin/sleep 180) <&0 &
+        echo $! >> "$FLAG"; wait; exit 0;;
+    orphan:decoder)
+        (trap '' TERM; exec /bin/sleep 180) &
+        echo $! >> "$FLAG"; /bin/sleep 0.1; echo "decoder failure 4772" >&2; exit 72;;
+    closed:encoder) echo $$ >> "$FLAG"; exec 0<&-; exec /bin/sleep 180;;
+    closed:decoder)
+        "$REAL_FFMPEG" -nostdin -v error -i "$SOURCE" -frames:v 1 -pix_fmt rgba -f rawvideo pipe:1 || exit 73
+        exec /bin/sleep 180;;
+    drain:encoder) cat >/dev/null; echo $$ >> "$FLAG"; trap '' TERM; exec /bin/sleep 180;;
 esac
 exec "$REAL_FFMPEG" "$@"
 """)
@@ -173,7 +185,8 @@ def run(name, source, options=(), *, combo=False, legacy=False, out=None, action
         settings["JGV_DISABLE_COREML_VIDEO_STREAM"] = "1"
     marker = root / (name + ".pids")
     if action:
-        settings.update(JGV_RESOURCES_DIR=str(inject(name, action)), ACTION=action, REAL_FFMPEG=ffmpeg, FLAG=str(marker))
+        settings.update(JGV_RESOURCES_DIR=str(inject(name, action)), ACTION=action, REAL_FFMPEG=ffmpeg,
+                        FLAG=str(marker), SOURCE=str(source))
     command = [args.baseline if legacy and args.baseline else args.cli, "enhance" if combo else "video-upscale", source,
                "--output", out, "--model", "photo-fast", "--scale", "2", "--codec", "hevc", *options]
     if resume:
@@ -197,6 +210,11 @@ def run(name, source, options=(), *, combo=False, legacy=False, out=None, action
                 current, physical, _ = usage(p.pid)
                 active = {child: usage(child) for child in children(p.pid)}
                 known.update({child: data[2] for child, data in active.items() if data[2]})
+                if action and marker.exists():
+                    for pid in map(int, marker.read_text().splitlines()):
+                        started = usage(pid)[2]
+                        if started:
+                            known.setdefault(pid, started)
                 rss = max(rss, current)
                 footprint = max(footprint, physical)
                 family_rss = max(family_rss, current + sum(data[0] for data in active.values()))
@@ -310,6 +328,10 @@ def faults():
     run("编码失败", source, action="dead", refuse="4771")
     run("编码阻塞", source, action="stalled", cancel=signal.SIGINT)
     run("解码阻塞", source, action="paused", cancel=signal.SIGTERM)
+    run("编码父进程先退出", source, action="tree", cancel=signal.SIGINT)
+    run("解码孙进程持管", source, action="orphan", refuse="4772", timeout=12)
+    run("编码断管且解码阻塞", source, action="closed", refuse="编码器提前结束", timeout=12)
+    run("编码收尾取消", source, action="drain", cancel=signal.SIGTERM, timeout=30)
     if system:
         run("系统补帧取消", source, SYSTEM, combo=True, action="stalled", cancel=signal.SIGTERM)
     hd = clip("hardware.mp4", size="1920x1080", frames=4)
