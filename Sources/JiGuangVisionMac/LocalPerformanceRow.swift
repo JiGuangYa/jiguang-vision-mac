@@ -34,6 +34,13 @@ final class LocalPerformance: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refresh() }
             .store(in: &subscriptions)
+        NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+            .sink { [weak self] _ in
+                self?.warmup?.cancel()
+                self?.benchmark?.cancel()
+                self?.reload?.cancel()
+                self?.observation?.cancel()
+            }.store(in: &subscriptions)
         NotificationCenter.default.publisher(for: CoreMLUpscaleRunner.memoryRecovered)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in

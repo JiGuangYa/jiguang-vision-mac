@@ -123,7 +123,7 @@ package enum EngineBenchmark {
             let reference = input.appendingPathComponent(String(format: "%08d.png", index / 2 + 1))
             // A successful exit, a valid header and a single good frame
             // cannot establish that the converter produced the whole sequence.
-            _ = try ImageQualityAuditor.audit(input: reference, output: frame, profile: .faithful)
+            _ = try ImageQualityAuditor.auditDecoded(input: reference, output: frame, profile: .faithful)
         }
         return try Measurement(engine.rawValue, width: width, height: height, count: count, seconds: elapsed, frames: true)
     }

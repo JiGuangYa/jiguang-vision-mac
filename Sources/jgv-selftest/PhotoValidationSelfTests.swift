@@ -43,6 +43,13 @@ extension SelfTest {
                 try bytes.prefix(n).write(to: damaged)
                 let accepted = try? ImageQualityAuditor.audit(input: input, output: damaged, profile: .faithful)
                 check(accepted == nil, "\(format.title) 拒绝截断到 \(n) 字节的成品", into: &failures)
+                do {
+                    try ImageOutputEncoder.validateEncoded(damaged, expectedWidth: size.width,
+                                                           expectedHeight: size.height, expectsAlpha: false)
+                    failures.append("\(format.title) 独立编码验证误收截断文件")
+                } catch ProcessorError.outputValidationFailed {
+                    check(true, "\(format.title) 独立编码验证拦截截断成品", into: &failures)
+                }
             }
             do {
                 try ImageOutputEncoder.validateEncoded(file, expectedWidth: size.width / 2, expectedHeight: size.height / 2,

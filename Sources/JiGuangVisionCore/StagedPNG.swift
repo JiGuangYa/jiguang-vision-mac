@@ -1,4 +1,5 @@
 import Foundation
+import os
 import zlib
 
 /// ImageIO can return a thumbnail and .statusComplete even for a truncated
@@ -34,7 +35,7 @@ enum StagedPNG {
             var stream = z_stream()
             guard inflateInit_(&stream, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return false }
             defer { inflateEnd(&stream) }
-            let capacity = 256 * 1_024
+            let capacity = frame == nil ? 256 * 1_024 : 2 * 1_024 * 1_024
             let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
             defer { buffer.deallocate() }
             let source = bytes.bindMemory(to: UInt8.self).baseAddress!
@@ -65,22 +66,12 @@ enum StagedPNG {
                         guard count <= expected - decoded else { throw corrupt }
                         if let frame {
                             let rows = (count + partial) / rowBytes
-                            let firstRow = decoded / rowBytes
-                            try frame.rgba.withUnsafeBytes { raw in
-                                let pixels = raw.bindMemory(to: UInt8.self).baseAddress!
-                                for row in 0..<rows {
-                                    let source = pixels + (firstRow + row) * width * 4
-                                    let line = buffer + row * rowBytes
-                                    guard line[0] == 1 else { throw corrupt }
-                                    var r: UInt8 = 0, g: UInt8 = 0, b: UInt8 = 0
-                                    for x in 0..<width {
-                                        r &+= line[3 * x + 1]
-                                        g &+= line[3 * x + 2]
-                                        b &+= line[3 * x + 3]
-                                        guard r == source[4 * x], g == source[4 * x + 1], b == source[4 * x + 2]
-                                        else { throw corrupt }
-                                    }
-                                }
+                            if rows > 0 {
+                                // concurrentPerform joins all readers before the
+                                // next inflate can reuse the borrowed storage.
+                                let band = Data(bytesNoCopy: buffer, count: rows * rowBytes, deallocator: .none)
+                                guard matches(band, frame: frame, first: decoded / rowBytes, rows: rows)
+                                else { throw corrupt }
                             }
                             partial += count - rows * rowBytes
                             if partial > 0 && rows > 0 { memmove(buffer, buffer + rows * rowBytes, partial) }
@@ -105,5 +96,34 @@ enum StagedPNG {
             }
             throw corrupt
         }
+    }
+
+    private static func matches(_ band: Data, frame: CoreMLUpscaleImage, first: Int, rows: Int) -> Bool {
+        let width = frame.width
+        let workers = min(rows, 4, max(1, ProcessInfo.processInfo.activeProcessorCount / 2))
+        let failed = OSAllocatedUnfairLock(initialState: false)
+        DispatchQueue.concurrentPerform(iterations: workers) { worker in
+            let ok = frame.rgba.withUnsafeBytes { pixels in
+                band.withUnsafeBytes { bytes in
+                    let rgb = bytes.bindMemory(to: UInt8.self).baseAddress!
+                    let reference = pixels.bindMemory(to: UInt8.self).baseAddress!
+                    for row in (worker * rows / workers)..<((worker + 1) * rows / workers) {
+                        let line = rgb + row * (width * 3 + 1)
+                        let source = reference + (first + row) * width * 4
+                        guard line[0] == 1 else { return false }
+                        var r: UInt8 = 0, g: UInt8 = 0, b: UInt8 = 0
+                        for x in 0..<width {
+                            r &+= line[3 * x + 1]
+                            g &+= line[3 * x + 2]
+                            b &+= line[3 * x + 3]
+                            guard r == source[4 * x], g == source[4 * x + 1], b == source[4 * x + 2] else { return false }
+                        }
+                    }
+                    return true
+                }
+            }
+            if !ok { failed.withLock { $0 = true } }
+        }
+        return !failed.withLock { $0 }
     }
 }

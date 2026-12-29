@@ -191,11 +191,20 @@ public enum ImageOutputEncoder {
         expectedHeight: Int,
         expectsAlpha: Bool
     ) throws {
+        try validateEncoded(url, expectedWidth: expectedWidth, expectedHeight: expectedHeight,
+                            expectsAlpha: expectsAlpha, checkedPNG: false)
+    }
+
+    static func validateEncoded(
+        _ url: URL, expectedWidth: Int, expectedHeight: Int, expectsAlpha: Bool, checkedPNG: Bool
+    ) throws {
         try autoreleasepool {
             let ext = url.pathExtension.lowercased()
             let expectedFormat = ext == "jpeg" ? .jpeg : ImageOutputFormat.allCases.first { $0.fileExtension == ext }
             if expectedFormat == .jpeg || expectedFormat == .heic {
                 try verifyContainer(url, heic: expectedFormat == .heic)
+            } else if expectedFormat == .png && !checkedPNG {
+                _ = try StagedPNG.validate(url, checkCancellation: { try Task.checkCancellation() })
             }
             let (source, image) = try decodedImage(at: url)
             guard image.width == expectedWidth, image.height == expectedHeight else {
@@ -340,35 +349,39 @@ public enum ImageOutputEncoder {
     /// Some decoders recover an incomplete final scan or grid and still
     /// return an image. Inspect the encoder's framing before decoding pixels.
     private static func verifyContainer(_ url: URL, heic: Bool) throws {
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
         let corrupt = ProcessorError.outputValidationFailed("编码图片的文件数据不完整")
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let size = try file.seekToEnd()
+        guard size >= 4 else { throw corrupt }
         guard heic else {
-            guard data.starts(with: [0xff, 0xd8]), data.suffix(2) == Data([0xff, 0xd9]) else { throw corrupt }
+            try file.seek(toOffset: 0)
+            guard try file.read(upToCount: 2) == Data([0xff, 0xd8]) else { throw corrupt }
+            try file.seek(toOffset: size - 2)
+            guard try file.read(upToCount: 2) == Data([0xff, 0xd9]) else { throw corrupt }
             return
         }
-        try data.withUnsafeBytes { raw in
-            var offset = 0, media = false, metadata = false
-            while offset < raw.count {
-                let remaining = raw.count - offset
-                guard remaining >= 8 else { throw corrupt }
-                let size = UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
-                let type = UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: offset + 4, as: UInt32.self))
-                let length: Int
-                if size == 1 {
-                    guard remaining >= 16,
-                          let extended = Int(exactly: UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: offset + 8, as: UInt64.self))),
-                          extended >= 16 else { throw corrupt }
-                    length = extended
-                } else {
-                    length = size == 0 ? remaining : Int(size)
-                }
-                guard length >= 8, length <= remaining else { throw corrupt }
-                if type == 0x6d646174 { media = length > (size == 1 ? 16 : 8) } // mdat
-                if type == 0x6d657461 { metadata = true } // meta
-                offset += length
+        var offset: UInt64 = 0, media = false, metadata = false
+        while offset < size {
+            try Task.checkCancellation()
+            let remaining = size - offset
+            try file.seek(toOffset: offset)
+            guard remaining >= 8, let header = try file.read(upToCount: 16), header.count >= 8 else { throw corrupt }
+            let (length, type, headerSize) = try header.withUnsafeBytes { raw -> (UInt64, UInt32, UInt64) in
+                let short = UInt32(bigEndian: raw.loadUnaligned(as: UInt32.self))
+                let type = UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
+                guard short == 1 else { return (short == 0 ? remaining : UInt64(short), type, 8) }
+                guard raw.count == 16 else { throw corrupt }
+                let extended = UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: 8, as: UInt64.self))
+                guard extended >= 16 else { throw corrupt }
+                return (extended, type, 16)
             }
-            guard media, metadata else { throw corrupt }
+            guard length >= 8, length <= remaining else { throw corrupt }
+            if type == 0x6d646174 && length > headerSize { media = true } // mdat
+            if type == 0x6d657461 { metadata = true } // meta
+            offset += length
         }
+        guard media, metadata else { throw corrupt }
     }
 
     private static func decodedImage(at url: URL) throws -> (CGImageSource, CGImage) {

@@ -32,7 +32,8 @@ extension MediaProcessor {
         }
         if pngValidation == nil {
             try ImageOutputEncoder.validateEncoded(encoded.url, expectedWidth: plan.finalWidth,
-                expectedHeight: plan.finalHeight, expectsAlpha: encoded.sourceHasTransparentPixels == true)
+                expectedHeight: plan.finalHeight, expectsAlpha: encoded.sourceHasTransparentPixels == true,
+                checkedPNG: encoded.format == .png)
         }
         PhotoPerformance.record("validate", seconds: (pngValidation ?? 0) + PhotoPerformance.now - validation)
         try checkCancellation()
