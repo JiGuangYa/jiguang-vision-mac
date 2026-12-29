@@ -174,6 +174,22 @@ public enum PhotoFidelityProcessor {
         try checkCancellation()
     }
 
+    /// For four byte-wide RGB components, Quartz's default layout is
+    /// component order (RGBA or ARGB). Drawing it into an explicit-order
+    /// context can retain a converted copy for every distinct input. Make
+    /// that layout explicit on a header sharing the exact same provider.
+    /// Never reinterpret a little-endian, high-depth or packed source.
+    private static func explicitByteOrder(_ image: CGImage) -> CGImage {
+        guard image.bitsPerComponent == 8, image.bitsPerPixel == 32,
+              image.bitmapInfo.intersection(.byteOrderMask).isEmpty,
+              let space = image.colorSpace, space.model == .rgb,
+              let provider = image.dataProvider else { return image }
+        return CGImage(width: image.width, height: image.height, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: image.bytesPerRow, space: space, bitmapInfo: image.bitmapInfo.union(.byteOrder32Big),
+            provider: provider, decode: image.decode, shouldInterpolate: image.shouldInterpolate,
+            intent: image.renderingIntent) ?? image
+    }
+
     public static func orientedImage(at url: URL) throws -> CGImage {
         let size = try ImageQualityAuditor.orientedPixelSize(at: url)
         try validateSize(width: size.width, height: size.height)
@@ -188,7 +204,7 @@ public enum PhotoFidelityProcessor {
                 [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else {
                 throw ProcessorError.invalidMedia("无法解码保真处理素材：\(url.lastPathComponent)")
             }
-            guard (2...8).contains(orientation) else { return full }
+            guard (2...8).contains(orientation) else { return explicitByteOrder(full) }
             // ImageIO's thumbnail transform can quantize 16-bit channels.
             // Apply the EXIF transform directly on an integer 16-bit canvas.
             return try orientHighDepth(full, orientation: orientation)
@@ -201,7 +217,7 @@ public enum PhotoFidelityProcessor {
               ] as CFDictionary) else {
             throw ProcessorError.invalidMedia("无法解码保真处理素材：\(url.lastPathComponent)")
         }
-        return image
+        return explicitByteOrder(image)
     }
 
     private static func orientHighDepth(_ image: CGImage, orientation: Int) throws -> CGImage {
@@ -407,13 +423,13 @@ public enum PhotoFidelityProcessor {
             }
             baseline.interpolationQuality = .high
             let drawable = convertSourceColor ? source : ImageMetadata.retaggedImage(source, as: space)
-            baseline.draw(drawable, in: CGRect(x: 0, y: 0, width: width, height: height))
+            baseline.draw(explicitByteOrder(drawable), in: CGRect(x: 0, y: 0, width: width, height: height))
         }
         try checkCancellation()
         let weight = Int((strength * 4096).rounded())
         if weight > 0 {
             let boxes = rectangles.map { PixelBox($0, width: width, height: height) }
-            let drawable = ImageMetadata.retaggedImage(ai, as: space)
+            let drawable = explicitByteOrder(ImageMetadata.retaggedImage(ai, as: space))
             // Reuse one conversion strip. Clip a native-sized draw to avoid
             // creating a new provider/decoder for every CGImage crop. The
             // first memory row is at the top of this bottom-up drawing space.

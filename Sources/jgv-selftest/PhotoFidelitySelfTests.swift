@@ -31,6 +31,18 @@ extension SelfTest {
                 return Array(UnsafeBufferPointer(start: context.data!.assumingMemoryBound(to: UInt8.self), count: image.width * image.height * 4))
             }
             let source = try fixture(255), ai = try fixture(255, blue: true)
+            for layout in [CGImageAlphaInfo.premultipliedFirst, .premultipliedLast, .noneSkipFirst, .noneSkipLast] {
+                guard let context = CGContext(data: nil, width: 17, height: 11, bitsPerComponent: 8, bytesPerRow: 0,
+                    space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: layout.rawValue) else {
+                    throw CocoaError(.fileReadUnknown)
+                }
+                context.setFillColor(red: 0.75, green: 0.25, blue: 0.5, alpha: 0.6)
+                context.fill(CGRect(x: 0, y: 0, width: 17, height: 11))
+                guard let original = context.makeImage() else { throw CocoaError(.fileReadUnknown) }
+                let output = try PhotoFidelityProcessor.compose(source: original, ai: original, strength: 1, rectangles: [])
+                check(pixels(output) == pixels(original),
+                      "默认字节序布局 \(layout.rawValue) 不交换颜色和透明通道", into: &failures)
+            }
             do {
                 _ = try PhotoFidelityProcessor.detectText(in: source, checkCancellation: { throw CancellationError() })
                 check(false, "取消的文字检测不启动 Vision", into: &failures)
