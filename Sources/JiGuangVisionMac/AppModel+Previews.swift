@@ -19,6 +19,7 @@ extension AppModel {
     func launchComparison(video: ComparisonVideoRequest?) {
         guard canGeneratePreview, let input = browsingURL, mode.expectsImages == (video == nil) else { return }
         let selectedMode = mode
+        let execution = queuePresetLocks.recipe(for: input, mode: mode, options: options).options
         if let video {
             do { try video.validate() }
             catch { alertMessage = error.localizedDescription; return }
@@ -31,7 +32,7 @@ extension AppModel {
         live.previewStage = video == nil ? "准备智能裁切" : "准备提取参考帧"
         let handling = options.videoInputHandling
         let expectedRevision = workspacePreviewInput == input ? workspacePreviewSourceRevision : nil
-        let fallbackFamily = options.model.contentFamily
+        let fallbackFamily = execution.model.contentFamily
         previewTask = Task { [weak self] in
             guard let self else { return }
             var unpresentedDirectory: URL?
@@ -63,10 +64,13 @@ extension AppModel {
                 } else {
                     let advice = await WorkspaceRecommendationService.shared.analyze(input, expectsImages: true)
                     try Task.checkCancellation()
-                    guard let advice else { throw WorkspaceMediaError.sourceChanged }
+                    guard let advice, expectedRevision == nil || expectedRevision == advice.sourceRevision else {
+                        throw WorkspaceMediaError.sourceChanged
+                    }
                     revision = advice.sourceRevision
                     comparison = try await PreviewComparisonGenerator.generate(input: input,
-                        family: advice.decision?.family ?? fallbackFamily, processor: previewProcessor, progress: progress)
+                        family: advice.decision?.family ?? fallbackFamily, processor: previewProcessor,
+                        options: execution, progress: progress)
                 }
                 unpresentedDirectory = comparison.workingDirectory
                 try Task.checkCancellation()
@@ -74,6 +78,7 @@ extension AppModel {
                 try Task.checkCancellation()
                 guard self.previewGeneration == generation, self.browsingURL == input, self.mode == selectedMode else { return }
                 guard currentRevision == revision else { throw WorkspaceMediaError.sourceChanged }
+                if video == nil && !self.previewRecipeIsCurrent(execution, for: input) { return }
                 self.previewComparison = comparison
                 unpresentedDirectory = nil
                 self.live.previewStage = "局部对比已完成"
@@ -97,10 +102,11 @@ extension AppModel {
         previewGeneration += 1
         let generation = previewGeneration
         live.previewStage = "准备双引擎局部对比"
-        let faithfulModel = options.model
-        let faithfulCustomModelName = options.customModelName
-        let seed = options.generativeSeed
-        let colorAlignment = options.generativeColorAlignment
+        let execution = queuePresetLocks.recipe(for: input, mode: mode, options: options).options
+        let faithfulModel = execution.model
+        let faithfulCustomModelName = execution.customModelName
+        let seed = execution.generativeSeed
+        let colorAlignment = execution.generativeColorAlignment
         previewTask = Task { [weak self] in
             guard let self else { return }
             var unpresentedDirectory: URL?
@@ -122,7 +128,7 @@ extension AppModel {
                     faithfulCustomModelName: faithfulCustomModelName,
                     seed: seed,
                     colorAlignment: colorAlignment,
-                    processor: previewProcessor
+                    processor: previewProcessor, options: execution
                 ) { detail in
                     Task { @MainActor in
                         guard self.previewGeneration == generation, self.isGeneratingPreview, !self.isCancellingPreview else { return }
@@ -140,6 +146,7 @@ extension AppModel {
                 guard currentRevision == sourceRevision else {
                     throw WorkspaceMediaError.sourceChanged
                 }
+                guard self.previewRecipeIsCurrent(execution, for: input) else { return }
                 self.enginePreviewComparison = comparison
                 unpresentedDirectory = nil
                 self.live.previewStage = "双引擎局部对比已完成"
@@ -153,6 +160,15 @@ extension AppModel {
                 self.alertMessage = "双引擎局部对比生成失败：\(error.localizedDescription)"
             }
         }
+    }
+
+    private func previewRecipeIsCurrent(_ snapshot: ProcessingOptions, for input: URL) -> Bool {
+        let current = queuePresetLocks.recipe(for: input, mode: mode, options: options).options
+        guard mode.expectsImages, current.scopedToQueueInputs([input]) == snapshot.scopedToQueueInputs([input]) else {
+            live.previewStage = "照片设置已改变，请重新生成局部对比"
+            return false
+        }
+        return true
     }
 
     private static func isPreviewCancellation(_ error: Error) -> Bool {

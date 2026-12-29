@@ -138,6 +138,9 @@ struct ProcessingHistoryView: View {
                 details.append(options.customModelName ?? options.model.title)
                 details.append(item.mode.expectsImages && options.imageOutputSizing != .scale
                     ? options.imageOutputSizing.diagnosticSummary : "\(options.scale)×")
+                if item.mode.expectsImages && options.photoAdjustments.isActive {
+                    details.append(options.photoAdjustments.summary)
+                }
             }
         }
         if item.mode.performsInterpolation {

@@ -99,6 +99,7 @@ final class AppModel: ObservableObject {
             if mode.expectsImages {
                 // Strength only changes the final blend, unless it reaches zero.
                 if costChanged || oldValue.imageEngine != options.imageEngine || oldValue.imageOutputSizing != options.imageOutputSizing
+                    || oldValue.photoAdjustments != options.photoAdjustments
                     || (oldValue.imageAIStrength > 0) != (options.imageAIStrength > 0) {
                     refreshImageUpscaleEstimate()
                 }
@@ -528,8 +529,9 @@ final class AppModel: ObservableObject {
     }
 
     var canGeneratePreview: Bool {
+        let execution = browsingURL.flatMap { queuePresetLocks[$0]?.applying(to: options) } ?? options
         let ready = mode.expectsImages
-            ? options.imageEngine == .faithful && environmentReady
+            ? execution.imageEngine == .faithful && toolStatus.isReady(for: mode, options: execution)
             : mode.performsUpscale && toolStatus.videoUpscaleReady
         return ready && browsingURL != nil && !selectedFiles.isEmpty && !isWaitingForTermination && !isProcessing && !isGeneratingPreview &&
             !isEditingImageProtection && !isInstallingGenerativeModels && !isScanningFiles &&
@@ -537,7 +539,10 @@ final class AppModel: ObservableObject {
     }
 
     var canGenerateEnginePreview: Bool {
-        mode == .imageUpscale && options.imageOutputSizing == .scale && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isInstallingGenerativeModels &&
+        let execution = browsingURL.flatMap { queuePresetLocks[$0]?.applying(to: options) } ?? options
+        return mode == .imageUpscale && execution.imageOutputSizing == .scale && browsingURL != nil &&
+            !isTaskConfigurationFrozen && !isWaitingForTermination && !selectedFiles.isEmpty &&
+            !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isInstallingGenerativeModels &&
             !isScanningFiles && !isLoadingWorkspacePreview && toolStatus.imageReady && toolStatus.generativeImageReady
     }
 

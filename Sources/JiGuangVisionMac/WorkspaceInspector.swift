@@ -119,6 +119,8 @@ private struct InspectorForm: View, Equatable {
         let options = model.options
         let input = model.browsingURL
         let images = mode.expectsImages
+        let lockedPhoto = images ? input.flatMap { model.queuePresetLocks[$0]?.applying(to: options) } : nil
+        let outputOptions = lockedPhoto ?? options
         let generative = model.usesGenerativeImageEngine
         disabled = model.isProcessing || model.isInstallingGenerativeModels || model.isTaskConfigurationFrozen || model.isEditingImageProtection
         presets = InspectorPresets(actions: actions, presets: model.availablePresets, selectedID: model.selectedPresetID,
@@ -147,7 +149,8 @@ private struct InspectorForm: View, Equatable {
                 for: options, inferenceScale: options.model.inferenceScale(for: options.scale)) != nil,
             customName: options.customModelName, customModels: model.customModels,
             seed: options.generativeSeed, alignment: options.generativeColorAlignment,
-            strength: options.imageAIStrength, protectText: options.protectImageText,
+            strength: options.imageAIStrength, photo: options.photoAdjustments, lockedPhoto: lockedPhoto,
+            protectText: options.protectImageText,
             protectFaces: options.protectImageFaces, featherRadius: options.imageProtectionFeatherRadius,
             selections: options.imageProtectionSelections, canEdit: model.canEditPhotoFidelity,
             files: images ? model.selectedFiles : [], input: images ? input : nil, pixelSize: images ? model.workspacePreviewPixelSize : nil
@@ -171,10 +174,14 @@ private struct InspectorForm: View, Equatable {
             chunkLimit: options.chunkStorageLimitGB
         )
         output = InspectorOutput(actions: actions, mode: mode, input: input, directory: options.outputDirectory,
-                                 naming: options.outputNaming, modelName: options.model, customName: options.customModelName,
-                                 scale: options.scale, sizing: options.imageOutputSizing, imageFormat: options.imageOutputFormat,
-                                 animationFormat: options.animatedImageFormat, animation: input.flatMap { animations[$0] },
-                                 engine: options.imageEngine, natural: images && (input.map(options.requiresPhotoFidelityProcessing) ?? false),
+                                 naming: options.outputNaming, modelName: outputOptions.model, customName: outputOptions.customModelName,
+                                 scale: outputOptions.usesGenerativeImageEngine(for: mode) ? 4 : outputOptions.scale,
+                                 sizing: outputOptions.imageOutputSizing,
+                                 crop: outputOptions.photoAdjustments.crop, lockedPhoto: lockedPhoto,
+                                 imageFormat: outputOptions.imageOutputFormat,
+                                 animationFormat: outputOptions.animatedImageFormat, animation: input.flatMap { animations[$0] },
+                                 engine: outputOptions.imageEngine,
+                                 natural: images && (input.map(outputOptions.requiresPhotoFidelityProcessing) ?? false),
                                  pixelSize: images ? model.workspacePreviewPixelSize : nil, codec: options.videoCodec,
                                  container: options.videoContainerSettings.container, detectedContainer: images ? .unknown : inspection.container,
                                  interpolationSuffix: options.interpolationOutputSuffix)
@@ -317,6 +324,8 @@ private struct InspectorOutput: InspectorSection {
     let customName: String?
     let scale: Int
     let sizing: ImageOutputSizing
+    let crop: PhotoCrop
+    let lockedPhoto: ProcessingOptions?
     let imageFormat: ImageOutputFormat
     let animationFormat: AnimatedImage.Format?
     let animation: WorkspaceImageMetadata.Animation?
@@ -387,11 +396,12 @@ private struct InspectorOutput: InspectorSection {
         var height: Int?
         if mode.expectsImages,
            let size = pixelSize, size.width > 0, size.height > 0 {
-            let plan = ImageTargetPlan.plan(sourceWidth: Int(size.width), sourceHeight: Int(size.height), sizing: sizing, scale: scale)
+            let plan = ImageTargetPlan.plan(sourceWidth: Int(size.width), sourceHeight: Int(size.height),
+                                            sizing: sizing, scale: scale, crop: crop)
             width = plan.finalWidth
             height = plan.finalHeight
         }
-        var options = model.options
+        var options = lockedPhoto ?? model.options
         if options.videoContainerSettings.container == .auto, case .found(let container) = detectedContainer {
             options.videoContainerSettings.container = container
         }

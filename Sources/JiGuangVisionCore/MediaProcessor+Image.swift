@@ -630,8 +630,12 @@ extension MediaProcessor {
         defer { PhotoPerformance.record("total", since: started) }
         let processingDate = Date()
         let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory, options: options)
-        let features = try ImageMetadata.Input(at: input, options: options)
-        try preflightFaithfulImageSpace(inputs: [features], options: options, outputDirectory: outputDirectory)
+        let inspected = try ImageMetadata.Input(at: input, options: options)
+        let photo = options.photoAdjustments
+        if photo.crop.isActive, photo.crop.region(width: inspected.orientedSize.width, height: inspected.orientedSize.height) == nil {
+            throw ProcessorError.invalidMedia("原图太小，无法保留所选画幅，请改用自由裁切。")
+        }
+        try preflightFaithfulImageSpace(inputs: [inspected], options: options, outputDirectory: outputDirectory)
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-\(UUID().uuidString)", isDirectory: true)
         try checkpointWorkingDirectory(
             workRoot,
@@ -644,13 +648,35 @@ extension MediaProcessor {
         let stagedOutput = workRoot.appendingPathComponent("output.png")
 
         let sourceInput = try frozenFidelitySource(input, in: workRoot, options: options)
-        if options.requiresPhotoFidelityProcessing(for: input) {
-            let sourceSize = features.orientedSize
-            try PhotoFidelityProcessor.validateScaledSize(width: sourceSize.width, height: sourceSize.height, scale: options.scale)
+        let features = photo.isActive ? try ImageMetadata.Input(at: sourceInput, options: options) : inspected
+        let inputSize = features.orientedSize
+        guard inputSize.width > 0, inputSize.height > 0 else {
+            throw ProcessorError.invalidMedia("无法读取图片尺寸：\(input.lastPathComponent)")
+        }
+        let plan = photo.plan(width: inputSize.width, height: inputSize.height, options: options)
+        guard !plan.outputLimitExceeded else {
+            throw ProcessorError.invalidMedia("目标图片尺寸超出限制（\(ImageTargetPlan.outputLimitText)）")
+        }
+        if let issue = photo.sizeIssue(width: inputSize.width, height: inputSize.height, plan: plan) {
+            throw ProcessorError.invalidMedia(issue)
+        }
+        if !photo.isActive && options.requiresPhotoFidelityProcessing(for: input) {
+            try PhotoFidelityProcessor.validateSize(width: plan.finalWidth, height: plan.finalHeight)
         }
         let normalizedInput: URL
         let orientation = features.orientation
-        if features.requiresNormalization {
+        if photo.isActive {
+            progress(ProgressUpdate(fraction: 0.04, stage: "准备照片", detail: "\(photo.summary) · 输出 \(plan.pixelSizeText)",
+                                    kind: .log, input: input))
+            normalizedInput = workRoot.appendingPathComponent("photo-\(UUID().uuidString).png")
+            let work = Task.detached(priority: QueueExecutionPolicy.current.priority) {
+                try autoreleasepool {
+                    try photo.prepare(snapshot: sourceInput, output: normalizedInput, features: features, options: options,
+                                      expected: plan, checkCancellation: { try self.checkCancellation() })
+                }
+            }
+            try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+        } else if features.requiresNormalization {
             progress(orientation != 1
                 ? ProgressUpdate(fraction: 0.04, stage: "规范图片方向", detail: "应用 EXIF 方向 \(orientation)，避免竖拍图片旋转")
                 : ProgressUpdate(fraction: 0.05, stage: "转换图片格式", detail: input.lastPathComponent))
@@ -664,20 +690,10 @@ extension MediaProcessor {
         } else {
             normalizedInput = input
         }
-        let inputSize = features.orientedSize
-        guard inputSize.width > 0, inputSize.height > 0 else {
-            throw ProcessorError.invalidMedia("无法读取图片尺寸：\(input.lastPathComponent)")
-        }
-
-        let plan = ImageTargetPlan.plan(sourceWidth: inputSize.width, sourceHeight: inputSize.height,
-                                        sizing: options.imageOutputSizing, scale: options.scale)
-        guard !plan.outputLimitExceeded else {
-            throw ProcessorError.invalidMedia("目标图片尺寸超出限制（\(ImageTargetPlan.outputLimitText)）")
-        }
         let output = outputDirectory.appendingPathComponent(outputBaseName(for: input, mode: .imageUpscale, options: options, width: plan.finalWidth, height: plan.finalHeight, date: processingDate))
             .appendingPathExtension(options.imageOutputFormat.fileExtension)
         let preparedInput: URL
-        if plan.sourceCrop != nil {
+        if plan.sourceCrop != nil && !photo.isActive {
             try checkCancellation()
             preparedInput = workRoot.appendingPathComponent("cropped-input.png")
             let cropOutput = preparedInput
@@ -737,13 +753,15 @@ extension MediaProcessor {
                 ? stagedOutput
                 : workRoot.appendingPathComponent("native-\(inferenceScale)x.png")
             if options.imageAIStrength == 0 {
-                try await QueueExecutionPolicy.detached {
+                let interpolation = QueueExecutionPolicy.detached {
                     try PhotoFidelityProcessor.writeInterpolatedPNG(
-                        from: options.imageOutputFormat == .tiff ? sourceInput : preparedInput, to: stagedOutput, scale: options.scale,
+                        from: options.imageOutputFormat == .tiff && !photo.isActive ? sourceInput : preparedInput,
+                        to: stagedOutput, scale: options.scale,
                         bitsPerComponent: options.imageOutputFormat == .tiff ? 16 : 8,
                         colorSpace: features.workingColorSpace,
                         checkCancellation: { try self.checkCancellation() })
-                }.value
+                }
+                try await withTaskCancellationHandler { try await interpolation.value } onCancel: { interpolation.cancel() }
             } else {
                 let finishPNG = options.imageOutputFormat == .png && inferenceScale == options.scale
                     && !options.requiresPhotoFidelityProcessing(for: input)

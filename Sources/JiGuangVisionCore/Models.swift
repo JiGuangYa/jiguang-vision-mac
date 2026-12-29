@@ -331,6 +331,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     public var generativeColorAlignment: GenerativeColorAlignment
     /// 1 keeps the existing AI output; 0 uses only interpolation of the source.
     public var imageAIStrength: Double
+    public var photoAdjustments: PhotoAdjustments
     public var protectImageText: Bool
     public var protectImageFaces: Bool
     public var imageProtectionFeatherRadius: Int
@@ -365,6 +366,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         generativeSeed: Int = 42,
         generativeColorAlignment: GenerativeColorAlignment = .adaptive,
         imageAIStrength: Double = 1,
+        photoAdjustments: PhotoAdjustments = PhotoAdjustments(),
         protectImageText: Bool = false,
         protectImageFaces: Bool = false,
         imageProtectionFeatherRadius: Int = 4,
@@ -398,6 +400,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.generativeSeed = generativeSeed
         self.generativeColorAlignment = generativeColorAlignment
         self.imageAIStrength = imageAIStrength
+        self.photoAdjustments = photoAdjustments
         self.protectImageText = protectImageText
         self.protectImageFaces = protectImageFaces
         self.imageProtectionFeatherRadius = imageProtectionFeatherRadius
@@ -415,6 +418,13 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         availableImageFormats: [ImageOutputFormat] = ImageOutputFormat.available
     ) -> String? {
         if mode == .imageUpscale {
+            if let issue = photoAdjustments.validationIssue { return issue }
+            if photoAdjustments.isActive, imageEngine != .faithful {
+                return "照片调整和裁切仅适用于忠实超分，请关闭照片调整或切换引擎"
+            }
+            if photoAdjustments.crop.isActive, case .display = imageOutputSizing {
+                return "画幅裁切与适配显示器不能同时使用，请改用倍率或指定像素"
+            }
             if imageOutputSizing != .scale, protectImageFaces {
                 return "自动保护人脸需要按倍率输出，请改用倍率或关闭人脸保护"
             }
@@ -506,7 +516,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         case imageEngine, scale, interpolationFactor, interpolationSettings, model, customModelName, tileSize, outputDirectory
         case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata, preserveLocation, imageColorSpace, videoContainerSettings
         case generativeSeed, generativeColorAlignment
-        case imageAIStrength, protectImageText, protectImageFaces, imageProtectionFeatherRadius
+        case imageAIStrength, photoAdjustments, protectImageText, protectImageFaces, imageProtectionFeatherRadius
         case imageProtectionSelections, outputNaming
         case videoInputHandling, videoRangeSelections
     }
@@ -537,6 +547,10 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         generativeColorAlignment = try values.decodeIfPresent(GenerativeColorAlignment.self, forKey: .generativeColorAlignment) ?? .adaptive
         // Old settings and recovery recipes must retain their original output.
         imageAIStrength = try values.decodeIfPresent(Double.self, forKey: .imageAIStrength) ?? 1
+        photoAdjustments = try values.decodeIfPresent(PhotoAdjustments.self, forKey: .photoAdjustments) ?? PhotoAdjustments()
+        if let issue = photoAdjustments.validationIssue {
+            throw DecodingError.dataCorruptedError(forKey: .photoAdjustments, in: values, debugDescription: issue)
+        }
         protectImageText = try values.decodeIfPresent(Bool.self, forKey: .protectImageText) ?? false
         protectImageFaces = try values.decodeIfPresent(Bool.self, forKey: .protectImageFaces) ?? false
         imageProtectionFeatherRadius = try values.decodeIfPresent(Int.self, forKey: .imageProtectionFeatherRadius) ?? 4
@@ -549,7 +563,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     }
 
     public func requiresPhotoFidelityProcessing(for input: URL) -> Bool {
-        imageEngine == .faithful && (imageAIStrength < 1 || protectImageText || protectImageFaces ||
+        imageEngine == .faithful && (photoAdjustments.isActive || imageAIStrength < 1 || protectImageText || protectImageFaces ||
             imageProtectionSelections.contains { $0.input.standardizedFileURL == input.standardizedFileURL && !$0.rectangles.isEmpty })
     }
 }

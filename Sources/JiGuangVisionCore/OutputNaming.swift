@@ -245,13 +245,22 @@ extension MediaProcessor {
                 return options.outputNaming.videoBase(base, position: .init(range: first, index: 0, count: ranges.count))
             }
         }
+        let cropSuffix = mode == .imageUpscale ? options.photoAdjustments.crop.fileSuffix : ""
+        func croppedName(_ name: String) -> String {
+            guard !cropSuffix.isEmpty else { return name }
+            return OutputNaming.sanitize(name, maxUTF8Bytes: 240 - cropSuffix.utf8.count) + cropSuffix
+        }
         if let custom = options.outputNaming.renderedBaseName(
             input: input, mode: mode, model: options.model, scale: options.scale,
             width: width, height: height, fps: fps, date: date ?? Date(), scaleText: scaleText, modelText: modelText
-        ) { return custom }
+        ) { return croppedName(custom) }
         switch mode {
         case .imageUpscale where options.usesGenerativeImageEngine(for: mode): return "\(input.deletingPathExtension().lastPathComponent)-GenAI-4x"
-        case .imageUpscale: return "\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.imageOutputSizing.fileSuffix(scale: options.scale))"
+        case .imageUpscale:
+            let suffix = "-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.imageOutputSizing.fileSuffix(scale: options.scale))"
+            let name = input.deletingPathExtension().lastPathComponent
+            guard !cropSuffix.isEmpty else { return name + suffix }
+            return OutputNaming.sanitize(name, maxUTF8Bytes: 240 - suffix.utf8.count - cropSuffix.utf8.count) + suffix + cropSuffix
         case .videoUpscale: return "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x"
         case .videoInterpolate: return "\(input.deletingPathExtension().lastPathComponent)-\(interpolationSuffix)"
         case .videoEnhance: return "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x-\(interpolationSuffix)"

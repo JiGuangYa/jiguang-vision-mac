@@ -65,7 +65,7 @@ extension SelfTest {
               "取消、磁盘写满和工具失败保留检查点，校验失败按规则处理", into: &failures)
 
         let signed: Set<String> = ["scale", "interpolationFactor", "interpolationSettings", "model", "customModelName", "tileSize", "chunkStorageLimitGB", "useTTA", "videoCodec", "videoQuality", "videoInputHandling", "videoRangeSelections"]
-        let packagingOnly: Set<String> = ["imageOutputSizing", "imageOutputFormat", "imageOutputQuality", "animatedImageFormat", "imageEngine", "outputDirectory", "preserveMetadata", "preserveLocation", "imageColorSpace", "videoContainerSettings", "generativeSeed", "generativeColorAlignment", "imageAIStrength", "protectImageText", "protectImageFaces", "imageProtectionFeatherRadius", "imageProtectionSelections", "outputNaming"]
+        let packagingOnly: Set<String> = ["imageOutputSizing", "imageOutputFormat", "imageOutputQuality", "animatedImageFormat", "imageEngine", "outputDirectory", "preserveMetadata", "preserveLocation", "imageColorSpace", "videoContainerSettings", "generativeSeed", "generativeColorAlignment", "imageAIStrength", "photoAdjustments", "protectImageText", "protectImageFaces", "imageProtectionFeatherRadius", "imageProtectionSelections", "outputNaming"]
         let runtimeOnly: Set<String> = ["resumeVideoSegments"]
         let all = Set(ProcessingOptions.CodingKeys.allCases.map(\.rawValue))
         check(all == signed.union(packagingOnly) && signed.isDisjoint(with: packagingOnly)

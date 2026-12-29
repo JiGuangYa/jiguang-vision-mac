@@ -37,7 +37,14 @@ enum ProcessingPresetFile {
             if strict { try checkStructure(bytes) }
             let preset = try JSONDecoder().decode(ProcessingPreset.self, from: bytes)
             if strict {
-                let original = try JSONSerialization.jsonObject(with: bytes)
+                guard var original = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                      var options = original["options"] as? [String: Any] else { throw invalid }
+                // Earlier schema-1 exports predate photo adjustments. Admit
+                // only the missing whole field, never a partial nested value.
+                if options["photoAdjustments"] == nil {
+                    options["photoAdjustments"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(PhotoAdjustments()))
+                    original["options"] = options
+                }
                 let canonical = try JSONSerialization.data(withJSONObject: original, options: [.sortedKeys, .withoutEscapingSlashes])
                 guard try canonical == data(for: preset) else { throw invalid }
             } else {
@@ -64,6 +71,7 @@ enum ProcessingPresetFile {
               [1, 2, 4, 8].contains(options.interpolationSettings.slowMotionFactor),
               options.tileSize == 0 || (32...32_768).contains(options.tileSize),
               (1...64).contains(options.chunkStorageLimitGB), (0...1).contains(options.imageAIStrength),
+              options.photoAdjustments.validationIssue == nil,
               (0...999_999).contains(options.generativeSeed) else { throw invalid }
     }
 
