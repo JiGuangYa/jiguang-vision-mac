@@ -37,6 +37,7 @@ enum AutomationFixture {
     }
 
     private static func settingsWindow(_ model: AppModel) async throws {
+        NSApp.activate(ignoringOtherApps: true)
         try await wait("连接原生窗口") { model.queueStatusItem.mainWindow != nil }
         guard let window = model.queueStatusItem.mainWindow, let menu = NSApp.mainMenu?.items.first?.submenu,
               let index = menu.items.firstIndex(where: { $0.keyEquivalent == "," })
@@ -55,10 +56,12 @@ enum AutomationFixture {
                                                isARepeat: false, keyCode: key) else { throw WatchFolderIssue("无法构造快捷键") }
             NSApp.sendEvent(event)
         }
+        try await Task.sleep(for: .milliseconds(150))
         try send(13, "w", [.control, .command], to: settings)
         try await wait("快捷键打开监视面板", seconds: 10) { settings.attachedSheet?.isKeyWindow == true }
         guard let sheet = settings.attachedSheet else { throw WatchFolderIssue("缺少监视面板") }
         try require(sheet.frame.height <= 550 && sheet.frame.width <= 620, "监视面板超出小屏可用范围")
+        try await Task.sleep(for: .milliseconds(150))
         try send(53, "\u{1b}", [], to: sheet)
         try await wait("Esc 关闭监视面板", seconds: 10) { settings.attachedSheet == nil }
         settings.performClose(nil)
