@@ -104,6 +104,7 @@ extension SelfTest {
         try? Data(repeating: 0, count: ProcessingPresetStore.maximumFileBytes + 1).write(to: file)
         check(store.load().count == builtIns.count, "超大预设文件被拒绝读取", into: &failures)
 
+        runStandalonePresetTests(folder: root, into: &failures)
         runPresetNameTests(folder: root, into: &failures)
         runPresetConcurrencyTests(folder: root, into: &failures)
 
@@ -123,6 +124,54 @@ extension SelfTest {
             check(false, "超过粘贴上限的图片在解码前拒绝", into: &failures)
         } catch { check(error as? PasteboardIntakeError == .imageTooLarge(pixels: 4), "超过粘贴上限的图片在解码前拒绝", into: &failures) }
         runPasteboardReadingTests(tiff: tiff, folder: root, into: &failures)
+    }
+
+    private static func runStandalonePresetTests(folder: URL, into failures: inout [String]) {
+        let store = ProcessingPresetStore(fileURL: folder.appendingPathComponent("exchange.json"))
+        let url = folder.appendingPathComponent("example.jgvpreset")
+        do {
+            var preset = ProcessingPreset(name: "我的预设", mode: .imageUpscale, options: .init(scale: 3))
+            preset.options.outputDirectory = folder
+            preset.options.outputNaming.folderRoots = [folder]
+            preset.options.setVideoRange(VideoRange(start: 1), for: folder.appendingPathComponent("private.mov"))
+            try store.export(preset, to: url)
+            let data = try Data(contentsOf: url)
+            let text = String(decoding: data, as: UTF8.self)
+            let imported = try store.importPreset(from: url)
+            let copy = try store.importPreset(from: url, keepBoth: true)
+            check(!text.contains("private.mov") && !text.contains("outputDirectory") && !text.contains("folderRoots")
+                  && !text.contains("videoRangeSelections") && !text.contains("imageProtectionSelections")
+                  && imported.options.scale == 3 && imported.id != preset.id,
+                  "独立预设过滤单文件隐私路径并重新分配标识", into: &failures)
+            check(copy.name == "我的预设（2）" && copy.id != imported.id && store.preset(named: imported.name) == imported
+                  && (try? store.importPreset(from: url)) == nil, "导入冲突默认拒绝，可原子保留副本", into: &failures)
+            let before = try Data(contentsOf: store.fileURL)
+            let mutations = [
+                text.replacingOccurrences(of: "\"scale\":3", with: "\"scale\":3,\"sc\\u0061le\":3"),
+                text.replacingOccurrences(of: "\"schemaVersion\":1", with: "\"schemaVersion\":0"),
+                text.replacingOccurrences(of: "\"schemaVersion\":1", with: "\"schemaVersion\":2"),
+                text.replacingOccurrences(of: "\"schemaVersion\":1", with: "\"future\":1"),
+                text.replacingOccurrences(of: "\"kind\":\"scale\"", with: "\"kind\":\"unknown\""),
+                text.replacingOccurrences(of: "\"scale\":3", with: "\"scale\":3,\"future\":true"),
+                text.replacingOccurrences(of: "\"scale\":3", with: "\"scale\":3,\"outputDirectory\":\"file:///tmp\""),
+                text.replacingOccurrences(of: "\"scale\":3", with: "\"scale\":3,\"customModelName\":\"../bad\""),
+                text.replacingOccurrences(of: "\"scale\":3", with: "\"scale\":999"),
+                text.replacingOccurrences(of: "\"scale\":3", with: "\"scale\":true"),
+                String(text.dropLast()) + ",}",
+                #"{"schemaVersion":1,"mode":"imageUpscale","name":"缺参数"}"#,
+            ]
+            for (index, mutation) in mutations.enumerated() {
+                try Data(mutation.utf8).write(to: url)
+                check(mutation != text && (try? store.importPreset(from: url, keepBoth: true)) == nil
+                      && (try? store.preset(fromReference: url.path)) == nil,
+                      "严格校验独立预设变体 \(index)", into: &failures)
+            }
+            try Data(repeating: 32, count: ProcessingPresetStore.maximumFileBytes + 1).write(to: url)
+            check((try? store.importPreset(from: url)) == nil && (try? Data(contentsOf: store.fileURL)) == before,
+                  "拒绝超限或损坏的预设不改写库", into: &failures)
+        } catch {
+            failures.append("独立预设交换失败，\(error.localizedDescription)")
+        }
     }
 
     private static func runPresetNameTests(folder: URL, into failures: inout [String]) {

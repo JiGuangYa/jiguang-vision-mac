@@ -269,9 +269,11 @@ private struct InspectorPresets: InspectorSection {
                 Button("更新当前预设") { _ = model.updateSelectedPreset() }
                 Button("重命名当前预设…") { model.promptRenamePreset(selected) }
                 Button("导出当前预设…") { model.exportPreset(selected) }
+                    .accessibilityIdentifier("settings.presetExport")
                 Button("删除当前预设", role: .destructive) { model.deletePreset(selected) }
             }
             Button("导入预设…", action: model.importPreset)
+                .accessibilityIdentifier("settings.presetImport")
             if canUndo {
                 Divider()
                 Button("撤销套用", action: model.undoPresetApplication)
