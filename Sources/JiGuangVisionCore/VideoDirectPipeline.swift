@@ -806,12 +806,15 @@ extension MediaProcessor {
     /// trimming, deinterlacing and cleanup. Only the final byte layout differs.
     package static func rawExtractionArguments(
         input: URL, chunk: VideoChunkFrameRange, probe: MediaProbe, fieldOrder: VideoFieldOrder?,
-        handling: VideoInputHandling, allowHardwareDecoding: Bool = true, coreML: Bool = false
+        handling: VideoInputHandling, allowHardwareDecoding: Bool = true, coreML: Bool = false,
+        geometry: VideoGeometryPlan? = nil
     ) -> [String] {
         let source = videoExtractionSource(input: input, chunk: chunk, probe: probe, fieldOrder: fieldOrder,
-                                           handling: handling, allowHardwareDecoding: allowHardwareDecoding)
+                                           handling: handling, allowHardwareDecoding: allowHardwareDecoding, geometry: geometry)
         let layout: String
-        if coreML {
+        if geometry != nil {
+            layout = coreML ? "format=rgba" : "format=rgba64le"
+        } else if coreML {
             // Match the PNG encoder's RGB24 chroma rounding on opaque inputs.
             layout = probe.source.color.mayCarryAlpha ? "format=rgba" : "format=rgb24,format=rgba"
         } else {

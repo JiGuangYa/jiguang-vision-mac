@@ -280,10 +280,11 @@ extension MediaProcessor {
         fieldOrder: VideoFieldOrder? = nil,
         handling: VideoInputHandling = VideoInputHandling(),
         outputDirectory: URL,
+        geometry: VideoGeometryPlan? = nil,
         allowHardwareDecoding: Bool = true
     ) -> [String] {
         let source = videoExtractionSource(input: input, chunk: chunk, probe: probe, fieldOrder: fieldOrder,
-                                           handling: handling, allowHardwareDecoding: allowHardwareDecoding)
+                                           handling: handling, allowHardwareDecoding: allowHardwareDecoding, geometry: geometry)
         return ["-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y"] + source.input
             + (source.filters.isEmpty ? [] : ["-vf", source.filters.joined(separator: ",")]) + source.frameLimit
             + [
@@ -297,9 +298,9 @@ extension MediaProcessor {
     /// are written to.
     package static func videoExtractionSource(
         input: URL, chunk: VideoChunkFrameRange, probe: MediaProbe, fieldOrder: VideoFieldOrder?,
-        handling: VideoInputHandling, allowHardwareDecoding: Bool
+        handling: VideoInputHandling, allowHardwareDecoding: Bool, geometry: VideoGeometryPlan? = nil
     ) -> (input: [String], filters: [String], frameLimit: [String]) {
-        let turnsExplicitly = fieldOrder != nil && probe.source.orientation.filter != nil
+        let turnsExplicitly = geometry != nil || (fieldOrder != nil && probe.source.orientation.filter != nil)
         func boundary(beforeFrame frame: Int) -> Double {
             videoChunkBoundaryTime(beforeFrame: frame, fps: probe.fps, videoStartTime: probe.videoStartTime)
         }
@@ -368,7 +369,16 @@ extension MediaProcessor {
         else if let color = probe.source.color.extractionFilter { filters.append(color) }
         else if cleaningEnabled { filters.append("format=gbrp") }
         if cleaningEnabled, let trimFilter { filters.append(trimFilter) }
-        if turnsExplicitly, let turn = probe.source.orientation.filter { filters.append(turn) }
+        if let geometry {
+            // Resolve chroma on the original grid before odd-origin crops.
+            // HDR travels as 16-bit RGB all the way into the system engine.
+            if handling.keepsColor(of: probe.source.color) {
+                filters.append("scale=flags=bicubic+accurate_rnd+full_chroma_int,format=rgba64le")
+            } else {
+                filters.append(probe.source.color.mayCarryAlpha ? "format=rgba" : "format=rgb24")
+            }
+            filters += geometry.filters
+        } else if turnsExplicitly, let turn = probe.source.orientation.filter { filters.append(turn) }
         return (arguments, filters, frameLimit)
     }
 
@@ -568,6 +578,7 @@ extension MediaProcessor {
         recoveryCheckpointHandler: RecoveryCheckpointHandler?,
         videoQueue: RunningQueue?,
         sourceProbe: MediaProbe? = nil,
+        resolvedGeometry: VideoGeometryPlan? = nil,
         position: VideoRangePosition? = nil,
         publication: VideoRangePublication? = nil,
         progress: @escaping ProgressHandler
@@ -596,9 +607,18 @@ extension MediaProcessor {
         // held only those pictures. Only the extraction of the pictures and
         // the companion file look at the whole source.
         let window = try options.videoRange(for: input)?.window(in: wholeProbe)
-        let probe = window.map {
+        let geometry: VideoGeometryPlan?
+        if let resolvedGeometry { geometry = resolvedGeometry }
+        else {
+            geometry = try await resolveVideoGeometry(input, probe: wholeProbe,
+                settings: options.videoInputHandling.geometry, ffmpeg: ffmpeg)
+        }
+        let probe = (window.map {
             wholeProbe.cut(to: $0, subtitleTracks: wholeProbe.subtitleTracks.filter(Self.canCutSubtitle), attachments: wholeProbe.attachments)
-        } ?? wholeProbe
+        } ?? wholeProbe).applying(geometry)
+        if let geometry {
+            progress(.init(fraction: 0.001, stage: "画面裁切与方向", detail: geometry.summary, kind: .log))
+        }
         if let window, let range = options.videoRange(for: input) {
             progress(ProgressUpdate(
                 fraction: 0.002,
@@ -785,7 +805,7 @@ extension MediaProcessor {
             input: input, mode: mode, options: options,
             plan: (plan.framesPerChunk, plan.chunkCount, plan.sourceFrameEstimate), tools: tools,
             encoderIdentifier: encoder.identifier,
-            streamsCoreML: upscaler != nil,
+            streamsCoreML: upscaler != nil, geometry: geometry?.identity,
             rangeWindow: window.map { ($0.firstFrame, $0.frameCount, $0.reachesEnd) }
         ) : nil
         if segmentResumeEnabled, let signature,
@@ -973,7 +993,7 @@ extension MediaProcessor {
                                 input: input,
                                 chunk: VideoChunkFrameRange(index: sourceChunk.index, firstFrame: sourceChunk.firstFrame - lead, frameCount: sourceChunk.frameCount.map { $0 + lead }),
                                 probe: wholeProbe, fieldOrder: fieldOrder, handling: options.videoInputHandling,
-                                allowHardwareDecoding: enabled, coreML: upscaler != nil
+                                allowHardwareDecoding: enabled, coreML: upscaler != nil, geometry: geometry
                             ),
                             encoderArguments: Self.rawEncodingArguments(
                                 width: probe.width * pipeScale, height: probe.height * pipeScale, fps: targetFPS, encoder: encoder, source: probe.source,
@@ -1023,7 +1043,7 @@ extension MediaProcessor {
                                 probe: wholeProbe,
                                 fieldOrder: fieldOrder,
                                 handling: options.videoInputHandling,
-                                outputDirectory: sourceFrames, allowHardwareDecoding: enabled
+                                outputDirectory: sourceFrames, geometry: geometry, allowHardwareDecoding: enabled
                             ),
                             maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                             onOutput: ffmpegProgressForwarder(
@@ -1638,7 +1658,8 @@ extension MediaProcessor {
                 try await validateVideoOutput(
                     finalTemporary,
                     input: companion?.url ?? input,
-                    inputProbe: companion?.probe ?? probe,
+                    inputProbe: companion?.probe.applying(geometry) ?? probe,
+                    geometry: geometry,
                     expectedScale: outputScale,
                     expectedFPS: targetFPS,
                     expectedFrameCount: totalOutputFrames,

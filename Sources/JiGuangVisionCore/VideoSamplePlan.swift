@@ -21,8 +21,15 @@ public struct VideoSamplePlan: Sendable, Equatable {
     public let containerSeek: Double
     public let slowMotion: Int
     public let outputFPS: Double
+    package let geometry: VideoGeometryPlan?
+    package let originalProbe: MediaProbe?
+    package let deinterlace: VideoInputHandling.Deinterlace
 
-    public init(probe: MediaProbe, cursor: Double, seconds: Int, mode: TaskMode, options: ProcessingOptions) throws {
+    public init(probe: MediaProbe, cursor: Double, seconds: Int, mode: TaskMode, options: ProcessingOptions,
+                geometry: VideoGeometryPlan? = nil) throws {
+        self.geometry = geometry
+        originalProbe = geometry == nil ? nil : probe
+        deinterlace = options.videoInputHandling.deinterlace
         guard Self.durations.contains(seconds), !mode.expectsImages, cursor.isFinite,
               probe.duration.isFinite, probe.duration > 0, probe.fps.isFinite, probe.fps > 0 else {
             throw ProcessorError.invalidOptions("请选择视频和 3、5 或 10 秒试做时长")

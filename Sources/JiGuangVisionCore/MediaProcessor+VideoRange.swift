@@ -74,16 +74,17 @@ extension MediaProcessor {
             completions.append(.init(input: input, output: output))
             return
         }
-        guard let ffprobe = tools.ffprobe else { throw ProcessorError.missingTools(tools.missingSummary) }
+        guard let ffprobe = tools.ffprobe, let ffmpeg = tools.ffmpeg else { throw ProcessorError.missingTools(tools.missingSummary) }
         let fingerprint = try VideoSegmentTaskSignature.fingerprint(of: input)
         let source = try await probe(input, ffprobe: ffprobe)
         if let issue = VideoRangeSelection.issue(ranges, duration: source.duration) { throw ProcessorError.invalidOptions(issue) }
         for range in ranges { _ = try range.window(in: source) }
+        let geometry = try await resolveVideoGeometry(input, probe: source, settings: options.videoInputHandling.geometry, ffmpeg: ffmpeg)
         try checkCancellation()
         let publication: VideoRangePublication?
         if options.resumeVideoSegments {
             let directory = try prepareOutputDirectory(for: input, override: options.outputDirectory, options: options)
-            publication = try VideoRangePublication(input: input, mode: mode, options: options,
+            publication = try VideoRangePublication(input: input, mode: mode, options: options, geometry: geometry?.identity,
                                                     directory: directory, session: session) { root in
                 try checkpointWorkingDirectory(root, input: input, handler: recoveryCheckpointHandler, progress: progress)
             }
@@ -116,7 +117,7 @@ extension MediaProcessor {
                     output = try await processVideo(input, mode: mode, options: pass, tools: tools,
                         encoderSelections: encoderSelections, encoderFallbackHandler: encoderFallbackHandler,
                         recoveryCheckpointHandler: recoveryCheckpointHandler, videoQueue: videoQueue, sourceProbe: source,
-                        position: position, publication: publication, progress: mapped)
+                        resolvedGeometry: geometry, position: position, publication: publication, progress: mapped)
                 } catch {
                     try rethrowIfCancelled(error)
                     if let error = error as? ProcessorError, error.requiresBatchAbort { throw error }

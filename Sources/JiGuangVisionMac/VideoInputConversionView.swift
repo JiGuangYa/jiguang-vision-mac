@@ -18,6 +18,7 @@ struct VideoInputConversionView: View, Equatable {
     struct Inspection: Equatable, Sendable {
         let container: DetectedContainer
         let finding: Finding?
+        var geometry: VideoGeometryPlan? = nil
     }
 
     struct Request: Equatable, Sendable {
@@ -40,8 +41,10 @@ struct VideoInputConversionView: View, Equatable {
                 let slowMotion = mode.performsInterpolation && interpolationSettings.isSlowMotion
                 let options = ProcessingOptions(interpolationSettings: interpolationSettings, videoCodec: videoCodec)
                 try MediaProcessor.validateVideoInput(source.probe, handling: handling, planned: (mode, options))
+                let geometry = try await VideoGeometryInspection.shared.plan(input: input, probe: source.probe,
+                    settings: handling.geometry, ffmpeg: ffmpeg)
                 let inspection = MediaProcessor.videoInputInspection(
-                    probe: source.probe, fieldOrder: source.fieldOrder, handling: handling,
+                    probe: source.probe, fieldOrder: source.fieldOrder, handling: handling, geometry: geometry,
                     containerSettings: containerSettings, slowMotion: slowMotion, cutsRange: cutsRange
                 )
                 let container = VideoContainerPlan.selectedContainer(
@@ -49,7 +52,9 @@ struct VideoInputConversionView: View, Equatable {
                     subtitles: inspection.probe.subtitleTracks.filter { !cutsRange || MediaProcessor.canCutSubtitle($0) },
                     attachments: inspection.probe.attachments, slowMotion: slowMotion, codec: videoCodec
                 )
-                return Inspection(container: .found(container), finding: .conversions(inspection.conversions))
+                return Inspection(container: .found(container), finding: .conversions(inspection.conversions), geometry: geometry)
+            } catch ProcessorError.invalidOptions(let reason) {
+                return Inspection(container: .unknown, finding: .rejected(reason))
             } catch ProcessorError.invalidMedia(let reason) {
                 return Inspection(container: .unknown, finding: .rejected(reason))
             } catch {

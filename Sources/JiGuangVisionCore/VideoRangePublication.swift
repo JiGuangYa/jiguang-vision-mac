@@ -6,12 +6,13 @@ import Foundation
 /// directories. Before each *exclusive* rename, record the chosen destination
 /// and staged inode. This closes the window between rename and journal append
 /// and also gives --resume (without an app session) a durable range cursor.
-final class VideoRangePublication {
+package final class VideoRangePublication {
     private struct Identity: Encodable {
         let source: VideoSegmentTaskSignature.FileFingerprint
         let mode: TaskMode
         let model: String
         let recipe: ProcessingOptions
+        let geometry: VideoGeometryIdentity?
     }
 
     private struct Receipt: Codable {
@@ -28,19 +29,22 @@ final class VideoRangePublication {
     private var receipts: [Receipt]
     private var file: URL { root.appendingPathComponent(VideoWorkDirectory.ledgerName) }
 
-    static func identity(input: URL, mode: TaskMode, options: ProcessingOptions) throws -> String {
+    package static func identity(input: URL, mode: TaskMode, options: ProcessingOptions, geometry: VideoGeometryIdentity?) throws -> String {
+        guard (options.videoInputHandling.geometry == .init()) == (geometry == nil) else {
+            throw ProcessorError.invalidOptions("视频区间需要已确认的画面方向和裁切结果")
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         var recipe = options.scopedToQueueInputs([input])
         recipe.imageProtectionSelections = []
         let data = try encoder.encode(Identity(source: VideoSegmentTaskSignature.fingerprint(of: input),
-                                               mode: mode, model: recipe.currentModel.taskIdentifier, recipe: recipe))
+                                               mode: mode, model: recipe.currentModel.taskIdentifier, recipe: recipe, geometry: geometry))
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    init(input: URL, mode: TaskMode, options: ProcessingOptions, directory: URL,
+    init(input: URL, mode: TaskMode, options: ProcessingOptions, geometry: VideoGeometryIdentity?, directory: URL,
          session: PendingProcessingSession?, record: (URL) throws -> Void) throws {
-        let key = try Self.identity(input: input, mode: mode, options: options)
+        let key = try Self.identity(input: input, mode: mode, options: options, geometry: geometry)
         job = key
         if let session, let first = session.publishedRanges(for: input).first {
             // A locked partial run must never splice two versions of a source

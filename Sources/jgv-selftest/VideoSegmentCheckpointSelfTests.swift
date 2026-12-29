@@ -28,6 +28,10 @@ extension SelfTest {
               "检查点从损坏分段起截断后续记录", into: &failures)
         let data = try? JSONEncoder().encode(checkpoint)
         let decoded = data.flatMap { try? JSONDecoder().decode(VideoSegmentCheckpoint.self, from: $0) }
+        let legacyJSON = data.map { String(decoding: $0, as: UTF8.self) } ?? ""
+        check(legacyJSON.contains("videoInputHandling") && !legacyJSON.contains("geometry")
+              && decoded?.signature.geometry == nil && decoded?.signature.videoInputHandling.geometry == .init(),
+              "默认视频分段沿用旧签名，未写入画面几何字段", into: &failures)
         check(decoded == checkpoint && decoded?.formatVersion == VideoSegmentCheckpoint.currentFormatVersion,
               "检查点格式可编码并保留版本", into: &failures)
 

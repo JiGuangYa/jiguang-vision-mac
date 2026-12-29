@@ -47,7 +47,7 @@ private struct InspectorContent: View {
     @ObservedObject var model: AppModel
     let displayCatalog: DisplayCatalog
     let openImageProtectionEditor: @MainActor @Sendable () -> Void
-    @State private var inspectedVideo: URL?
+    @State private var inspectedVideo: VideoInputConversionView.Request?
     @State private var inspection = VideoInputConversionView.Inspection(container: .analyzing, finding: nil)
     @State private var animations: [URL: WorkspaceImageMetadata.Animation] = [:]
 
@@ -68,14 +68,18 @@ private struct InspectorContent: View {
                                        openImageProtectionEditor: openImageProtectionEditor)
         let images = model.mode.expectsImages ? model.selectedFiles : []
         let request = videoRequest
-        let current = request?.input == inspectedVideo ? inspection : .init(container: .analyzing, finding: nil)
+        let current = request == inspectedVideo ? inspection : .init(container: .analyzing, finding: nil)
         InspectorForm(actions: actions, animations: animations, inspection: current)
             .equatable()
             .task(id: request) {
-                guard let request else { return }
+                guard let request else {
+                    inspectedVideo = nil
+                    inspection = .init(container: .analyzing, finding: nil)
+                    return
+                }
                 let result = await request.inspect()
                 guard !Task.isCancelled else { return }
-                if inspectedVideo != request.input { inspectedVideo = request.input }
+                if inspectedVideo != request { inspectedVideo = request }
                 if inspection != result { inspection = result }
             }
             .task(id: images) {
@@ -172,7 +176,8 @@ private struct InspectorForm: View, Equatable {
             actions: actions, mode: mode, finding: inspection.finding,
             container: options.videoContainerSettings, codec: options.videoCodec, quality: options.videoQuality,
             handling: options.videoInputHandling, interpolation: options.interpolationSettings,
-            chunkLimit: options.chunkStorageLimitGB
+            chunkLimit: options.chunkStorageLimitGB, input: input, revision: model.workspacePreviewSourceRevision,
+            geometry: inspection.geometry, scale: mode.performsUpscale ? options.scale : 1
         )
         output = InspectorOutput(actions: actions, mode: mode, input: input, directory: options.outputDirectory,
                                  naming: options.outputNaming, modelName: outputOptions.model, customName: outputOptions.customModelName,
@@ -183,7 +188,9 @@ private struct InspectorForm: View, Equatable {
                                  animationFormat: outputOptions.animatedImageFormat, animation: input.flatMap { animations[$0] },
                                  engine: outputOptions.imageEngine,
                                  natural: images && (input.map(outputOptions.requiresPhotoFidelityProcessing) ?? false),
-                                 pixelSize: images ? model.workspacePreviewPixelSize : nil, codec: options.videoCodec,
+                                 pixelSize: images ? model.workspacePreviewPixelSize : inspection.geometry.map {
+                                     CGSize(width: $0.width, height: $0.height)
+                                 }, codec: options.videoCodec,
                                  container: options.videoContainerSettings.container, detectedContainer: images ? .unknown : inspection.container,
                                  interpolationSuffix: options.interpolationOutputSuffix)
         advanced = InspectorAdvanced(actions: actions, showsTTA: mode.performsUpscale && !generative, showsMetadata: !images,
@@ -396,11 +403,14 @@ private struct InspectorOutput: InspectorSection {
         if mode.expectsImages {
             return ImageOutputPreview.suggestedURL(for: input, model: model, animation: animation)
         }
+        let multiplier = mode.performsUpscale ? scale : 1
+        let width = pixelSize.map { Int($0.width) * multiplier }
+        let height = pixelSize.map { Int($0.height) * multiplier }
         var options = lockedPhoto ?? model.options
         if options.videoContainerSettings.container == .auto, case .found(let container) = detectedContainer {
             options.videoContainerSettings.container = container
         }
-        return model.processor.suggestedOutputURL(for: input, mode: mode, options: options, width: nil, height: nil, fps: nil)
+        return model.processor.suggestedOutputURL(for: input, mode: mode, options: options, width: width, height: height, fps: nil)
     }
 }
 

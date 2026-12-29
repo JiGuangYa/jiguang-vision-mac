@@ -20,7 +20,7 @@ extension MediaProcessor {
     /// picture grid from today's source. Takeover repeats all checks with the
     /// encoder actually selected after hardware preflight.
     public func videoRecoverySummary(for session: PendingProcessingSession, tools: ToolchainStatus) async -> String? {
-        guard !session.mode.expectsImages, let ffprobe = tools.ffprobe else { return nil }
+        guard !session.mode.expectsImages, let ffprobe = tools.ffprobe, let ffmpeg = tools.ffmpeg else { return nil }
         let remaining = Set(session.remainingInputs.map(\.standardizedFileURL.path))
         var byInput: [String: [URL]] = [:]
         for directory in session.workDirectories where VideoWorkDirectory.isRoot(directory) {
@@ -44,11 +44,14 @@ extension MediaProcessor {
                 var options = recipe.options.scopedToQueueInputs([input])
                 try recipe.validate(inputs: [input])
                 if recipe.mode.performsUpscale { options.resolvedCurrentModel = try options.resolvedModelForTask() }
-                let job = position == nil ? nil : try VideoRangePublication.identity(input: input, mode: recipe.mode, options: options)
-                if let position { options.setVideoRange(position.range, for: input) }
                 let whole = try await probe(input, ffprobe: ffprobe)
+                let geometry = try await resolveVideoGeometry(input, probe: whole,
+                    settings: options.videoInputHandling.geometry, ffmpeg: ffmpeg)
+                let job = position == nil ? nil : try VideoRangePublication.identity(
+                    input: input, mode: recipe.mode, options: options, geometry: geometry?.identity)
+                if let position { options.setVideoRange(position.range, for: input) }
                 let window = try options.videoRange(for: input)?.window(in: whole)
-                let probe = window.map { whole.cut(to: $0, subtitleTracks: [], attachments: []) } ?? whole
+                let probe = (window.map { whole.cut(to: $0, subtitleTracks: [], attachments: []) } ?? whole).applying(geometry)
                 let directory = outputDirectory(for: input, options: options)
                 let route = VideoFrameRoute.choose(mode: recipe.mode, options: options, tools: tools, color: whole.source.color)
                 let plan = try makeChunkPlan(probe: probe, mode: recipe.mode, options: options, outputDirectory: directory,
@@ -67,7 +70,7 @@ extension MediaProcessor {
                         input: input, mode: recipe.mode, options: options,
                         plan: (plan.framesPerChunk, plan.chunkCount, plan.sourceFrameEstimate), tools: tools,
                         encoderIdentifier: saved.signature.encoderIdentifier,
-                        streamsCoreML: route.isDirect && recipe.mode.performsUpscale,
+                        streamsCoreML: route.isDirect && recipe.mode.performsUpscale, geometry: geometry?.identity,
                         rangeWindow: window.map { ($0.firstFrame, $0.frameCount, $0.reachesEnd) }
                     )
                     guard saved.signature == signature else { continue }

@@ -27,8 +27,8 @@ extension AppModel {
             return
         }
         let mode = mode
-        if !mode.performsUpscale, videoUpscaleEstimate != nil { videoUpscaleEstimate = nil }
-        if !mode.performsInterpolation, interpolationEstimateSeconds != nil { interpolationEstimateSeconds = nil }
+        if videoUpscaleEstimate != nil { videoUpscaleEstimate = nil }
+        if interpolationEstimateSeconds != nil { interpolationEstimateSeconds = nil }
         let files = Array(selectedFiles.prefix(QueueTimeEstimate.limit))
         let completeQueue = files.count == selectedFiles.count
         let options = options
@@ -41,9 +41,19 @@ extension AppModel {
             var workloads: [VideoWorkload] = []
             for url in files {
                 guard !Task.isCancelled else { return }
-                if let workload = await WorkspaceVideoMetadata.shared.workload(
-                    for: url, ffprobe: ffprobe, inspectingWith: url == input ? ffmpeg : nil
-                ) {
+                let estimate: VideoWorkload?
+                let settings = options.videoInputHandling.geometry
+                if settings != .init(), let ffmpeg {
+                    guard let source = try? await WorkspaceVideoMetadata.shared.source(for: url, ffprobe: ffprobe, ffmpeg: ffmpeg),
+                          let plan = try? await VideoGeometryInspection.shared.plan(input: url, probe: source.probe,
+                              settings: settings, ffmpeg: ffmpeg) else { continue }
+                    estimate = VideoWorkload(frameCount: source.probe.frameCount, width: plan.width,
+                                             height: plan.height, duration: source.probe.duration)
+                } else {
+                    estimate = await WorkspaceVideoMetadata.shared.workload(
+                        for: url, ffprobe: ffprobe, inspectingWith: url == input ? ffmpeg : nil)
+                }
+                if let workload = estimate {
                     let ranges = options.videoRanges(for: url)
                     if !ranges.isEmpty, workload.duration <= 0 ||
                         VideoRangeSelection.issue(ranges, duration: workload.duration) != nil { continue }

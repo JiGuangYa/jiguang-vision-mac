@@ -142,6 +142,7 @@ struct SelfTest {
         runInterpolationSettingsTests(into: &failures)
         await runVideoTimelineTests(into: &failures)
         runVideoSourceTests(into: &failures)
+        runVideoGeometryTests(into: &failures)
         runRecoveryTests(into: &failures)
         runAutomationTests(into: &failures)
         runRecoveryBaselineCacheTests(into: &failures)
