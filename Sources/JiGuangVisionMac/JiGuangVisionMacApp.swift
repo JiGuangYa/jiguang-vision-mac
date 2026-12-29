@@ -291,10 +291,10 @@ struct JiGuangVisionMacApp: App {
                     .disabled(!updateController.isEnabled)
             }
             CommandGroup(after: .newItem) {
-                Button("选择文件…") { model.chooseFiles() }
+                Button("选择文件…") { model.performQueueMenuCommand(model.chooseFiles) }
                     .keyboardShortcut("o")
                     .disabled(model.isScanningFiles || model.isTaskConfigurationFrozen)
-                Button("选择文件夹…") { model.chooseFolder() }
+                Button("选择文件夹…") { model.performQueueMenuCommand(model.chooseFolder) }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
                     .disabled(model.isScanningFiles || model.isTaskConfigurationFrozen)
                 Button("粘贴素材") { model.pasteFromPasteboard() }

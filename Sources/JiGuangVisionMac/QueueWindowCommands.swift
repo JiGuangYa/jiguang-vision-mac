@@ -2,6 +2,18 @@ import AppKit
 import SwiftUI
 
 extension AppModel {
+    // AppKit may route a key equivalent straight to the application menu,
+    // bypassing the local monitor. Do not commit a half-edited value or
+    // start work behind another window or a sheet.
+    func performQueueMenuCommand(_ action: () -> Void) {
+        if NSApp.currentEvent?.type == .keyDown {
+            guard let window = queueStatusItem.mainWindow, window.isKeyWindow,
+                  window.attachedSheet == nil, NSApp.modalWindow == nil,
+                  !QueueWindowCommands.Bridge.isEditingText(in: window) else { return }
+        }
+        action()
+    }
+
     private var comparisonCandidate: ImageResult? {
         if let browsingURL { return imageResults.last { $0.input == browsingURL } }
         return imageResults.first { $0.id == selectedImageResultID } ?? imageResults.last
@@ -18,6 +30,9 @@ extension AppModel {
     /// The main window can receive a Return equivalent before SwiftUI has
     /// refreshed the menu's enabled state following a selection change.
     func handleQueueCommand(_ event: NSEvent) -> Bool {
+        guard let window = event.window, window === queueStatusItem.mainWindow,
+              window.isKeyWindow, window.attachedSheet == nil, NSApp.modalWindow == nil,
+              !QueueWindowCommands.Bridge.isEditingText(in: window) else { return false }
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         let key = event.charactersIgnoringModifiers?.lowercased()
         let isReturn = [36, 76].contains(event.keyCode)
@@ -55,17 +70,19 @@ struct QueueRunCommands: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        Button(model.startActionTitle) { model.start() }
+        Button(model.startActionTitle) { model.performQueueMenuCommand(model.start) }
             .keyboardShortcut(.return, modifiers: .command)
             .disabled(!model.canStart)
-        Button("仅重试失败项") { model.retryFailed() }
+        Button("仅重试失败项") { model.performQueueMenuCommand(model.retryFailed) }
             .keyboardShortcut("r", modifiers: [.command, .shift])
             .disabled(!model.canRetryFailed)
         if model.isProcessing {
-            Button(model.isPaused ? "继续任务" : "暂停任务") { model.togglePause() }
+            Button(model.isPaused ? "继续任务" : "暂停任务") { model.performQueueMenuCommand(model.togglePause) }
                 .keyboardShortcut("p", modifiers: [.command, .option])
-            Button("取消任务") { model.cancel() }
+                .disabled(model.isFinishingQueue)
+            Button("取消任务") { model.performQueueMenuCommand(model.cancel) }
                 .keyboardShortcut(".", modifiers: .command)
+                .disabled(model.isFinishingQueue)
         } else if model.isGeneratingPreview {
             Button("取消预览") { model.cancelPreview() }
                 .keyboardShortcut(".", modifiers: .command)
@@ -100,35 +117,46 @@ struct QueueWindowCommands: NSViewRepresentable {
         weak var model: AppModel?
         weak var fullscreen: ComparisonFullscreenController?
         private var monitor: Any?
+        private weak var attachedWindow: NSWindow?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             detach()
             guard let window else { return }
+            attachedWindow = window
             model?.queueStatusItem.mainWindow = window
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self, let window = self.window, let model = self.model,
                       event.window === window, window.isKeyWindow, window.attachedSheet == nil,
                       NSApp.modalWindow == nil else { return event }
+                guard self.fullscreen?.isComparingFullscreen != true else { return event }
                 if model.handleQueueCommand(event) { return nil }
-                guard Self.acceptsSpace(event, in: window), self.fullscreen?.isComparingFullscreen != true,
+                guard Self.acceptsSpace(event, in: window),
                       model.canOpenQueueComparison else { return event }
                 model.openQueueComparison()
                 return nil
             }
         }
 
+        static func isEditingText(in window: NSWindow) -> Bool {
+            let focus = window.firstResponder
+            if let table = focus as? NSTableView { return table.editedRow != -1 }
+            return focus is NSText || focus is NSTextInputClient
+        }
+
         static func acceptsSpace(_ event: NSEvent, in window: NSWindow) -> Bool {
             guard event.keyCode == 49, !event.isARepeat,
-                  event.modifierFlags.intersection([.command, .control, .option, .shift, .function]).isEmpty else { return false }
+                  event.modifierFlags.intersection([.command, .control, .option, .shift, .function]).isEmpty,
+                  !isEditingText(in: window) else { return false }
             let focus = window.firstResponder
-            if let table = focus as? NSTableView { return table.editedRow == -1 }
-            return !(focus is NSControl || focus is NSText || focus is NSTextInputClient)
+            return focus is NSTableView || !(focus is NSControl)
         }
 
         func detach() {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
+            if model?.queueStatusItem.mainWindow === attachedWindow { model?.queueStatusItem.mainWindow = nil }
+            attachedWindow = nil
         }
     }
 }

@@ -14,6 +14,10 @@ extension SelfTest {
         let paused = QueueMenuStatus(enabled: true, processing: true, paused: true, fraction: 0.25,
                                      remaining: clock.sample(progress: 0.25, at: 95).remaining)
         check(hidden == nil && done == nil, "关闭开关或结束处理立即撤下菜单栏进度", into: &failures)
+        let finishing = QueueMenuStatus(enabled: true, processing: true, paused: true,
+                                        fraction: 0.25, remaining: 30, finishing: true)
+        check(finishing?.canPause == false && finishing?.paused == false && finishing?.estimate == "正在收尾"
+              && active?.canPause == true, "收尾时禁用无效暂停并停止过期倒计时", into: &failures)
         check(active?.estimate == "预计剩余 30 秒" && paused?.estimate == active?.estimate
               && active?.title == "25%" && active?.control == "暂停任务" && paused?.control == "继续任务",
               "菜单栏显示真实计时估算，暂停冻结剩余时间并切换操作", into: &failures)

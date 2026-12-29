@@ -434,7 +434,7 @@ final class AppModel: ObservableObject {
         return processInstanceLease.isHeld &&
             !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isInstallingGenerativeModels && !isScanningFiles &&
             interruptedSessionIsPrepared && !recoveryCleanupPending && !continuationSavePending && !isCleaningRecoveryArtifacts &&
-            !selectedFiles.isEmpty && !isWaitingForTermination
+            !selectedFiles.isEmpty && !isWaitingForTermination && !showsProcessingHistory
     }
 
     var isTaskConfigurationLocked: Bool {

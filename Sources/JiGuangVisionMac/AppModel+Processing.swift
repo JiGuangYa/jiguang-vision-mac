@@ -455,6 +455,7 @@ extension AppModel {
         guard isProcessing, !isWaitingForTermination, runningQueue?.isSealed != true,
               processingTask?.isCancelled != true else { return }
         preservesSessionForTermination = false
+        if runningQueue != nil { isFinishingQueue = true }
         isPaused = false
         processor.cancel()
         processingTask?.cancel()

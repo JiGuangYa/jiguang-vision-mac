@@ -17,10 +17,10 @@ final class QueueStatusItem: NSObject {
         guard self.model !== model else { return }
         self.model = model
         let run = Publishers.CombineLatest3(model.$showsMenuBarProgress, model.$isProcessing, model.$isPaused)
-        observation = Publishers.CombineLatest3(run, model.live.$progress, model.live.$timing)
-            .map { state, progress, timing in
+        observation = Publishers.CombineLatest4(run, model.live.$progress, model.live.$timing, model.$isFinishingQueue)
+            .map { state, progress, timing, finishing in
                 QueueMenuStatus(enabled: state.0, processing: state.1, paused: state.2,
-                                fraction: progress, remaining: timing?.remaining)
+                                fraction: progress, remaining: timing?.remaining, finishing: finishing)
             }
             .removeDuplicates()
             .sink { [weak self] status in self?.apply(status) }
@@ -61,6 +61,7 @@ final class QueueStatusItem: NSObject {
         progress.title = status.progress
         estimate.title = status.estimate
         control.title = status.control
+        control.isEnabled = status.canPause
         let label = "JiGuang Vision，\(status.progress)，\(status.estimate)"
         item?.button?.title = status.title
         item?.button?.toolTip = label
