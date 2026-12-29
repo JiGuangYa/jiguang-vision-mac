@@ -61,7 +61,7 @@ public struct ProcessingPreset: Codable, Equatable, Sendable, Identifiable {
     public var validationIssue: String? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 80 else { return "预设名称必须是 1–80 个字符" }
-        guard schemaVersion <= Self.currentSchemaVersion else { return "预设版本过新" }
+        guard schemaVersion == Self.currentSchemaVersion else { return "不支持此预设版本" }
         return options.validationIssue(for: mode)
     }
 
@@ -71,6 +71,7 @@ public struct ProcessingPreset: Codable, Equatable, Sendable, Identifiable {
         result.outputNaming = current.outputNaming
         result.imageProtectionSelections = current.imageProtectionSelections
         result.videoRangeSelections = current.videoRangeSelections
+        result.resumeVideoSegments = current.resumeVideoSegments
         return result
     }
 }
@@ -78,6 +79,8 @@ public struct ProcessingPreset: Codable, Equatable, Sendable, Identifiable {
 public extension ProcessingOptions {
     var withoutPresetExcludedValues: ProcessingOptions {
         var copy = self
+        copy.resolvedCurrentModel = nil
+        copy.resumeVideoSegments = false
         copy.outputDirectory = nil
         copy.outputNaming = ProcessingOptions().outputNaming
         copy.imageProtectionSelections = []
@@ -196,9 +199,9 @@ public struct ProcessingPresetStore {
     private func readRawFile() throws -> RawFile {
         guard fileManager.fileExists(atPath: fileURL.path) else { return RawFile(entries: [], wasCorrupt: false) }
         let data: Data
-        do { data = try Data(contentsOf: fileURL) }
+        do { data = try QueueLocalFile.read(fileURL, limit: Self.maximumFileBytes) }
+        catch CocoaError.fileReadTooLarge { return RawFile(entries: [], wasCorrupt: true) }
         catch { throw ProcessingPresetError.cannotRead(error.localizedDescription) }
-        guard data.count <= Self.maximumFileBytes else { return RawFile(entries: [], wasCorrupt: true) }
         guard let object = try? JSONSerialization.jsonObject(with: data), let entries = object as? [Any] else {
             return RawFile(entries: [], wasCorrupt: true)
         }
@@ -275,11 +278,14 @@ public struct ProcessingPresetStore {
     }
 
     public func saveCustom(_ preset: ProcessingPreset, replacingID: UUID? = nil) throws {
-        try saveCustom(preset, replacingID: replacingID, rawOverride: nil)
+        _ = try writeCustom(preset, replacingID: replacingID, keepBoth: false)
     }
 
-    private func saveCustom(_ preset: ProcessingPreset, replacingID: UUID?, rawOverride: [String: Any]?) throws {
-        guard preset.validationIssue == nil else { throw ProcessingPresetError.invalid(preset.validationIssue!) }
+    private func writeCustom(_ incoming: ProcessingPreset, replacingID: UUID?, keepBoth: Bool) throws -> ProcessingPreset {
+        // Public options and names can have been changed since construction.
+        var preset = ProcessingPreset(id: incoming.id, name: incoming.name, mode: incoming.mode,
+                                      options: incoming.options, reason: incoming.reason, schemaVersion: incoming.schemaVersion)
+        if let issue = preset.validationIssue { throw ProcessingPresetError.invalid(issue) }
         let lock = try acquireWriteLock()
         defer { lock.release() }
         var file = try readRawFile()
@@ -289,6 +295,17 @@ public struct ProcessingPresetStore {
         }
         var entries = file.entries
         let existing = decodedEntries(entries)
+        // Resolve conflicts under the same lock as the final atomic write.
+        let names = loadNames(in: entries).union(builtInPresets().map { $0.name.folding(options: .caseInsensitive, locale: .current) })
+        if keepBoth {
+            let base = preset.name
+            var index = 2
+            while names.contains(preset.name.folding(options: .caseInsensitive, locale: .current)) {
+                let suffix = "（\(index)）"
+                preset.name = String(base.prefix(80 - suffix.count)) + suffix
+                index += 1
+            }
+        }
         let incomingKey = preset.name.folding(options: .caseInsensitive, locale: .current)
         if let replacingID {
             guard let match = existing.first(where: { $0.preset.id == replacingID }) else { throw ProcessingPresetError.notFound }
@@ -299,15 +316,14 @@ public struct ProcessingPresetStore {
             }
             entries[match.index] = try mergedRaw(original: entries[match.index], replacement: preset)
         } else {
-            guard !loadNames(in: entries).contains(incomingKey), !builtInPresets().contains(where: { $0.name.folding(options: .caseInsensitive, locale: .current) == incomingKey }) else {
-                throw ProcessingPresetError.duplicateName
-            }
-            let raw: [String: Any]
-            if let rawOverride { raw = rawOverride } else { raw = try rawObject(preset) }
-            entries.append(raw)
+            guard !names.contains(incomingKey) else { throw ProcessingPresetError.duplicateName }
+            // Persist only the decoded, sanitized options. Keeping the raw
+            // external dictionary would leak omitted paths into the library.
+            entries.append(try rawObject(preset))
         }
         guard entries.count <= Self.maximumPresetCount else { throw ProcessingPresetError.invalid("预设数量过多") }
         try write(entries)
+        return preset
     }
 
     public func deleteCustom(id: UUID) throws {
@@ -326,48 +342,32 @@ public struct ProcessingPresetStore {
     }
 
     public func export(_ preset: ProcessingPreset, to url: URL) throws {
-        guard preset.validationIssue == nil else { throw ProcessingPresetError.invalid(preset.validationIssue!) }
-        let data = try JSONEncoder().encode(preset)
+        let data = try ProcessingPresetFile.data(for: preset)
         guard data.count <= Self.maximumFileBytes else { throw ProcessingPresetError.tooLarge }
         do { try data.write(to: url, options: .atomic) }
         catch { throw ProcessingPresetError.cannotWrite(error.localizedDescription) }
     }
 
-    public func importPreset(from url: URL) throws -> ProcessingPreset {
-        let data: Data
-        do { data = try Data(contentsOf: url) } catch { throw ProcessingPresetError.cannotRead(error.localizedDescription) }
-        guard data.count <= Self.maximumFileBytes else { throw ProcessingPresetError.tooLarge }
-        do {
-            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw ProcessingPresetError.invalid("预设 JSON 必须是对象") }
-            let decoded = try JSONDecoder().decode(ProcessingPreset.self, from: data)
-            let preset = ProcessingPreset(id: UUID(), name: decoded.name, mode: decoded.mode,
-                                          options: decoded.options, reason: decoded.reason,
-                                          schemaVersion: decoded.schemaVersion)
-            guard preset.validationIssue == nil else { throw ProcessingPresetError.invalid(preset.validationIssue!) }
-            var normalizedObject = object
-            normalizedObject["id"] = preset.id.uuidString
-            normalizedObject["name"] = preset.name
-            try saveCustom(preset, replacingID: nil, rawOverride: normalizedObject)
-            return preset
-        } catch let error as ProcessingPresetError { throw error }
-        catch { throw ProcessingPresetError.cannotRead(error.localizedDescription) }
+    public func importPreset(from url: URL, keepBoth: Bool = false) throws -> ProcessingPreset {
+        try importPreset(readForImport(from: url), keepBoth: keepBoth)
+    }
+
+    package func readForImport(from url: URL) throws -> ProcessingPreset { try ProcessingPresetFile.read(url) }
+
+    package func importPreset(_ decoded: ProcessingPreset, keepBoth: Bool = false) throws -> ProcessingPreset {
+        let preset = ProcessingPreset(name: decoded.name, mode: decoded.mode, options: decoded.options,
+                                      reason: decoded.reason, schemaVersion: decoded.schemaVersion)
+        return try writeCustom(preset, replacingID: nil, keepBoth: keepBoth)
     }
 
     public func preset(fromReference reference: String) throws -> ProcessingPreset {
         let candidate = reference.trimmingCharacters(in: .whitespacesAndNewlines)
-        let treatsAsFile = candidate.lowercased().hasSuffix(".json") || candidate.contains("/") || candidate.contains("\\")
+        let treatsAsFile = candidate.lowercased().hasSuffix(".json") || candidate.lowercased().hasSuffix(".jgvpreset")
+            || candidate.contains("/") || candidate.contains("\\")
         if treatsAsFile {
             let url = URL(fileURLWithPath: candidate)
             guard fileManager.fileExists(atPath: url.path) else { throw ProcessingPresetError.notFound }
-            do {
-                let attributes = try fileManager.attributesOfItem(atPath: url.path)
-                guard let size = attributes[.size] as? NSNumber, size.intValue <= Self.maximumFileBytes else { throw ProcessingPresetError.tooLarge }
-                let data = try Data(contentsOf: url)
-                let preset = try JSONDecoder().decode(ProcessingPreset.self, from: data)
-                guard preset.validationIssue == nil else { throw ProcessingPresetError.invalid(preset.validationIssue!) }
-                return preset
-            } catch let error as ProcessingPresetError { throw error }
-            catch { throw ProcessingPresetError.cannotRead(error.localizedDescription) }
+            return try ProcessingPresetFile.read(url)
         }
         guard let preset = preset(named: candidate) else { throw ProcessingPresetError.notFound }
         return preset

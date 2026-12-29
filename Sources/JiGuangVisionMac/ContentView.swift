@@ -67,11 +67,18 @@ struct ContentView: View {
                 .accessibilityHidden(true)
         }
         .background {
+            QueueWindowCommands(model: model, fullscreen: fullscreen)
+                .frame(width: 0, height: 0).accessibilityHidden(true)
+        }
+        .background {
             ComparisonFullscreenWindowReader(controller: fullscreen)
                 .frame(width: 0, height: 0).accessibilityHidden(true)
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .background { alertHost }
+        .sheet(isPresented: $model.showsProcessingHistory) {
+            ProcessingHistoryView(model: model)
+        }
         .sheet(item: $imageProtectionRequest, onDismiss: { model.isEditingImageProtection = false }) { request in
             ImageProtectionEditor(request: request, parentSize: windowSize,
                 automaticProtection: model.options.protectImageText,
@@ -125,6 +132,9 @@ struct ContentView: View {
             }
             ToolbarItemGroup(placement: .primaryAction) {
                 Menu {
+                    Button("历史记录…") { model.showsProcessingHistory = true }
+                        .accessibilityIdentifier("toolbar.history")
+                    Divider()
                     Button("比较忠实超分模型", action: model.generatePreview)
                         .disabled(!model.canGeneratePreview)
                     Button("忠实 / 生成式局部对比", action: model.generateEnginePreview)

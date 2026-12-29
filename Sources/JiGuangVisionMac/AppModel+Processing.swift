@@ -22,7 +22,10 @@ extension AppModel {
         return FailedRetryPlan(queue: currentQueue, failures: failedItems, mode: mode)
     }
 
-    var canRetryFailed: Bool { retryPlan != nil }
+    var canRetryFailed: Bool {
+        guard isReadyForProcessing, let retryPlan else { return false }
+        return queuePreflightIssue(inputs: retryPlan.inputs) == nil
+    }
 
     func retryFailed() {
         Task { @MainActor in
@@ -32,12 +35,18 @@ extension AppModel {
     }
 
     func finishProcessingQueue(failures: [BatchProcessingFailure] = []) {
-        if let activeRetryPlan {
+        if let activeRetryPlan = runningQueue?.session.retryPlan ?? activeRetryPlan {
             let remaining = activeRetryPlan.remainingQueue(after: failures)
             self.activeRetryPlan = nil
+            var locks = remaining.locks
+            let failed = failures.map(\.input)
+            for input in failed { locks.assign(queuePresetLocks[input], to: [input]) }
+            let scanned = folderDiscoveredInputPaths.intersection(failed.map { $0.standardizedFileURL.path })
             selectedFiles = remaining.files
+            queuePresetLocks = locks
             browsingURL = remaining.browsingURLAfterRetry(reconciled: browsingURL)
-            folderDiscoveredInputPaths = remaining.folderDiscoveredInputPaths
+            folderDiscoveredInputPaths = remaining.folderDiscoveredInputPaths.union(scanned)
+            queueSelection = Set([browsingURL].compactMap { $0 })
         } else {
             selectedFiles = failures.map(\.input)
             retainFolderDiscoveryMarkersForCurrentQueue()
@@ -46,14 +55,24 @@ extension AppModel {
 
     @discardableResult
     func beginProcessing(retry: FailedRetryPlan? = nil, preservingCompletedOutputs: Bool) async -> Bool {
+        await historyRecoveryTask?.value
         let inputs = retry?.inputs ?? selectedFiles
-        if let issue = options.validationIssue(for: mode, inputs: inputs) {
-            alertMessage = "处理参数无效：\(issue)"
+        guard isReadyForProcessing, !inputs.isEmpty else { return false }
+        let selectedMode = mode
+        let recipe = queueOptionsWithRoots
+        let locks = queuePresetLocks.keeping(inputs)
+        var executionOptions = recipe
+        executionOptions.resumeVideoSegments = !selectedMode.expectsImages
+        let preflight: MediaProcessor.QueuePreflight
+        do {
+            preflight = try processor.preflightQueue(inputs: inputs, locks: locks, mode: selectedMode,
+                                                       options: executionOptions,
+                                                       revision: restoredSessionPendingTakeover?.queueRevision ?? 0)
+        } catch {
+            alertMessage = "无法开始处理，\(error.localizedDescription)"
             return false
         }
-        guard isReadyForProcessing, !inputs.isEmpty else { return false }
         cancelCompletionAction()
-        let selectedMode = mode
         let resumedSession = restoredSessionPendingTakeover.flatMap { restored in
             interruptedSession?.identifier == restored.identifier ? restored : nil
         }
@@ -105,30 +124,18 @@ extension AppModel {
         let existingOutputs = resumedSession == nil
             ? (preservingCompletedOutputs ? completedOutputs.filter { !sampleOutputs.contains($0) } : [])
             : completedOutputs
-        var recipe = options
-        if recipe.outputNaming.preserveFolderStructure { recipe.outputNaming.folderRoots = folderRoots }
-        var executionRecipe = recipe
-        executionRecipe.resumeVideoSegments = !selectedMode.expectsImages
-        var executionOptions = executionRecipe.processingOptions(for: inputs)
-        // A task that does not enlarge anything with it must not stop because
-        // the chosen model is gone.
-        if selectedMode.performsUpscale, !recipe.usesGenerativeImageEngine(for: selectedMode) {
-            do {
-                executionOptions.resolvedCurrentModel = try recipe.resolvedModelForTask()
-            } catch {
-                alertMessage = error.localizedDescription
-                return false
-            }
-        }
-        let executionSizing = executionOptions.imageOutputSizing
-        let executionScale = executionOptions.scale
+        let retryContext = resumedSession?.retryPlan ?? retry
         activeProcessingSession = PendingProcessingSession(
             identifier: resumedSession?.identifier ?? UUID(),
             startedAt: resumedSession?.startedAt ?? Date(),
             mode: selectedMode,
             options: recipe,
             remainingInputs: inputs,
-            completedOutputs: existingOutputs
+            completedOutputs: existingOutputs,
+            workDirectories: resumedSession?.workDirectories ?? [],
+            presetLocks: locks,
+            retryPlan: retryContext,
+            queueRevision: resumedSession?.queueRevision ?? 0
         )
         recoverySnapshotNeedsRewrite = false
         recoveryCleanupPending = false
@@ -152,13 +159,16 @@ extension AppModel {
             restoredSessionPendingTakeover = nil
             takeoverPreflightFailed = false
         } else {
-            activeRetryPlan = retry
             if retry != nil { closePreview() }
         }
+        activeRetryPlan = retryContext
         continuationSavePending = false
         preservesSessionForTermination = false
         recoveryRecordCleanupWarning = nil
-        let queue = RunningQueue(session: activeProcessingSession!, store: processingSessionStore)
+        let history = QueueHistoryWriter(store: historyStore, ffprobe: toolStatus.ffprobe)
+        let queue = RunningQueue(session: activeProcessingSession!, store: processingSessionStore,
+                                 onCommit: { history.submit($0) })
+        activeQueuePolicy = energySaving ? .energySaving : .standard
         runningQueue = queue
         startedInputs = []
         isProcessing = true
@@ -181,9 +191,20 @@ extension AppModel {
         let progressMailbox = ProgressUpdateMailbox()
         activeProgressMailbox = progressMailbox
 
-        processingTask = Task { [weak self] in
+        processingTask = Task(priority: activeQueuePolicy.priority) { [weak self] in
             guard let self else { return }
             var finishedWithFailures: Bool?
+            // Do not drop the last durable copy of a commit before history
+            // has consumed it. The queue must be sealed even if metadata
+            // loading threw before processQueue took ownership.
+            @MainActor func finishHistory() async {
+                queue.seal()
+                self.isFinishingQueue = true
+                if let issue = await history.finish() {
+                    self.appendLog(issue)
+                    self.alertMessage = issue
+                }
+            }
             do {
                 let sourceSizes = selectedMode.expectsImages
                     ? try await WorkspaceImageMetadata.shared.sourceSizes(for: inputs) : [:]
@@ -191,6 +212,8 @@ extension AppModel {
                     queue,
                     mode: selectedMode,
                     options: executionOptions,
+                    policy: activeQueuePolicy,
+                    preflight: preflight,
                     encoderFallbackHandler: { [weak self] request in
                         guard let self else { return false }
                         return await self.confirmSoftwareEncoderFallback(request)
@@ -220,14 +243,21 @@ extension AppModel {
                     }
                 }
                 self.drainProgressUpdates(from: progressMailbox)
+                await finishHistory()
+                // Batch quality review (#9) receives the complete report here,
+                // before the finished inputs and their queue locks are pruned.
                 self.completedOutputs = Array(Set(existingOutputs + self.completedOutputs + report.outputs)).sorted {
                     $0.path.localizedStandardCompare($1.path) == .orderedAscending
                 }
                 self.completedOutputPaths = Set(self.completedOutputs.map { $0.standardizedFileURL.path })
                 let hasDeferredInputs = self.activeRetryPlan?.coversQueue == false
                 if selectedMode.expectsImages {
-                    let results = await Task.detached {
+                    let effectiveLocks = self.queuePresetLocks
+                    let results = await Task.detached(priority: activeQueuePolicy.priority) {
                         report.completions.map { completion in
+                            let effective = effectiveLocks.recipe(for: completion.input, mode: selectedMode, options: recipe)
+                            let executionSizing = effective.options.imageOutputSizing
+                            let executionScale = effective.options.scale
                             let source = sourceSizes[completion.input]
                                 ?? ComparisonImagePipeline.pixelSize(at: completion.input)
                             let region = source.map {
@@ -240,9 +270,11 @@ extension AppModel {
                         }
                     }.value
                     self.imageResults.append(contentsOf: results)
-                    if self.selectedImageResultID == nil { self.selectedImageResultID = results.first?.id }
                     if report.failures.isEmpty, !results.isEmpty, !hasDeferredInputs {
+                        self.selectedImageResultID = results.first?.id
                         self.showsImageResults = true
+                    } else if self.selectedImageResultID == nil {
+                        self.selectedImageResultID = results.first?.id
                     }
                 }
                 self.failedItems = report.failures
@@ -267,12 +299,15 @@ extension AppModel {
                 await self.finishActiveProcessingSession()
             } catch is CancellationError {
                 self.drainProgressUpdates(from: progressMailbox)
+                await finishHistory()
                 await self.applyInterruptedSessionState(terminalStage: "任务已取消")
             } catch ProcessorError.cancelled {
                 self.drainProgressUpdates(from: progressMailbox)
+                await finishHistory()
                 await self.applyInterruptedSessionState(terminalStage: "任务已取消")
             } catch ProcessorError.encoderFallbackDeclined {
                 self.drainProgressUpdates(from: progressMailbox)
+                await finishHistory()
                 self.appendLog("硬件视频编码不可用，用户取消了本次 CPU 编码回退")
                 await self.applyInterruptedSessionState(terminalStage: "任务已取消")
             } catch ProcessorError.recoveryCheckpointFailed(let change, let detail) {
@@ -299,9 +334,11 @@ extension AppModel {
                 // remaining-is-empty cleanup branch until a full snapshot has
                 // replaced the failed journal append. Otherwise a crash during
                 // record cleanup could resurrect the just-committed input.
-                if self.persistActiveProcessingSession(
+                let repaired = self.persistActiveProcessingSession(
                     failureContext: "恢复检查点写入失败，且无法改写包含已发布输出的完整续跑点"
-                ) {
+                )
+                await finishHistory()
+                if repaired {
                     await self.applyInterruptedSessionState(
                         terminalStage: "处理已暂停",
                         failureDetail: safeSummary
@@ -319,6 +356,7 @@ extension AppModel {
                 }
             } catch {
                 self.drainProgressUpdates(from: progressMailbox)
+                await finishHistory()
                 if let processorError = error as? ProcessorError,
                    case .missingTools = processorError {
                     self.refreshTools()
@@ -333,11 +371,14 @@ extension AppModel {
                     failureDetail: safeSummary
                 )
             }
+            if self.isPaused { self.processor.resume() }
             self.isProcessing = false
+            self.isFinishingQueue = false
             self.isPaused = false
             self.processingTask = nil
             self.activeProgressMailbox = nil
             self.runningQueue = nil
+            self.activeQueuePolicy = .standard
             self.startedInputs = []
             self.endProcessingActivity()
             // The choice belongs to this batch, however it ended.
@@ -357,6 +398,7 @@ extension AppModel {
     /// the disabled settings form (such as the recommendation panel) cannot
     /// change the saved options while a run uses an earlier snapshot.
     func allowTaskConfigurationEditing() -> Bool {
+        guard !isWaitingForTermination, !isCleaningRecoveryArtifacts else { return false }
         guard !isProcessing else {
             alertMessage = "任务正在处理，处理设置已锁定。请等待完成或先取消任务。"
             return false
@@ -411,7 +453,10 @@ extension AppModel {
     }
 
     func cancel() {
+        guard isProcessing, !isWaitingForTermination, runningQueue?.isSealed != true,
+              processingTask?.isCancelled != true else { return }
         preservesSessionForTermination = false
+        if runningQueue != nil { isFinishingQueue = true }
         isPaused = false
         processor.cancel()
         processingTask?.cancel()
@@ -448,9 +493,19 @@ extension AppModel {
         if pendingCompletionAction != .none { pendingCompletionAction = .none }
     }
 
+    func updateQueueTotal(by count: Int) {
+        guard count != 0 else { return }
+        let completedShare = live.progress * Double(completionCounts.total)
+        completionCounts.changeTotal(by: count)
+        completionNotifier.updateBadge(remaining: completionCounts.remaining)
+        live.progress = min(1, completedShare / Double(max(1, completionCounts.total)))
+    }
+
     func togglePause() {
-        guard isProcessing else { return }
+        guard isProcessing, !isWaitingForTermination, runningQueue?.isSealed != true,
+              processingTask?.isCancelled != true else { return }
         isPaused.toggle()
+        runningQueue?.setTimingPaused(isPaused)
         if isPaused {
             processor.pause()
             // Nothing runs while paused, so the Mac may sleep.
@@ -468,7 +523,8 @@ extension AppModel {
     func beginProcessingActivity() {
         endProcessingActivity()
         processingActivity = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiated, .idleSystemSleepDisabled],
+            options: activeQueuePolicy == .energySaving
+                ? [.background, .idleSystemSleepDisabled] : [.userInitiated, .idleSystemSleepDisabled],
             reason: "JiGuang Vision 正在处理图片或视频"
         )
     }
@@ -488,6 +544,7 @@ extension AppModel {
             case .stage:
                 if let sample = update.aiCostSample { aiCalibration.record(sample) }
                 if update.fraction > 0, update.fraction > live.progress { live.progress = update.fraction }
+                guard !isPaused, processingTask?.isCancelled != true else { continue }
                 if live.stage != update.stage { live.stage = update.stage }
                 if !update.detail.isEmpty, live.stageDetail != update.detail { live.stageDetail = update.detail }
             case .log:
@@ -511,6 +568,11 @@ extension AppModel {
                     URL(fileURLWithPath: update.detail)
                 ))
             }
+        }
+        if completionCounts.total > 0 {
+            let done = completionCounts.completed + completionCounts.failed
+            let floor = Double(done) / Double(completionCounts.total)
+            if floor > live.progress { live.progress = floor }
         }
         appendLogs(newLogEntries)
         if recoverySnapshotNeedsRewrite {

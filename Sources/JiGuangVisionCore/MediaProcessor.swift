@@ -245,23 +245,73 @@ public final class MediaProcessor: @unchecked Sendable {
         _ queue: RunningQueue,
         mode: TaskMode,
         options: ProcessingOptions,
+        policy: QueueExecutionPolicy = .standard,
+        preflight: QueuePreflight? = nil,
         encoderFallbackHandler: EncoderFallbackHandler? = nil,
         recoveryCheckpointHandler: RecoveryCheckpointHandler? = nil,
         progress: @escaping ProgressHandler
     ) async throws -> BatchProcessingReport {
+        try queue.beginDraining()
         resetCancellation()
         defer { queue.seal() }
-        let tools = try validatedTools(for: mode, options: options)
+        let checkpoint: RecoveryCheckpointHandler = recoveryCheckpointHandler ?? { try queue.record($0) }
+        return try await policy.run {
+            try await self.drainQueue(queue, mode: mode, options: options, preflight: preflight,
+                                      encoderFallbackHandler: encoderFallbackHandler,
+                                      recoveryCheckpointHandler: checkpoint, progress: progress)
+        }
+    }
+
+    private func drainQueue(
+        _ queue: RunningQueue, mode: TaskMode, options: ProcessingOptions, preflight: QueuePreflight?,
+        encoderFallbackHandler: EncoderFallbackHandler?, recoveryCheckpointHandler: RecoveryCheckpointHandler?,
+        progress: @escaping ProgressHandler
+    ) async throws -> BatchProcessingReport {
+        let initial = queue.planningSnapshot
+        var prepared = preflight ?? QueuePreflight()
+        var revision = initial.revision
+        if revision != prepared.revision { prepared = QueuePreflight() }
+        try checkCancellation()
+        try prepareQueueRecipes(&prepared, inputs: initial.waiting, locks: initial.locks, mode: mode, options: options)
         let encoderSelections = EncoderSelectionCache()
         var completions: [BatchProcessingCompletion] = []
         var failures: [BatchProcessingFailure] = []
         while true {
             try checkCancellation()
-            let waiting = queue.unstartedInputs
-            let planned = usesFaithfulGroups(mode: mode, options: options)
-                ? nextFaithfulWave(of: waiting, options: options) : Array(waiting.prefix(1))
-            guard let inputs = queue.claim(planned) else { continue }
-            guard !inputs.isEmpty else { break }
+            let snapshot = queue.planningSnapshot
+            guard let first = snapshot.waiting.first else {
+                if queue.claim([], revision: snapshot.revision) != nil { break }
+                continue
+            }
+            let recipe = snapshot.locks.recipe(for: first, mode: mode, options: options)
+            if snapshot.revision != revision {
+                // Edits can reintroduce an earlier recipe after the model or
+                // its files changed. Don't reuse a stale tool/model snapshot.
+                prepared = QueuePreflight()
+                revision = snapshot.revision
+            }
+            let validated: QueuePreflight.Entry
+            do {
+                validated = try prepareQueueRecipe(recipe, in: &prepared)
+            } catch {
+                if queue.planningSnapshot.revision != snapshot.revision { continue }
+                throw error
+            }
+            let grouped = usesFaithfulGroups(mode: recipe.mode, options: recipe.options)
+            let limit = QueueExecutionPolicy.current.concurrency(grouped ? faithfulInferenceTaskLimit * 32 : 1)
+            let candidates = recipe.prefix(of: snapshot.waiting, limit: limit, locks: snapshot.locks,
+                                           mode: mode, options: options)
+            guard !candidates.isEmpty else { throw ProcessorError.invalidOptions("队列参数无效，请检查处理设置") }
+            var planningOptions = recipe.options
+            planningOptions.resolvedCurrentModel = validated.model
+            let planned = candidates.count > 1 ? nextFaithfulWave(of: candidates, options: planningOptions) : candidates
+            guard let inputs = queue.claim(planned, revision: snapshot.revision, recipe: recipe) else { continue }
+            // A running edit may introduce a recipe or file after preflight.
+            try recipe.validate(inputs: inputs)
+            let mode = recipe.mode
+            let options = planningOptions.scopedToQueueInputs(inputs)
+            let tools = validated.tools
+            try checkCancellation()
 
             // One bar for the whole queue, whose length may change meanwhile.
             let finished = completions.count + failures.count
@@ -291,6 +341,48 @@ public final class MediaProcessor: @unchecked Sendable {
             failures += report.failures
         }
         return BatchProcessingReport(completions: completions, failures: failures)
+    }
+
+    /// Preflight all distinct effective recipes before the GUI takes over
+    /// recovery state. Never require an unused global model to be installed.
+    public struct QueuePreflight: Sendable {
+        fileprivate struct Entry: Sendable {
+            let recipe: QueueRecipe
+            let model: CurrentUpscaleModel?
+            let tools: ToolchainStatus
+        }
+        fileprivate var entries: [Entry] = []
+        fileprivate var revision: UInt64 = 0
+    }
+
+    public func preflightQueue(inputs: [URL], locks: QueuePresetLocks, mode: TaskMode,
+                               options: ProcessingOptions, revision: UInt64 = 0) throws -> QueuePreflight {
+        var result = QueuePreflight()
+        result.revision = revision
+        try prepareQueueRecipes(&result, inputs: inputs, locks: locks, mode: mode, options: options)
+        return result
+    }
+
+    private func prepareQueueRecipes(_ cache: inout QueuePreflight, inputs: [URL], locks: QueuePresetLocks,
+                                     mode: TaskMode, options: ProcessingOptions) throws {
+        for recipe in try locks.recipes(for: inputs, mode: mode, options: options) {
+            _ = try prepareQueueRecipe(recipe, in: &cache)
+        }
+    }
+
+    private func prepareQueueRecipe(_ recipe: QueueRecipe, in cache: inout QueuePreflight) throws -> QueuePreflight.Entry {
+        if let entry = cache.entries.first(where: { $0.recipe == recipe }) { return entry }
+        // File-specific selections are validated against their own inputs,
+        // above. Revalidating another recipe's boxes here could reject a
+        // valid display-fit job. Tool discovery is independent of them.
+        var copy = recipe.options.scopedToQueueInputs([])
+        if recipe.mode.performsUpscale, !copy.usesGenerativeImageEngine(for: recipe.mode) {
+            copy.resolvedCurrentModel = try copy.resolvedModelForTask()
+        }
+        let tools = try validatedTools(for: recipe.mode, options: copy)
+        let entry = QueuePreflight.Entry(recipe: recipe, model: copy.resolvedCurrentModel, tools: tools)
+        cache.entries.append(entry)
+        return entry
     }
 
     func usesFaithfulGroups(mode: TaskMode, options: ProcessingOptions) -> Bool {

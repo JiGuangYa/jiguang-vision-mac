@@ -94,6 +94,7 @@ final class JiGuangApplicationDelegate: NSResponder, NSApplicationDelegate, NSUs
     func connect(to model: AppModel, updateController: UpdateController) {
         guard instanceLease.isHeld else { return }
         self.model = model
+        model.queueStatusItem.connect(to: model)
         self.updateController = updateController
         model.completionActionEnvironmentIsIdle = { [weak updateController] in
             updateController?.readyUpdate == nil && updateController?.isActivelyUpdating == false
@@ -290,10 +291,10 @@ struct JiGuangVisionMacApp: App {
                     .disabled(!updateController.isEnabled)
             }
             CommandGroup(after: .newItem) {
-                Button("选择文件…") { model.chooseFiles() }
+                Button("选择文件…") { model.performQueueMenuCommand(model.chooseFiles) }
                     .keyboardShortcut("o")
                     .disabled(model.isScanningFiles || model.isTaskConfigurationFrozen)
-                Button("选择文件夹…") { model.chooseFolder() }
+                Button("选择文件夹…") { model.performQueueMenuCommand(model.chooseFolder) }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
                     .disabled(model.isScanningFiles || model.isTaskConfigurationFrozen)
                 Button("粘贴素材") { model.pasteFromPasteboard() }
@@ -306,6 +307,15 @@ struct JiGuangVisionMacApp: App {
                     .keyboardShortcut(.downArrow, modifiers: [.command, .option])
                     .disabled(model.browsingURL.map { !model.canMoveQueueItem($0, .down) } ?? true)
                 Divider()
+                Button("打开对比（空格）") { model.openQueueComparison() }
+                    .disabled(!model.canOpenQueueComparison)
+                    .accessibilityIdentifier("queue.compare")
+                Button("历史记录…") {
+                    model.queueStatusItem.openMainWindow()
+                    model.showsProcessingHistory = true
+                }
+                .disabled(model.hasPreviewComparison || model.isEditingImageProtection)
+                .accessibilityIdentifier("queue.history")
                 Button("智能局部对比") { model.generatePreview() }
                     .keyboardShortcut("p", modifiers: [.command, .option])
                     .disabled(!model.canGeneratePreview)
@@ -313,25 +323,7 @@ struct JiGuangVisionMacApp: App {
                     .keyboardShortcut("p", modifiers: [.command, .control])
                     .disabled(!model.canGenerateEnginePreview)
                 Divider()
-                Button(model.startActionTitle) { model.start() }
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!model.canStart)
-                Button("仅重试失败项") { model.retryFailed() }
-                    .keyboardShortcut(.return, modifiers: [.command, .shift])
-                    .disabled(!model.canRetryFailed)
-                if model.isProcessing {
-                    Button(model.isPaused ? "继续任务" : "暂停任务") { model.togglePause() }
-                        .keyboardShortcut("p", modifiers: [.command, .option])
-                    Button("取消任务") { model.cancel() }
-                        .keyboardShortcut(".", modifiers: .command)
-                } else if model.isGeneratingPreview {
-                    Button("取消预览") { model.cancelPreview() }
-                        .keyboardShortcut(".", modifiers: .command)
-                } else if model.isInstallingGenerativeModels {
-                    Button("取消模型安装") { model.cancelGenerativeModelInstall() }
-                        .keyboardShortcut(".", modifiers: .command)
-                        .disabled(model.isCancellingGenerativeModelInstall)
-                }
+                QueueRunCommands(model: model)
                 Divider()
                 Button("打开 Release 下载页") { model.openReleaseDownloads() }
                 Divider()
@@ -341,7 +333,7 @@ struct JiGuangVisionMacApp: App {
         }
 
         Settings {
-            GeneralSettingsView()
+            GeneralSettingsView(model: model)
         }
     }
 }

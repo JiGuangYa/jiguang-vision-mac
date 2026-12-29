@@ -119,7 +119,10 @@ extension AppModel {
             options: session.options,
             remainingInputs: remaining,
             completedOutputs: outputs,
-            workDirectories: session.workDirectories
+            workDirectories: session.workDirectories,
+            presetLocks: session.presetLocks,
+            retryPlan: session.retryPlan,
+            queueRevision: session.queueRevision
         )
 
         // Keep the on-disk session and its recovery card until Start has
@@ -141,6 +144,8 @@ extension AppModel {
             folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
         }
         selectedFiles = remaining
+        queuePresetLocks = preparedSession.presetLocks
+        activeRetryPlan = preparedSession.retryPlan
         retainFolderDiscoveryMarkersForCurrentQueue()
         continuationSavePending = false
         completedOutputs = outputs
@@ -210,6 +215,7 @@ extension AppModel {
     }
 
     func dismissInterruptedSession() async {
+        await historyRecoveryTask?.value
         guard let session = interruptedSession else { return }
         let discardingPreparedContinuation = hasPreparedSessionIdentity
         let retainedOutputCount = completedOutputs.count
@@ -296,6 +302,9 @@ extension AppModel {
         terminalStage: String,
         failureDetail: String? = nil
     ) async {
+        // An in-flight scan must never append to the frozen continuation
+        // after a cancellation, even if its directory walk finishes late.
+        if isScanningFiles { cancelFileScan(resetStatus: false) }
         guard let session = activeProcessingSession else {
             finishProcessingQueue()
             preservesRecoveredOutputsOnNextStart = false
@@ -351,9 +360,14 @@ extension AppModel {
 
         continuationSavePending = false
         interruptedSession = session
+        activeRetryPlan = session.retryPlan
         videoSegmentRecoverySummary = readVideoSegmentRecoverySummary(for: session)
         restoredSessionPendingTakeover = session
         selectedFiles = remaining
+        queuePresetLocks = session.presetLocks
+        if session.options.outputNaming.preserveFolderStructure {
+            folderRoots = session.options.outputNaming.folderRoots
+        }
         retainFolderDiscoveryMarkersForCurrentQueue()
         preservesRecoveredOutputsOnNextStart = !completedOutputs.isEmpty
         live.progress = completedOutputs.isEmpty
@@ -378,6 +392,10 @@ extension AppModel {
 
     func prepareForRecoveryTermination() async -> Bool {
         guard isProcessing else { return !continuationSavePending }
+        if isFinishingQueue || runningQueue?.isSealed == true {
+            await processingTask?.value
+            return !continuationSavePending && !recoveryCleanupPending
+        }
         if let activeProgressMailbox { drainProgressUpdates(from: activeProgressMailbox) }
         guard persistActiveProcessingSession(
             failureContext: "无法保存退出恢复点，已取消退出"
