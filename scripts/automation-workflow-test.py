@@ -260,7 +260,26 @@ def exercise(build, root):
     require(check("models", "models", "--json", "list")[0]["data"]["models"] == [], "模型目录未隔离")
     check("import", "models", "import", root / "缺少.param", "--json", expected=1)
     check("remove", "--json", "models", "remove", "未安装", expected=1)
+    model_file = ROOT / "vendor/models/realesrgan/realesrgan-x4plus-anime.param"
+    imported = check("import-real", "models", "import", model_file, "--json")[0]["data"]["imported"]
+    require(len(imported) == 1 and imported[0]["name"] == model_file.stem and imported[0]["nativeScale"] == 4
+            and (root / "models/models" / model_file.stem / "model.json").is_file(), "真实自定义模型未导入隔离目录")
+    require(check("list-real", "--json", "models", "list")[0]["data"]["models"] == imported, "模型记录无法往返读取")
+    removed = check("remove-real", "models", "remove", model_file.stem, "--json")[0]["data"]["removed"]
+    require(removed == model_file.stem and check("after-remove", "models", "list", "--json")[0]["data"]["models"] == [],
+            "未正确移除临时导入的模型")
     check("install", "install-generative-models", "--json", expected=1)
+    with tempfile.TemporaryDirectory(prefix="install-", dir=root) as isolated:
+        home = Path(isolated)
+        empty = home / "无效模型目录"
+        empty.mkdir()
+        stream(cli, ["--json", "install-generative-models", empty], home,
+               dict(env, HOME=isolated, CFFIXED_USER_HOME=isolated, TMPDIR=isolated, JGV_UI_SMOKE_TEST_ROOT=isolated),
+               "install-invalid", expected=1)
+        calls = [json.loads(line) for line in (home / "install-invalid.ndjson").read_bytes().splitlines()]
+        require(any(row["event"] == "progress" for row in calls)
+                and (home / "Library/Application Support/JiGuang Vision Mac/models/.jgv-vosr-install.lock").is_file(),
+                "安装预检查未在隔离用户目录内产生真实进度")
     check("unknown", "--json", "not-a-command", expected=1)
     check("invalid", "image", image, "--scale", "99", "--json", expected=1)
     check("missing-number", "image", image, "--scale", "--json", expected=1)
