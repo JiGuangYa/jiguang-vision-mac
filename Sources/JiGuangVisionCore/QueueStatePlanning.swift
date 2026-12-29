@@ -96,8 +96,8 @@ public struct ParkedMediaQueues: Sendable {
 }
 
 public struct FailedRetryPlan: Sendable, Codable, Equatable {
-    private let queue: MediaQueueState
-    public let inputs: [URL]
+    private var queue: MediaQueueState
+    public private(set) var inputs: [URL]
 
     public init?(queue: MediaQueueState, failures: [BatchProcessingFailure], mode: TaskMode) {
         guard let retryInputs = BatchProcessingFailure.retryableInputs(failures, for: mode) else { return nil }
@@ -108,6 +108,36 @@ public struct FailedRetryPlan: Sendable, Codable, Equatable {
     }
 
     public var coversQueue: Bool { inputs.count == queue.files.count }
+
+    /// A running retry only exposes its own waiting rows. Mirror those edits
+    /// in their slots in the full queue, leaving deferred rows in place.
+    mutating func apply(_ edit: QueueEdit) {
+        var files = queue.files
+        var locks = queue.locks
+        switch edit {
+        case .append(let added):
+            files += added
+            inputs += added
+        case .remove(let removed):
+            let paths = Set(removed.map(\.standardizedFileURL))
+            files.removeAll { paths.contains($0.standardizedFileURL) }
+            inputs.removeAll { paths.contains($0.standardizedFileURL) }
+            locks.assign(nil, to: removed)
+        case .order(let order):
+            let paths = Set(order.map(\.standardizedFileURL))
+            func reordering(_ source: [URL]) -> [URL] {
+                var iterator = order.makeIterator()
+                return source.map { paths.contains($0.standardizedFileURL) ? iterator.next() ?? $0 : $0 }
+            }
+            files = reordering(files)
+            inputs = reordering(inputs)
+        case .assign(let preset, let items):
+            locks.assign(preset, to: items)
+        }
+        queue = MediaQueueState(files: files,
+            folderDiscoveredInputPaths: queue.folderDiscoveredInputPaths.intersection(files.map { $0.standardizedFileURL.path }),
+            browsingURL: queue.browsingURL.flatMap { files.contains($0) ? $0 : nil } ?? files.first, locks: locks)
+    }
 
     /// Only the retry inputs belong to the run and its recovery record.
     /// Keep the other files in their original positions even after a pause.
@@ -164,6 +194,7 @@ extension PendingProcessingSession {
     public func refreshed(from session: Self?) -> Self? {
         guard let session, session.identifier == identifier,
               session.mode == mode, session.options == options,
+              session.queueRevision == queueRevision, session.retryPlan == retryPlan,
               session.presetLocks.keeping(remainingInputs) == presetLocks.keeping(session.remainingInputs) else { return nil }
         return session
     }

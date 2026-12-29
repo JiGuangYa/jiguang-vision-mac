@@ -253,10 +253,11 @@ public final class MediaProcessor: @unchecked Sendable {
     ) async throws -> BatchProcessingReport {
         resetCancellation()
         defer { queue.seal() }
+        let checkpoint: RecoveryCheckpointHandler = recoveryCheckpointHandler ?? { try queue.record($0) }
         return try await policy.run {
             try await self.drainQueue(queue, mode: mode, options: options, preflight: preflight,
                                       encoderFallbackHandler: encoderFallbackHandler,
-                                      recoveryCheckpointHandler: recoveryCheckpointHandler, progress: progress)
+                                      recoveryCheckpointHandler: checkpoint, progress: progress)
         }
     }
 
@@ -267,6 +268,8 @@ public final class MediaProcessor: @unchecked Sendable {
     ) async throws -> BatchProcessingReport {
         let initial = queue.planningSnapshot
         var prepared = preflight ?? QueuePreflight()
+        var revision = initial.revision
+        if revision != prepared.revision { prepared = QueuePreflight() }
         try checkCancellation()
         try prepareQueueRecipes(&prepared, inputs: initial.waiting, locks: initial.locks, mode: mode, options: options)
         let encoderSelections = EncoderSelectionCache()
@@ -280,18 +283,32 @@ public final class MediaProcessor: @unchecked Sendable {
                 continue
             }
             let recipe = snapshot.locks.recipe(for: first, mode: mode, options: options)
+            if snapshot.revision != revision {
+                // Edits can reintroduce an earlier recipe after the model or
+                // its files changed. Don't reuse a stale tool/model snapshot.
+                prepared = QueuePreflight()
+                revision = snapshot.revision
+            }
+            let validated: QueuePreflight.Entry
+            do {
+                validated = try prepareQueueRecipe(recipe, in: &prepared)
+            } catch {
+                if queue.planningSnapshot.revision != snapshot.revision { continue }
+                throw error
+            }
             let grouped = usesFaithfulGroups(mode: recipe.mode, options: recipe.options)
             let limit = QueueExecutionPolicy.current.concurrency(grouped ? faithfulInferenceTaskLimit * 32 : 1)
             let candidates = recipe.prefix(of: snapshot.waiting, limit: limit, locks: snapshot.locks,
                                            mode: mode, options: options)
-            let planned = candidates.count > 1 ? nextFaithfulWave(of: candidates, options: recipe.options) : candidates
+            guard !candidates.isEmpty else { throw ProcessorError.invalidOptions("队列参数无效，请检查处理设置") }
+            var planningOptions = recipe.options
+            planningOptions.resolvedCurrentModel = validated.model
+            let planned = candidates.count > 1 ? nextFaithfulWave(of: candidates, options: planningOptions) : candidates
             guard let inputs = queue.claim(planned, revision: snapshot.revision) else { continue }
             // A running edit may introduce a recipe or file after preflight.
             try recipe.validate(inputs: inputs)
-            let validated = try prepareQueueRecipe(recipe, in: &prepared)
             let mode = recipe.mode
-            var options = recipe.options.scopedToQueueInputs(inputs)
-            options.resolvedCurrentModel = validated.model
+            let options = planningOptions.scopedToQueueInputs(inputs)
             let tools = validated.tools
             try checkCancellation()
 
@@ -334,11 +351,13 @@ public final class MediaProcessor: @unchecked Sendable {
             let tools: ToolchainStatus
         }
         fileprivate var entries: [Entry] = []
+        fileprivate var revision: UInt64 = 0
     }
 
     public func preflightQueue(inputs: [URL], locks: QueuePresetLocks, mode: TaskMode,
-                               options: ProcessingOptions) throws -> QueuePreflight {
+                               options: ProcessingOptions, revision: UInt64 = 0) throws -> QueuePreflight {
         var result = QueuePreflight()
+        result.revision = revision
         try prepareQueueRecipes(&result, inputs: inputs, locks: locks, mode: mode, options: options)
         return result
     }

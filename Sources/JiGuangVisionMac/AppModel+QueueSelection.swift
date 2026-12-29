@@ -92,7 +92,8 @@ extension AppModel {
 
     func removeQueueItems(_ items: [URL]) {
         let chosen = Set(items).intersection(selectedFiles)
-        guard !chosen.isEmpty, !isWaitingForTermination else { return }
+        guard !chosen.isEmpty, !isWaitingForTermination, !isGeneratingPreview, !isEditingImageProtection,
+              !isCleaningRecoveryArtifacts, processingTask?.isCancelled != true else { return }
         if isProcessing {
             guard let runningQueue else { return }
             do {

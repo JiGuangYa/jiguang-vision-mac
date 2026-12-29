@@ -35,7 +35,7 @@ extension AppModel {
     }
 
     func finishProcessingQueue(failures: [BatchProcessingFailure] = []) {
-        if let activeRetryPlan {
+        if let activeRetryPlan = runningQueue?.session.retryPlan ?? activeRetryPlan {
             let remaining = activeRetryPlan.remainingQueue(after: failures)
             self.activeRetryPlan = nil
             var locks = remaining.locks
@@ -65,7 +65,8 @@ extension AppModel {
         let preflight: MediaProcessor.QueuePreflight
         do {
             preflight = try processor.preflightQueue(inputs: inputs, locks: locks, mode: selectedMode,
-                                                       options: executionOptions)
+                                                       options: executionOptions,
+                                                       revision: restoredSessionPendingTakeover?.queueRevision ?? 0)
         } catch {
             alertMessage = "无法开始处理，\(error.localizedDescription)"
             return false
@@ -255,9 +256,11 @@ extension AppModel {
                         }
                     }.value
                     self.imageResults.append(contentsOf: results)
-                    if self.selectedImageResultID == nil { self.selectedImageResultID = results.first?.id }
                     if report.failures.isEmpty, !results.isEmpty, !hasDeferredInputs {
+                        self.selectedImageResultID = results.first?.id
                         self.showsImageResults = true
+                    } else if self.selectedImageResultID == nil {
+                        self.selectedImageResultID = results.first?.id
                     }
                 }
                 self.failedItems = report.failures
@@ -281,6 +284,7 @@ extension AppModel {
                 finishedWithFailures = !report.failures.isEmpty
                 await self.finishActiveProcessingSession()
             } catch is CancellationError {
+                queue.seal()
                 self.drainProgressUpdates(from: progressMailbox)
                 await self.applyInterruptedSessionState(terminalStage: "任务已取消")
             } catch ProcessorError.cancelled {
@@ -378,6 +382,7 @@ extension AppModel {
     /// the disabled settings form (such as the recommendation panel) cannot
     /// change the saved options while a run uses an earlier snapshot.
     func allowTaskConfigurationEditing() -> Bool {
+        guard !isWaitingForTermination, !isCleaningRecoveryArtifacts else { return false }
         guard !isProcessing else {
             alertMessage = "任务正在处理，处理设置已锁定。请等待完成或先取消任务。"
             return false
@@ -432,6 +437,8 @@ extension AppModel {
     }
 
     func cancel() {
+        guard isProcessing, !isWaitingForTermination, runningQueue?.isSealed != true,
+              processingTask?.isCancelled != true else { return }
         preservesSessionForTermination = false
         isPaused = false
         processor.cancel()
@@ -478,7 +485,8 @@ extension AppModel {
     }
 
     func togglePause() {
-        guard isProcessing, runningQueue?.isSealed != true, processingTask?.isCancelled != true else { return }
+        guard isProcessing, !isWaitingForTermination, runningQueue?.isSealed != true,
+              processingTask?.isCancelled != true else { return }
         isPaused.toggle()
         runningQueue?.setTimingPaused(isPaused)
         if isPaused {
@@ -519,6 +527,7 @@ extension AppModel {
             case .stage:
                 if let sample = update.aiCostSample { aiCalibration.record(sample) }
                 if update.fraction > 0, update.fraction > live.progress { live.progress = update.fraction }
+                guard !isPaused, processingTask?.isCancelled != true else { continue }
                 if live.stage != update.stage { live.stage = update.stage }
                 if !update.detail.isEmpty, live.stageDetail != update.detail { live.stageDetail = update.detail }
             case .log:

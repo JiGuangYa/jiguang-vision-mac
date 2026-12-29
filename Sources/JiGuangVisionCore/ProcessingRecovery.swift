@@ -10,7 +10,7 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
     public let mode: TaskMode
     public let options: ProcessingOptions
     public private(set) var presetLocks: QueuePresetLocks
-    public let retryPlan: FailedRetryPlan?
+    public private(set) var retryPlan: FailedRetryPlan?
     public private(set) var queueRevision: UInt64
     private var pendingInputs: [URL]
     private var completedInputPaths: Set<String>
@@ -146,6 +146,7 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
         case .assign(let preset, let inputs):
             presetLocks.assign(preset, to: inputs)
         }
+        retryPlan?.apply(edit)
         queueRevision = revision
     }
 
@@ -694,16 +695,24 @@ public final class ProcessingSessionStore: @unchecked Sendable {
                 }
             }
         }
-        try handle.write(contentsOf: data)
-        try DurableFileSystem.synchronize(
-            descriptor: handle.fileDescriptor,
-            path: journalFileURL.path,
-            level: .full
-        )
-        // Appending never changes the parent's entries; only a journal created
-        // by this call needs its directory entry made durable.
-        if createdJournal {
-            try synchronizeDirectory(at: parent)
+        let offset = try handle.offset()
+        do {
+            try handle.write(contentsOf: data)
+            try DurableFileSystem.synchronize(
+                descriptor: handle.fileDescriptor,
+                path: journalFileURL.path,
+                level: .full
+            )
+            if createdJournal { try synchronizeDirectory(at: parent) }
+        } catch {
+            // A failed sync can still leave a complete, readable edit. Never
+            // replay that rejected revision in place of the user's next edit.
+            // Published output checkpoints instead use the snapshot repair path.
+            if entries.first?.kind == .queueEdit {
+                try handle.truncate(atOffset: offset)
+                try handle.synchronize()
+            }
+            throw error
         }
     }
 
@@ -799,8 +808,7 @@ public final class ProcessingSessionStore: @unchecked Sendable {
         for session in sessions {
             let outputParents = [session.options.outputDirectory].compactMap { $0 }
                 + session.remainingInputs.map {
-                    session.options.outputDirectory ?? $0.deletingLastPathComponent()
-                        .appendingPathComponent("JiGuang Vision Output", isDirectory: true)
+                    session.options.outputNaming.outputDirectory(for: $0, override: session.options.outputDirectory)
                 }
                 + session.completedOutputs.map { $0.deletingLastPathComponent() }
             for parent in outputParents {

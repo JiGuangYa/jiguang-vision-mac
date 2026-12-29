@@ -44,6 +44,16 @@ extension SelfTest {
             let store = ProcessingSessionStore(fileURL: root.appendingPathComponent("pending.json"))
             try store.save(session)
             let queue = RunningQueue(session: session, store: store)
+            let failedSync = DurableFileSystem.Observer { event in
+                if case .synchronize(let path, _) = event, path == store.journalFileURL.path { return EIO }
+                return nil
+            }
+            let failedEdit = try? DurableFileSystem.$observer.withValue(failedSync) {
+                try queue.remove([a, b])
+                return true
+            }
+            check(failedEdit == nil && queue.unstartedInputs == files && (try? store.load()) == session,
+                  "写入后同步失败不会重放已拒绝的整组编辑", into: &failures)
             try queue.assign(fast, to: [a, b])
             check(queue.claim([a, b], revision: session.queueRevision) == nil && queue.activeInputs.isEmpty,
                   "计划和认领之间的改配方使旧计划失效", into: &failures)
@@ -66,6 +76,36 @@ extension SelfTest {
             check((try? queue.assign(nil, to: [d])) == nil && queue.session.presetLocks[d] == locks[d],
                   "日志写失败不发布配方变更", into: &failures)
 
+            let attempts = [a, c].map { BatchProcessingFailure(input: $0, message: "失败") }
+            let plan = FailedRetryPlan(queue: state, failures: attempts, mode: .imageUpscale)
+            let retrying = PendingProcessingSession(mode: .imageUpscale, options: normal, remainingInputs: [a, c],
+                                                    presetLocks: locks, retryPlan: plan)
+            try store.save(retrying)
+            let editedRetry = RunningQueue(session: retrying, store: store)
+            let extra = root.appendingPathComponent("new.png")
+            _ = try editedRetry.append([extra])
+            try editedRetry.move(extra, to: 0)
+            try editedRetry.assign(fast, to: [extra, c])
+            try editedRetry.remove(a)
+            let replayed = try store.load()
+            let retryFailures = [extra, c].map { BatchProcessingFailure(input: $0, message: "再次失败") }
+            let kept = replayed?.retryPlan?.remainingQueue(after: retryFailures)
+            check(replayed == editedRetry.session && replayed?.remainingInputs == [extra, c]
+                  && kept?.files == [extra, b, d, c] && kept?.locks[extra]?.options == fast.options
+                  && kept?.locks[a] == nil && kept?.locks[b] == locks[b],
+                  "重试中追加、重排、换锁和移除在崩溃恢复后保留原队列插槽与锁", into: &failures)
+            try store.save(editedRetry.session)
+            check(try store.load() == editedRetry.session, "重试编辑压实后不重复应用", into: &failures)
+            var nestedOptions = normal
+            nestedOptions.outputNaming = OutputNaming(preserveFolderStructure: true, folderRoots: [root])
+            let nested = nestedOptions.outputNaming.outputDirectory(for: d, override: root)
+            let staging = nested.appendingPathComponent(".jgv-image-nested", isDirectory: true)
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+            let staged = PendingProcessingSession(mode: .imageUpscale, options: nestedOptions, remainingInputs: [d],
+                                                  workDirectories: [staging])
+            check(store.cleanupWorkDirectories(for: staged).isEmpty && !FileManager.default.fileExists(atPath: staging.path),
+                  "保留目录层级时按真实输出父目录清理未完成暂存", into: &failures)
+
             var parked = ParkedMediaQueues()
             let parkedCount = parked.park([movie, movie, a], fromFolder: true, whileProcessing: .imageUpscale)
             _ = parked.park([movie], fromFolder: false, whileProcessing: .imageUpscale)
@@ -85,8 +125,10 @@ extension SelfTest {
             check(AppSettingsStore(backend: backend, key: "test", legacyKey: nil).load() == prefs,
                   "低打扰和菜单栏开关写入隔离设置库并跨实例恢复", into: &failures)
             let policy = QueueExecutionPolicy.energySaving
-            let limit = await policy.run { await Task { QueueExecutionPolicy.current.concurrency(8) }.value }
-            check(limit == 1 && policy.priority == .utility && QueueExecutionPolicy.current.concurrency(8) == 8,
+            let (limit, priority) = try await policy.run {
+                await Task { (QueueExecutionPolicy.current.concurrency(8), Task.currentPriority) }.value
+            }
+            check(limit == 1 && priority == .utility && policy.priority == .utility && QueueExecutionPolicy.current.concurrency(8) == 8,
                   "低打扰优先级与并发限制只在本批生效", into: &failures)
         } catch {
             failures.append("队列生产力测试失败，\(error.localizedDescription)")

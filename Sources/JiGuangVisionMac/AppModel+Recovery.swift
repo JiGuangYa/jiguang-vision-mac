@@ -359,6 +359,7 @@ extension AppModel {
 
         continuationSavePending = false
         interruptedSession = session
+        activeRetryPlan = session.retryPlan
         videoSegmentRecoverySummary = readVideoSegmentRecoverySummary(for: session)
         restoredSessionPendingTakeover = session
         selectedFiles = remaining

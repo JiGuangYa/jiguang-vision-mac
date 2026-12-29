@@ -318,8 +318,9 @@ extension AppModel {
     /// Adding inputs is possible before a run and, through the running queue,
     /// during one.
     func queueIntakeAllowed() -> Bool {
+        guard !isWaitingForTermination, !isCleaningRecoveryArtifacts else { return false }
         guard isProcessing else { return allowTaskConfigurationEditing() }
-        guard let runningQueue, !runningQueue.isSealed, !isWaitingForTermination else {
+        guard let runningQueue, !runningQueue.isSealed, processingTask?.isCancelled != true else {
             alertMessage = isRunningSample ? "正在试做，请在它完成后再添加素材。" : "当前批次即将结束，请在它完成后再添加素材。"
             return false
         }
@@ -328,16 +329,17 @@ extension AppModel {
 
     /// Whether this input can be moved or removed right now.
     func canEditQueueItem(_ url: URL) -> Bool {
-        guard !isTaskConfigurationFrozen else { return false }
+        guard !isTaskConfigurationFrozen, !isWaitingForTermination, !isCleaningRecoveryArtifacts,
+              !isGeneratingPreview, !isEditingImageProtection, processingTask?.isCancelled != true else { return false }
         return isProcessing ? runningQueue?.isEditable(url) == true : !isScanningFiles
     }
 
     /// Accepts inputs into the running batch and returns those that joined it.
     private func appendToRunningQueue(_ inputs: [URL]) throws -> [URL] {
         guard let runningQueue else { throw RunningQueueError.sealed }
-        if let issue = queuePreflightIssue(inputs: inputs, locks: QueuePresetLocks()) {
-            throw ProcessorError.invalidOptions(issue)
-        }
+        let session = runningQueue.session
+        _ = try processor.preflightQueue(inputs: inputs, locks: QueuePresetLocks(), mode: session.mode,
+                                         options: session.options)
         let added = try runningQueue.append(inputs).added
         activeProcessingSession = runningQueue.session
         updateQueueTotal(by: added.count)
@@ -348,14 +350,14 @@ extension AppModel {
     /// in front of them. Started inputs keep their row.
     private func moveInRunningQueue(_ items: [URL], after index: Int) {
         guard let runningQueue else { return }
+        let waiting: [URL]
         do {
-            try runningQueue.move(items, after: index)
+            waiting = try runningQueue.move(items, after: index)
         } catch {
             alertMessage = "没有调整顺序：\(error.localizedDescription)"
             return
         }
         activeProcessingSession = runningQueue.session
-        let waiting = runningQueue.unstartedInputs
         let paths = Set(waiting.map(\.path))
         var next = waiting.makeIterator()
         selectedFiles = selectedFiles.map { paths.contains($0.standardizedFileURL.path) ? next.next() ?? $0 : $0 }
@@ -394,6 +396,9 @@ extension AppModel {
 
     /// Drag and drop inside the list; `destination` is an offset before the move.
     func moveQueueItems(from offsets: IndexSet, to destination: Int) {
+        // SwiftUI may deliver a drag after a concurrent completion pruned the list.
+        guard !offsets.isEmpty, offsets.allSatisfy(selectedFiles.indices.contains),
+              (0...selectedFiles.count).contains(destination) else { return }
         let moving = offsets.map { selectedFiles[$0] }
         guard moving.allSatisfy(canEditQueueItem) else {
             if isProcessing { alertMessage = RunningQueueError.alreadyStarted.errorDescription }

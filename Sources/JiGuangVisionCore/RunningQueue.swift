@@ -137,14 +137,15 @@ public final class RunningQueue: @unchecked Sendable {
 
     /// Moves several waiting inputs together, keeping their relative order.
     /// `index` counts the waiting inputs that stay in front of them.
-    public func move(_ inputs: [URL], after index: Int) throws {
+    @discardableResult
+    public func move(_ inputs: [URL], after index: Int) throws -> [URL] {
         try editLock.withLock {
             let items = try inputs.map { try editableItem($0).item }
             let moving = Set(items.map(\.path)), waiting = unstartedInputs
             var order = waiting.filter { !moving.contains($0.path) }
             order.insert(contentsOf: waiting.filter { moving.contains($0.path) }, at: min(max(0, index), order.count))
-            guard order != waiting else { return }
-            try reorder(order)
+            if order != waiting { try reorder(order) }
+            return order
         }
     }
 
@@ -243,7 +244,7 @@ public final class RunningQueue: @unchecked Sendable {
     }
 
     /// No more edits: the batch ended early.
-    func seal() {
+    package func seal() {
         editLock.withLock {
             stateLock.withLock {
                 sealed = true
