@@ -346,12 +346,15 @@ public enum ProcessingSessionLoadOutcome: Sendable, Equatable {
 
 public enum ProcessingSessionStoreError: LocalizedError, Equatable {
     case ownershipConflict(expected: UUID, actual: UUID)
+    case queueChanged
     case unmountedVolumes([String])
     case transactionRecoveryFailed(String)
     case advisoryLockFailed(String)
 
     public var errorDescription: String? {
         switch self {
+        case .queueChanged:
+            return "磁盘上的队列、配方或完成状态已变化，请重新打开应用读取最新记录"
         case .ownershipConflict(let expected, let actual):
             return "恢复记录已由其他任务更新（期望 \(expected.uuidString)，实际 \(actual.uuidString)）"
         case .unmountedVolumes(let paths):
@@ -646,7 +649,7 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             temporaryPrefix: ".jgv-recovery-baseline-"
         )
         if FileManager.default.fileExists(atPath: journalFileURL.path) {
-            try FileManager.default.removeItem(at: journalFileURL)
+            guard unlink(journalFileURL.path) == 0 else { throw DurableFileSystem.posixError(errno) }
             try synchronizeDirectory(at: parent)
         }
     }
@@ -1004,7 +1007,17 @@ public final class ProcessingSessionStore: @unchecked Sendable {
                     actual: actual
                 )
             }
-            let scopes = cleanupScopesUnlocked(for: session)
+            // A prepared card may omit confirmed-missing files. It may not
+            // undo a later edit or replay a job that has since committed.
+            guard let recorded = session.refreshed(from: try loadUnlocked()) else {
+                throw ProcessingSessionStoreError.queueChanged
+            }
+            let expected = session.remainingInputs.map(\.standardizedFileURL)
+            let paths = Set(expected)
+            guard recorded.remainingInputs.map(\.standardizedFileURL).filter(paths.contains) == expected else {
+                throw ProcessingSessionStoreError.queueChanged
+            }
+            let scopes = [session, recorded]
             let mountedVolumes = mountedVolumeURLs ?? FileManager.default.mountedVolumeURLs(
                 includingResourceValuesForKeys: nil,
                 options: []

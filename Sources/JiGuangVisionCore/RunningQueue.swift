@@ -32,6 +32,7 @@ public final class RunningQueue: @unchecked Sendable {
     private var unstartedPaths: Set<String>
     private var active: [URL] = []
     private var sealed = false
+    private var draining = false
     private let onCommit: (@Sendable (ProcessingHistoryEntry) -> Void)?
     private var waveClock: ProcessingTimeEstimate?
     private var waveRecipe: QueueRecipe?
@@ -176,6 +177,17 @@ public final class RunningQueue: @unchecked Sendable {
 
     // MARK: Processing
 
+    /// A second consumer could otherwise claim subsequent waves, overwriting
+    /// the first wave's timer and bypassing its concurrency and ordering limits.
+    package func beginDraining() throws {
+        try editLock.withLock {
+            try stateLock.withLock {
+                guard !sealed, !draining else { throw RunningQueueError.sealed }
+                draining = true
+            }
+        }
+    }
+
     public func setTimingPaused(_ value: Bool) {
         stateLock.withLock {
             paused = value
@@ -186,6 +198,11 @@ public final class RunningQueue: @unchecked Sendable {
     /// Durable acknowledgement for a processing checkpoint: the change is in
     /// the recovery journal before memory shows it.
     public func record(_ change: ProcessingSessionChange) throws {
+        switch change {
+        case .completed, .workDirectory: break
+        case .appendedInputs, .reorderedInputs, .removedInput:
+            throw ProcessorError.invalidOptions("请通过运行队列调整素材")
+        }
         var entry: ProcessingHistoryEntry?
         // The rename already succeeded, including when the journal write
         // below fails and the GUI must repair the complete snapshot.
@@ -208,7 +225,7 @@ public final class RunningQueue: @unchecked Sendable {
                 switch change {
                 case .completed(let input, let output): currentSession.markCompleted(input: input, output: output)
                 case .workDirectory(let directory): currentSession.registerWorkDirectory(directory)
-                case .appendedInputs, .reorderedInputs, .removedInput: assertionFailure("Queue edits use their own methods")
+                case .appendedInputs, .reorderedInputs, .removedInput: break
                 }
             }
         }
@@ -224,6 +241,7 @@ public final class RunningQueue: @unchecked Sendable {
     package func claim(_ planned: [URL], revision: UInt64, recipe: QueueRecipe? = nil) -> [URL]? {
         editLock.withLock {
             stateLock.withLock {
+                guard !sealed else { return [] }
                 guard revision == currentSession.queueRevision else { return nil }
                 guard !unstarted.isEmpty else { sealed = true; return [] }
                 guard !planned.isEmpty, planned.count <= unstarted.count,
@@ -255,6 +273,8 @@ public final class RunningQueue: @unchecked Sendable {
             stateLock.withLock {
                 sealed = true
                 active.removeAll()
+                waveRecipe = nil
+                waveClock = nil
             }
         }
     }

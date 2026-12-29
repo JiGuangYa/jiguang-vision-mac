@@ -44,6 +44,9 @@ extension SelfTest {
             let store = ProcessingSessionStore(fileURL: root.appendingPathComponent("pending.json"))
             try store.save(session)
             let queue = RunningQueue(session: session, store: store)
+            try queue.beginDraining()
+            check((try? queue.beginDraining()) == nil && (try? queue.record(.removedInput(a))) == nil
+                  && (try? store.load()) == session, "禁止重复消费队列或通过完成检查点绕开编辑锁", into: &failures)
             let failedSync = DurableFileSystem.Observer { event in
                 if case .synchronize(let path, _) = event, path == store.journalFileURL.path { return EIO }
                 return nil
@@ -55,6 +58,8 @@ extension SelfTest {
             check(failedEdit == nil && queue.unstartedInputs == files && (try? store.load()) == session,
                   "写入后同步失败不会重放已拒绝的整组编辑", into: &failures)
             try queue.assign(fast, to: [a, b])
+            check((try? store.prepareSessionForResume(session)) == nil,
+                  "过时的恢复卡片不能接管同标识下已变更的队列锁", into: &failures)
             check(queue.claim([a, b], revision: session.queueRevision) == nil && queue.activeInputs.isEmpty,
                   "计划和认领之间的改配方使旧计划失效", into: &failures)
             try queue.move(d, to: 1)

@@ -251,6 +251,7 @@ public final class MediaProcessor: @unchecked Sendable {
         recoveryCheckpointHandler: RecoveryCheckpointHandler? = nil,
         progress: @escaping ProgressHandler
     ) async throws -> BatchProcessingReport {
+        try queue.beginDraining()
         resetCancellation()
         defer { queue.seal() }
         let checkpoint: RecoveryCheckpointHandler = recoveryCheckpointHandler ?? { try queue.record($0) }

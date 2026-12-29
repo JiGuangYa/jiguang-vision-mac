@@ -132,6 +132,7 @@ extension AppModel {
             options: recipe,
             remainingInputs: inputs,
             completedOutputs: existingOutputs,
+            workDirectories: resumedSession?.workDirectories ?? [],
             presetLocks: locks,
             retryPlan: retryContext,
             queueRevision: resumedSession?.queueRevision ?? 0
