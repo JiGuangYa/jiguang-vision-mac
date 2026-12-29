@@ -45,6 +45,9 @@ extension SelfTest {
             check(fractions.count == 2 && fractions[0] < fractions[1] && abs(fractions[1] - 0.89) < 0.0001,
                   "系统补帧与超分进度允许回调重入，重试不倒退", into: &failures)
             let input = root.appendingPathComponent("source.mp4")
+            let anamorphic = VideoSourceTraits(pixelAspectWidth: 1000, pixelAspectHeight: 1001)
+            check(MediaProcessor.videoEncodeFilter(resize: nil, source: anamorphic).contains("setsar=1000/1001:max=65535"),
+                  "保留分母超过 100 的视频像素比例", into: &failures)
             let chunk = MediaProcessor.videoChunkFrameRange(index: 1, chunkCount: 3, framesPerChunk: 8)!
             let handling = VideoInputHandling(denoise: .light, deblock: true, deband: true)
             let shared = MediaProcessor.videoExtractionSource(input: input, chunk: chunk, probe: probe, fieldOrder: nil,

@@ -224,6 +224,8 @@ def run(name, source, options=(), *, combo=False, legacy=False, out=None, action
                 if cancel and sent is None:
                     if action == "probe":
                         ready = marker.exists()
+                    elif legacy:
+                        ready = pictures
                     elif resume:
                         ready = any(out.glob(".jgv-video-*/segments/segment_00000.*")) and any(
                             out.glob(".jgv-video-*/segments/.segment_00001-*"))
@@ -261,7 +263,10 @@ def run(name, source, options=(), *, combo=False, legacy=False, out=None, action
              f"{name} 失败或取消后产生了成品，退出码 {p.returncode}\n{text[-500:]}")
         if cancel:
             need(sent is not None and "取消" in text, f"{name} 未真正进入取消路径")
-            need(known and not saw_pictures, f"{name} 没有观测到子进程或意外写入了中间图片")
+            need(known and saw_pictures == legacy, f"{name} 没有观测到子进程或中间图片路径不符合预期")
+            if legacy:
+                need("接着上次的进度" not in text and not any(out.iterdir()),
+                     f"{name} 图片路径误用了流式分段或保留了无用的空检查点")
             if action:
                 need(rss < 1024 * MIB, f"{name} 阻塞期间积压了画面")
             latency = ended - sent
@@ -303,6 +308,20 @@ def quality():
     turned = root / "turned.mp4"
     ff("-display_rotation", "90", "-i", ntsc, "-c", "copy", turned)
     pair("旋转与像素比例", turned, (*HQ, *ANIME, "--scale", "3"), ((324, 576), 12, 24000 / 1001))
+    odd = clip("odd.mp4", frames=6, filters=("-vf", "format=yuv444p,crop=191:107:0:0,setsar=4/3"),
+               video=("-c:v", "libx264", "-crf", "8", "-pix_fmt", "yuv444p"))
+    rotated = root / "odd-turned.mp4"
+    ff("-display_rotation", "270", "-i", odd, "-c", "copy", rotated)
+    pair("奇数竖屏与非原生倍率", rotated, (*HQ, "--scale", "3"), ((320, 572), 6, 24))
+    exact_sar = clip("sar.mp4", frames=6, filters=("-vf", "setsar=1001/1000:max=65535"))
+    sar_output, _, _ = run("扩展像素比例", exact_sar, HQ)
+    need(probe(exact_sar)[0].get("sample_aspect_ratio") == "1001:1000"
+         and inspect(sar_output, (384, 216), 6, 24)[0] == "1001:1000", "编码时丢失了精确像素比例")
+    vfr = root / "vfr.mp4"
+    ff("-i", plain, "-vf", "select='not(eq(mod(n,7),3))'", "-fps_mode", "vfr",
+       "-c:v", "libx264", "-crf", "8", "-c:a", "copy", vfr)
+    need(len(probe(vfr)[1]) == 21, "变帧率样本不正确")
+    pair("变帧率重建", vfr, HQ, ((384, 216), 24, 24))
     alpha = clip("alpha.mov", frames=6, filters=("-vf", "format=rgba,colorchannelmixer=aa=0.35,format=argb"),
                  video=("-c:v", "qtrle"))
     pair("直通透明通道", alpha, (*HQ, "--tta"), ((384, 216), 6, 24))
@@ -314,6 +333,11 @@ def quality():
     pair("HLG 转 SDR", hdr, HQ, ((384, 216), 8, 24))
     run("HDR 拒绝", hdr, ("--hdr", "keep"), refuse="保留 HDR")
     if system:
+        pair("变帧率范围与系统补帧", vfr, (*HQ, *SYSTEM, "--start", "0.25", "--end", "0.75"),
+             ((384, 216), 24, 48), combo=True)
+        sparse = clip("sparse.mp4", rate="4", frames=4)
+        pair("低帧率多批系统补帧", sparse, (*HQ, "--interpolation-engine", "system", "--target-fps", "60"),
+             ((384, 216), 60, 60), combo=True)
         pair("系统目标帧率", ntsc, (*HQ, "--interpolation-engine", "system", "--target-fps", "60"),
              ((384, 216), 30, 60000 / 1001), combo=True)
         pair("系统慢动作与缩放", plain, (*HQ, "--scale", "3", "--interpolation-engine", "system", "--slow-motion", "2"),
@@ -372,6 +396,11 @@ exec "$REAL_FFPROBE" "$@"
     need(len(records) == 1 and records[0]["sourceFrameCount"] == seam, f"{name} 分段边界不对")
     need(not records[0].get("contextRelativePath") and not any(work[0].rglob("*.png"))
          and not any(work[0].rglob("*.tmp.*")), f"{name} 留下待处理画面或未完成分段")
+    if combo and not args.baseline:
+        switched = root / "switch-out"
+        shutil.copytree(work[0], switched / work[0].name)
+        run("切换到分段图片", source, options, legacy=True, combo=True, out=switched,
+            resume=True, cancel=signal.SIGINT, probe_tools=resources)
     segment = work[0] / records[0]["relativePath"]
     identity = segment.stat()
     stale = segment.with_name(f".segment_00001-aborted.tmp{segment.suffix}")

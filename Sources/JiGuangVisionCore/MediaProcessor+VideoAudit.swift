@@ -6,7 +6,8 @@ private final class CSVTimeAccumulator: @unchecked Sendable {
     private let lock = NSLock()
     private let packetTimesOnly: Bool
     private var values: [Double] = []
-    private(set) var lines: [String] = []
+    private var textLines: [String] = []
+    var lines: [String] { lock.withLock { textLines } }
 
     init(packetTimesOnly: Bool = false) { self.packetTimesOnly = packetTimesOnly }
 
@@ -16,7 +17,7 @@ private final class CSVTimeAccumulator: @unchecked Sendable {
             let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if packetTimesOnly {
                 if let value = Double(clean), value.isFinite { values.append(value) }
-            } else { lines.append(clean) }
+            } else { textLines.append(clean) }
         }
     }
 

@@ -347,13 +347,19 @@ extension MediaProcessor {
         mode.performsUpscale && inferenceScale != requestedScale && mode.performsInterpolation
     }
 
+    /// FFmpeg's setsar defaults to a maximum denominator of 100. Retain
+    /// extended SARs as well, including the inverse after a quarter turn.
+    static func videoPixelAspectFilter(_ source: VideoSourceTraits) -> String {
+        source.hasSquarePixels ? "" : "setsar=\(source.pixelAspectWidth)/\(source.pixelAspectHeight):max=65535,"
+    }
+
     /// The encoder's filter: an optional resize, then even dimensions for
     /// 4:2:0. Frames arrive as RGB, which FFmpeg turns into Rec.601 values
     /// unless told otherwise, and players read untagged HD as Rec.709. Convert
     /// to Rec.709 and say so on every frame. PNG frames also carry no pixel
     /// shape, so it is restored here.
     public static func videoEncodeFilter(resize: String?, source: VideoSourceTraits = VideoSourceTraits(), pixelFormat: String = "yuv420p") -> String {
-        let shape = source.hasSquarePixels ? "" : "setsar=\(source.pixelAspectWidth)/\(source.pixelAspectHeight),"
+        let shape = videoPixelAspectFilter(source)
         return (resize.map { "\($0),format=gbrp," } ?? "")
             + "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv,format=\(pixelFormat),\(shape)"
             + "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"

@@ -639,10 +639,9 @@ final class DirectPipePair: @unchecked Sendable {
 
     /// Waits until the descriptor is ready or its other end is gone.
     private func wait(for descriptor: Int32, events: Int32) throws {
+        var exited = false
         while true {
             try check()
-            let end = events == POLLIN ? decoder : encoder
-            let exited = end.waitForExit(milliseconds: 0)
             var entry = pollfd(fd: descriptor, events: Int16(events), revents: 0)
             let ready = poll(&entry, 1, 50)
             if ready > 0 { return }
@@ -650,11 +649,13 @@ final class DirectPipePair: @unchecked Sendable {
                 if errno == EINTR { continue }
                 throw ProcessorError.outputValidationFailed("画面管道出错：\(String(cString: strerror(errno)))")
             }
+            let end = events == POLLIN ? decoder : encoder
             if exited {
                 // The child was already gone before poll, yet the pipe
                 // still has neither data nor EOF. A helper inherited it.
                 throw end.failure ?? ProcessorError.outputValidationFailed("\(end.name)提前结束，管道未关闭")
             }
+            exited = end.waitForExit(milliseconds: 0)
             if events == POLLIN, encoder.waitForExit(milliseconds: 0) {
                 throw encoder.failure ?? ProcessorError.outputValidationFailed("编码器提前结束")
             }
@@ -812,7 +813,7 @@ extension MediaProcessor {
         if keepsColor {
             let tags = source.color.keptTags(isProRes: encoder.isProRes)
             let matrix = tags.matrix.hasPrefix("bt2020") ? "bt2020" : tags.matrix
-            let shape = source.hasSquarePixels ? "" : "setsar=\(source.pixelAspectWidth)/\(source.pixelAspectHeight),"
+            let shape = videoPixelAspectFilter(source)
             filter = "scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=bicubic+accurate_rnd+full_chroma_inp:out_color_matrix=\(matrix):out_range=\(tags.range),"
                 + "format=\(encoder.pixelFormat),\(shape)setparams=range=\(tags.range):color_primaries=\(tags.primaries):color_trc=\(tags.transfer):colorspace=\(tags.matrix)"
         }
