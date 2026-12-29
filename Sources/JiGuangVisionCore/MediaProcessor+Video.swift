@@ -295,7 +295,7 @@ extension MediaProcessor {
 
     /// What to read for a chunk and how to filter it, whatever the pictures
     /// are written to.
-    static func videoExtractionSource(
+    package static func videoExtractionSource(
         input: URL, chunk: VideoChunkFrameRange, probe: MediaProbe, fieldOrder: VideoFieldOrder?,
         handling: VideoInputHandling, allowHardwareDecoding: Bool
     ) -> (input: [String], filters: [String], frameLimit: [String]) {
@@ -675,17 +675,30 @@ extension MediaProcessor {
             progress(ProgressUpdate(fraction: 0.005, stage: "素材转换", detail: conversion, kind: .log))
         }
 
-        let plan = try makeChunkPlan(probe: probe, mode: mode, options: options, outputDirectory: outputDirectory)
+        let route = VideoFrameRoute.choose(mode: mode, options: options, tools: tools, color: wholeProbe.source.color)
+        let upscaler: VideoCoreMLStream?
+        if case .coreML(let model) = route {
+            upscaler = try VideoCoreMLStream(probe: probe, model: model, options: options, interpolates: interpolationEnabled)
+        } else { upscaler = nil }
+        let outputScale = mode.performsUpscale ? options.scale : 1
+        let direct = route.isDirect && interpolationEnabled
+            ? try DirectInterpolationPipeline(processor: self, width: probe.width * outputScale, height: probe.height * outputScale,
+                dynamicRange: keepsColor ? wholeProbe.source.color.dynamicRange : .sdr, upscaler: upscaler) : nil
+        let plan = try makeChunkPlan(probe: probe, mode: mode, options: options, outputDirectory: outputDirectory, streaming: route.isDirect)
         let segmentResumeEnabled = options.resumeVideoSegments && plan.chunkCount > 1
         progress(ProgressUpdate(
             fraction: 0.01,
             stage: "分析视频",
             detail: String(format: "%dx%d · %.3f FPS · %.1f 秒 · %d 个分段", probe.width, probe.height, probe.fps, probe.duration, plan.chunkCount)
         ))
+        if case .pictures(let reason?) = route {
+            progress(ProgressUpdate(fraction: 0.014, stage: "分段图片模式", detail: reason, kind: .log))
+        }
         progress(ProgressUpdate(
             fraction: 0.015,
             stage: "临时空间保护",
-            detail: String(format: "每段最多约 %.1f GB，完成一段即清理临时图片", plan.estimatedChunkGB),
+            detail: route.isDirect ? "视频直连，临时画面只在内存中传递"
+                : String(format: "每段最多约 %.1f GB，完成一段即清理临时图片", plan.estimatedChunkGB),
             kind: .log
         ))
         if options.videoCodec == .prores422 || options.videoCodec == .prores422HQ,
@@ -698,7 +711,6 @@ extension MediaProcessor {
             }
         }
 
-        let outputScale = mode.performsUpscale ? options.scale : 1
         // Keep the encoder probe in the same recorded work directory as the
         // rest of the job. A forced exit before encoder selection must be
         // cleaned by the normal recovery sweep instead of leaking /tmp data.
@@ -816,16 +828,16 @@ extension MediaProcessor {
         var currentChunkIndex = 0
         var currentTemporarySegmentURL: URL?
         var currentTemporaryContextURL: URL?
+        defer {
+            // A retained checkpoint owns completed segments only. In
+            // particular, a cancelled pipe may have written a partial MOV.
+            if let currentTemporarySegmentURL { try? FileManager.default.removeItem(at: currentTemporarySegmentURL) }
+            if let currentTemporaryContextURL { try? FileManager.default.removeItem(at: currentTemporaryContextURL) }
+        }
         func contextURL(for chunkIndex: Int) -> URL {
             workRoot.appendingPathComponent(String(format: "context_%05d.png", chunkIndex))
         }
         var precedingInterpolationSceneSignature: InterpolationSceneSignature?
-        // Pictures stay in memory from decoding to encoding. The way through
-        // files remains for everything that did not ask to keep HDR.
-        let direct = mode == .videoInterpolate && options.videoInputHandling.hdr == .keep
-            && options.interpolationSettings.engine == .system && !options.interpolationSettings.deduplicateAnimationFrames
-            ? try DirectInterpolationPipeline(processor: self, width: probe.width, height: probe.height, dynamicRange: wholeProbe.source.color.dynamicRange)
-            : nil
         // With repeated animation pictures removed, the context is the last
         // key picture, which may lie a few pictures before the chunk.
         var precedingAnimationKey: AnimationKeyframes.Handover?
@@ -925,7 +937,7 @@ extension MediaProcessor {
                 let upscaledFrames = chunkDirectory.appendingPathComponent("upscaled", isDirectory: true)
                 let resizedFrames = chunkDirectory.appendingPathComponent("resized", isDirectory: true)
                 let interpolatedFrames = chunkDirectory.appendingPathComponent("interpolated", isDirectory: true)
-                try FileManager.default.createDirectory(at: sourceFrames, withIntermediateDirectories: true)
+                if !route.isDirect { try FileManager.default.createDirectory(at: sourceFrames, withIntermediateDirectories: true) }
 
                 guard let chunk = Self.videoChunkFrameRange(
                     index: chunkIndex,
@@ -968,40 +980,58 @@ extension MediaProcessor {
                         throw ProcessorError.outputValidationFailed(issue)
                     }
                 }
-                if let direct {
+                if route.isDirect {
                     let part = DirectInterpolationPipeline.Part(
-                        firstFrame: chunk.firstFrame, hasLeadingFrame: chunkIndex > 0,
+                        firstFrame: chunk.firstFrame, hasLeadingFrame: interpolationEnabled && chunkIndex > 0,
                         isLast: chunkIndex + 1 == plan.chunkCount, expectedFrameCount: expectedSourceCount
                     )
                     let lead = part.hasLeadingFrame ? 1 : 0
-                    let stage = "系统补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)"
+                    let segment = "分段 \(chunkIndex + 1)/\(plan.chunkCount)"
+                    let stage = (upscaler == nil ? "系统补帧" : interpolationEnabled ? "AI 超分与系统补帧" : "AI 超分") + " · " + segment
+                    let pipeScale = upscaler?.pipeScale ?? 1
+                    let resize = pipeScale == outputScale ? nil : resizeFilter(from: pipeScale, to: outputScale)
+                    let frameProgress = VideoStreamProgress(stage: stage, start: chunkBase, span: chunkSpan, progress: progress)
+                    if let upscaler {
+                        progress(ProgressUpdate(fraction: chunkBase, stage: stage,
+                            detail: "Core ML 直连 · \(upscaler.modelURL.deletingPathExtension().lastPathComponent) · \(options.scale)x", kind: .log))
+                    }
                     let result = try await decodeVideoChunk(
                         hardware: &hardware, partialOutput: temporarySegmentURL, directory: false,
                         fraction: chunkBase, progress: progress
                     ) { enabled in
-                        let result = try await direct.run(
+                        let pipes = DirectPipePair(
                             ffmpeg: ffmpeg,
                             decoderArguments: Self.rawExtractionArguments(
                                 input: input,
                                 chunk: VideoChunkFrameRange(index: sourceChunk.index, firstFrame: sourceChunk.firstFrame - lead, frameCount: sourceChunk.frameCount.map { $0 + lead }),
                                 probe: wholeProbe, fieldOrder: fieldOrder, handling: options.videoInputHandling,
-                                allowHardwareDecoding: enabled
+                                allowHardwareDecoding: enabled, coreML: upscaler != nil
                             ),
                             encoderArguments: Self.rawEncodingArguments(
-                                width: probe.width, height: probe.height, fps: targetFPS, encoder: encoder, source: probe.source,
-                                keepsColor: keepsColor, hdr10Parameters: hdr10Parameters, output: temporarySegmentURL
+                                width: probe.width * pipeScale, height: probe.height * pipeScale, fps: targetFPS, encoder: encoder, source: probe.source,
+                                keepsColor: keepsColor, hdr10Parameters: hdr10Parameters, output: temporarySegmentURL,
+                                coreML: upscaler != nil, resize: resize
                             ),
-                            part: part, sourceFrameRate: probe.fps, targetFrameRate: generationFPS
-                        ) { completed, total in
-                            let percent = Double(completed) / Double(max(1, total))
-                            progress(ProgressUpdate(
-                                fraction: chunkBase + chunkSpan * 0.89 * percent, stage: stage,
-                                detail: "\(Int((percent * 100).rounded()))% · 已生成 \(completed)/\(total) 帧"
-                            ))
+                            processor: self
+                        )
+                        let inferProgress: @Sendable (Double) -> Void = { frames in
+                            frameProgress.inferred(frames, total: expectedSourceCount + lead, interpolates: interpolationEnabled)
+                        }
+                        let result = try await pipes.run {
+                            if let direct {
+                                return try await direct.run(pipes: pipes, part: part, sourceFrameRate: probe.fps, targetFrameRate: generationFPS,
+                                                            inferenceProgress: inferProgress) { completed, total in
+                                    frameProgress.generated(completed, total: total, upscales: upscaler != nil)
+                                }
+                            }
+                            guard let upscaler else { throw ProcessorError.invalidOptions("缺少视频直连超分模型") }
+                            return try await upscaler.run(pipes: pipes, progress: inferProgress)
                         }
                         try validateExtractedFrames(result.sourceFrameCount)
                         return result
                     }
+                    upscaler?.report(seconds: result.inferenceSeconds, frames: result.sourceFrameCount + lead,
+                                     fraction: chunkBase + chunkSpan * 0.89, stage: stage, progress: progress)
                     if result.cutCount > 0 {
                         progress(ProgressUpdate(
                             fraction: chunkBase + chunkSpan * 0.89, stage: "系统补帧切镜保护",
@@ -1348,7 +1378,7 @@ extension MediaProcessor {
                 let outputFrameCount = processedFrameCount
                 guard outputFrameCount > 0 else { throw ProcessorError.noFrames }
                 let segmentURL = segmentsDirectory.appendingPathComponent(segmentName(chunkIndex))
-                if direct == nil {
+                if !route.isDirect {
                     progress(ProgressUpdate(
                         fraction: chunkBase + chunkSpan * 0.82,
                         stage: "编码视频 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
@@ -1411,7 +1441,7 @@ extension MediaProcessor {
                 totalOutputFrames += outputFrameCount
                 segmentURLs.append(segmentURL)
                 do {
-                    try FileManager.default.removeItem(at: chunkDirectory)
+                    if !route.isDirect { try FileManager.default.removeItem(at: chunkDirectory) }
                     progress(ProgressUpdate(
                         fraction: chunkBase + chunkSpan * 0.9,
                         stage: "临时空间保护",
@@ -1920,7 +1950,8 @@ extension MediaProcessor {
         probe: MediaProbe,
         mode: TaskMode,
         options: ProcessingOptions,
-        outputDirectory: URL
+        outputDirectory: URL,
+        streaming: Bool = false
     ) throws -> ChunkPlan {
         let basePixels = Double(probe.width) * Double(probe.height)
         let inferenceScale = options.currentModel.inferenceScale(for: options.scale)
@@ -1952,7 +1983,12 @@ extension MediaProcessor {
         let availableBytes = availableSpace(at: outputDirectory)
         let safeBudget = min(requestedBudget, Double(availableBytes) * 0.65)
         let minimumFrames = 8
-        let minimumRequired = bytesPerSourceFrame * Double(minimumFrames)
+        // Keep the old frame boundaries (including --chunk-gb and resume).
+        // A stream needs space for the encoded segment, not eight sets of PNGs.
+        let minimumRequired = streaming ? VideoOutputEstimate.bitsPerSecond(
+            codec: options.videoCodec, width: probe.width * (mode.performsUpscale ? options.scale : 1),
+            height: probe.height * (mode.performsUpscale ? options.scale : 1), fps: probe.fps * interpolationMultiplier
+        ) / 8 * min(probe.duration, Double(minimumFrames) / probe.fps) : bytesPerSourceFrame * Double(minimumFrames)
         if minimumRequired > Double(availableBytes) * 0.8 {
             throw ProcessorError.insufficientSpace(
                 requiredGB: minimumRequired / 1_000_000_000,

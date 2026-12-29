@@ -5,9 +5,8 @@ import Darwin
 import Foundation
 import VideoToolbox
 
-// System interpolation without pictures on disk: FFmpeg decodes into a pipe,
-// VideoToolbox works in memory, and a second FFmpeg encodes from a pipe. Both
-// pipes carry 16-bit RGB, so 10-bit and HDR values survive.
+// VideoToolbox works on half-float surfaces. A kept-colour stream uses
+// 16-bit pipes end to end. Upscaling works on 8-bit SDR in memory.
 //
 // Which picture goes where is decided exactly as in the way through PNG files
 // (`SystemFrameRateConversionRunner`). A part of the video starts with the last
@@ -20,7 +19,8 @@ package final class DirectInterpolationPipeline: Sendable {
         let sourceFrameCount: Int
         let outputFrameCount: Int
         let cutCount: Int
-        let trailingSceneSignature: InterpolationSceneSignature
+        let trailingSceneSignature: InterpolationSceneSignature?
+        let inferenceSeconds: Double
     }
 
     /// One part of the video, counted on the timeline that is processed.
@@ -38,10 +38,12 @@ package final class DirectInterpolationPipeline: Sendable {
         let picture: Data
         let buffer: UncheckedBuffer
         let signature: InterpolationSceneSignature
+        let inferenceSeconds: Double
     }
     private struct UncheckedBuffer: @unchecked Sendable { let value: CVPixelBuffer }
 
     private let processor: MediaProcessor
+    private let upscaler: VideoCoreMLStream?
     private let width: Int
     private let height: Int
     private let sceneCurve: [Float]
@@ -51,15 +53,16 @@ package final class DirectInterpolationPipeline: Sendable {
     private let pool: UncheckedPool
     private struct UncheckedPool: @unchecked Sendable { let value: CVPixelBufferPool }
 
-    init(processor: MediaProcessor, width: Int, height: Int, dynamicRange: VideoDynamicRange) throws {
+    init(processor: MediaProcessor, width: Int, height: Int, dynamicRange: VideoDynamicRange, upscaler: VideoCoreMLStream? = nil) throws {
         guard width > 0, height > 0, width <= 8192, height <= 4320 else {
             throw ProcessorError.invalidMedia("系统补帧尺寸上限为 8192×4320")
         }
         self.processor = processor
+        self.upscaler = upscaler
         self.width = width
         self.height = height
         sceneCurve = Self.sceneCurve(for: dynamicRange)
-        sceneGrid = SceneGrid(width: width, height: height)
+        sceneGrid = SceneGrid(width: upscaler?.width ?? width, height: upscaler?.height ?? height)
         readScratch = Scratch(width: width)
         writeScratch = Scratch(width: width)
         var pool: CVPixelBufferPool?
@@ -75,22 +78,22 @@ package final class DirectInterpolationPipeline: Sendable {
     }
 
     func run(
-        ffmpeg: URL, decoderArguments: [String], encoderArguments: [String],
+        pipes: DirectPipePair,
         part: Part, sourceFrameRate: Double, targetFrameRate: Double,
+        inferenceProgress: @escaping @Sendable (Double) -> Void,
         progress: @escaping @Sendable (_ completed: Int, _ total: Int) -> Void
     ) async throws -> Result {
         guard #available(macOS 15.4, *), SystemInterpolationEngineAvailability.isSupported else {
             throw ProcessorError.invalidOptions(SystemInterpolationEngineAvailability.unavailableReason)
         }
-        let pipes = DirectPipePair(ffmpeg: ffmpeg, decoderArguments: decoderArguments, encoderArguments: encoderArguments, processor: processor)
-        return try await pipes.run {
-            try await interpolate(pipes: pipes, part: part, sourceFrameRate: sourceFrameRate, targetFrameRate: targetFrameRate, progress: progress)
-        }
+        return try await interpolate(pipes: pipes, part: part, sourceFrameRate: sourceFrameRate, targetFrameRate: targetFrameRate,
+                                     inferenceProgress: inferenceProgress, progress: progress)
     }
 
     @available(macOS 15.4, *)
     private func interpolate(
         pipes: DirectPipePair, part: Part, sourceFrameRate: Double, targetFrameRate: Double,
+        inferenceProgress: @escaping @Sendable (Double) -> Void,
         progress: @Sendable (Int, Int) -> Void
     ) async throws -> Result {
         // How many pictures the last part has is known only at its end. Until
@@ -125,22 +128,26 @@ package final class DirectInterpolationPipeline: Sendable {
         // works. Neither can run further, so memory stays bounded.
         var writing: Task<Void, Error>?
         var reading: Task<Source?, Error>?
-        func read() -> Task<Source?, Error> { Task { try await self.nextSource(from: pipes) } }
+        func read(_ index: Int) -> Task<Source?, Error> {
+            Task { try await self.nextSource(from: pipes, index: index, progress: inferenceProgress) }
+        }
         func write(count: Int, _ make: @escaping @Sendable (Int) throws -> Data) async throws {
             try await writing?.value
             writing = Task { try await pipes.write(count: count, make) }
         }
 
         do {
-            guard var current = try await read().value else { throw try await pipes.decoderFailure() ?? ProcessorError.noFrames }
+            guard var current = try await read(0).value else { throw try await pipes.decoderFailure() ?? ProcessorError.noFrames }
+            var seconds = current.inferenceSeconds
             var position = decodedFirst
             var output = plan.outputStart
             var cutCount = 0
             var previousPair: Int?
-            reading = read()
+            reading = read(1)
             while let following = try await reading?.value {
                 try processor.checkCancellation()
-                reading = read()
+                seconds += following.inferenceSeconds
+                reading = read(position - decodedFirst + 2)
                 let isCut = MediaProcessor.isInterpolationSceneCut(current.signature, following.signature)
                 if isCut { cutCount += 1 }
                 if isCut { previousPair = nil }
@@ -199,7 +206,7 @@ package final class DirectInterpolationPipeline: Sendable {
             try await pipes.finishEncoding()
             return Result(
                 sourceFrameCount: sourceFrameCount, outputFrameCount: output - plan.outputStart,
-                cutCount: cutCount, trailingSceneSignature: current.signature
+                cutCount: cutCount, trailingSceneSignature: current.signature, inferenceSeconds: seconds
             )
         } catch {
             pipes.stop()
@@ -209,10 +216,25 @@ package final class DirectInterpolationPipeline: Sendable {
         }
     }
 
-    private func nextSource(from pipes: DirectPipePair) async throws -> Source? {
+    private func nextSource(from pipes: DirectPipePair, index: Int, progress: @Sendable (Double) -> Void) async throws -> Source? {
+        if let upscaler {
+            guard let pixels = try await pipes.read(byteCount: upscaler.inputBytes) else { return nil }
+            // Cut analysis belongs to the input, before AI processing. The
+            // colour filter already converted HDR and wide gamut to SDR.
+            let signature = pixels.withUnsafeBytes { raw in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                return Self.sceneSignature(grid: sceneGrid) { Float(bytes[$0]) / 255 }
+            }
+            let frame = try await upscaler.infer(pixels, pipes: pipes) { progress(Double(index) + $0) }
+            return try autoreleasepool {
+                Source(picture: frame.rgba, buffer: UncheckedBuffer(value: try halfFloatBuffer(from: frame.rgba)),
+                       signature: signature, inferenceSeconds: frame.seconds)
+            }
+        }
         guard let picture = try await pipes.read(byteCount: width * height * 8) else { return nil }
         return try autoreleasepool {
-            Source(picture: picture, buffer: UncheckedBuffer(value: try halfFloatBuffer(from: picture)), signature: sceneSignature(of: picture))
+            Source(picture: picture, buffer: UncheckedBuffer(value: try halfFloatBuffer(from: picture)),
+                   signature: sceneSignature(of: picture), inferenceSeconds: 0)
         }
     }
 
@@ -303,17 +325,24 @@ package final class DirectInterpolationPipeline: Sendable {
         try picture.withUnsafeBytes { bytes in
             let source = UnsafeMutableRawPointer(mutating: bytes.baseAddress!)
             try readScratch.forEachStrip(height: height) { row, rows, floats in
-                var integers = strip(source, rowBytes: width * 8, row: row, rows: rows)
+                var integers = strip(source, rowBytes: width * (upscaler == nil ? 8 : 4), row: row, rows: rows)
                 var halves = strip(address, rowBytes: rowBytes, row: row, rows: rows)
-                return vImageConvert_16UToF(&integers, &floats, 0, 1 / 65_535, flags) == kvImageNoError
-                    && vImageConvert_PlanarFtoPlanar16F(&floats, &halves, flags) == kvImageNoError
+                if upscaler != nil {
+                    guard vImageConvert_Planar8toPlanarF(&integers, &floats, 1, 0, flags) == kvImageNoError else { return false }
+                    // Core ML leaves the unused fourth byte of RGBX canvases
+                    // zero. VT expects opaque, premultiplied RGBA instead.
+                    var opaque: Float = 1
+                    vDSP_vfill(&opaque, floats.data.assumingMemoryBound(to: Float.self) + 3, 4, vDSP_Length(width * rows))
+                } else if vImageConvert_16UToF(&integers, &floats, 0, 1 / 65_535, flags) != kvImageNoError { return false }
+                return vImageConvert_PlanarFtoPlanar16F(&floats, &halves, flags) == kvImageNoError
             }
         }
         return buffer
     }
 
     private func picture(from buffer: CVPixelBuffer) throws -> Data {
-        var picture = Data(count: width * height * 8)
+        let stride = width * (upscaler == nil ? 8 : 4)
+        var picture = Data(count: stride * height)
         guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
             throw ProcessorError.outputValidationFailed("系统补帧无法锁定画面内存")
         }
@@ -326,9 +355,10 @@ package final class DirectInterpolationPipeline: Sendable {
         try picture.withUnsafeMutableBytes { bytes in
             try writeScratch.forEachStrip(height: height) { row, rows, floats in
                 var halves = strip(address, rowBytes: rowBytes, row: row, rows: rows)
-                var integers = strip(bytes.baseAddress!, rowBytes: width * 8, row: row, rows: rows)
-                return vImageConvert_Planar16FtoPlanarF(&halves, &floats, flags) == kvImageNoError
-                    && vImageConvert_FTo16U(&floats, &integers, 0, 1 / 65_535, flags) == kvImageNoError
+                var integers = strip(bytes.baseAddress!, rowBytes: stride, row: row, rows: rows)
+                guard vImageConvert_Planar16FtoPlanarF(&halves, &floats, flags) == kvImageNoError else { return false }
+                if upscaler != nil { return vImageConvert_PlanarFtoPlanar8(&floats, &integers, 1, 0, flags) == kvImageNoError }
+                return vImageConvert_FTo16U(&floats, &integers, 0, 1 / 65_535, flags) == kvImageNoError
             }
         }
         return picture
@@ -386,6 +416,10 @@ package final class DirectInterpolationPipeline: Sendable {
     private static func sceneSignature(
         of pixels: UnsafeBufferPointer<UInt16>, grid: SceneGrid, curve: [Float]
     ) -> InterpolationSceneSignature {
+        sceneSignature(grid: grid) { curve[Int(pixels[$0] >> 6)] }
+    }
+
+    private static func sceneSignature(grid: SceneGrid, sample: (Int) -> Float) -> InterpolationSceneSignature {
         let side = 32, bins = 8
         var rgb: [Double] = []
         rgb.reserveCapacity(side * side * 3)
@@ -396,9 +430,9 @@ package final class DirectInterpolationPipeline: Sendable {
                 for y in row {
                     for x in column {
                         let at = y + x
-                        sum.x += curve[Int(pixels[at] >> 6)]
-                        sum.y += curve[Int(pixels[at + 1] >> 6)]
-                        sum.z += curve[Int(pixels[at + 2] >> 6)]
+                        sum.x += sample(at)
+                        sum.y += sample(at + 1)
+                        sum.z += sample(at + 2)
                     }
                 }
                 for channel in 0..<3 {
@@ -688,27 +722,35 @@ extension MediaProcessor {
         return result.isEmpty ? nil : result.joined(separator: ":")
     }
 
-    /// The same pictures as `videoChunkExtractionArguments`, as 16-bit RGB on
-    /// standard output. Converted sources take their usual 8-bit step, so the
-    /// result does not depend on the way.
+    /// All exits share videoExtractionSource, including colour conversion,
+    /// trimming, deinterlacing and cleanup. Only the final byte layout differs.
     package static func rawExtractionArguments(
         input: URL, chunk: VideoChunkFrameRange, probe: MediaProbe, fieldOrder: VideoFieldOrder?,
-        handling: VideoInputHandling, allowHardwareDecoding: Bool = true
+        handling: VideoInputHandling, allowHardwareDecoding: Bool = true, coreML: Bool = false
     ) -> [String] {
         let source = videoExtractionSource(input: input, chunk: chunk, probe: probe, fieldOrder: fieldOrder,
                                            handling: handling, allowHardwareDecoding: allowHardwareDecoding)
-        let layout = handling.keepsColor(of: probe.source.color)
-            ? "scale=flags=bicubic+accurate_rnd+full_chroma_int,format=rgba64le" : "format=rgb24,format=rgba64le"
+        let layout: String
+        if coreML {
+            // Match the PNG encoder's RGB24 chroma rounding on opaque inputs.
+            layout = probe.source.color.mayCarryAlpha ? "format=rgba" : "format=rgb24,format=rgba"
+        } else {
+            layout = handling.keepsColor(of: probe.source.color)
+                ? "scale=flags=bicubic+accurate_rnd+full_chroma_int,format=rgba64le" : "format=rgb24,format=rgba64le"
+        }
         return ["-hide_banner", "-loglevel", "warning", "-nostats", "-y"] + source.input
             + ["-vf", (source.filters + [layout]).joined(separator: ",")] + source.frameLimit
+            + (coreML ? ["-threads:v", "1"] : [])
             + ["-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"]
     }
 
     static func rawEncodingArguments(
         width: Int, height: Int, fps: Double, encoder: VideoEncoder, source: VideoSourceTraits, keepsColor: Bool,
-        hdr10Parameters: String?, output: URL
+        hdr10Parameters: String?, output: URL, coreML: Bool = false, resize: String? = nil
     ) -> [String] {
-        var filter = videoEncodeFilter(resize: nil, source: source, pixelFormat: encoder.pixelFormat)
+        // Output video codecs have no alpha. Explicitly discard RGBX padding
+        // (or straight alpha), so it cannot darken the colour channels.
+        var filter = (coreML ? "format=rgb24," : "") + videoEncodeFilter(resize: resize, source: source, pixelFormat: encoder.pixelFormat)
         if keepsColor {
             let tags = source.color.keptTags(isProRes: encoder.isProRes)
             let matrix = tags.matrix.hasPrefix("bt2020") ? "bt2020" : tags.matrix
@@ -719,7 +761,7 @@ extension MediaProcessor {
         let keepsHDR10 = keepsColor && encoder.backend == .hevc10Software
         return [
             "-hide_banner", "-loglevel", "warning", "-nostats", "-y",
-            "-f", "rawvideo", "-pixel_format", "rgba64le", "-video_size", "\(width)x\(height)", "-framerate", frameRateArgument(fps), "-i", "pipe:0",
+            "-f", "rawvideo", "-pixel_format", coreML ? "rgb0" : "rgba64le", "-video_size", "\(width)x\(height)", "-framerate", frameRateArgument(fps), "-i", "pipe:0",
             "-an", "-vf", filter,
         ] + encoder.arguments + (keepsHDR10 ? hdr10Parameters.map { ["-x265-params", $0] } ?? [] : [])
             + ["-pix_fmt", encoder.pixelFormat] + (encoder.isProRes ? [] : ["-movflags", "+faststart"]) + [output.path]
