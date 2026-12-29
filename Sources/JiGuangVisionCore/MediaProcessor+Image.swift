@@ -620,6 +620,8 @@ extension MediaProcessor {
         guard let ffmpeg = tools.ffmpeg, tools.upscaleReady(for: options) else {
             throw ProcessorError.missingTools(tools.missingSummary(for: .imageUpscale, options: options))
         }
+        let started = PhotoPerformance.now
+        defer { PhotoPerformance.record("total", since: started) }
         let processingDate = Date()
         let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory, options: options)
         let features = try ImageMetadata.Input(at: input, options: options)
@@ -784,6 +786,7 @@ extension MediaProcessor {
         } else {
             auditOutput = stagedOutput
         }
+        let auditStart = PhotoPerformance.now
         let quality = try await validateImageOutput(
             auditOutput,
             input: preparedInput,
@@ -798,11 +801,14 @@ extension MediaProcessor {
             detail: quality.summary,
             kind: .log
         ))
+        PhotoPerformance.record("audit", since: auditStart)
+        let encodeStart = PhotoPerformance.now
         let encoded = try await encodeImageOutput(
             stagedOutput, in: workRoot, options: options,
             expectedWidth: plan.finalWidth, expectedHeight: plan.finalHeight,
             input: input, ffmpeg: ffmpeg, features: features, finalizedPNG: finalizedPNG, progress: progress
         )
+        PhotoPerformance.record("encode", since: encodeStart)
         let committedOutput = try commitValidatedOutput(
             stagedOutput: encoded.url,
             preferredDestination: output.deletingPathExtension().appendingPathExtension(encoded.format.fileExtension),
@@ -905,10 +911,12 @@ extension MediaProcessor {
                 )
             try checkCancellation()
             if options.imageOutputFormat != .png {
+                let validateStart = PhotoPerformance.now
                 try ImageOutputEncoder.validateEncoded(
                     result.url, expectedWidth: expectedWidth, expectedHeight: expectedHeight,
                     expectsAlpha: result.sourceHasTransparentPixels == true
                 )
+                PhotoPerformance.record("validate", since: validateStart)
             }
             return result
         }.value

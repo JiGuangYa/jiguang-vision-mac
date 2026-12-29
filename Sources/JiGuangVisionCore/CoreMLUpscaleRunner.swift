@@ -79,12 +79,15 @@ package actor CoreMLUpscaleRunner {
         checkCancellation: @Sendable () throws -> Void, progress: @Sendable (Double) -> Void
     ) throws -> (image: CoreMLUpscaleImage, seconds: Double) {
         try checkCancellation()
+        let loading = PhotoPerformance.now
         let network = try network(at: modelURL)
+        PhotoPerformance.record("load", since: loading)
         let scale = network.scale
         guard scale == expectedScale else {
             throw ProcessorError.missingTools("Core ML 模型实际倍率 \(scale)× 与预期 \(expectedScale)× 不符")
         }
         try checkCancellation()
+        let processing = PhotoPerformance.now
         var canvas = try image.canvas(scale: scale)
         // Transposed passes also need to fit a rectangular model's shorter axis.
         let side = min(network.width, network.height)
@@ -135,6 +138,8 @@ package actor CoreMLUpscaleRunner {
             progress(Double(index + 1) / Double(count))
         }
         try checkCancellation()
+        PhotoPerformance.record("stitch", seconds: PhotoPerformance.now - processing - seconds)
+        PhotoPerformance.record("prediction", seconds: seconds)
         return (canvas, seconds)
     }
 
@@ -160,6 +165,8 @@ package actor CoreMLUpscaleRunner {
         func decode(_ file: URL) -> Task<CoreMLUpscaleImage, Error> {
             Task.detached(priority: .userInitiated) {
                 try Task.checkCancellation()
+                let start = PhotoPerformance.now
+                defer { PhotoPerformance.record("decode", since: start) }
                 return try autoreleasepool { try CoreMLUpscaleImage.decode(file, scale: scale) }
             }
         }
@@ -187,7 +194,9 @@ package actor CoreMLUpscaleRunner {
                 encoding = Task.detached(priority: .userInitiated) {
                     try Task.checkCancellation()
                     try autoreleasepool {
+                        let start = PhotoPerformance.now
                         try result.image.writePNG(to: destination, finalPNG: finalPNG, preserveLocation: preserveLocation)
+                        PhotoPerformance.record("png", since: start)
                     }
                 }
                 // For very large photos, never keep two output canvases alive.
