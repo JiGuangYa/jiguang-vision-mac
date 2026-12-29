@@ -232,33 +232,42 @@ extension SelfTest {
         // One scaled baseline plus the source and AI image. Keep the extra
         // headroom bounded even for 16-bit output, with no full mask or
         // second output-sized color-conversion buffer.
-        func peak() -> Int64 {
-            var stats = rusage()
-            getrusage(RUSAGE_SELF, &stats)
-            return Int64(stats.ru_maxrss)
-        }
-        func resident() throws -> UInt64 {
-            var info = mach_task_basic_info()
-            var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
+        // RSS drops if the kernel compresses pages while both inputs and the
+        // result are still alive. The VM ledger keeps charging those pages.
+        // Take both high-water marks, and also check both live values after
+        // each release so compression cannot hide a retained allocation.
+        func memory() throws -> (rss: UInt64, footprint: UInt64, peakRSS: Int64, peakFootprint: Int64) {
+            var info = task_vm_info_data_t()
+            var count = mach_msg_type_number_t(MemoryLayout.size(ofValue: info) / MemoryLayout<integer_t>.size)
+            let capacity = Int(count)
             let status = withUnsafeMutablePointer(to: &info) { ptr in
-                ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { pointer in
-                    task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), pointer, &count)
+                ptr.withMemoryRebound(to: integer_t.self, capacity: capacity) { pointer in
+                    task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), pointer, &count)
                 }
             }
-            try verifyReview(status == KERN_SUCCESS, "无法读取当前常驻内存")
-            return info.resident_size
+            var stats = rusage()
+            try verifyReview(status == KERN_SUCCESS && info.ledger_phys_footprint_peak > 0 &&
+                             getrusage(RUSAGE_SELF, &stats) == 0 && stats.ru_maxrss > 0, "无法读取内存水位")
+            return (info.resident_size, info.phys_footprint, Int64(stats.ru_maxrss), info.ledger_phys_footprint_peak)
         }
-        let initial = peak()
-        let idle = try resident()
+        let baseline = try memory()
+        let idle = baseline.rss
+        let margin: UInt64 = 80 * 1024 * 1024
+        func releasedRSS() throws -> UInt64 {
+            let sample = try memory()
+            try verifyReview(sample.footprint < baseline.footprint + margin, "释放后仍持有大图物理内存或压缩页")
+            return sample.rss
+        }
         for (width, height, bits) in [(6000, 4000, 8), (6000, 4000, 16), (9504, 6336, 16)] {
             let outputBytes = Int64(width * height * (bits / 2))
-            let budget = initial + outputBytes * 5 / 2 + 112 * 1024 * 1024
+            let budget = baseline.peakRSS + outputBytes * 5 / 2 + 112 * 1024 * 1024
             var peaks: [Int64] = []
+            var rssPeaks: [Int64] = []
+            var footprintPeaks: [Int64] = []
             var released: [UInt64] = []
             var cancelled: [UInt64] = []
             // Recreate independent, native-depth inputs for every run. Keep
-            // the three original peak tests unchanged. Cancellation compares
-            // RSS with both input buffers already populated and still alive.
+            // both input buffers populated and alive across cancellation.
             for iteration in 0..<5 {
                 try autoreleasepool {
                     func solid(_ w: Int, _ h: Int, red: Bool) throws -> CGImage {
@@ -280,13 +289,13 @@ extension SelfTest {
                     let ai = try solid(width, height, red: false)
                     let boxes = [ImageProtectionRectangle(x: 0.1, y: 0.2, width: 0.6, height: 0.5)]
                     if iteration >= 3 {
-                        let inputsOnly = try resident()
+                        let inputsOnly = try memory()
                         var checks = 0, mapped: UInt64 = 0
                         func interrupt() throws {
                             checks += 1
                             // The fourth checkpoint follows a complete band.
                             if checks == 4 {
-                                mapped = try resident()
+                                mapped = try memory().footprint
                                 throw CancellationError()
                             }
                         }
@@ -298,9 +307,9 @@ extension SelfTest {
                                                                  rectangles: boxes, checkCancellation: interrupt)
                             throw ProcessorError.invalidMedia("分带处理中取消却返回了结果")
                         } catch is CancellationError { try verifyReview(checks == 4, "取消发生在映射分配之前") }
-                        let unwound = try withExtendedLifetime((source, ai)) { try resident() }
-                        print("保留两幅输入，分配前 \(inputsOnly)，分带中 \(mapped)，取消后 \(unwound)")
-                        try verifyReview(unwound < inputsOnly + 80 * 1024 * 1024 && mapped > unwound,
+                        let unwound = try withExtendedLifetime((source, ai)) { try memory() }
+                        print("保留两幅输入，分配前物理占用 \(inputsOnly.footprint)，分带中 \(mapped)，取消后 \(unwound.footprint)")
+                        try verifyReview(unwound.footprint < inputsOnly.footprint + margin && mapped > unwound.footprint,
                                          "取消后仍持有映射")
                         return
                     }
@@ -309,14 +318,17 @@ extension SelfTest {
                         : PhotoFidelityProcessor.compose(source: source, ai: ai, strength: 0.75, rectangles: boxes)
                     try verifyReview(result.width == width && result.height == height && result.bitsPerComponent == bits,
                                      "大图尺寸或位深不符")
-                    withExtendedLifetime((result, source, ai)) { peaks.append(peak()) }
+                    let usage = try withExtendedLifetime((result, source, ai)) { try memory() }
+                    rssPeaks.append(usage.peakRSS)
+                    footprintPeaks.append(usage.peakFootprint)
+                    peaks.append(max(usage.peakRSS, usage.peakFootprint))
                 }
-                if iteration < 3 { released.append(try resident()) }
-                else { cancelled.append(try resident()) }
+                if iteration < 3 { released.append(try releasedRSS()) }
+                else { cancelled.append(try releasedRSS()) }
             }
             print("释放后常驻字节 \(released)，初始 \(idle)")
             try verifyReview(released.allSatisfy { $0 < idle + 80 * 1024 * 1024 }, "融合释放后仍保留整幅画布")
-            print("保真融合 \(width)×\(height) \(bits) 位 三轮峰值字节 \(peaks) 上限 \(budget)")
+            print("保真融合 \(width)×\(height) \(bits) 位 RSS 峰值 \(rssPeaks)，物理占用峰值 \(footprintPeaks)，两者取大 \(peaks) 上限 \(budget)")
             try verifyReview(peaks[0] > 0 && peaks[2] < budget && peaks[2] - peaks[0] < 80 * 1024 * 1024,
                              "大图峰值超预算或每轮增长")
             print("分带中途取消两轮后常驻字节 \(cancelled)")
@@ -346,7 +358,7 @@ extension SelfTest {
                         } catch is CancellationError { try verifyReview(checks == 4, "取消发生在映射分配之前") }
                     }
                 }
-                let afterCancellation = try resident()
+                let afterCancellation = try releasedRSS()
                 print("默认字节序分带中途取消两轮后常驻字节 \(afterCancellation)")
                 try verifyReview(afterCancellation < idle + 80 * 1024 * 1024, "中途取消未释放映射或保留转换副本")
             }
