@@ -6,7 +6,7 @@ import Foundation
 /// directories. Before each *exclusive* rename, record the chosen destination
 /// and staged inode. This closes the window between rename and journal append
 /// and also gives --resume (without an app session) a durable range cursor.
-final class VideoRangePublication {
+package final class VideoRangePublication {
     private struct Identity: Encodable {
         let source: VideoSegmentTaskSignature.FileFingerprint
         let mode: TaskMode
@@ -29,7 +29,10 @@ final class VideoRangePublication {
     private var receipts: [Receipt]
     private var file: URL { root.appendingPathComponent(VideoWorkDirectory.ledgerName) }
 
-    static func identity(input: URL, mode: TaskMode, options: ProcessingOptions, geometry: VideoGeometryIdentity?) throws -> String {
+    package static func identity(input: URL, mode: TaskMode, options: ProcessingOptions, geometry: VideoGeometryIdentity?) throws -> String {
+        guard (options.videoInputHandling.geometry == .init()) == (geometry == nil) else {
+            throw ProcessorError.invalidOptions("视频区间需要已确认的画面方向和裁切结果")
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         var recipe = options.scopedToQueueInputs([input])

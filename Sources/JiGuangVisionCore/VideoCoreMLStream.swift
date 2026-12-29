@@ -136,10 +136,10 @@ package struct VideoCoreMLStream: Sendable {
     let interpolates: Bool
     let costKey: AIUpscaleCostKey
 
-    var inputBytes: Int { width * height * 4 }
+    package var inputBytes: Int { width * height * 4 }
     var pipeScale: Int { interpolates ? requestedScale : inferenceScale }
 
-    init(probe: MediaProbe, model: URL, options: ProcessingOptions, interpolates: Bool) throws {
+    package init(probe: MediaProbe, model: URL, options: ProcessingOptions, interpolates: Bool) throws {
         width = probe.width
         height = probe.height
         modelURL = model

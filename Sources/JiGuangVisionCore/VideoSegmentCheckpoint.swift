@@ -117,6 +117,9 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
         applicationBuild: String? = nil,
         systemVersion: String? = nil
     ) throws -> Self {
+        guard (options.videoInputHandling.geometry == .init()) == (geometry == nil) else {
+            throw ProcessorError.invalidOptions("视频分段需要已确认的画面方向和裁切结果")
+        }
         let inputFingerprint = try fingerprint(of: input)
         let range = rangeWindow
         let coreMLModel = mode.performsUpscale
