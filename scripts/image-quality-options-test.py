@@ -87,6 +87,8 @@ def make_inputs(root, env):
     alpha[:, W // 2:] = 255
     clear = root / "渐变 alpha.png"
     Image.fromarray(np.dstack((rgb, alpha))).save(clear)
+    opaque = root / "带定位的不透明 P3.png"
+    Image.fromarray(rgb).save(opaque, icc_profile=P3.read_bytes())
     # Construct true 16-bit RGBA channels, including non-repeating low bytes.
     # Pillow's normal RGB save path would truncate this fixture to eight bits.
     deep = root / "广色域.png"
@@ -103,8 +105,8 @@ def make_inputs(root, env):
     run(["exiftool", "-q", "-overwrite_original", "-n", "-Make=TestCamera", "-Model=Format-Q",
          "-DateTimeOriginal=2025:03:10 12:34:56", "-XMP-xmp:Rating=4", "-XMP-dc:Subject=needle",
          "-GPSLatitude=30.5", "-GPSLatitudeRef=N", "-GPSLongitude=120.5", "-GPSLongitudeRef=E",
-         "-XMP-photoshop:City=PrivateTown", "-Orientation=6", deep], root, env)
-    return picture, clear, deep
+         "-XMP-photoshop:City=PrivateTown", "-Orientation=6", deep, opaque], root, env)
+    return picture, clear, deep, opaque
 
 
 def signature(path, fmt):
@@ -125,7 +127,7 @@ class Suite:
         require("Core ML 超分:" in tools and "coreml" in tools and "未启用" not in tools, tools)
         require((VENDOR / "models/coreml/span-photo-x2.mlmodelc").is_dir(), "缺少 SPAN Core ML 模型")
         print(next(line for line in tools.splitlines() if "Core ML 超分" in line), flush=True)
-        self.pic, self.alpha, self.deep = make_inputs(root, env)
+        self.pic, self.alpha, self.deep, self.opaque = make_inputs(root, env)
 
     def job(self, fmt, *flags, sources=None, cli=None, failure=None, expect=None, require_ai=True):
         self.count += 1
@@ -289,15 +291,23 @@ class Suite:
                 require(tiff.tag_v2[259] == 8 and set(tiff.tag_v2[258]) == {16}, f"批量 TIFF 无效 {path}")
 
     def metadata(self):
-        for fmt in ("webp", "tiff"):
+        for fmt in ("webp", "tiff", "jpeg", "heic", "avif"):
             for flags, keep, strip in [((), False, False), (("--keep-location",), True, False),
                                        (("--strip-metadata",), False, True)]:
-                extra = ("--quality", "lossless") if fmt == "webp" else ("--tiff-compression", "zip")
-                path, _ = self.job(fmt, *flags, *extra, sources=[self.deep])
+                extra = {"webp": ("--quality", "lossless"), "tiff": ("--tiff-compression", "zip")}
+                source = self.deep if fmt in extra else self.opaque
+                path, _ = self.job(fmt, *flags, *extra.get(fmt, ("--quality", "100")), sources=[source])
                 self.verify_tags(path, keep=keep, strip=strip)
+                pixels = self.pixels(path, (H * 2, W * 2)) if fmt != "tiff" else None
                 if fmt == "webp":
-                    pixels = self.pixels(path, (H * 2, W * 2))
                     require(pixels[:60, :, 3].mean() < 80 and pixels[-60:, :, 3].mean() > 245, "WebP 方向或透明度错误")
+        for flags, strip in [((), False), (("--strip-metadata",), True)]:
+            fallback, _ = self.job("jpeg", "--quality", "100", *flags, sources=[self.deep], expect="png")
+            self.verify_tags(fallback, strip=strip)
+        jxl, log = self.job("jpegxl", "--quality", "lossless", sources=[self.opaque])
+        require("JPEG XL 格式暂不写入拍摄信息" in log
+                and all(value not in str(self.tags(jxl)) for value in ("TestCamera", "PrivateTown", "GPSLatitude")),
+                "JPEG XL 拍摄信息限制提示或位置剔除错误")
         print("P3、方向归一、EXIF/XMP、GPS 默认过滤、显式保留与全部剔除通过", flush=True)
 
     def animated(self):
