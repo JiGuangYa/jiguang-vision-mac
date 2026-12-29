@@ -58,6 +58,20 @@ extension SelfTest {
                   full.colorSpace?.name == CGColorSpace.displayP3 && full.alphaInfo == .noneSkipLast,
                   "保护与插值使用转正的 16 位 P3 传感器原图", into: &failures)
             let work = root.appendingPathComponent("work.png")
+            var adjusted = ProcessingOptions(scale: 2, model: .photoFast)
+            adjusted.photoAdjustments.crop.ratio = .square
+            adjusted.photoAdjustments.preDenoise = .light
+            let cropped = root.appendingPathComponent("cropped.png")
+            let plan = ImageTargetPlan.plan(sourceWidth: size.width, sourceHeight: size.height,
+                                            sizing: .scale, scale: 2, crop: adjusted.photoAdjustments.crop)
+            try adjusted.photoAdjustments.prepare(snapshot: input, output: cropped,
+                features: ImageMetadata.Input(at: input, options: adjusted), options: adjusted,
+                expected: plan, checkCancellation: { try Task.checkCancellation() })
+            _ = try CoreMLUpscaleImage.decode(cropped, scale: 2, cameraRGB16: true)
+            let croppedSize = try ImageQualityAuditor.orientedPixelSize(at: cropped)
+            check(croppedSize.width == 256 && croppedSize.height == 256,
+                  "RAW 的裁切与降噪工作图保持可直接进入模型的无透明 RGB16", into: &failures)
+            try FileManager.default.removeItem(at: cropped)
             try ImageQualityAuditor.writeOrientationNormalizedPNG(from: input, to: work)
             let stored = ImageMetadata.sourceProperties(at: work)
             check(stored?[kCGImagePropertyDepth] as? Int == 16 && !ImageMetadata.hasLocationData(at: work) &&

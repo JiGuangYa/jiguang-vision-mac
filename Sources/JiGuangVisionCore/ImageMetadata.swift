@@ -122,7 +122,7 @@ public enum ImageMetadata {
         let hasLocationData: Bool
         let capture: Capture?
 
-        init(at url: URL, options: ProcessingOptions, rawSnapshot: URL? = nil) throws {
+        package init(at url: URL, options: ProcessingOptions, rawSnapshot: URL? = nil) throws {
             isCameraRAW = CameraRAW.isCandidate(url)
             if isCameraRAW {
                 let raw = try CameraRAW.Negative(rawSnapshot ?? url)

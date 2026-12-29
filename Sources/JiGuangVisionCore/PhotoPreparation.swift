@@ -51,7 +51,7 @@ extension PhotoAdjustments {
     /// Work on the frozen original in its upright working space. The 16-bit
     /// staging image is retained for interpolation. Only the network's own
     /// byte RGB input/output boundary is quantized.
-    func prepare(snapshot: URL, output: URL, features: ImageMetadata.Input, options: ProcessingOptions,
+    package func prepare(snapshot: URL, output: URL, features: ImageMetadata.Input, options: ProcessingOptions,
                  expected: ImageTargetPlan, checkCancellation: () throws -> Void) throws {
         try checkCancellation()
         let result = try autoreleasepool {
@@ -82,7 +82,20 @@ extension PhotoAdjustments {
             return image
         }
         try checkCancellation()
-        try ImageOutputEncoder.write(result, to: output, format: .png, quality: .standard, capture: nil, preserveLocation: false)
+        if features.isCameraRAW {
+            // Camera negatives are opaque. The filter uses an RGBA16 canvas
+            // for its neighbourhood weights, but the model reader requires
+            // RGB16 without an alpha channel. Reuse the same pixel provider.
+            guard let provider = result.dataProvider,
+                  let opaque = CGImage(width: result.width, height: result.height, bitsPerComponent: 16,
+                                       bitsPerPixel: 64, bytesPerRow: result.bytesPerRow, space: features.workingColorSpace,
+                                       bitmapInfo: [.byteOrder16Little, CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)],
+                                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+            else { throw ProcessorError.invalidMedia("无法生成相机原片的高精度工作图，请缩小画面后重试。") }
+            try CameraRAWWorkPNG.write(opaque, to: output, check: checkCancellation)
+        } else {
+            try ImageOutputEncoder.write(result, to: output, format: .png, quality: .standard, capture: nil, preserveLocation: false)
+        }
         try checkCancellation()
     }
 }
