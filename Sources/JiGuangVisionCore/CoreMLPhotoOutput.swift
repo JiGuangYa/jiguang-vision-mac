@@ -19,7 +19,7 @@ extension MediaProcessor {
         input: URL, prepared: URL, model: URL, workRoot: URL, options: ProcessingOptions,
         features: ImageMetadata.Input, plan: ImageTargetPlan, ffmpeg: URL, progress: @escaping ProgressHandler
     ) async throws -> EncodedImageOutput {
-        let (encoded, quality) = try await writePhoto(input: input, prepared: prepared, model: model,
+        let (encoded, quality, pngValidation) = try await writePhoto(input: input, prepared: prepared, model: model,
             workRoot: workRoot, options: options, features: features, plan: plan, progress: progress)
         // End the render frame (and its CGDataProvider) before a lossy decoder
         // or transparency check allocates another full-resolution raster.
@@ -27,14 +27,14 @@ extension MediaProcessor {
         let validation = PhotoPerformance.now
         PhotoPerformance.record("beforeValidation", seconds: 0)
         try validateImageOutputMetadata(encoded.url, expectedWidth: plan.finalWidth, expectedHeight: plan.finalHeight)
-        if encoded.format == .png {
+        if encoded.format == .png && pngValidation == nil {
             try await validateImageDecodability(encoded.url, ffmpeg: ffmpeg)
         }
-        if encoded.format != .png || encoded.sourceHasTransparentPixels == true {
+        if pngValidation == nil {
             try ImageOutputEncoder.validateEncoded(encoded.url, expectedWidth: plan.finalWidth,
                 expectedHeight: plan.finalHeight, expectsAlpha: encoded.sourceHasTransparentPixels == true)
         }
-        PhotoPerformance.record("validate", since: validation)
+        PhotoPerformance.record("validate", seconds: (pngValidation ?? 0) + PhotoPerformance.now - validation)
         try checkCancellation()
         progress(ProgressUpdate(fraction: 0.99, stage: "质量闸门", detail: quality.summary, kind: .log))
         return encoded
@@ -43,7 +43,7 @@ extension MediaProcessor {
     private func writePhoto(
         input: URL, prepared: URL, model: URL, workRoot: URL, options: ProcessingOptions,
         features: ImageMetadata.Input, plan: ImageTargetPlan, progress: @escaping ProgressHandler
-    ) async throws -> (EncodedImageOutput, ImageQualityMetrics) {
+    ) async throws -> (EncodedImageOutput, ImageQualityMetrics, TimeInterval?) {
         let stage = "AI 图片超分"
         let audit = "质量闸门"
         let name = model.deletingPathExtension().lastPathComponent
@@ -76,29 +76,51 @@ extension MediaProcessor {
         }
         async let quality = auditPhoto(prepared, frame: result.image, space: features.workingColorSpace)
         progress(ProgressUpdate(fraction: 0.95, stage: "图片编码", detail: format.title))
-        try autoreleasepool {
-            let encoding = PhotoPerformance.now
+        try checkCancellation()
+        let encoding = PhotoPerformance.now
+        let segmented = try autoreleasepool {
             let image = try result.image.cgImage(in: features.workingColorSpace)
-            if try format != .png || !PhotoPNG.writeIfSupported(
+            if try format == .png && PhotoPNG.writeIfSupported(
                 result.image, image: image, to: output, features: features,
                 preserveLocation: options.preserveLocation, check: { try self.checkCancellation() }
             ) {
-                try ImageOutputEncoder.write(image, to: output, format: format, quality: options.imageOutputQuality,
-                                             capture: features.capture, preserveLocation: options.preserveLocation)
+                return true
             }
-            PhotoPerformance.record("encode", since: encoding)
+            try ImageOutputEncoder.write(image, to: output, format: format, quality: options.imageOutputQuality,
+                                         capture: features.capture, preserveLocation: options.preserveLocation)
+            return false
+        }
+        let encodedAt = PhotoPerformance.now
+        let (metrics, audited) = try await quality
+        // Charge the exact interval intersection to encoding once. Parallel
+        // time is a diagnostic, never a second contribution to the total.
+        let overlap = max(0, min(encodedAt, audited.upperBound) - max(encoding, audited.lowerBound))
+        PhotoPerformance.record("encode", seconds: encodedAt - encoding)
+        PhotoPerformance.record("audit", seconds: audited.upperBound - audited.lowerBound - overlap)
+        PhotoPerformance.record("auditParallel", seconds: overlap)
+        var validation: TimeInterval?
+        if segmented {
+            try checkCancellation()
+            let start = PhotoPerformance.now
+            guard try autoreleasepool(invoking: {
+                try StagedPNG.validate(output, matching: result.image, checkCancellation: checkCancellation)
+            }) else { throw ProcessorError.outputValidationFailed("无法验证无损 PNG 的完整像素") }
+            validation = PhotoPerformance.now - start
+            PhotoPerformance.record("verifiedRGB", seconds: 0)
         }
         let encoded = EncodedImageOutput(url: output, format: format, fellBackToPNGForTransparency: fallback,
                                          sourceHasTransparentPixels: result.image.hasAlpha)
-        return try await (encoded, quality)
+        return (encoded, metrics, validation)
     }
 
-    private func auditPhoto(_ input: URL, frame: CoreMLUpscaleImage, space: CGColorSpace) async throws -> ImageQualityMetrics {
+    private func auditPhoto(
+        _ input: URL, frame: CoreMLUpscaleImage, space: CGColorSpace
+    ) async throws -> (ImageQualityMetrics, Range<TimeInterval>) {
         try checkCancellation()
         let start = PhotoPerformance.now
-        defer { PhotoPerformance.record("audit", since: start) }
-        return try autoreleasepool {
+        let metrics = try autoreleasepool {
             try ImageQualityAuditor.audit(input: input, rendered: frame.cgImage(in: space), profile: .faithful)
         }
+        return (metrics, start..<PhotoPerformance.now)
     }
 }

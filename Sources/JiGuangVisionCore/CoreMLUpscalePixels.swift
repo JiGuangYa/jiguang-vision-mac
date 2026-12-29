@@ -18,6 +18,10 @@ package struct CoreMLTilePlan: Sendable {
     package let tiles: [Tile]
 
     package init(width: Int, height: Int, tileWidth: Int, tileHeight: Int, overlap: Int = 16) {
+        guard width > 0, height > 0, tileWidth > 0, tileHeight > 0, overlap >= 0 else {
+            tiles = []
+            return
+        }
         func axis(_ length: Int, _ size: Int) -> [(Range<Int>, Int)] {
             if length <= size { return [(0..<length, (size - length) / 2)] }
             let margin = min(overlap, (size - 1) / 2)
@@ -192,7 +196,7 @@ struct CoreMLUpscaleImage: Sendable {
             throw ProcessorError.invalidMedia("无法解码图片：\(url.lastPathComponent)")
         }
         let width = image.width, height = image.height
-        guard width > 0, height > 0, width <= Int.max / 4 / scale / scale / height else {
+        guard (1...4).contains(scale), width > 0, height > 0, width <= Int.max / 4 / scale / scale / height else {
             throw ProcessorError.invalidMedia("Core ML 图片尺寸无效")
         }
         // Preserve the working RGB space and request straight RGBA, including
@@ -216,6 +220,10 @@ struct CoreMLUpscaleImage: Sendable {
     }
 
     func canvas(scale: Int) throws -> Self {
+        guard (1...4).contains(scale), width > 0, height > 0, width <= Int.max / 4 / scale / scale / height,
+              rgba.count == width * height * 4 else {
+            throw ProcessorError.invalidMedia("超分源图像素或尺寸不完整")
+        }
         let w = width * scale, h = height * scale
         var data = try Self.storage(bytes: w * h * 4)
         let alpha = hasAlpha ? try CoreMLUpscalePixels.scaledAlpha(rgba, width: width, height: height, scale: scale) : nil

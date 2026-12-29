@@ -396,7 +396,7 @@ extension MediaProcessor {
                             do {
                                 try checkCancellation()
                                 let validated = try StagedPNG.validate(item.stagedOutput, checkCancellation: checkCancellation)
-                                let metrics = try ImageQualityAuditor.audit(
+                                let metrics = try ImageQualityAuditor.auditDecoded(
                                     input: item.preparedInput,
                                     output: item.stagedOutput,
                                     profile: .faithful
@@ -810,13 +810,11 @@ extension MediaProcessor {
             kind: .log
         ))
         PhotoPerformance.record("audit", since: auditStart)
-        let encodeStart = PhotoPerformance.now
         let encoded = try await encodeImageOutput(
             stagedOutput, in: workRoot, options: options,
             expectedWidth: plan.finalWidth, expectedHeight: plan.finalHeight,
             input: input, ffmpeg: ffmpeg, features: features, finalizedPNG: finalizedPNG, progress: progress
         )
-        PhotoPerformance.record("encode", since: encodeStart)
         return try publishImage(encoded, input: input, output: output, options: options,
                                 recoveryCheckpointHandler: recoveryCheckpointHandler, progress: progress)
     }
@@ -909,6 +907,7 @@ extension MediaProcessor {
         }
 
         let encoded = try await Task.detached(priority: .userInitiated) { [self] in
+            let encodeStart = PhotoPerformance.now
             // VOSR keeps its source RGB space. Convert narrow non-sRGB images
             // before the lossy encoder attaches an sRGB tag.
             var encodingInput = stagedPNG
@@ -925,6 +924,7 @@ extension MediaProcessor {
                     format: options.imageOutputFormat, quality: options.imageOutputQuality,
                     capture: features?.capture, preserveLocation: options.preserveLocation, colorSpace: outputSpace
                 )
+            PhotoPerformance.record("encode", since: encodeStart)
             try checkCancellation()
             if options.imageOutputFormat != .png {
                 let validateStart = PhotoPerformance.now
@@ -977,7 +977,7 @@ extension MediaProcessor {
         )
         try await validateImageDecodability(output, ffmpeg: ffmpeg)
         return try await Task.detached(priority: .utility) {
-            try ImageQualityAuditor.audit(input: input, output: output, profile: profile)
+            try ImageQualityAuditor.auditDecoded(input: input, output: output, profile: profile)
         }.value
     }
 }

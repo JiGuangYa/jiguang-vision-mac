@@ -10,6 +10,7 @@ extension SelfTest {
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             try verifyBenchmarkStorage(at: root, into: &failures)
+            verifyPhotoEXIFBounds(into: &failures)
             let memory = EnginePerformanceProfile(physicalMemory: 16 << 30, activeProcessorCount: 10)
             check(memory.mayOverlapImageEncoding(bytes: 1920 * 1080 * 4)
                   && !memory.mayOverlapImageEncoding(bytes: 12096 * 8064 * 4)
@@ -43,6 +44,8 @@ extension SelfTest {
             if tools.ffmpeg != nil {
                 try await verifyDirectOutput(input, tools: tools, into: &failures)
                 try await verifyPhotoAlpha(root, into: &failures)
+                try await verifyConcurrentPhotoCaptures(root, into: &failures)
+                try await verifySerialTTA(root, modelURL: span, into: &failures)
             }
             await CoreMLUpscaleRunner.releaseModels()
         } catch {
@@ -149,7 +152,7 @@ extension SelfTest {
         cancelled.cancel()
         _ = await cancelled.result
         check(await CoreMLUpscaleRunner.cachedModels().isEmpty, "模型选择防抖允许取消", into: &failures)
-        CoreMLUpscaleRunner.setMemoryConstrained(true)
+        await CoreMLUpscaleRunner.setMemoryConstrained(true)?.value
         try? await CoreMLUpscaleRunner.prewarm(span, delay: .zero)
         CoreMLUpscaleRunner.setMemoryConstrained(false)
         check(await CoreMLUpscaleRunner.cachedModels().isEmpty, "内存压力解除前禁止预热重新占用缓存", into: &failures)
@@ -162,8 +165,9 @@ extension SelfTest {
             check(await CoreMLUpscaleRunner.cachedModels() == [span, three],
                   "预热与前台模型共享两项最近使用缓存", into: &failures)
         }
-        await CoreMLUpscaleRunner.releaseModels()
+        await CoreMLUpscaleRunner.setMemoryConstrained(true)?.value
         check(await CoreMLUpscaleRunner.cachedModels().isEmpty, "内存紧张时释放预热模型", into: &failures)
+        CoreMLUpscaleRunner.setMemoryConstrained(false)
     }
 
     private static func verifyDirectOutput(_ input: URL, tools: ToolchainStatus, into failures: inout [String]) async throws {
@@ -212,6 +216,7 @@ extension SelfTest {
         try ImageOutputEncoder.validateEncoded(output, expectedWidth: width * 2, expectedHeight: height * 2, expectsAlpha: false)
         let metrics = try ImageQualityAuditor.audit(input: input, output: output, profile: .faithful)
         check(metrics.lumaCorrelation > 0.95, "直写落盘结果可完整解码并通过质量审计", into: &failures)
+        try verifyPhotoCorruption(input: input, output: output, into: &failures)
     }
 
     private static func verifyPhotoAlpha(_ root: URL, into failures: inout [String]) async throws {

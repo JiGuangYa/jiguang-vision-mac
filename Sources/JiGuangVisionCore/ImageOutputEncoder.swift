@@ -97,6 +97,41 @@ public enum ImageOutputEncoder {
         _ outputImage: CGImage, to output: URL, format: ImageOutputFormat, quality: ImageOutputQuality,
         capture: ImageMetadata.Capture?, preserveLocation: Bool
     ) throws {
+        guard let destination = CGImageDestinationCreateWithURL(
+            output as CFURL, format.typeIdentifier as CFString, 1, nil
+        ) else {
+            throw ProcessorError.outputValidationFailed("此 Mac 无法写入 \(format.title)")
+        }
+        add(outputImage, to: destination, format: format, quality: quality, capture: capture, preserveLocation: preserveLocation)
+        guard CGImageDestinationFinalize(destination),
+              let writtenSource = CGImageSourceCreateWithURL(output as CFURL, nil),
+              CGImageSourceGetStatus(writtenSource) == .statusComplete,
+              CGImageSourceGetStatusAtIndex(writtenSource, 0) == .statusComplete else {
+            try? FileManager.default.removeItem(at: output)
+            if capture != nil {
+                return try write(outputImage, to: output, format: format, quality: quality,
+                                 capture: nil, preserveLocation: false)
+            }
+            throw ProcessorError.outputValidationFailed("无法编码 \(format.title)")
+        }
+    }
+
+    /// Generate the metadata template in memory. No shared pathname, no
+    /// metadata-free retry that could masquerade as a successful template.
+    static func pngTemplate(_ image: CGImage, capture: ImageMetadata.Capture?, preserveLocation: Bool) -> Data? {
+        let bytes = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            bytes, ImageOutputFormat.png.typeIdentifier as CFString, 1, nil
+        ) else { return nil }
+        add(image, to: destination, format: .png, quality: .high, capture: capture, preserveLocation: preserveLocation)
+        guard CGImageDestinationFinalize(destination), bytes.length <= 16 << 20 else { return nil }
+        return bytes as Data
+    }
+
+    private static func add(
+        _ outputImage: CGImage, to destination: CGImageDestination, format: ImageOutputFormat, quality: ImageOutputQuality,
+        capture: ImageMetadata.Capture?, preserveLocation: Bool
+    ) {
         var properties: [CFString: Any]
         if let capture {
             properties = ImageMetadata.sanitizedProperties(
@@ -117,11 +152,6 @@ public enum ImageOutputEncoder {
         if !keywords.isEmpty, var iptc = properties[kCGImagePropertyIPTCDictionary] as? [CFString: Any] {
             iptc["Keywords" as CFString] = keywords
             properties[kCGImagePropertyIPTCDictionary] = iptc
-        }
-        guard let destination = CGImageDestinationCreateWithURL(
-            output as CFURL, format.typeIdentifier as CFString, 1, nil
-        ) else {
-            throw ProcessorError.outputValidationFailed("此 Mac 无法写入 \(format.title)")
         }
         var options = properties
         if format == .png, outputImage.bitsPerComponent == 8 {
@@ -146,17 +176,6 @@ public enum ImageOutputEncoder {
         } else {
             CGImageDestinationAddImage(destination, outputImage, options as CFDictionary)
         }
-        guard CGImageDestinationFinalize(destination),
-              let writtenSource = CGImageSourceCreateWithURL(output as CFURL, nil),
-              CGImageSourceGetStatus(writtenSource) == .statusComplete,
-              CGImageSourceGetStatusAtIndex(writtenSource, 0) == .statusComplete else {
-            try? FileManager.default.removeItem(at: output)
-            if capture != nil {
-                return try write(outputImage, to: output, format: format, quality: quality,
-                                 capture: nil, preserveLocation: false)
-            }
-            throw ProcessorError.outputValidationFailed("无法编码 \(format.title)")
-        }
     }
 
     public static func hasTransparentPixels(at url: URL) throws -> Bool {
@@ -173,9 +192,12 @@ public enum ImageOutputEncoder {
         expectsAlpha: Bool
     ) throws {
         try autoreleasepool {
-            let expectedFormat = ImageOutputFormat.allCases.first { $0.fileExtension == url.pathExtension.lowercased() }
-            let (source, image) = try decodedImage(at: url, nativeHEICSize: expectedFormat == .heic && !expectsAlpha
-                ? (expectedWidth, expectedHeight) : nil)
+            let ext = url.pathExtension.lowercased()
+            let expectedFormat = ext == "jpeg" ? .jpeg : ImageOutputFormat.allCases.first { $0.fileExtension == ext }
+            if expectedFormat == .jpeg || expectedFormat == .heic {
+                try verifyContainer(url, heic: expectedFormat == .heic)
+            }
+            let (source, image) = try decodedImage(at: url)
             guard image.width == expectedWidth, image.height == expectedHeight else {
                 throw ProcessorError.outputValidationFailed("编码后的图片尺寸不符")
             }
@@ -186,7 +208,7 @@ public enum ImageOutputEncoder {
             let hasTransparency = expectsAlpha && expectedFormat.supportsAlpha
                 ? try containsTransparentPixels(image) : false
             guard CGImageSourceGetStatus(source) == .statusComplete,
-                  CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
+                  CGImageSourceGetStatusAtIndex(source, CGImageSourceGetPrimaryImageIndex(source)) == .statusComplete else {
                 throw ProcessorError.outputValidationFailed("编码后的图片未完整解码")
             }
             if expectsAlpha, expectedFormat.supportsAlpha, !hasTransparency {
@@ -248,13 +270,16 @@ public enum ImageOutputEncoder {
         }
     }
 
-    private static func appendMetadataSubject(_ value: Any, append: (String) -> Void) {
+    private static func appendMetadataSubject(_ value: Any, depth: Int = 0, append: (String) -> Void) {
+        guard depth < 32 else { return }
         if let value = value as? String { append(value); return }
         guard let values = value as? NSArray else { return }
         for item in values {
+            if let text = item as? String { append(text); continue }
+            guard CFGetTypeID(item as CFTypeRef) == CGImageMetadataTagGetTypeID() else { continue }
             let tag = item as! CGImageMetadataTag
             if let value = CGImageMetadataTagCopyValue(tag) {
-                appendMetadataSubject(value, append: append)
+                appendMetadataSubject(value, depth: depth + 1, append: append)
             }
         }
     }
@@ -312,33 +337,54 @@ public enum ImageOutputEncoder {
         return result
     }
 
-    private static func decodedImage(at url: URL, nativeHEICSize: (Int, Int)? = nil) throws -> (CGImageSource, CGImage) {
-        // ImageIO's grid decoder can produce a native-size surface directly.
-        // Always decode the primary image, never an embedded thumbnail. Check
-        // its actual stored dimensions first so an oversized file cannot pass
-        // by being scaled to fit the requested dimensions.
-        if let (width, height) = nativeHEICSize, width > 0, height > 0,
-           let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-           (CGImageSourceGetType(source) as String?) == ImageOutputFormat.heic.typeIdentifier,
-           let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-           properties[kCGImagePropertyPixelWidth] as? Int == width,
-           properties[kCGImagePropertyPixelHeight] as? Int == height,
-           let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-               kCGImageSourceCreateThumbnailFromImageAlways: true,
-               kCGImageSourceThumbnailMaxPixelSize: max(width, height),
-               kCGImageSourceShouldCacheImmediately: true
-           ] as CFDictionary), image.width == width, image.height == height,
-           CGImageSourceGetStatus(source) == .statusComplete,
-           CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete {
-            return (source, image)
+    /// Some decoders recover an incomplete final scan or grid and still
+    /// return an image. Inspect the encoder's framing before decoding pixels.
+    private static func verifyContainer(_ url: URL, heic: Bool) throws {
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        let corrupt = ProcessorError.outputValidationFailed("编码图片的文件数据不完整")
+        guard heic else {
+            guard data.starts(with: [0xff, 0xd8]), data.suffix(2) == Data([0xff, 0xd9]) else { throw corrupt }
+            return
         }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, [
+        try data.withUnsafeBytes { raw in
+            var offset = 0, media = false, metadata = false
+            while offset < raw.count {
+                let remaining = raw.count - offset
+                guard remaining >= 8 else { throw corrupt }
+                let size = UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+                let type = UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: offset + 4, as: UInt32.self))
+                let length: Int
+                if size == 1 {
+                    guard remaining >= 16,
+                          let extended = Int(exactly: UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: offset + 8, as: UInt64.self))),
+                          extended >= 16 else { throw corrupt }
+                    length = extended
+                } else {
+                    length = size == 0 ? remaining : Int(size)
+                }
+                guard length >= 8, length <= remaining else { throw corrupt }
+                if type == 0x6d646174 { media = length > (size == 1 ? 16 : 8) } // mdat
+                if type == 0x6d657461 { metadata = true } // meta
+                offset += length
+            }
+            guard media, metadata else { throw corrupt }
+        }
+    }
+
+    private static func decodedImage(at url: URL) throws -> (CGImageSource, CGImage) {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            throw ProcessorError.outputValidationFailed("无法完整读取编码图片")
+        }
+        // Use the HEIF primary item even when index zero is an auxiliary
+        // image. Decode all its pixels now, with no thumbnail or size hint.
+        let index = CGImageSourceGetPrimaryImageIndex(source)
+        guard index < CGImageSourceGetCount(source),
+              let image = CGImageSourceCreateImageAtIndex(source, index, [
                 kCGImageSourceShouldCache: true,
                 kCGImageSourceShouldCacheImmediately: true,
               ] as CFDictionary),
               CGImageSourceGetStatus(source) == .statusComplete,
-              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
+              CGImageSourceGetStatusAtIndex(source, index) == .statusComplete else {
             throw ProcessorError.outputValidationFailed("无法完整读取编码图片")
         }
         return (source, image)

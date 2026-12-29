@@ -10,6 +10,9 @@ package actor CoreMLUpscaleRunner {
     private static let shared = CoreMLUpscaleRunner()
     private var cache: [Network] = []
     private var preparingModel = false
+    // Only native stills and their benchmark opt in. Keep single-tile
+    // prediction for other callers, including the shared video lane.
+    @TaskLocal private static var photoBatching = false
     package static let memoryRecovered = Notification.Name("JiGuangVision.CoreML.memoryRecovered")
     private static let memory = OSAllocatedUnfairLock(initialState: (epoch: UInt64(0), constrained: false))
     private let preparation = DispatchQueue(label: "JiGuangVision.CoreML.prepare", qos: .userInitiated)
@@ -23,22 +26,21 @@ package actor CoreMLUpscaleRunner {
             // actor is finishing a synchronous prediction.
             let constrained = event.contains(.warning) || event.contains(.critical)
             Self.setMemoryConstrained(constrained)
-            if constrained {
-                Task { await Self.shared.purge() }
-            } else {
-                NotificationCenter.default.post(name: Self.memoryRecovered, object: nil)
-            }
         }
         pressure.resume()
     }
 
     private func purge() { cache.removeAll() }
 
-    package static func setMemoryConstrained(_ constrained: Bool) {
+    @discardableResult
+    package static func setMemoryConstrained(_ constrained: Bool) -> Task<Void, Never>? {
         memory.withLock {
             $0.constrained = constrained
             if constrained { $0.epoch &+= 1 }
         }
+        if constrained { return Task { await shared.purge() } }
+        NotificationCenter.default.post(name: memoryRecovered, object: nil)
+        return nil
     }
 
     package static func releaseModels() async {
@@ -111,8 +113,7 @@ package actor CoreMLUpscaleRunner {
         let model: MLModel
         let width: Int, height: Int, scale: Int
         let outputShape: [NSNumber]
-        // The two mutable input arrays alternate between CPU preparation and
-        // synchronous prediction. A buffer never escapes its exclusive access.
+        // CPU preparation and synchronous prediction alternate input banks.
         let inputs: [OSAllocatedUnfairLock<MLMultiArray>]
 
         init(url: URL) throws {
@@ -142,6 +143,14 @@ package actor CoreMLUpscaleRunner {
             }
             inputs = try (0..<2).map { _ in
                 OSAllocatedUnfairLock(uncheckedState: try MLMultiArray(shape: inputShape, dataType: .float16))
+            }
+        }
+
+        func inputBanks(batch: Int) throws -> [OSAllocatedUnfairLock<MLMultiArray>] {
+            guard batch > 1 else { return inputs }
+            let shape: [NSNumber] = [1, 3, NSNumber(value: height), NSNumber(value: width)]
+            return try inputs + (2..<(2 * batch)).map { _ in
+                OSAllocatedUnfairLock(uncheckedState: try MLMultiArray(shape: shape, dataType: .float16))
             }
         }
     }
@@ -184,11 +193,15 @@ package actor CoreMLUpscaleRunner {
                                    tileHeight: useTTA ? side : network.height).tiles
         let passes = useTTA ? 8 : 1
         let count = tiles.count * passes
-        let inputs = network.inputs
-        @Sendable func prepare(_ index: Int) {
-            inputs[index % 2].withLockUnchecked { input in
-                CoreMLUpscalePixels.prepare(input, rgba: image.rgba, width: image.width, height: image.height,
-                                            tile: tiles[index / passes], transform: index % passes)
+        let batch = Self.photoBatching && !useTTA && count >= 4 && network.width == 512 && network.height == 512
+            && network.scale == 2 && modelURL.deletingPathExtension().lastPathComponent == "span-photo-x2" ? 4 : 1
+        let inputs = try network.inputBanks(batch: batch)
+        @Sendable func prepare(_ first: Int) {
+            for index in first..<min(first + batch, count) {
+                inputs[index % inputs.count].withLockUnchecked { input in
+                    CoreMLUpscalePixels.prepare(input, rgba: image.rgba, width: image.width, height: image.height,
+                                                tile: tiles[index / passes], transform: index % passes)
+                }
             }
         }
 
@@ -197,46 +210,64 @@ package actor CoreMLUpscaleRunner {
         let writing = DispatchGroup()
         defer { pending.wait(); writing.wait() }
         prepare(0)
-        for index in 0..<count {
+        for first in stride(from: 0, to: count, by: batch) {
             try checkCancellation()
             pending.wait()
-            if index + 1 < count {
-                preparation.async(group: pending) { prepare(index + 1) }
+            let end = min(count, first + batch)
+            if end < count {
+                preparation.async(group: pending) { prepare(end) }
             }
-            let tile = tiles[index / passes], transform = index % passes
             try autoreleasepool {
-                let result = try inputs[index % 2].withLockUnchecked { input in
-                    let features = try MLDictionaryFeatureProvider(dictionary: ["input": MLFeatureValue(multiArray: input)])
-                    let start = ProcessInfo.processInfo.systemUptime
-                    let prediction = try network.model.prediction(from: features)
-                    seconds += ProcessInfo.processInfo.systemUptime - start
-                    return prediction
+                // Do not recycle this bank until the synchronous batch returns.
+                // Only output tensors are handed to the composition queue.
+                let features = try (first..<end).map { index in
+                    try inputs[index % inputs.count].withLockUnchecked { input in
+                        try MLDictionaryFeatureProvider(dictionary: ["input": MLFeatureValue(multiArray: input)])
+                    }
                 }
-                try checkCancellation()
-                guard let output = result.featureValue(for: "output")?.multiArrayValue,
-                      output.dataType == .float16, output.shape == network.outputShape else {
-                    throw ProcessorError.outputValidationFailed("Core ML 超分模型返回的张量与模型描述不符")
+                let results: [any MLFeatureProvider]
+                if features.count == 1 {
+                    let start = PhotoPerformance.now
+                    results = [try network.model.prediction(from: features[0])]
+                    seconds += PhotoPerformance.now - start
+                } else {
+                    let provider = MLArrayBatchProvider(array: features)
+                    let start = PhotoPerformance.now
+                    let predictions = try network.model.predictions(fromBatch: provider)
+                    seconds += PhotoPerformance.now - start
+                    guard predictions.count == features.count else {
+                        throw ProcessorError.outputValidationFailed("Core ML 未返回全部图片分块")
+                    }
+                    results = (0..<predictions.count).map { predictions.features(at: $0) }
                 }
-                // A completed prediction owns its tensor. Overlap its CPU
-                // writeback with the next prediction, retaining at most one
-                // pending tensor. TTA accumulation stays in strict pass order.
+                // Retain at most one completed batch alongside the next
+                // prediction. The serial queue keeps TTA in strict pass order.
                 writing.wait()
-                let tensor = OSAllocatedUnfairLock(uncheckedState: output)
-                composition.async(group: writing) {
-                    autoreleasepool {
-                        tensor.withLockUnchecked { output in
-                            canvas.withLockUnchecked { target in
-                                if useTTA && transform == 0 {
-                                    target.sums = [Float](repeating: 0, count: tile.x.count * tile.y.count * scale * scale * 3)
+                for (offset, result) in results.enumerated() {
+                    try checkCancellation()
+                    let index = first + offset
+                    let tile = tiles[index / passes], transform = index % passes
+                    guard let output = result.featureValue(for: "output")?.multiArrayValue,
+                          output.dataType == .float16, output.shape == network.outputShape else {
+                        throw ProcessorError.outputValidationFailed("Core ML 超分模型返回的张量与模型描述不符")
+                    }
+                    let tensor = OSAllocatedUnfairLock(uncheckedState: output)
+                    composition.async(group: writing) {
+                        autoreleasepool {
+                            tensor.withLockUnchecked { output in
+                                canvas.withLockUnchecked { target in
+                                    if useTTA && transform == 0 {
+                                        target.sums = [Float](repeating: 0, count: tile.x.count * tile.y.count * scale * scale * 3)
+                                    }
+                                    CoreMLUpscalePixels.write(output, tile: tile, transform: transform, scale: scale,
+                                        width: target.image.width, rgba: &target.image.rgba, sums: &target.sums)
                                 }
-                                CoreMLUpscalePixels.write(output, tile: tile, transform: transform, scale: scale,
-                                    width: target.image.width, rgba: &target.image.rgba, sums: &target.sums)
                             }
                         }
                     }
                 }
             }
-            progress(Double(index + 1) / Double(count))
+            progress(Double(end) / Double(count))
         }
         writing.wait()
         try checkCancellation()
@@ -248,7 +279,7 @@ package actor CoreMLUpscaleRunner {
     /// One warm-up, then four real tiles in one render. Charge the same
     /// interior pixels as a large image (two 16-pixel halos per axis).
     static func benchmark(_ url: URL, scale: Int) async throws -> EngineBenchmarkReport.Measurement {
-        try await shared.measure(url, scale: scale)
+        try await $photoBatching.withValue(true) { try await shared.measure(url, scale: scale) }
     }
 
     private func measure(_ url: URL, scale: Int) throws -> EngineBenchmarkReport.Measurement {
@@ -299,8 +330,10 @@ package actor CoreMLUpscaleRunner {
         let start = PhotoPerformance.now
         let source = try autoreleasepool { try CoreMLUpscaleImage.decode(input, scale: scale) }
         PhotoPerformance.record("decode", since: start)
-        return try await shared.infer(source, modelURL: modelURL, expectedScale: scale, useTTA: useTTA,
-                                      checkCancellation: checkCancellation, progress: progress)
+        return try await $photoBatching.withValue(true) {
+            try await shared.infer(source, modelURL: modelURL, expectedScale: scale, useTTA: useTTA,
+                                   checkCancellation: checkCancellation, progress: progress)
+        }
     }
 
     /// The caller owns the staging paths. Join both I/O tasks on every error
