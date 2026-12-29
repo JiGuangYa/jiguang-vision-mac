@@ -25,7 +25,10 @@ extension MediaProcessor {
             progress(ProgressUpdate(fraction: 0, stage: "动图", detail: detail, kind: .log, input: input))
         }
         if options.imageOutputFormat != .png {
-            log("\(options.imageOutputFormat.title)不支持动图，成品保存为 \(format.title)")
+            log("静态图片格式不适用于动图，成品保存为 \(format.title)")
+        }
+        if options.imageCompression != ImageCompression() {
+            log("数值质量、无损开关和 TIFF 压缩仅影响静态图片。动图按原有设置处理，WebP 动图使用“\(options.imageOutputQuality.title)”档。")
         }
         if format == .gif, animation.format != .gif { log("GIF 每帧最多 256 色，半透明像素会变成全透明或不透明") }
 
@@ -74,6 +77,7 @@ extension MediaProcessor {
         let upscaledDirectory = workRoot.appendingPathComponent("upscaled", isDirectory: true)
         var frameOptions = options
         frameOptions.imageOutputFormat = .png
+        frameOptions.imageCompression = .init()
         frameOptions.outputDirectory = upscaledDirectory
         frameOptions.outputNaming = OutputNaming()
 

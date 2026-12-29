@@ -46,8 +46,8 @@ extension SelfTest {
             check([CGImageAlphaInfo.none, .noneSkipFirst, .noneSkipLast].contains(rgbImage.alphaInfo)
                   && rgbJPEG.sourceHasTransparentPixels == false && rgbJPEG.format == .jpeg,
                   "无 alpha 通道的 RGB PNG 使用不透明分支并正常写出 JPEG", into: &failures)
-            // FFmpeg writes JPEG XL; `runAnimatedImageTests` covers it.
-            let systemFormats = ImageOutputFormat.available.filter { $0 != .jpegXL }
+            // The FFmpeg writers have their own round-trip tests.
+            let systemFormats = ImageOutputFormat.available.filter { !$0.usesFFmpeg }
             for format in systemFormats {
                 for quality in ImageOutputQuality.allCases {
                     guard let encoded = try encodeOutputFormatFixture(

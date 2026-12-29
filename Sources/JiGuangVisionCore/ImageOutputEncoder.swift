@@ -21,11 +21,12 @@ public enum ImageOutputEncoder {
         stagedPNG: URL,
         into workDirectory: URL,
         format: ImageOutputFormat,
-        quality: ImageOutputQuality
+        quality: ImageOutputQuality,
+        compression: ImageCompression = .init()
     ) throws -> EncodedImageOutput {
         try encode(stagedPNG: stagedPNG, into: workDirectory, format: format, quality: quality,
                    metadataSource: nil, preserveMetadata: false, preserveLocation: false,
-                   colorSpace: nil)
+                   colorSpace: nil, compression: compression)
     }
 
     public static func encode(
@@ -36,21 +37,23 @@ public enum ImageOutputEncoder {
         metadataSource: URL?,
         preserveMetadata: Bool,
         preserveLocation: Bool,
-        colorSpace: CGColorSpace?
+        colorSpace: CGColorSpace?,
+        compression: ImageCompression = .init()
     ) throws -> EncodedImageOutput {
         let original = preserveMetadata ? metadataSource.flatMap(ImageMetadata.Capture.init(at:)) : nil
         let capture = original.flatMap {
             ImageMetadata.hasPreservableMetadata($0.properties, preserveLocation: preserveLocation) ? $0 : nil
         }
         return try encode(stagedPNG: stagedPNG, into: workDirectory, format: format, quality: quality,
-                          capture: capture, preserveLocation: preserveLocation, colorSpace: colorSpace)
+                          capture: capture, preserveLocation: preserveLocation, colorSpace: colorSpace, compression: compression)
     }
 
     static func encode(
         stagedPNG: URL, into workDirectory: URL, format requestedFormat: ImageOutputFormat,
         quality: ImageOutputQuality, capture: ImageMetadata.Capture?,
-        preserveLocation: Bool, colorSpace: CGColorSpace?
+        preserveLocation: Bool, colorSpace: CGColorSpace?, compression: ImageCompression = .init()
     ) throws -> EncodedImageOutput {
+        if let issue = compression.validationIssue(for: requestedFormat) { throw ProcessorError.invalidOptions(issue) }
         if requestedFormat == .png && capture == nil && colorSpace == nil {
             return EncodedImageOutput(url: stagedPNG, format: .png, fellBackToPNGForTransparency: false, sourceHasTransparentPixels: nil)
         }
@@ -86,7 +89,7 @@ public enum ImageOutputEncoder {
                 }
             }
             try write(outputImage, to: output, format: format, quality: quality,
-                      capture: capture, preserveLocation: preserveLocation)
+                      capture: capture, preserveLocation: preserveLocation, compression: compression)
             return EncodedImageOutput(url: output, format: format, fellBackToPNGForTransparency: fallback,
                                       sourceHasTransparentPixels: sourceHasTransparency)
         }
@@ -96,14 +99,15 @@ public enum ImageOutputEncoder {
     /// A codec rejecting metadata can retry with the same decoded pixels.
     static func write(
         _ outputImage: CGImage, to output: URL, format: ImageOutputFormat, quality: ImageOutputQuality,
-        capture: ImageMetadata.Capture?, preserveLocation: Bool
+        capture: ImageMetadata.Capture?, preserveLocation: Bool, compression: ImageCompression = .init()
     ) throws {
         guard let destination = CGImageDestinationCreateWithURL(
             output as CFURL, format.typeIdentifier as CFString, 1, nil
         ) else {
             throw ProcessorError.outputValidationFailed("此 Mac 无法写入 \(format.title)")
         }
-        add(outputImage, to: destination, format: format, quality: quality, capture: capture, preserveLocation: preserveLocation)
+        add(outputImage, to: destination, format: format, quality: quality, capture: capture,
+            preserveLocation: preserveLocation, compression: compression)
         guard CGImageDestinationFinalize(destination),
               let writtenSource = CGImageSourceCreateWithURL(output as CFURL, nil),
               CGImageSourceGetStatus(writtenSource) == .statusComplete,
@@ -111,9 +115,18 @@ public enum ImageOutputEncoder {
             try? FileManager.default.removeItem(at: output)
             if capture != nil {
                 return try write(outputImage, to: output, format: format, quality: quality,
-                                 capture: nil, preserveLocation: false)
+                                 capture: nil, preserveLocation: false, compression: compression)
             }
             throw ProcessorError.outputValidationFailed("无法编码 \(format.title)")
+        }
+        if format == .tiff {
+            let properties = CGImageSourceCopyPropertiesAtIndex(writtenSource, 0, nil) as? [CFString: Any]
+            let directory = properties?[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+            guard directory?[kCGImagePropertyTIFFCompression] as? Int == compression.tiff.tag,
+                  properties?[kCGImagePropertyDepth] as? Int == 16 else {
+                try? FileManager.default.removeItem(at: output)
+                throw ProcessorError.outputValidationFailed("此 Mac 未能按 \(compression.tiff.title) 写入 16 位 TIFF")
+            }
         }
     }
 
@@ -131,7 +144,7 @@ public enum ImageOutputEncoder {
 
     private static func add(
         _ outputImage: CGImage, to destination: CGImageDestination, format: ImageOutputFormat, quality: ImageOutputQuality,
-        capture: ImageMetadata.Capture?, preserveLocation: Bool
+        capture: ImageMetadata.Capture?, preserveLocation: Bool, compression: ImageCompression = .init()
     ) {
         var properties: [CFString: Any]
         if let capture {
@@ -162,12 +175,14 @@ public enum ImageOutputEncoder {
             png[kCGImagePropertyPNGCompressionFilter] = IMAGEIO_PNG_FILTER_SUB
             options[kCGImagePropertyPNGDictionary] = png
         }
-        if format.isLossy { options[kCGImageDestinationLossyCompressionQuality] = quality.compressionQuality }
+        if format.isLossy {
+            options[kCGImageDestinationLossyCompressionQuality] = compression.fractionalQuality(quality, format: format)
+        }
         if format == .tiff {
-            options[kCGImagePropertyTIFFCompression] = 5 // LZW
+            options[kCGImagePropertyTIFFCompression] = compression.tiff.tag
             options[kCGImagePropertyDepth] = 16
             var tiff = options[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
-            tiff[kCGImagePropertyTIFFCompression] = 5
+            tiff[kCGImagePropertyTIFFCompression] = compression.tiff.tag
             options[kCGImagePropertyTIFFDictionary] = tiff
         }
         if let metadata = captureMetadata(
@@ -207,13 +222,17 @@ public enum ImageOutputEncoder {
         defer { if reclaim > 0 { _ = malloc_zone_pressure_relief(nil, reclaim) } }
         try autoreleasepool {
             let ext = url.pathExtension.lowercased()
-            let expectedFormat = ext == "jpeg" ? .jpeg : ImageOutputFormat.allCases.first { $0.fileExtension == ext }
-            if expectedFormat == .jpeg || expectedFormat == .heic {
-                try verifyContainer(url, heic: expectedFormat == .heic)
+            let expectedFormat = ext == "jpeg" ? .jpeg : ext == "tiff" ? .tiff
+                : ImageOutputFormat.allCases.first { $0.fileExtension == ext }
+            if expectedFormat == .jpeg || expectedFormat == .heic || expectedFormat == .avif {
+                try verifyContainer(url, isHEIF: expectedFormat != .jpeg)
+            } else if expectedFormat == .webp {
+                try WebPOutput.validate(url, width: expectedWidth, height: expectedHeight)
             } else if expectedFormat == .png && !checkedPNG {
                 _ = try StagedPNG.validate(url, checkCancellation: { try Task.checkCancellation() })
             }
-            let (source, image) = try decodedImage(at: url)
+            let (source, image) = try decodedImage(at: url, expectedFormat: expectedFormat,
+                                                   width: expectedWidth, height: expectedHeight)
             defer { CGImageSourceRemoveCacheAtIndex(source, CGImageSourceGetPrimaryImageIndex(source)) }
             if (expectedFormat == .jpeg || expectedFormat == .heic),
                image.width > 0, image.height > 0, image.width <= Int.max / 4 / image.height,
@@ -361,13 +380,13 @@ public enum ImageOutputEncoder {
 
     /// Some decoders recover an incomplete final scan or grid and still
     /// return an image. Inspect the encoder's framing before decoding pixels.
-    private static func verifyContainer(_ url: URL, heic: Bool) throws {
+    private static func verifyContainer(_ url: URL, isHEIF: Bool) throws {
         let corrupt = ProcessorError.outputValidationFailed("编码图片的文件数据不完整")
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         let size = try file.seekToEnd()
         guard size >= 4 else { throw corrupt }
-        guard heic else {
+        guard isHEIF else {
             try file.seek(toOffset: 0)
             guard try file.read(upToCount: 2) == Data([0xff, 0xd8]) else { throw corrupt }
             try file.seek(toOffset: size - 2)
@@ -397,13 +416,34 @@ public enum ImageOutputEncoder {
         guard media, metadata else { throw corrupt }
     }
 
-    private static func decodedImage(at url: URL) throws -> (CGImageSource, CGImage) {
+    private static func decodedImage(
+        at url: URL, expectedFormat: ImageOutputFormat? = nil, width: Int? = nil, height: Int? = nil
+    ) throws -> (CGImageSource, CGImage) {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
             throw ProcessorError.outputValidationFailed("无法完整读取编码图片")
         }
         // Use the HEIF primary item even when index zero is an auxiliary
         // image. Decode all its pixels now, with no thumbnail or size hint.
         let index = CGImageSourceGetPrimaryImageIndex(source)
+        if let expectedFormat, expectedFormat.usesFFmpeg || expectedFormat == .tiff {
+            // Check the header before allocating a raster. Also reject a
+            // multi-page TIFF or animation masquerading as a still image.
+            guard CGImageSourceGetType(source) as String? == expectedFormat.typeIdentifier,
+                  CGImageSourceGetCount(source) == 1, index == 0,
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
+                  properties[kCGImagePropertyPixelWidth] as? Int == width,
+                  properties[kCGImagePropertyPixelHeight] as? Int == height else {
+                throw ProcessorError.outputValidationFailed("成品格式、帧数或像素尺寸不符")
+            }
+            if expectedFormat == .tiff {
+                let directory = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+                guard properties[kCGImagePropertyDepth] as? Int == 16,
+                      let compression = directory?[kCGImagePropertyTIFFCompression] as? Int,
+                      TIFFCompression.allCases.contains(where: { $0.tag == compression }) else {
+                    throw ProcessorError.outputValidationFailed("TIFF 位深或压缩方式不符")
+                }
+            }
+        }
         guard index < CGImageSourceGetCount(source),
               let image = CGImageSourceCreateImageAtIndex(source, index, [
                 kCGImageSourceShouldCache: true,
@@ -446,6 +486,23 @@ public enum ImageOutputEncoder {
         // CoreGraphics names components in word order. Little-endian BGRA,
         // for instance, is reported as premultipliedFirst.
         let order = image.bitmapInfo.intersection(.byteOrderMask)
+        if image.bitsPerComponent == 16, image.bitsPerPixel == 64,
+           image.colorSpace?.model == .rgb, image.decode == nil, !image.bitmapInfo.contains(.floatComponents),
+           [.byteOrderDefault, .byteOrder16Big, .byteOrder16Little].contains(order),
+           image.bytesPerRow >= image.width * 8,
+           let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data),
+           CFDataGetLength(data) / image.bytesPerRow >= image.height {
+            // Do not round a nearly opaque 16-bit alpha (e.g. 65534) up
+            // to 255 and subsequently discard the entire alpha channel.
+            return try withExtendedLifetime(data) {
+                for y in 0..<image.height {
+                    if y.isMultiple(of: 64) { try Task.checkCancellation() }
+                    let row = bytes + y * image.bytesPerRow + (alphaFirst ? 0 : 6)
+                    for x in 0..<image.width where row[x * 8] != 255 || row[x * 8 + 1] != 255 { return true }
+                }
+                return false
+            }
+        }
         if image.bitsPerComponent == 8, image.bitsPerPixel == 32,
            image.colorSpace?.model == .rgb, image.decode == nil,
            [.byteOrderDefault, .byteOrder32Big, .byteOrder32Little].contains(order),

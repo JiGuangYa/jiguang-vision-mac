@@ -326,6 +326,8 @@ struct InspectorImageOutput: InspectorSection {
     let actions: InspectorActions
     let format: ImageOutputFormat
     let quality: ImageOutputQuality
+    let compression: ImageCompression
+    let sizePresentation: ImageSizePresentation
     let colorSpace: ImageColorSpace
     let preserveMetadata: Bool
     let preserveLocation: Bool
@@ -337,11 +339,12 @@ struct InspectorImageOutput: InspectorSection {
     let selections: [ImageProtectionSelection]
 
     var body: some View {
+        let bindings = ImageOutputBindings(options: actions.options)
         Section("图片输出") {
-            Picker("输出格式", selection: actions.options.imageOutputFormat) {
+            Picker("输出格式", selection: bindings.format) {
                 ForEach(ImageOutputFormat.allCases) { format in
                     Text(format.title).tag(format)
-                        .disabled([.avif, .jpegXL, .tiff].contains(format) && !format.isAvailable)
+                        .disabled(!format.isAvailable)
                 }
             }
             .accessibilityIdentifier("settings.imageOutputFormat")
@@ -353,11 +356,11 @@ struct InspectorImageOutput: InspectorSection {
                 Text("JPEG XL 需要 macOS 14 或更新版本，请改选 HEIC 或 PNG")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if format.isLossy {
-                Picker("输出质量", selection: actions.options.imageOutputQuality) {
-                    ForEach(ImageOutputQuality.allCases) { Text($0.title).tag($0) }
-                }
-                .accessibilityIdentifier("settings.imageOutputQuality")
+            ImageQualityControls(bindings: bindings, format: format, quality: quality, compression: compression)
+            sizePresentation.row
+            if format == .jpegXL && preserveMetadata {
+                Text("JPEG XL 暂不写入拍摄信息，需要保留时请改选其他格式。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             if format == .jpeg {
                 Text("含透明像素的图片会自动改存 PNG")
@@ -395,6 +398,16 @@ struct InspectorImageOutput: InspectorSection {
         }
         .accessibilityLabel("动图格式")
         .accessibilityIdentifier("settings.animatedImageFormat")
+        if animationFormat == .webp || (animationFormat == nil && animations.values.contains { $0.format == .webp }) {
+            Picker("WebP 动图质量", selection: actions.options.imageOutputQuality) {
+                ForEach(ImageOutputQuality.allCases) { quality in
+                    Text(quality == .maximum ? "最高（无损）" : quality.title).tag(quality)
+                }
+            }
+            .accessibilityIdentifier("settings.animatedWebPQuality")
+        }
+        Text("质量滑块、无损开关和 TIFF 压缩只用于静态图片。")
+            .font(.caption).foregroundStyle(.secondary)
         if animationFormat == .gif, animations.values.contains(where: { $0.format != .gif }) {
             Text("GIF 每帧最多 256 色，半透明像素会变成全透明或不透明")
                 .font(.caption).foregroundStyle(.secondary)

@@ -113,6 +113,9 @@ extension MediaProcessor {
                 guard !plan.outputLimitExceeded else {
                     throw ProcessorError.invalidMedia("目标图片尺寸超出限制（\(ImageTargetPlan.outputLimitText)）")
                 }
+                if let issue = options.imageCompression.dimensionIssue(
+                    for: options.imageOutputFormat, width: plan.finalWidth, height: plan.finalHeight
+                ) { throw ProcessorError.invalidOptions(issue) }
                 let identifier = String(format: "%08d", index)
                 let isolated = FaithfulEngineFailureMemory.shared.contains(input)
                 let itemDirectory = isolated ? isolatedDirectory : preparedDirectory
@@ -669,7 +672,7 @@ extension MediaProcessor {
             progress(ProgressUpdate(fraction: 0.04, stage: "准备照片", detail: "\(photo.summary) · 输出 \(plan.pixelSizeText)",
                                     kind: .log, input: input))
             normalizedInput = workRoot.appendingPathComponent("photo-\(UUID().uuidString).png")
-            let work = Task.detached(priority: QueueExecutionPolicy.current.priority) {
+            let work = QueueExecutionPolicy.detached {
                 try autoreleasepool {
                     try photo.prepare(snapshot: sourceInput, output: normalizedInput, features: features, options: options,
                                       expected: plan, checkCancellation: { try self.checkCancellation() })
@@ -690,6 +693,9 @@ extension MediaProcessor {
         } else {
             normalizedInput = input
         }
+        if let issue = options.imageCompression.dimensionIssue(
+            for: options.imageOutputFormat, width: plan.finalWidth, height: plan.finalHeight
+        ) { throw ProcessorError.invalidOptions(issue) }
         let output = outputDirectory.appendingPathComponent(outputBaseName(for: input, mode: .imageUpscale, options: options, width: plan.finalWidth, height: plan.finalHeight, date: processingDate))
             .appendingPathExtension(options.imageOutputFormat.fileExtension)
         let preparedInput: URL
@@ -917,6 +923,9 @@ extension MediaProcessor {
         progress: ProgressHandler
     ) async throws -> EncodedImageOutput {
         try checkCancellation()
+        if let issue = options.imageCompression.validationIssue(for: options.imageOutputFormat) {
+            throw ProcessorError.invalidOptions(issue)
+        }
         let features = cached ?? (try? ImageMetadata.Input(at: input, options: options))
         if options.preserveMetadata && !options.preserveLocation, features?.hasLocationData == true {
             progress(ProgressUpdate(fraction: 0.994, stage: "拍摄信息", detail: "原图包含位置，但未写入位置字段；可开启“包含位置”。", kind: .log, input: input))
@@ -927,31 +936,59 @@ extension MediaProcessor {
         }
         let selected = features?.workingColorSpace ?? ImageMetadata.workingColorSpace(at: input, preference: options.imageColorSpace)
         let outputSpace = options.imageColorSpace == .sRGB || selected.name != CGColorSpace.sRGB ? selected : nil
+        try checkImageEncodingSpace(in: workDirectory, width: expectedWidth, height: expectedHeight,
+                                    options: options, retagJPEGXL: selected.name != CGColorSpace.sRGB)
         if options.imageOutputFormat == .jpegXL && options.preserveMetadata {
             progress(ProgressUpdate(fraction: 0.994, stage: "拍摄信息", detail: "JPEG XL 格式暂不写入拍摄信息，需要保留时请改选 HEIC、JPEG 或 TIFF。", kind: .log, input: input))
         }
 
-        let encoded = try await QueueExecutionPolicy.detached { [self] in
+        let encoding = QueueExecutionPolicy.detached { [self] in
             let encodeStart = PhotoPerformance.now
             // VOSR keeps its source RGB space. Convert narrow non-sRGB images
             // before the lossy encoder attaches an sRGB tag.
             var encodingInput = stagedPNG
+            defer { if encodingInput != stagedPNG { try? FileManager.default.removeItem(at: encodingInput) } }
             if options.imageOutputFormat.isLossy, options.imageEngine == .generative, outputSpace == nil,
                ImageQualityAuditor.hasNonSRGBColorProfile(at: stagedPNG) {
-                encodingInput = workDirectory.appendingPathComponent("srgb-generated.png")
+                encodingInput = workDirectory.appendingPathComponent("srgb-\(UUID().uuidString).png")
                 try ImageQualityAuditor.writeOrientationNormalizedPNG(from: stagedPNG, to: encodingInput)
             }
             try checkCancellation()
-            let result = options.imageOutputFormat == .jpegXL
-                ? try await encodeJPEGXL(encodingInput, into: workDirectory, quality: options.imageOutputQuality, ffmpeg: ffmpeg)
-                : try ImageOutputEncoder.encode(
+            let result: EncodedImageOutput
+            switch options.imageOutputFormat {
+            case .webp, .jpegXL:
+                // A still encoder can block inside a single large frame and
+                // never return to FFmpeg's SIGTERM handler in time. Its work
+                // is disposable. Keep the shorter grace period local to this
+                // child and retain GUI pause, cancellation and exit waiting.
+                let child = MediaProcessor(runner: ProcessRunner(cancellationEscalationDelay: 0.25),
+                                           generativeProcessor: generativeProcessor)
+                let id = UUID()
+                guard registerChildProcessor(child, identifier: id) else { throw ProcessorError.cancelled }
+                defer { unregisterChildProcessor(identifier: id) }
+                result = try await child.encodeFFmpegImage(
+                    encodingInput, into: workDirectory, options: options, ffmpeg: ffmpeg, colorSpace: selected,
+                    capture: features?.capture, width: expectedWidth, height: expectedHeight
+                )
+            default:
+                result = try ImageOutputEncoder.encode(
                     stagedPNG: encodingInput, into: workDirectory,
                     format: options.imageOutputFormat, quality: options.imageOutputQuality,
-                    capture: features?.capture, preserveLocation: options.preserveLocation, colorSpace: outputSpace
+                    capture: features?.capture, preserveLocation: options.preserveLocation, colorSpace: outputSpace,
+                    compression: options.imageCompression
                 )
+            }
+            // A JPEG transparency fallback can publish the normalized PNG itself.
+            if result.url == encodingInput { encodingInput = stagedPNG }
+            var valid = false
+            defer {
+                if !valid, result.url != stagedPNG { try? FileManager.default.removeItem(at: result.url) }
+            }
             PhotoPerformance.record("encode", since: encodeStart)
             try checkCancellation()
-            if options.imageOutputFormat != .png {
+            // External codecs have already passed this same ImageIO gate
+            // and a strict FFmpeg decode while their child was registered.
+            if options.imageOutputFormat != .png && !options.imageOutputFormat.usesFFmpeg {
                 let validateStart = PhotoPerformance.now
                 try ImageOutputEncoder.validateEncoded(
                     result.url, expectedWidth: expectedWidth, expectedHeight: expectedHeight,
@@ -959,32 +996,22 @@ extension MediaProcessor {
                 )
                 PhotoPerformance.record("validate", since: validateStart)
             }
+            valid = true
             return result
-        }.value
+        }
+        // CLI interruption cancels the parent Task. Forward that signal to
+        // ProcessRunner as well as supporting the GUI's processor.cancel().
+        let encoded = try await withTaskCancellationHandler {
+            try await encoding.value
+        } onCancel: {
+            encoding.cancel()
+        }
         try checkCancellation()
         if encoded.fellBackToPNGForTransparency {
             progress(ProgressUpdate(fraction: 0.995, stage: "图片编码",
                 detail: "含透明像素，JPEG 已改存 PNG", kind: .log, input: input))
         }
         return encoded
-    }
-
-    /// The system reads JPEG XL but cannot write it.
-    private func encodeJPEGXL(
-        _ png: URL, into workDirectory: URL, quality: ImageOutputQuality, ffmpeg: URL?
-    ) async throws -> EncodedImageOutput {
-        guard let ffmpeg else { throw ProcessorError.outputValidationFailed("缺少 FFmpeg，无法编码 JPEG XL") }
-        let output = workDirectory.appendingPathComponent("encoded-\(UUID().uuidString)")
-            .appendingPathExtension(ImageOutputFormat.jpegXL.fileExtension)
-        // The pipe formats take a percent sign in the path literally.
-        _ = try await runner.run(executable: ffmpeg, arguments: [
-            "-hide_banner", "-loglevel", "error", "-y", "-f", "png_pipe", "-i", png.path, "-frames:v", "1",
-            "-c:v", "libjxl", "-distance", String(quality.jpegXLDistance), "-f", "image2pipe", output.path,
-        ], maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes)
-        return EncodedImageOutput(
-            url: output, format: .jpegXL, fellBackToPNGForTransparency: false,
-            sourceHasTransparentPixels: try ImageOutputEncoder.hasTransparentPixels(at: png)
-        )
     }
 
     func validateImageOutput(

@@ -157,6 +157,7 @@ private struct InspectorForm: View, Equatable {
         ) : nil
         imageOutput = images ? InspectorImageOutput(
             actions: actions, format: options.imageOutputFormat, quality: options.imageOutputQuality,
+            compression: options.imageCompression, sizePresentation: ImageSizePresentation(model: model, animations: animations),
             colorSpace: options.imageColorSpace, preserveMetadata: options.preserveMetadata,
             preserveLocation: options.preserveLocation, animationFormat: options.animatedImageFormat, animations: animations,
             engine: options.imageEngine, sizing: options.imageOutputSizing, protectText: options.protectImageText,
@@ -392,23 +393,14 @@ private struct InspectorOutput: InspectorSection {
     }
 
     private func suggestedPreviewURL(for input: URL) -> URL {
-        var width: Int?
-        var height: Int?
-        if mode.expectsImages,
-           let size = pixelSize, size.width > 0, size.height > 0 {
-            let plan = ImageTargetPlan.plan(sourceWidth: Int(size.width), sourceHeight: Int(size.height),
-                                            sizing: sizing, scale: scale, crop: crop)
-            width = plan.finalWidth
-            height = plan.finalHeight
+        if mode.expectsImages {
+            return ImageOutputPreview.suggestedURL(for: input, model: model, animation: animation)
         }
         var options = lockedPhoto ?? model.options
         if options.videoContainerSettings.container == .auto, case .found(let container) = detectedContainer {
             options.videoContainerSettings.container = container
         }
-        let suggested = model.processor.suggestedOutputURL(for: input, mode: mode, options: options, width: width, height: height, fps: nil)
-        guard mode.expectsImages, let animation else { return suggested }
-        return suggested.deletingPathExtension()
-            .appendingPathExtension((options.animatedImageFormat ?? animation.format).fileExtension)
+        return model.processor.suggestedOutputURL(for: input, mode: mode, options: options, width: nil, height: nil, fps: nil)
     }
 }
 

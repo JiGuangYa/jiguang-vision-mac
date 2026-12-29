@@ -23,6 +23,8 @@ enum ProcessingPresetFile {
         for key in ["outputDirectory", "outputNaming", "imageProtectionSelections", "videoRangeSelections"] {
             options.removeValue(forKey: key)
         }
+        // Keep the canonical schema-1 representation for existing presets.
+        if safe.options.imageCompression == .init() { options.removeValue(forKey: "imageCompression") }
         object["options"] = options
         return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
     }
@@ -67,6 +69,9 @@ enum ProcessingPresetFile {
             guard (try? CustomModelStore.cleanedName(name)) == name else { throw invalid }
         }
         if let issue = preset.validationIssue { throw ProcessingPresetError.invalid(issue) }
+        if let issue = options.imageCompressionIssue {
+            throw ProcessingPresetError.invalid(issue)
+        }
         guard (1...4).contains(options.scale), [2, 4].contains(options.interpolationFactor),
               [1, 2, 4, 8].contains(options.interpolationSettings.slowMotionFactor),
               options.tileSize == 0 || (32...32_768).contains(options.tileSize),

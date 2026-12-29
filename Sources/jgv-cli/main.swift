@@ -608,6 +608,8 @@ struct JiGuangVisionCLI {
         var displayFit: DisplayFit?
         var explicitScale: Int?
         var customSizing: ImageOutputSizing?
+        var stillQuality: String?
+        var tiffCompression: TIFFCompression?
         var usedFaithfulOnlyOption: String?
         var usedGenerativeOnlyOption: String?
         var usedPhotoFidelityOption: String?
@@ -723,11 +725,18 @@ struct JiGuangVisionCLI {
             case "--format":
                 guard mode == .imageUpscale else { throw CLIError("--format 仅支持图片任务") }
                 guard let format = ImageOutputFormat(rawValue: value) else { throw CLIError("未知图片格式：\(value)") }
-                options.imageOutputFormat = format
+                options.selectImageOutputFormat(format)
             case "--quality":
                 guard mode == .imageUpscale else { throw CLIError("--quality 仅支持图片任务") }
-                guard let quality = ImageOutputQuality(rawValue: value) else { throw CLIError("未知图片质量：\(value)") }
-                options.imageOutputQuality = quality
+                guard stillQuality == nil else { throw CLIError("--quality 只能指定一次") }
+                stillQuality = value
+            case "--tiff-compression":
+                guard mode == .imageUpscale else { throw CLIError("--tiff-compression 仅支持图片任务") }
+                guard tiffCompression == nil else { throw CLIError("--tiff-compression 只能指定一次") }
+                guard let compression = TIFFCompression(rawValue: value) else {
+                    throw CLIError("--tiff-compression 需要 lzw、zip 或 none")
+                }
+                tiffCompression = compression
             case "--color-space":
                 guard mode == .imageUpscale, let colorSpace = ImageColorSpace(rawValue: value) else {
                     throw CLIError("--color-space 仅支持图片任务，值为 source|srgb")
@@ -905,6 +914,29 @@ struct JiGuangVisionCLI {
             }
             index += 2
         }
+        // Resolve against the final format, including an overridden preset,
+        // regardless of the order of the three encoding arguments.
+        if let stillQuality {
+            options.imageCompression.qualityPercent = nil
+            options.imageCompression.lossless = false
+            if let quality = ImageOutputQuality(rawValue: stillQuality) {
+                options.imageOutputQuality = quality
+            } else if stillQuality == "lossless" {
+                options.imageCompression.lossless = true
+            } else if let percent = Int(stillQuality), String(percent) == stillQuality,
+                      ImageCompression.qualityRange.contains(percent) {
+                options.imageCompression.qualityPercent = percent
+            } else {
+                throw CLIError("--quality 需要 60–100 的整数、standard、high、maximum 或 lossless")
+            }
+        }
+        if let tiffCompression {
+            guard options.imageOutputFormat == .tiff else { throw CLIError("--tiff-compression 需要 --format tiff") }
+            options.imageCompression.tiff = tiffCompression
+        }
+        if mode == .imageUpscale, let issue = options.imageCompression.validationIssue(for: options.imageOutputFormat) {
+            throw CLIError("--quality：\(issue)")
+        }
         if let displayTarget {
             guard explicitScale == nil, customSizing == nil else { throw CLIError("--fit-display 不能与 --scale 或自定义尺寸同时使用") }
             options.imageOutputSizing = .display(displayTarget, displayFit ?? .fill)
@@ -1003,9 +1035,12 @@ struct JiGuangVisionCLI {
 
         模型：realesrgan-x4plus | realesrnet-x4plus | photo-fast | realesr-animevideov3 | realesrgan-x4plus-anime | custom:名称
         图片输出（image / batch-image）：
-          --format png|heic|jpeg|avif|tiff|jpegxl（默认 png；AVIF 需要系统支持，JPEG XL 需要 macOS 14）
+          --format png|heic|jpeg|webp|avif|tiff|jpegxl（静态图默认 png，AVIF 需要系统支持，JPEG XL 需要 macOS 14）
           --animated-format auto|gif|apng|webp（动图的输出格式，默认 auto 与原图相同）
-          --quality standard|high|maximum（有损输出质量，默认 high）
+          --quality standard|high|maximum|60…100|lossless（默认 high，三档对应 80、90、97）
+            JPEG、WebP、HEIC、AVIF、JPEG XL 静态图可选 60–100 的整数。100 仍是有损模式。
+            lossless 仅适用于静态 WebP、JPEG XL。动图仍按三档处理，WebP 动图 maximum 为无损。
+          --tiff-compression lzw|zip|none（16 位 TIFF，默认 LZW，none 表示无压缩）
           含透明像素的图片选择 JPEG 时自动改存 PNG。
         其他选项：
           --ai-strength 0...1（忠实图片：原图插值与 AI 输出的融合比例）
