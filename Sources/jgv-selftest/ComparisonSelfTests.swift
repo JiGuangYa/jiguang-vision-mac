@@ -7,6 +7,7 @@ extension SelfTest {
     static func runComparisonTests(into failures: inout [String]) async {
         checkComparisonGeometry(into: &failures)
         checkVideoFrameComparison(into: &failures)
+        checkReviewControls(into: &failures)
         let root = URL(fileURLWithPath: "/tmp/jgv-phase4/selftest-\(UUID().uuidString)", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -21,6 +22,49 @@ extension SelfTest {
                   "旧报告构造方式兼容", into: &failures)
             try await checkComparisonBatches(root: root, into: &failures)
         } catch { failures.append("结果对比自检异常：\(error)") }
+    }
+
+    static func checkReviewControls(into failures: inout [String]) {
+        var state = ComparisonReviewState()
+        state.mode = .grid
+        let panes = ComparisonReviewState.cells(count: 5, selected: 3)
+        check(panes.map(\.index) == [3, 4, 0, 1] && panes.allSatisfy { !$0.original },
+              "四宫格以当前选择开始，四个不同结果循环排布", into: &failures)
+        let pair = ComparisonReviewState.cells(count: 2, selected: 0)
+        check(pair.map(\.index) == [0, 1, 0, 1] && pair.map(\.original) == [false, false, true, true]
+              && ComparisonReviewState.cells(count: 0, selected: 0).isEmpty, "双模型以对应原图补位，空结果不伪造内容", into: &failures)
+        let pane = state.paneSize(in: CGSize(width: 801, height: 601))
+        check(pane == CGSize(width: 400, height: 300), "四宫格按两个轴分配等大画布", into: &failures)
+        let images = [ComparisonPixelSize(width: 3200, height: 1800), .init(width: 1900, height: 2400),
+                      .init(width: 1300, height: 1300), .init(width: 2000, height: 1800)]
+        let offset = CGSize(width: 35, height: -60)
+        for scale in [1, 2, 4] {
+            state.actualPixels(scale)
+            state.move(to: offset, images: images, pane: pane, backing: 2)
+            check(images.allSatisfy { image in
+                let viewport = state.viewport(for: image, pane: pane, backing: 2)
+                guard let crop = viewport.crop(imageSize: image, rasterSize: image) else { return false }
+                return viewport.offset == offset && abs(2 * crop.frame.width / crop.pixels.width - CGFloat(scale)) < 0.0001
+            }, "四个不同尺寸结果同步平移，物理像素倍率 \(scale)", into: &failures)
+        }
+        check(state.key(code: 49, down: true) == .consume && state.holdingOriginal,
+              "按住空格显示对应原图", into: &failures)
+        _ = state.key(code: 49, down: true, repeated: true)
+        check(state.holdingOriginal && state.key(code: 49, down: false, modified: true) == .consume
+              && !state.holdingOriginal, "忽略空格连发，更改修饰键后松开也恢复", into: &failures)
+        _ = state.key(code: 49, down: true)
+        state.releaseKeys()
+        check(!state.holdingOriginal && state.key(code: 49, down: true, modified: true) == .pass,
+              "窗口失焦恢复原状态，不拦截系统组合键", into: &failures)
+        check(state.key(code: 123, down: true) == .previous && state.key(code: 125, down: true) == .next
+              && state.key(code: 126, down: true, shift: true) == .pan(CGSize(width: 0, height: -64))
+              && ComparisonReviewState.neighbor(0, count: 5, next: false) == 4
+              && ComparisonReviewState.neighbor(4, count: 5, next: true) == 0
+              && ComparisonReviewState.neighbor(0, count: 1, next: true) == nil,
+              "方向键循环切换、换挡键平移，单项无越界", into: &failures)
+        state.fit()
+        check(state.pan == .zero && state.pixelMultiplier == nil && state.relativeZoom == 1,
+              "适应窗口同时重置平移与缩放", into: &failures)
     }
 
     private static func checkVideoFrameComparison(into failures: inout [String]) {
