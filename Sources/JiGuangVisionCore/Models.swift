@@ -477,6 +477,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         if mode.performsInterpolation && ![2, 4].contains(interpolationFactor) {
             return "补帧倍率必须是 2x 或 4x"
         }
+        if !mode.expectsImages, let issue = videoInputHandling.geometry.validationIssue { return issue }
         if let issue = interpolationSettings.validationIssue(for: mode) { return issue }
         if tileSize != 0 && tileSize < 32 {
             return "显存分块必须为自动或至少 32"

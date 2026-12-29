@@ -39,19 +39,22 @@ public struct VideoInputHandling: Codable, Sendable, Equatable {
     public var denoise: VideoDenoiseLevel
     public var deblock: Bool
     public var deband: Bool
+    public var geometry: VideoGeometry
 
     public init(
         deinterlace: Deinterlace = .automatic,
         hdr: HDR = .convertToSDR,
         denoise: VideoDenoiseLevel = .off,
         deblock: Bool = false,
-        deband: Bool = false
+        deband: Bool = false,
+        geometry: VideoGeometry = .init()
     ) {
         self.deinterlace = deinterlace
         self.hdr = hdr
         self.denoise = denoise
         self.deblock = deblock
         self.deband = deband
+        self.geometry = geometry
     }
 
     package func rejection(of source: VideoSourceTraits) -> String? {
@@ -74,7 +77,18 @@ public struct VideoInputHandling: Codable, Sendable, Equatable {
         return "素材清理：" + items.joined(separator: "、")
     }
 
-    private enum CodingKeys: String, CodingKey { case deinterlace, hdr, denoise, deblock, deband }
+    private enum CodingKeys: String, CodingKey { case deinterlace, hdr, denoise, deblock, deband, geometry }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(deinterlace, forKey: .deinterlace)
+        try values.encode(hdr, forKey: .hdr)
+        try values.encode(denoise, forKey: .denoise)
+        try values.encode(deblock, forKey: .deblock)
+        try values.encode(deband, forKey: .deband)
+        // The sorted JSON recipe is also the identity of older range ledgers.
+        if geometry != .init() { try values.encode(geometry, forKey: .geometry) }
+    }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -83,6 +97,10 @@ public struct VideoInputHandling: Codable, Sendable, Equatable {
         denoise = try values.decodeIfPresent(VideoDenoiseLevel.self, forKey: .denoise) ?? .off
         deblock = try values.decodeIfPresent(Bool.self, forKey: .deblock) ?? false
         deband = try values.decodeIfPresent(Bool.self, forKey: .deband) ?? false
+        geometry = try values.decodeIfPresent(VideoGeometry.self, forKey: .geometry) ?? .init()
+        if let issue = geometry.validationIssue {
+            throw DecodingError.dataCorruptedError(forKey: .geometry, in: values, debugDescription: issue)
+        }
     }
 }
 
@@ -489,7 +507,7 @@ public struct VideoSourceTraits: Equatable, Sendable {
     /// What the user is told, before and during processing.
     public func conversionSummaries(fieldOrder: VideoFieldOrder?, handling: VideoInputHandling = VideoInputHandling()) -> [String] {
         var result: [String] = []
-        switch orientation {
+        switch handling.geometry.rotation == .automatic ? orientation : .upright {
         case .upright: break
         case .mirroredHorizontally, .mirroredVertically: result.append("镜像标记 → 直接写入画面")
         case .arbitrary(let degrees):
@@ -497,7 +515,9 @@ public struct VideoSourceTraits: Equatable, Sendable {
             result.append(String(format: "旋转标记（%@ %.0f°）→ 直接写入画面", turn.0, turn.1))
         default: result.append("旋转标记 → 直接写入画面")
         }
-        if !hasSquarePixels { result.append("像素比例 \(pixelAspectWidth):\(pixelAspectHeight) → 成品保持相同显示比例") }
+        if !hasSquarePixels && handling.geometry == .init() {
+            result.append("像素比例 \(pixelAspectWidth):\(pixelAspectHeight) → 成品保持相同显示比例")
+        }
         if fieldOrder != nil { result.append("隔行 → 逐行") }
         if let timeline { result.append("可变帧率 → \(String(format: "%.4g", timeline.frameRate)) fps") }
         if handling.keepsColor(of: color) {
@@ -615,7 +635,8 @@ extension MediaProcessor {
         try Self.validateVideoInput(probe, handling: handling, planned: planned)
         let fieldOrder = handling.deinterlace == .automatic
             ? try await detectedFieldOrder(input, probe: probe, ffmpeg: ffmpeg) : nil
-        return Self.videoInputInspection(probe: probe, fieldOrder: fieldOrder, handling: handling,
+        let plan = try await resolveVideoGeometry(input, probe: probe, settings: handling.geometry, ffmpeg: ffmpeg)
+        return Self.videoInputInspection(probe: probe, fieldOrder: fieldOrder, handling: handling, geometry: plan,
                                          containerSettings: containerSettings, slowMotion: slowMotion, cutsRange: cutsRange)
     }
 
@@ -635,6 +656,7 @@ extension MediaProcessor {
         probe: MediaProbe,
         fieldOrder: VideoFieldOrder?,
         handling: VideoInputHandling,
+        geometry: VideoGeometryPlan? = nil,
         containerSettings: VideoContainerSettings,
         slowMotion: Bool,
         cutsRange: Bool
@@ -642,6 +664,7 @@ extension MediaProcessor {
         let keepsSubtitles = containerSettings.preserveSubtitles && !slowMotion
         return VideoInputInspection(
             conversions: probe.source.conversionSummaries(fieldOrder: handling.deinterlace == .automatic ? fieldOrder : nil, handling: handling)
+            + (geometry.map { [$0.summary] } ?? [])
             + (handling.cleanupSummary().map { [$0] } ?? [])
             + (cutsRange && keepsSubtitles ? Self.uncutSubtitleNotices(probe.subtitleTracks) : [])
             + VideoContainerPlan.preflightMessages(
@@ -650,7 +673,7 @@ extension MediaProcessor {
                 attachments: probe.attachments,
                 videoHasClosedCaptions: probe.videoHasClosedCaptions,
                 slowMotion: slowMotion
-            ), probe: probe
+            ), probe: probe.applying(geometry)
         )
     }
 
