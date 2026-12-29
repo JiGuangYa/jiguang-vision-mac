@@ -10,6 +10,7 @@ app_executable=""
 current_uid="$(id -u)"
 lsregister_path="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 test_home=""
+test_parent="$(cd "$(getconf DARWIN_USER_TEMP_DIR)" && pwd -P)"
 test_token=""
 pid_file=""
 fixture_good=""
@@ -140,7 +141,7 @@ cleanup() {
   fi
 
   case "$test_home" in
-    /tmp/jgv-ui-smoke-home.*)
+    "$test_parent"/jgv-ui-smoke-home.*)
       [[ -d "$test_home" ]] && rm -rf -- "$test_home"
       ;;
   esac
@@ -163,7 +164,7 @@ for suffix in param bin; do
   [[ -s "$ncnn_models/realesrgan-x4plus.$suffix" ]] || fail "确定性慢任务需要本地 ncnn 权重：$ncnn_models/realesrgan-x4plus.$suffix"
 done
 
-test_home="$(mktemp -d /tmp/jgv-ui-smoke-home.XXXXXX)"
+test_home="$(mktemp -d "$test_parent/jgv-ui-smoke-home.XXXXXX")"
 test_token="$(uuidgen)"
 pid_file="$test_home/test-app.pid"
 temporary_app_path="$test_home/JiGuang Vision.app"
@@ -543,6 +544,7 @@ func runSmokeTest(coreML: Bool) -> Int32 {
         return 1
     }
 
+    let stateRoot = testHome + (coreML ? "/coreml-state" : "/ncnn-state")
     let isolatedEnvironment = [
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
         "HOME": isolatedHome,
@@ -552,7 +554,7 @@ func runSmokeTest(coreML: Bool) -> Int32 {
         "XDG_DATA_HOME": isolatedData,
         "CFFIXED_USER_HOME": isolatedHome,
         "CFPREFERENCES_AVOID_DAEMON": "1",
-        "JGV_UI_SMOKE_TEST_ROOT": testHome,
+        "JGV_UI_SMOKE_TEST_ROOT": stateRoot,
         "JGV_UI_SMOKE_TOKEN": testToken,
         "JGV_DISABLE_COREML_UPSCALE": coreML ? "0" : "1",
         "JGV_UI_SMOKE_NCNN_LOG": testHome + "/ncnn-calls",
@@ -566,7 +568,7 @@ func runSmokeTest(coreML: Bool) -> Int32 {
     // A direct child gives us the actual app PID before LaunchServices can
     // route anything to a registered copy, and keeps both streams in a file.
     let executable = URL(fileURLWithPath: appPath).appendingPathComponent("Contents/MacOS/JiGuangVisionMac")
-    let arguments = ["--jgv-ui-smoke-token=\(testToken)", "-ApplePersistenceIgnoreState", "YES"]
+    let arguments = ["-ApplePersistenceIgnoreState", "YES", "--jgv-ui-smoke-token=\(testToken)"]
     let process = Process()
     process.executableURL = executable
     process.currentDirectoryURL = URL(fileURLWithPath: testHome)
@@ -663,7 +665,7 @@ func runSmokeTest(coreML: Bool) -> Int32 {
     let cancelSlowOutput = cancelSlowInput.deletingLastPathComponent()
         .appendingPathComponent("JiGuang Vision Output/slow-AI-2x.png")
     let scanOutput = scanRoot.appendingPathComponent("JiGuang Vision Output/rescan-source-AI-2x.png")
-    let recoveryFile = URL(fileURLWithPath: testHome, isDirectory: true)
+    let recoveryFile = URL(fileURLWithPath: stateRoot, isDirectory: true)
         .appendingPathComponent("Library/Application Support/JiGuang Vision Mac/recovery", isDirectory: true)
         .appendingPathComponent("pending-session.json")
     let recoveryDirectory = recoveryFile.deletingLastPathComponent()
@@ -762,6 +764,26 @@ func runSmokeTest(coreML: Bool) -> Int32 {
 
     func scrollMainContentToTop() throws {
         try scrollMainContent(to: 0)
+    }
+
+    // The processing panel has its own scroll view. Its result and failure
+    // rows are lazy, so they have no AX elements until scrolled into view.
+    func scrollProcessingDetails(to position: Double) throws {
+        var node = try element("processing.failureCount")
+        for _ in 0..<24 {
+            if attribute(node, kAXRoleAttribute as CFString) as? String == kAXScrollAreaRole as String,
+               let value = attribute(node, kAXVerticalScrollBarAttribute as CFString) {
+                guard AXUIElementSetAttributeValue(value as! AXUIElement, kAXValueAttribute as CFString,
+                                                   NSNumber(value: position)) == .success else {
+                    throw SmokeFailure.message("无法滚动处理详情")
+                }
+                pumpRunLoop(0.25)
+                return
+            }
+            guard let parent = attribute(node, kAXParentAttribute as CFString) else { break }
+            node = parent as! AXUIElement
+        }
+        throw SmokeFailure.message("找不到处理详情滚动条")
     }
 
     func isSelected(_ identifier: String) -> Bool {
@@ -879,7 +901,7 @@ func runSmokeTest(coreML: Bool) -> Int32 {
     func verifyCoreML() throws {
         let camera = goodInput.deletingLastPathComponent().appendingPathComponent("coreml/camera.png")
         let output = camera.deletingLastPathComponent().appendingPathComponent("JiGuang Vision Output/camera-AI-2x.png")
-        let counts = URL(fileURLWithPath: testHome).appendingPathComponent("image-cache-counts")
+        let counts = URL(fileURLWithPath: stateRoot).appendingPathComponent("image-cache-counts")
         func cache() -> (reads: Int, hits: Int) {
             let values = (try? String(contentsOf: counts, encoding: .utf8))?.split(separator: " ").compactMap { Int($0) }
             guard let values, values.count == 2 else { return (-1, -1) }
@@ -959,6 +981,28 @@ func runSmokeTest(coreML: Bool) -> Int32 {
     }
 
     do {
+        // AppKit sometimes finishes launching with an empty window list.
+        // Deliver the ordinary reopen event to the same disposable bundle.
+        let firstWindowDeadline = Date().addingTimeInterval(2)
+        while (attribute(root, kAXWindowsAttribute as CFString) as? [AXUIElement] ?? []).isEmpty,
+              Date() < firstWindowDeadline {
+            pumpRunLoop(0.05)
+        }
+        if (attribute(root, kAXWindowsAttribute as CFString) as? [AXUIElement] ?? []).isEmpty {
+            let reopen = NSWorkspace.OpenConfiguration()
+            reopen.createsNewApplicationInstance = false
+            reopen.addsToRecentItems = false
+            reopen.environment = isolatedEnvironment
+            reopen.arguments = arguments
+            let result = OSAllocatedUnfairLock<OpenResult?>(initialState: nil)
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: appPath), configuration: reopen) { app, error in
+                result.withLock { $0 = OpenResult(application: app, error: error) }
+            }
+            guard waitForOpen(result, timeout: 10)?.application?.processIdentifier == application.processIdentifier else {
+                throw SmokeFailure.message("重新打开未返回同一隔离实例")
+            }
+            print("已向同一测试实例发送重新打开事件")
+        }
         try waitFor("主窗口可访问", application: application) {
             find(root, identifier: "mode.imageUpscale") != nil
         }
@@ -1290,7 +1334,7 @@ func runSmokeTest(coreML: Bool) -> Int32 {
         _ = application.hide()
         try waitFor("应用进入后台", application: application) { !application.isActive }
         try FileManager.default.removeItem(at: completionGate)
-        let badgeLog = URL(fileURLWithPath: testHome).appendingPathComponent("completion-badge.log")
+        let badgeLog = URL(fileURLWithPath: stateRoot).appendingPathComponent("completion-badge.log")
         try waitFor("后台部分失败 Dock 角标", application: application, timeout: 180) {
             guard let log = try? String(contentsOf: badgeLog, encoding: .utf8) else { return false }
             return log.contains("finished:!\n")
@@ -1318,6 +1362,11 @@ func runSmokeTest(coreML: Bool) -> Int32 {
         try require("processing.successCount", label: "成功 1 个")
         try require("processing.failureCount", label: "失败 1 个")
         try require("processing.retryFailures", label: "仅重试失败项", enabled: true)
+        try scrollProcessingDetails(to: 1)
+        try waitFor("失败明细行进入可见区域", application: application) {
+            find(root, identifier: "processing.failure.0.filename") != nil
+                && find(root, identifier: "processing.failure.0.message") != nil
+        }
         try require("processing.failure.0.filename", label: "broken.png")
         try require(
             "processing.failure.0.message",
@@ -1331,6 +1380,7 @@ func runSmokeTest(coreML: Bool) -> Int32 {
             throw SmokeFailure.message("找不到处理日志折叠按钮")
         }
         try press(logDisclosure, description: "处理日志")
+        try scrollProcessingDetails(to: 1)
         try waitFor("脱敏与完整复制入口", application: application) {
             find(root, identifier: "processing.copyLog") != nil
                 && find(root, identifier: "processing.copyFullLog") != nil
@@ -1390,6 +1440,7 @@ func runSmokeTest(coreML: Bool) -> Int32 {
 
         let firstOutputData = try Data(contentsOf: goodOutput)
         try Data(contentsOf: repairInput).write(to: brokenInput, options: .atomic)
+        try scrollProcessingDetails(to: 0)
         try press("processing.retryFailures")
         try waitFor("失败项修复后累计成功", application: application, timeout: 180) {
             description("processing.stage") == "全部完成" &&
@@ -1742,6 +1793,11 @@ func runSmokeTest(coreML: Bool) -> Int32 {
         let status = AXUIElementCopyAttributeValue(root, kAXWindowsAttribute as CFString, &rawWindows)
         let windowCount = (rawWindows as? [AXUIElement])?.count ?? 0
         print("失败现场：\(coreML ? "Core ML" : "ncnn")，进程 \(application.processIdentifier)，前台 \(application.isActive)，窗口数 \(windowCount)，AX \(status.rawValue)")
+        let ownedWindows = (CGWindowListCopyWindowInfo(.optionAll, 0) as? [[String: Any]] ?? []).filter {
+            ($0[kCGWindowOwnerPID as String] as? Int32) == application.processIdentifier
+                && ($0[kCGWindowLayer as String] as? Int) == 0
+        }
+        print("测试进程的普通窗口数：\(ownedWindows.count)")
         if let log = try? String(contentsOf: appLog, encoding: .utf8) {
             print("隔离应用日志：\(log.suffix(1200))")
         }
@@ -1795,8 +1851,9 @@ func runSmokeTest(coreML: Bool) -> Int32 {
 }
 
 alarm(600)
-guard runSmokeTest(coreML: true) == 0 else { exit(1) }
-exit(runSmokeTest(coreML: false))
+let coreMLResult = runSmokeTest(coreML: true)
+let ncnnResult = runSmokeTest(coreML: false)
+exit(coreMLResult == 0 && ncnnResult == 0 ? 0 : 1)
 SWIFT
 
 "$script_dir/update-local-test.sh" "$source_app_path" </dev/null
