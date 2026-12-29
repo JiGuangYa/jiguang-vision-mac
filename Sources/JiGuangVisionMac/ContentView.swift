@@ -67,14 +67,23 @@ struct ContentView: View {
                 .accessibilityHidden(true)
         }
         .background {
+            QueueWindowCommands(model: model, fullscreen: fullscreen)
+                .frame(width: 0, height: 0).accessibilityHidden(true)
+        }
+        .background {
             ComparisonFullscreenWindowReader(controller: fullscreen)
                 .frame(width: 0, height: 0).accessibilityHidden(true)
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .background { alertHost }
+        .sheet(isPresented: $model.showsProcessingHistory) {
+            ProcessingHistoryView(model: model)
+        }
         .sheet(item: $imageProtectionRequest, onDismiss: { model.isEditingImageProtection = false }) { request in
             ImageProtectionEditor(request: request, parentSize: windowSize,
                 automaticProtection: model.options.protectImageText,
+                automaticFaces: model.options.protectImageFaces,
+                featherRadius: model.options.imageProtectionFeatherRadius,
                 existing: model.options.imageProtectionSelections.first { $0.input == request.input.standardizedFileURL },
                 save: model.saveImageProtection,
                 close: { imageProtectionRequest = nil; model.isEditingImageProtection = false })
@@ -125,6 +134,9 @@ struct ContentView: View {
             }
             ToolbarItemGroup(placement: .primaryAction) {
                 Menu {
+                    Button("历史记录…") { model.showsProcessingHistory = true }
+                        .accessibilityIdentifier("toolbar.history")
+                    Divider()
                     Button("比较忠实超分模型", action: model.generatePreview)
                         .disabled(!model.canGeneratePreview)
                     Button("忠实 / 生成式局部对比", action: model.generateEnginePreview)
@@ -133,6 +145,8 @@ struct ContentView: View {
                     Button("检查环境", action: model.refreshTools)
                         .accessibilityIdentifier("toolbar.refreshEnvironment")
                     Button("导出诊断…", action: model.exportDiagnostics)
+                        .accessibilityIdentifier("toolbar.exportDiagnostics")
+                        .accessibilityHint("选择脱敏摘要或完整报告，保存为文本文件")
                     Button("检查更新…", action: updateController.checkForUpdates)
                         .disabled(!updateController.isEnabled)
                         .accessibilityIdentifier("toolbar.checkForUpdates")
@@ -264,7 +278,14 @@ struct ContentView: View {
                                 .id(result.id)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else if let url = model.browsingURL {
-                            WorkspaceCanvas(url: url, outputSizing: model.options.imageOutputSizing, isProcessing: model.isProcessing, onLoadStarted: { model.workspacePreviewDidStart(url) }, onTimeChanged: { model.browsingVideoTime = $0 }) { media in
+                            let execution = model.queuePresetLocks.recipe(for: url, mode: model.mode, options: model.options).options
+                            WorkspaceCanvas(url: url, outputSizing: execution.imageOutputSizing,
+                                            crop: execution.photoAdjustments.crop, scale: execution.scale,
+                                            canPoint: model.canPointPhotoFocus(for: url),
+                                            onFocus: { model.setPhotoFocus($0, for: url) },
+                                            isProcessing: model.isProcessing,
+                                            onLoadStarted: { model.workspacePreviewDidStart(url) },
+                                            onTimeChanged: { model.browsingVideoTime = $0 }) { media in
                                 // Refresh the selected thumbnail after a new
                                 // decode or retry, including missing sources.
                                 guard model.browsingURL == url else { return }
@@ -279,6 +300,16 @@ struct ContentView: View {
                             Text(model.showsImageResults ? "选择一条结果查看对比" : "队列为空")
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
+                        if let summary = model.activeVideoSegmentSummary, model.isProcessing, !fullscreen.isComparingFullscreen {
+                            Text(summary)
+                                .font(.callout.monospacedDigit())
+                                .lineLimit(2)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 16)
+                                .accessibilityLabel("当前队列，" + summary)
+                                .accessibilityIdentifier("queue.videoSegments")
+                        }
                         WorkspaceQueue(model: model, fullscreen: fullscreen, previewRevision: workspacePreviewRevision,
                                        maximumHeight: content.size.height - 168)
                             .frame(height: fullscreen.isComparingFullscreen ? 0 : nil)
@@ -289,7 +320,7 @@ struct ContentView: View {
                     .frame(width: content.size.width, height: content.size.height)
                 }
             }
-            if !fullscreen.isComparingFullscreen && (model.isProcessing || !model.completedOutputs.isEmpty || !model.failedItems.isEmpty || model.recoveryWarning != nil) {
+            if !fullscreen.isComparingFullscreen && (model.isProcessing || !model.completedOutputs.isEmpty || !model.failedItems.isEmpty || model.recoveryWarning != nil || model.batchReview != nil) {
                 DisclosureGroup("处理详情", isExpanded: $showsProcessingDetails) {
                     ScrollView { progressPanel.padding(12) }
                         .frame(maxHeight: min(180, viewport.size.height * (model.interruptedSession == nil ? 0.34 : 0.20)))
@@ -410,6 +441,8 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                         if let segmentSummary = model.videoSegmentRecoverySummary {
                             Text(segmentSummary)
+                                .accessibilityIdentifier("recovery.videoSegments")
+                                .fixedSize(horizontal: false, vertical: true)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -418,18 +451,37 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button(isTaskConfigurationLocked ? "放弃剩余任务" : "忽略", action: model.requestDismissInterruptedSession)
-                        .buttonStyle(.bordered)
-                        .accessibilityLabel(isTaskConfigurationLocked ? "放弃剩余任务并保留已完成输出" : "忽略上次任务")
-                        .accessibilityIdentifier("recovery.dismiss")
-                        .disabled(model.isCleaningRecoveryArtifacts)
-                    if let action = model.recoveryCardAction {
-                        Button(action == .reload ? "重新读取恢复记录" : "恢复任务", action: model.restoreInterruptedSession)
-                            .buttonStyle(.borderedProminent)
-                            .tint(.orange)
-                            .accessibilityLabel(action == .reload ? "重新读取恢复记录" : "恢复上次未完成任务")
-                            .accessibilityIdentifier("recovery.restore")
-                            .disabled(model.isCleaningRecoveryArtifacts)
+                    VStack(alignment: .trailing, spacing: 6) {
+                        if !session.mode.expectsImages, !session.remainingInputs.isEmpty {
+                            HStack {
+                                Button("接管并继续", action: model.continueInterruptedVideo)
+                                    .buttonStyle(.borderedProminent)
+                                    .keyboardShortcut("r", modifiers: [.command, .option])
+                                    .accessibilityLabel("接管并继续未完成的视频任务")
+                                    .accessibilityIdentifier("recovery.continueVideo")
+                                    .disabled(model.isCleaningRecoveryArtifacts || model.takeoverPreflightFailed || model.isProcessing)
+                                Button("清理未完成缓存", action: model.requestClearVideoCaches)
+                                    .help("保留原片、已发布的成品和待处理队列")
+                                    .accessibilityLabel("仅清理本任务的未完成视频缓存")
+                                    .accessibilityIdentifier("recovery.clearVideoCache")
+                                    .disabled(model.isCleaningRecoveryArtifacts || model.isProcessing)
+                            }
+                        }
+                        HStack {
+                            Button(isTaskConfigurationLocked ? "放弃剩余任务" : "忽略", action: model.requestDismissInterruptedSession)
+                                .buttonStyle(.bordered)
+                                .accessibilityLabel(isTaskConfigurationLocked ? "放弃剩余任务并保留已完成输出" : "忽略上次任务")
+                                .accessibilityIdentifier("recovery.dismiss")
+                                .disabled(model.isCleaningRecoveryArtifacts)
+                            if let action = model.recoveryCardAction {
+                                Button(action == .reload ? "重新读取恢复记录" : "恢复任务", action: model.restoreInterruptedSession)
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.orange)
+                                    .accessibilityLabel(action == .reload ? "重新读取恢复记录" : "恢复上次未完成任务")
+                                    .accessibilityIdentifier("recovery.restore")
+                                    .disabled(model.isCleaningRecoveryArtifacts)
+                            }
+                        }
                     }
                 }
                 .padding(15)
@@ -471,6 +523,11 @@ struct ContentView: View {
                 }
                 .padding(10)
                 .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
+            }
+
+            if let review = model.batchReview, !model.isProcessing {
+                BatchReviewSummaryView(model: model, report: review, parentSize: windowSize)
+                    .id(review.id)
             }
 
             if !model.completedOutputs.isEmpty || !model.failedItems.isEmpty {
@@ -676,11 +733,20 @@ struct ContentView: View {
                     .accessibilityIdentifier("processing.cancelCompletionAction")
             } else {
                 if !model.mode.expectsImages {
-                    Button("试做 5 秒", action: model.startSample)
+                    Picker("试做时长", selection: $model.sampleSeconds) {
+                        ForEach(VideoSamplePlan.durations, id: \.self) { Text("\($0) 秒").tag($0) }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                    .accessibilityLabel("试做时长")
+                    .accessibilityIdentifier("processing.sampleSeconds")
+                    Button("试做", action: model.startSample)
                         .buttonStyle(.bordered)
+                        .keyboardShortcut("t", modifiers: [.command, .shift])
                         .disabled(!model.canStartSample)
-                        .help("从预览的当前画面开始处理 5 秒，先看效果；不改变队列、处理范围和设置")
-                        .accessibilityHint("从预览的当前画面开始处理 5 秒，不改变队列、处理范围和设置")
+                        .help("用当前素材的实际配方试做 \(model.sampleSeconds) 秒，自动同步对比原片与成品")
+                        .accessibilityLabel("试做 \(model.sampleSeconds) 秒")
+                        .accessibilityHint("从当前画面开始，临近片尾时向前取景，不改变队列和处理范围")
                         .accessibilityIdentifier("processing.sample")
                 }
                 Button(action: model.start) {
@@ -689,7 +755,7 @@ struct ContentView: View {
                 }
                 .visionPrimaryButtonStyle()
                 .controlSize(.large)
-                .disabled(!model.canStart)
+                .disabled(!model.canStart || (!model.mode.expectsImages && model.invalidVideoRangeInput != nil))
                 .accessibilityLabel(model.startActionTitle)
                 .accessibilityHint(model.usesGenerativeImageEngine
                     ? "\(model.startActionHint)。\(GenerativeOutputGuidance.accessibilitySummary)"

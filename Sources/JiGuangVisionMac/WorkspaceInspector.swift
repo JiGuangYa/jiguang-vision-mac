@@ -47,7 +47,7 @@ private struct InspectorContent: View {
     @ObservedObject var model: AppModel
     let displayCatalog: DisplayCatalog
     let openImageProtectionEditor: @MainActor @Sendable () -> Void
-    @State private var inspectedVideo: URL?
+    @State private var inspectedVideo: VideoInputConversionView.Request?
     @State private var inspection = VideoInputConversionView.Inspection(container: .analyzing, finding: nil)
     @State private var animations: [URL: WorkspaceImageMetadata.Animation] = [:]
 
@@ -68,14 +68,18 @@ private struct InspectorContent: View {
                                        openImageProtectionEditor: openImageProtectionEditor)
         let images = model.mode.expectsImages ? model.selectedFiles : []
         let request = videoRequest
-        let current = request?.input == inspectedVideo ? inspection : .init(container: .analyzing, finding: nil)
+        let current = request == inspectedVideo ? inspection : .init(container: .analyzing, finding: nil)
         InspectorForm(actions: actions, animations: animations, inspection: current)
             .equatable()
             .task(id: request) {
-                guard let request else { return }
+                guard let request else {
+                    inspectedVideo = nil
+                    inspection = .init(container: .analyzing, finding: nil)
+                    return
+                }
                 let result = await request.inspect()
                 guard !Task.isCancelled else { return }
-                if inspectedVideo != request.input { inspectedVideo = request.input }
+                if inspectedVideo != request { inspectedVideo = request }
                 if inspection != result { inspection = result }
             }
             .task(id: images) {
@@ -119,6 +123,8 @@ private struct InspectorForm: View, Equatable {
         let options = model.options
         let input = model.browsingURL
         let images = mode.expectsImages
+        let lockedPhoto = images ? input.flatMap { model.queuePresetLocks[$0]?.applying(to: options) } : nil
+        let outputOptions = lockedPhoto ?? options
         let generative = model.usesGenerativeImageEngine
         disabled = model.isProcessing || model.isInstallingGenerativeModels || model.isTaskConfigurationFrozen || model.isEditingImageProtection
         presets = InspectorPresets(actions: actions, presets: model.availablePresets, selectedID: model.selectedPresetID,
@@ -135,7 +141,8 @@ private struct InspectorForm: View, Equatable {
             managing: model.isManagingCustomModels, importing: model.isImportingCustomModels,
             importProgress: model.customModelImportProgress, importDetail: model.customModelImportDetail,
             videoEstimate: model.videoUpscaleEstimate, imageEstimate: model.imageUpscaleEstimate,
-            hasInputs: !model.selectedFiles.isEmpty, generatingPreview: model.isGeneratingPreview,
+            hasInputs: !model.selectedFiles.isEmpty, videoInput: images ? nil : model.browsingURL,
+            generatingPreview: model.isGeneratingPreview,
             cancellingPreview: model.isCancellingPreview, canPreview: model.canGeneratePreview,
             canCompareEngines: model.canGenerateEnginePreview, generativeReady: model.toolStatus.generativeImageReady
         ) : nil
@@ -146,12 +153,15 @@ private struct InspectorForm: View, Equatable {
                 for: options, inferenceScale: options.model.inferenceScale(for: options.scale)) != nil,
             customName: options.customModelName, customModels: model.customModels,
             seed: options.generativeSeed, alignment: options.generativeColorAlignment,
-            strength: options.imageAIStrength, protectText: options.protectImageText,
+            strength: options.imageAIStrength, photo: options.photoAdjustments, lockedPhoto: lockedPhoto,
+            protectText: options.protectImageText,
+            protectFaces: options.protectImageFaces, featherRadius: options.imageProtectionFeatherRadius,
             selections: options.imageProtectionSelections, canEdit: model.canEditPhotoFidelity,
             files: images ? model.selectedFiles : [], input: images ? input : nil, pixelSize: images ? model.workspacePreviewPixelSize : nil
         ) : nil
         imageOutput = images ? InspectorImageOutput(
             actions: actions, format: options.imageOutputFormat, quality: options.imageOutputQuality,
+            compression: options.imageCompression, sizePresentation: ImageSizePresentation(model: model, animations: animations),
             colorSpace: options.imageColorSpace, preserveMetadata: options.preserveMetadata,
             preserveLocation: options.preserveLocation, animationFormat: options.animatedImageFormat, animations: animations,
             engine: options.imageEngine, sizing: options.imageOutputSizing, protectText: options.protectImageText,
@@ -160,20 +170,27 @@ private struct InspectorForm: View, Equatable {
         interpolation = mode.performsInterpolation ? InspectorInterpolation(
             actions: actions, settings: options.interpolationSettings, factor: options.interpolationFactor
         ) : nil
-        let storedRange = images ? nil : input.flatMap(options.videoRange(for:))
-        range = images ? nil : VideoRangeSection(model: model, input: input, range: storedRange, duration: model.browsingVideoDuration)
+        let ranges = input.map(options.videoRanges(for:)) ?? []
+        range = images ? nil : VideoRangeSection(model: model, input: input, ranges: ranges, duration: model.browsingVideoDuration)
         video = images ? nil : InspectorVideo(
             actions: actions, mode: mode, finding: inspection.finding,
             container: options.videoContainerSettings, codec: options.videoCodec, quality: options.videoQuality,
             handling: options.videoInputHandling, interpolation: options.interpolationSettings,
-            chunkLimit: options.chunkStorageLimitGB
+            chunkLimit: options.chunkStorageLimitGB, input: input, revision: model.workspacePreviewSourceRevision,
+            geometry: inspection.geometry, scale: mode.performsUpscale ? options.scale : 1
         )
         output = InspectorOutput(actions: actions, mode: mode, input: input, directory: options.outputDirectory,
-                                 naming: options.outputNaming, modelName: options.model, customName: options.customModelName,
-                                 scale: options.scale, sizing: options.imageOutputSizing, imageFormat: options.imageOutputFormat,
-                                 animationFormat: options.animatedImageFormat, animation: input.flatMap { animations[$0] },
-                                 engine: options.imageEngine, natural: images && (input.map(options.requiresPhotoFidelityProcessing) ?? false),
-                                 pixelSize: images ? model.workspacePreviewPixelSize : nil, codec: options.videoCodec,
+                                 naming: options.outputNaming, modelName: outputOptions.model, customName: outputOptions.customModelName,
+                                 scale: outputOptions.usesGenerativeImageEngine(for: mode) ? 4 : outputOptions.scale,
+                                 sizing: outputOptions.imageOutputSizing,
+                                 crop: outputOptions.photoAdjustments.crop, lockedPhoto: lockedPhoto,
+                                 imageFormat: outputOptions.imageOutputFormat,
+                                 animationFormat: outputOptions.animatedImageFormat, animation: input.flatMap { animations[$0] },
+                                 engine: outputOptions.imageEngine,
+                                 natural: images && (input.map(outputOptions.requiresPhotoFidelityProcessing) ?? false),
+                                 pixelSize: images ? model.workspacePreviewPixelSize : inspection.geometry.map {
+                                     CGSize(width: $0.width, height: $0.height)
+                                 }, codec: options.videoCodec,
                                  container: options.videoContainerSettings.container, detectedContainer: images ? .unknown : inspection.container,
                                  interpolationSuffix: options.interpolationOutputSuffix)
         advanced = InspectorAdvanced(actions: actions, showsTTA: mode.performsUpscale && !generative, showsMetadata: !images,
@@ -269,9 +286,11 @@ private struct InspectorPresets: InspectorSection {
                 Button("更新当前预设") { _ = model.updateSelectedPreset() }
                 Button("重命名当前预设…") { model.promptRenamePreset(selected) }
                 Button("导出当前预设…") { model.exportPreset(selected) }
+                    .accessibilityIdentifier("settings.presetExport")
                 Button("删除当前预设", role: .destructive) { model.deletePreset(selected) }
             }
             Button("导入预设…", action: model.importPreset)
+                .accessibilityIdentifier("settings.presetImport")
             if canUndo {
                 Divider()
                 Button("撤销套用", action: model.undoPresetApplication)
@@ -313,6 +332,8 @@ private struct InspectorOutput: InspectorSection {
     let customName: String?
     let scale: Int
     let sizing: ImageOutputSizing
+    let crop: PhotoCrop
+    let lockedPhoto: ProcessingOptions?
     let imageFormat: ImageOutputFormat
     let animationFormat: AnimatedImage.Format?
     let animation: WorkspaceImageMetadata.Animation?
@@ -379,22 +400,17 @@ private struct InspectorOutput: InspectorSection {
     }
 
     private func suggestedPreviewURL(for input: URL) -> URL {
-        var width: Int?
-        var height: Int?
-        if mode.expectsImages,
-           let size = pixelSize, size.width > 0, size.height > 0 {
-            let plan = ImageTargetPlan.plan(sourceWidth: Int(size.width), sourceHeight: Int(size.height), sizing: sizing, scale: scale)
-            width = plan.finalWidth
-            height = plan.finalHeight
+        if mode.expectsImages {
+            return ImageOutputPreview.suggestedURL(for: input, model: model, animation: animation)
         }
-        var options = model.options
+        let multiplier = mode.performsUpscale ? scale : 1
+        let width = pixelSize.map { Int($0.width) * multiplier }
+        let height = pixelSize.map { Int($0.height) * multiplier }
+        var options = lockedPhoto ?? model.options
         if options.videoContainerSettings.container == .auto, case .found(let container) = detectedContainer {
             options.videoContainerSettings.container = container
         }
-        let suggested = model.processor.suggestedOutputURL(for: input, mode: mode, options: options, width: width, height: height, fps: nil)
-        guard mode.expectsImages, let animation else { return suggested }
-        return suggested.deletingPathExtension()
-            .appendingPathExtension((options.animatedImageFormat ?? animation.format).fileExtension)
+        return model.processor.suggestedOutputURL(for: input, mode: mode, options: options, width: width, height: height, fps: nil)
     }
 }
 
@@ -457,6 +473,7 @@ private struct InspectorEnvironment: InspectorSection {
     /// Native rows for the environment disclosure in the inspector form.
     @ViewBuilder
     var environmentRows: some View {
+        LocalPerformanceRow(model: model)
         environmentStatusRow("FFmpeg", identifier: "environment.ffmpeg", ready: tools.ffmpeg != nil)
         environmentStatusRow(
             "Core ML 超分（神经引擎）",

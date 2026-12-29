@@ -3,6 +3,9 @@ import Foundation
 import JiGuangVisionCore
 import UniformTypeIdentifiers
 
+// Match the dynamic type Finder assigns to an unregistered extension.
+private let presetFileType = UTType(filenameExtension: "jgvpreset") ?? .data
+
 extension AppModel {
     func selectMatchingPreset() {
         let normalized = options.withoutPresetExcludedValues
@@ -124,16 +127,36 @@ extension AppModel {
 
     func exportPreset(_ preset: ProcessingPreset) {
         guard let url = dialogs.chooseSaveLocation(AppSavePanel(
-            title: "导出预设", prompt: "导出", allowedContentTypes: [.json], suggestedName: "\(OutputNaming.sanitize(preset.name, maxUTF8Bytes: 200)).json")) else { return }
+            title: "导出预设", prompt: "导出", allowedContentTypes: [presetFileType],
+            suggestedName: "\(OutputNaming.sanitize(preset.name, maxUTF8Bytes: 200)).jgvpreset")) else { return }
         do { try presetStore.export(preset, to: url); announcePreset("预设已导出") }
         catch { alertMessage = error.localizedDescription }
     }
 
     func importPreset() {
-        let urls = dialogs.chooseItems(AppOpenPanel(title: "导入预设", prompt: "导入", allowedContentTypes: [.json]))
+        let urls = dialogs.chooseItems(AppOpenPanel(title: "导入预设", prompt: "导入", allowedContentTypes: [presetFileType, .json]))
         guard let url = urls.first else { return }
-        do { let preset = try presetStore.importPreset(from: url); reloadPresets(); selectedPresetID = preset.id; announcePreset("已导入预设“\(preset.name)”") }
-        catch { alertMessage = error.localizedDescription }
+        importPreset(from: url)
+    }
+
+    func importPreset(from url: URL) {
+        guard allowTaskConfigurationEditing() else { return }
+        do {
+            let incoming = try presetStore.readForImport(from: url)
+            let preset: ProcessingPreset
+            do {
+                preset = try presetStore.importPreset(incoming)
+            } catch ProcessingPresetError.duplicateName {
+                guard dialogs.choose(AppDialog(style: .informational, message: "已有同名预设",
+                    detail: "保留两份会给导入的预设加上序号，已有预设和锁定的素材都将保持不变。",
+                    buttons: ["取消", "保留两份"], escapeButton: 0)) == 1 else { return }
+                preset = try presetStore.importPreset(incoming, keepBoth: true)
+            }
+            reloadPresets()
+            announcePreset("已导入预设“\(preset.name)”")
+        } catch {
+            alertMessage = error.localizedDescription
+        }
     }
 
     private func announcePreset(_ message: String) {

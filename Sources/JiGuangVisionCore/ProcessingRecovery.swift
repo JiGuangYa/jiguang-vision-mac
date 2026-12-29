@@ -9,10 +9,18 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
     public let startedAt: Date
     public let mode: TaskMode
     public let options: ProcessingOptions
+    public private(set) var presetLocks: QueuePresetLocks
+    public private(set) var retryPlan: FailedRetryPlan?
+    public private(set) var queueRevision: UInt64
+    /// Completions replayed from disk before the background history writer
+    /// was guaranteed to finish. Only the most recent window is recoverable.
+    public private(set) var pendingHistory: [ProcessingHistoryEntry] = []
     private var pendingInputs: [URL]
     private var completedInputPaths: Set<String>
     public private(set) var completedOutputs: [URL]
     private var completedOutputPaths: Set<String>
+    public private(set) var publishedVideoRanges: [PublishedVideoRange]
+    private(set) var videoIntent: VideoPublicationIntent?
     public private(set) var workDirectories: [URL]
     private var workDirectoryPaths: Set<String>
 
@@ -27,6 +35,12 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
     @discardableResult
     public mutating func appendPendingInputs(_ inputs: [URL]) -> [URL] {
         var known = Set(pendingInputs.map { $0.standardizedFileURL.path })
+        known.formUnion(publishedVideoRanges.map(\.input.standardizedFileURL.path))
+        // A resumed retry displays just its remaining work. Its deferred
+        // inputs still belong to the original queue and must not join twice.
+        if let retryPlan, !retryPlan.coversQueue {
+            known.formUnion(retryPlan.remainingQueue(after: []).files.map { $0.standardizedFileURL.path })
+        }
         let additions = inputs.compactMap { input -> URL? in
             let normalized = input.standardizedFileURL
             guard known.insert(normalized.path).inserted else { return nil }
@@ -41,6 +55,7 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
         let path = input.standardizedFileURL.path
         guard let index = pendingInputs.firstIndex(where: { $0.standardizedFileURL.path == path }) else { return false }
         pendingInputs.remove(at: index)
+        presetLocks.assign(nil, to: [input])
         return true
     }
 
@@ -68,9 +83,10 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
     public func matchesPreparedResume(
         mode: TaskMode,
         options: ProcessingOptions,
-        remainingInputs inputs: [URL]
+        remainingInputs inputs: [URL],
+        presetLocks: QueuePresetLocks = QueuePresetLocks()
     ) -> Bool {
-        guard self.mode == mode, self.options == options else { return false }
+        guard self.mode == mode, self.options == options, self.presetLocks == presetLocks else { return false }
         let remaining = remainingInputs
         guard remaining.count == inputs.count else { return false }
         return zip(remaining, inputs).allSatisfy { $0.standardizedFileURL.path == $1.standardizedFileURL.path }
@@ -83,15 +99,23 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
         options: ProcessingOptions,
         remainingInputs: [URL],
         completedOutputs: [URL] = [],
-        workDirectories: [URL] = []
+        publishedVideoRanges: [PublishedVideoRange] = [],
+        workDirectories: [URL] = [],
+        presetLocks: QueuePresetLocks = QueuePresetLocks(),
+        retryPlan: FailedRetryPlan? = nil,
+        queueRevision: UInt64 = 0
     ) {
         self.identifier = identifier
         self.startedAt = startedAt
         self.mode = mode
         self.options = options
+        self.presetLocks = presetLocks.keeping(remainingInputs)
+        self.retryPlan = retryPlan
+        self.queueRevision = queueRevision
         pendingInputs = remainingInputs
         completedInputPaths = []
         self.completedOutputs = completedOutputs
+        self.publishedVideoRanges = publishedVideoRanges
         completedOutputPaths = Set(completedOutputs.map { $0.standardizedFileURL.path })
         self.workDirectories = workDirectories
         workDirectoryPaths = Set(workDirectories.map { $0.standardizedFileURL.path })
@@ -105,11 +129,74 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
     }
 
     public mutating func markCompleted(input: URL, output: URL) {
-        completedInputPaths.insert(input.standardizedFileURL.path)
         let normalizedOutput = output.standardizedFileURL
-        if completedOutputPaths.insert(normalizedOutput.path).inserted {
-            completedOutputs.append(normalizedOutput)
+        let intent = videoIntent.flatMap {
+            $0.input == input.standardizedFileURL && $0.output == normalizedOutput ? $0 : nil
         }
+        let isNew = completedOutputPaths.insert(normalizedOutput.path).inserted
+        if isNew { completedOutputs.append(normalizedOutput) }
+        if let intent {
+            rememberHistory(intent.history)
+            videoIntent = nil
+        }
+        // The exclusive output rename serializes ranges in selection order.
+        // An already folded journal line must not advance the cursor twice.
+        if let position = nextVideoRange(for: input) {
+            guard isNew, !publishedVideoRanges.contains(where: { $0.output == normalizedOutput }) else { return }
+            publishedVideoRanges.append(.init(input: input.standardizedFileURL, output: normalizedOutput,
+                                              position: position, job: intent?.job))
+            if !position.isLast { return }
+        }
+        completedInputPaths.insert(input.standardizedFileURL.path)
+        if !presetLocks.isEmpty { presetLocks.assign(nil, to: [input]) }
+    }
+
+    mutating func prepareVideoPublication(_ intent: VideoPublicationIntent) {
+        guard !mode.expectsImages, intent.input.isFileURL, intent.output.isFileURL,
+              intent.history.map({ $0.input.standardizedFileURL == intent.input &&
+                  $0.output.standardizedFileURL == intent.output && $0.isValid }) ?? true else { return }
+        if completedOutputPaths.contains(intent.output.path) {
+            rememberHistory(intent.history)
+            return
+        }
+        guard publishedRanges(for: intent.input).count == intent.index,
+              remainingInputs.contains(where: { $0.standardizedFileURL == intent.input }) else { return }
+        videoIntent = intent
+    }
+
+    fileprivate mutating func recoverVideoPublication() throws {
+        guard let intent = videoIntent, try intent.matchesPublishedFile() else { return }
+        markCompleted(input: intent.input, output: intent.output)
+    }
+
+    fileprivate mutating func rememberHistory(_ history: ProcessingHistoryEntry?) {
+        guard let history, completedOutputPaths.contains(history.output.standardizedFileURL.path),
+              !pendingHistory.contains(where: { $0.id == history.id }) else { return }
+        pendingHistory.append(history)
+        if pendingHistory.count > ProcessingHistoryStore.limit { pendingHistory.removeFirst() }
+    }
+
+    fileprivate mutating func clearPendingHistory() { pendingHistory.removeAll() }
+
+    /// A single journal line describes a multi-row edit. A later full
+    /// snapshot carries its revision so replay cannot resurrect a removed,
+    /// completed or filtered-out input (or its old lock).
+    mutating func apply(_ edit: QueueEdit, revision: UInt64) {
+        guard revision > queueRevision else { return }
+        switch edit {
+        case .append(let inputs):
+            appendPendingInputs(inputs)
+        case .order(let inputs):
+            reorderPendingInputs(inputs)
+        case .remove(let inputs):
+            let paths = Set(inputs.map { $0.standardizedFileURL.path })
+            pendingInputs.removeAll { paths.contains($0.standardizedFileURL.path) }
+            presetLocks.assign(nil, to: inputs)
+        case .assign(let preset, let inputs):
+            presetLocks.assign(preset, to: inputs)
+        }
+        retryPlan?.apply(edit)
+        queueRevision = revision
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -117,8 +204,9 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
         case startedAt
         case mode
         case options
+        case presetLocks, retryPlan, queueRevision, pendingHistory
         case remainingInputs
-        case completedOutputs
+        case completedOutputs, publishedVideoRanges, videoIntent
         case workDirectories
     }
 
@@ -129,11 +217,37 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
         mode = try container.decode(TaskMode.self, forKey: .mode)
         options = try container.decode(ProcessingOptions.self, forKey: .options)
         pendingInputs = try container.decode([URL].self, forKey: .remainingInputs)
+        presetLocks = try container.decodeIfPresent(QueuePresetLocks.self, forKey: .presetLocks)?.keeping(pendingInputs) ?? QueuePresetLocks()
+        retryPlan = try container.decodeIfPresent(FailedRetryPlan.self, forKey: .retryPlan)
+        queueRevision = try container.decodeIfPresent(UInt64.self, forKey: .queueRevision) ?? 0
         completedInputPaths = []
         completedOutputs = try container.decode([URL].self, forKey: .completedOutputs)
-        completedOutputPaths = Set(completedOutputs.map { $0.standardizedFileURL.path })
+        publishedVideoRanges = try container.decodeIfPresent([PublishedVideoRange].self, forKey: .publishedVideoRanges) ?? []
+        var seenOutputs = Set<URL>()
+        var offsets = [URL: Int]()
+        for item in publishedVideoRanges {
+            let ranges = options.videoRanges(for: item.input)
+            let index = offsets[item.input.standardizedFileURL, default: 0]
+            guard !mode.expectsImages, item.input.isFileURL, item.output.isFileURL,
+                  ranges.count > 1, index < ranges.count,
+                  item.position == VideoRangePosition(range: ranges[index], index: index, count: ranges.count),
+                  seenOutputs.insert(item.output.standardizedFileURL).inserted else {
+                throw DecodingError.dataCorruptedError(forKey: .publishedVideoRanges, in: container,
+                                                       debugDescription: "已完成区间的顺序或来源不符")
+            }
+            offsets[item.input.standardizedFileURL] = index + 1
+        }
+        let outputPaths = Set(completedOutputs.map { $0.standardizedFileURL.path })
+        completedOutputPaths = outputPaths
+        let history = try container.decodeIfPresent([ProcessingHistoryEntry].self, forKey: .pendingHistory) ?? []
+        pendingHistory = history.suffix(ProcessingHistoryStore.limit).filter {
+            outputPaths.contains($0.output.standardizedFileURL.path) && $0.isValid
+        }
         workDirectories = try container.decode([URL].self, forKey: .workDirectories)
         workDirectoryPaths = Set(workDirectories.map { $0.standardizedFileURL.path })
+        if let intent = try container.decodeIfPresent(VideoPublicationIntent.self, forKey: .videoIntent) {
+            prepareVideoPublication(intent)
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -142,8 +256,14 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
         try container.encode(startedAt, forKey: .startedAt)
         try container.encode(mode, forKey: .mode)
         try container.encode(options, forKey: .options)
+        if !presetLocks.isEmpty { try container.encode(presetLocks, forKey: .presetLocks) }
+        try container.encodeIfPresent(retryPlan, forKey: .retryPlan)
+        if queueRevision != 0 { try container.encode(queueRevision, forKey: .queueRevision) }
+        if !pendingHistory.isEmpty { try container.encode(pendingHistory, forKey: .pendingHistory) }
         try container.encode(remainingInputs, forKey: .remainingInputs)
         try container.encode(completedOutputs, forKey: .completedOutputs)
+        if !publishedVideoRanges.isEmpty { try container.encode(publishedVideoRanges, forKey: .publishedVideoRanges) }
+        try container.encodeIfPresent(videoIntent, forKey: .videoIntent)
         try container.encode(workDirectories, forKey: .workDirectories)
     }
 
@@ -152,8 +272,12 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
             && lhs.startedAt == rhs.startedAt
             && lhs.mode == rhs.mode
             && lhs.options == rhs.options
+            && lhs.presetLocks == rhs.presetLocks
+            && lhs.retryPlan == rhs.retryPlan
+            && lhs.queueRevision == rhs.queueRevision
             && lhs.remainingInputs == rhs.remainingInputs
             && lhs.completedOutputs == rhs.completedOutputs
+            && lhs.publishedVideoRanges == rhs.publishedVideoRanges
             && lhs.workDirectories == rhs.workDirectories
     }
 }
@@ -166,6 +290,13 @@ public enum ProcessingSessionChange: Sendable, Equatable {
     case removedInput(URL)
 }
 
+enum QueueEdit: Codable {
+    case append([URL])
+    case order([URL])
+    case remove([URL])
+    case assign(ProcessingPreset?, [URL])
+}
+
 private struct ProcessingSessionJournalEntry: Codable {
     enum Kind: String, Codable {
         case completed
@@ -173,6 +304,8 @@ private struct ProcessingSessionJournalEntry: Codable {
         case appendedInputs
         case reorderedInputs
         case removedInput
+        case queueEdit
+        case videoPublication
     }
 
     let sessionIdentifier: UUID
@@ -181,6 +314,32 @@ private struct ProcessingSessionJournalEntry: Codable {
     let output: URL?
     let directory: URL?
     let inputs: [URL]?
+
+    var edit: QueueEdit?
+    var revision: UInt64?
+    var history: ProcessingHistoryEntry?
+    var videoIntent: VideoPublicationIntent?
+
+    init(sessionIdentifier: UUID, videoIntent: VideoPublicationIntent) {
+        self.sessionIdentifier = sessionIdentifier
+        kind = .videoPublication
+        self.videoIntent = videoIntent
+        input = nil
+        output = nil
+        directory = nil
+        inputs = nil
+    }
+
+    init(sessionIdentifier: UUID, edit: QueueEdit, revision: UInt64) {
+        self.sessionIdentifier = sessionIdentifier
+        kind = .queueEdit
+        input = nil
+        output = nil
+        directory = nil
+        inputs = nil
+        self.edit = edit
+        self.revision = revision
+    }
 
     init(sessionIdentifier: UUID, change: ProcessingSessionChange) {
         self.sessionIdentifier = sessionIdentifier
@@ -221,9 +380,14 @@ private struct ProcessingSessionJournalEntry: Codable {
     func apply(to session: inout PendingProcessingSession) {
         guard session.identifier == sessionIdentifier else { return }
         switch kind {
+        case .videoPublication:
+            if let videoIntent { session.prepareVideoPublication(videoIntent) }
+        case .queueEdit:
+            if let edit, let revision { session.apply(edit, revision: revision) }
         case .completed:
             guard let input, let output else { return }
             session.markCompleted(input: input, output: output)
+            session.rememberHistory(matchingHistory)
         case .workDirectory:
             guard let directory else { return }
             session.registerWorkDirectory(directory)
@@ -234,6 +398,12 @@ private struct ProcessingSessionJournalEntry: Codable {
         case .removedInput:
             if let input { _ = session.removePendingInput(input) }
         }
+    }
+
+    var matchingHistory: ProcessingHistoryEntry? {
+        guard let history, history.isValid, history.input.standardizedFileURL == input,
+              history.output.standardizedFileURL == output else { return nil }
+        return history
     }
 }
 
@@ -248,12 +418,15 @@ public enum ProcessingSessionLoadOutcome: Sendable, Equatable {
 
 public enum ProcessingSessionStoreError: LocalizedError, Equatable {
     case ownershipConflict(expected: UUID, actual: UUID)
+    case queueChanged
     case unmountedVolumes([String])
     case transactionRecoveryFailed(String)
     case advisoryLockFailed(String)
 
     public var errorDescription: String? {
         switch self {
+        case .queueChanged:
+            return "磁盘上的队列、配方或完成状态已变化，请重新打开应用读取最新记录"
         case .ownershipConflict(let expected, let actual):
             return "恢复记录已由其他任务更新（期望 \(expected.uuidString)，实际 \(actual.uuidString)）"
         case .unmountedVolumes(let paths):
@@ -353,6 +526,7 @@ public final class ProcessingSessionStore: @unchecked Sendable {
         for entry in try journalEntriesUnlocked() {
             entry.apply(to: &session)
         }
+        try session.recoverVideoPublication()
         return session
     }
 
@@ -371,7 +545,14 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             guard !line.isEmpty else { continue }
             let lineData = Data(line)
             do {
-                entries.append(try decoder.decode(ProcessingSessionJournalEntry.self, from: lineData))
+                let entry = try decoder.decode(ProcessingSessionJournalEntry.self, from: lineData)
+                if entry.kind == .queueEdit, entry.edit == nil || entry.revision == nil {
+                    throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "队列编辑记录不完整"))
+                }
+                if entry.kind == .videoPublication, entry.videoIntent == nil {
+                    throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "视频发布记录不完整"))
+                }
+                entries.append(entry)
             } catch {
                 let isUnterminatedTail = !endsWithNewline && index == lines.index(before: lines.endIndex)
                 if isUnterminatedTail && !Self.isSyntacticallyCompleteJSON(lineData) { break }
@@ -397,14 +578,23 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     ) -> PendingProcessingSession {
         guard !entries.isEmpty else { return session }
         var merged = session
-        let pendingPaths = Set(session.remainingInputs.map { $0.standardizedFileURL.path })
+        var pendingPaths = Set(session.remainingInputs.map { $0.standardizedFileURL.path })
         for entry in entries where entry.sessionIdentifier == session.identifier {
             switch entry.kind {
+            case .videoPublication:
+                entry.apply(to: &merged)
+            case .queueEdit:
+                let revision = merged.queueRevision
+                entry.apply(to: &merged)
+                if revision != merged.queueRevision {
+                    pendingPaths = Set(merged.remainingInputs.map { $0.standardizedFileURL.path })
+                }
             case .completed:
-                guard let input = entry.input,
-                      let output = entry.output,
-                      pendingPaths.contains(input.standardizedFileURL.path) else { continue }
-                merged.markCompleted(input: input, output: output)
+                guard let input = entry.input, let output = entry.output else { continue }
+                if pendingPaths.contains(input.standardizedFileURL.path) {
+                    merged.markCompleted(input: input, output: output)
+                }
+                merged.rememberHistory(entry.matchingHistory)
             case .workDirectory:
                 guard let directory = entry.directory else { continue }
                 merged.registerWorkDirectory(directory)
@@ -533,10 +723,11 @@ public final class ProcessingSessionStore: @unchecked Sendable {
         try DurableFileSystem.writeAtomically(
             encoder.encode(session),
             to: fileURL,
+            permissions: 0o600,
             temporaryPrefix: ".jgv-recovery-baseline-"
         )
         if FileManager.default.fileExists(atPath: journalFileURL.path) {
-            try FileManager.default.removeItem(at: journalFileURL)
+            guard unlink(journalFileURL.path) == 0 else { throw DurableFileSystem.posixError(errno) }
             try synchronizeDirectory(at: parent)
         }
     }
@@ -549,6 +740,35 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     /// remain visible as corruption instead of silently losing state.
     public func append(_ changes: [ProcessingSessionChange], to sessionIdentifier: UUID) throws {
         guard !changes.isEmpty else { return }
+        try appendEntries(changes.map { ProcessingSessionJournalEntry(sessionIdentifier: sessionIdentifier, change: $0) },
+                          to: sessionIdentifier)
+    }
+
+    func appendEdit(_ edit: QueueEdit, revision: UInt64, to id: UUID) throws {
+        try appendEntries([ProcessingSessionJournalEntry(sessionIdentifier: id, edit: edit, revision: revision)], to: id)
+    }
+
+    func appendCompletion(_ change: ProcessingSessionChange, history: ProcessingHistoryEntry, to id: UUID) throws {
+        var entry = ProcessingSessionJournalEntry(sessionIdentifier: id, change: change)
+        entry.history = history
+        try appendEntries([entry], to: id)
+    }
+
+    func appendVideoPublication(_ intent: VideoPublicationIntent, to id: UUID) throws {
+        try appendEntries([ProcessingSessionJournalEntry(sessionIdentifier: id, videoIntent: intent)], to: id)
+    }
+
+    /// Explicitly clearing history must also prevent a later relaunch from
+    /// importing those same journal entries again. Keep recovery itself intact.
+    public func clearPendingHistory() throws {
+        try withExclusiveAccess {
+            guard var session = try loadUnlocked(), !session.pendingHistory.isEmpty else { return }
+            session.clearPendingHistory()
+            try saveUnlocked(session)
+        }
+    }
+
+    private func appendEntries(_ entries: [ProcessingSessionJournalEntry], to sessionIdentifier: UUID) throws {
         try withExclusiveAccess {
             guard let actual = try baselineIdentifierUnlocked() else {
                 throw CocoaError(.fileNoSuchFile)
@@ -559,30 +779,25 @@ public final class ProcessingSessionStore: @unchecked Sendable {
                     actual: actual
                 )
             }
-            try appendUnlocked(changes, to: sessionIdentifier)
+            try appendUnlocked(entries)
         }
     }
 
-    private func appendUnlocked(
-        _ changes: [ProcessingSessionChange],
-        to sessionIdentifier: UUID
-    ) throws {
+    private func appendUnlocked(_ entries: [ProcessingSessionJournalEntry]) throws {
         let parent = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         var data = Data()
-        for change in changes {
-            data.append(try encoder.encode(ProcessingSessionJournalEntry(
-                sessionIdentifier: sessionIdentifier,
-                change: change
-            )))
+        for entry in entries {
+            data.append(try encoder.encode(entry))
             data.append(0x0A)
         }
 
         let createdJournal = !FileManager.default.fileExists(atPath: journalFileURL.path)
         if createdJournal {
-            guard FileManager.default.createFile(atPath: journalFileURL.path, contents: nil) else {
+            guard FileManager.default.createFile(atPath: journalFileURL.path, contents: nil,
+                                                 attributes: [.posixPermissions: 0o600]) else {
                 throw CocoaError(.fileWriteUnknown)
             }
         }
@@ -610,16 +825,24 @@ public final class ProcessingSessionStore: @unchecked Sendable {
                 }
             }
         }
-        try handle.write(contentsOf: data)
-        try DurableFileSystem.synchronize(
-            descriptor: handle.fileDescriptor,
-            path: journalFileURL.path,
-            level: .full
-        )
-        // Appending never changes the parent's entries; only a journal created
-        // by this call needs its directory entry made durable.
-        if createdJournal {
-            try synchronizeDirectory(at: parent)
+        let offset = try handle.offset()
+        do {
+            try handle.write(contentsOf: data)
+            try DurableFileSystem.synchronize(
+                descriptor: handle.fileDescriptor,
+                path: journalFileURL.path,
+                level: .full
+            )
+            if createdJournal { try synchronizeDirectory(at: parent) }
+        } catch {
+            // A failed sync can still leave a complete, readable edit. Never
+            // replay that rejected revision in place of the user's next edit.
+            // Published output checkpoints instead use the snapshot repair path.
+            if entries.first?.kind == .queueEdit {
+                try handle.truncate(atOffset: offset)
+                try handle.synchronize()
+            }
+            throw error
         }
     }
 
@@ -710,13 +933,13 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     /// cleared. Parents are compared both as recorded and with symlinks in
     /// existing ancestors resolved, because grouped image jobs create their
     /// work directory under the resolved output folder.
-    private func cleanupWorkDirectories(in sessions: [PendingProcessingSession], preservingVideoCheckpoints: Bool = false) -> [URL] {
+    private func cleanupWorkDirectories(in sessions: [PendingProcessingSession], preservingVideoCheckpoints: Bool = false,
+                                        videoCachesOnly: Bool = false) -> [URL] {
         var allowedParents = Set<String>()
         for session in sessions {
             let outputParents = [session.options.outputDirectory].compactMap { $0 }
                 + session.remainingInputs.map {
-                    session.options.outputDirectory ?? $0.deletingLastPathComponent()
-                        .appendingPathComponent("JiGuang Vision Output", isDirectory: true)
+                    session.options.outputNaming.outputDirectory(for: $0, override: session.options.outputDirectory)
                 }
                 + session.completedOutputs.map { $0.deletingLastPathComponent() }
             for parent in outputParents {
@@ -725,9 +948,11 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             }
         }
 
-        let preservedInputs: Set<String> = preservingVideoCheckpoints
-            ? Set(sessions.flatMap { $0.remainingInputs.map { $0.standardizedFileURL.path } })
-            : []
+        let remaining = Set(sessions.flatMap { $0.remainingInputs.map(\.standardizedFileURL.path) })
+        let published = Set(sessions.flatMap {
+            ($0.completedOutputs + $0.publishedVideoRanges.map(\.output)).map(\.standardizedFileURL.path)
+        })
+        let recordedVideoRoots = Set(sessions.last?.workDirectories.map(\.standardizedFileURL.path) ?? [])
         let manager = FileManager.default
         var failures: [URL] = []
         var visited = Set<String>()
@@ -741,16 +966,8 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             guard isKnownKind,
                   allowedParents.contains(parent.path)
                     || allowedParents.contains(canonicalDirectoryURL(parent).path) else { continue }
-            if preservingVideoCheckpoints, name.hasPrefix(".jgv-video-") {
-                let checkpointURL = VideoSegmentCheckpointStore.fileURL(in: normalized)
-                if let data = try? Data(contentsOf: checkpointURL),
-                   let checkpoint = try? JSONDecoder().decode(VideoSegmentCheckpoint.self, from: data),
-                   preservedInputs.contains(checkpoint.signature.input.path) {
-                    continue
-                }
-                // Old or malformed video folders have no resumable proof and
-                // fall through to the normal deletion path.
-            }
+            let video = name.hasPrefix(".jgv-video-")
+            if name.hasPrefix(".slv-video-") || (!video && (videoCachesOnly || sessions.first?.mode.expectsImages == false)) { continue }
             do {
                 _ = try manager.attributesOfItem(atPath: normalized.path)
             } catch {
@@ -761,6 +978,36 @@ public final class ProcessingSessionStore: @unchecked Sendable {
                 continue
             }
             do {
+                if video {
+                    guard let session = sessions.last, !session.mode.expectsImages,
+                          recordedVideoRoots.contains(normalized.path), VideoWorkDirectory.isRoot(normalized),
+                          !published.contains(where: { $0 == normalized.path || $0.hasPrefix(normalized.path + "/") }) else { continue }
+                    let owner = VideoWorkDirectory.owner(normalized)
+                    let input: String
+                    if let owner {
+                        guard owner.session == session.identifier,
+                              VideoWorkDirectory.markedInput(normalized) == owner.input else { continue }
+                        input = owner.input
+                    } else {
+                        guard let path = VideoWorkDirectory.legacyInput(normalized), remaining.contains(path) else { continue }
+                        input = path
+                    }
+                    let expected = session.options.outputNaming.outputDirectory(for: URL(fileURLWithPath: input),
+                                                                               override: session.options.outputDirectory)
+                    guard expected.standardizedFileURL.path == parent.path else { continue }
+                    if videoCachesOnly && (owner?.ledger == true || !remaining.contains(input)) { continue }
+                    let lock = try VideoWorkDirectory.acquire(normalized)
+                    defer { lock.release() }
+                    guard VideoWorkDirectory.owner(normalized) == owner,
+                          VideoWorkDirectory.markedInput(normalized) == input else { throw CocoaError(.fileReadNoPermission) }
+                    if preservingVideoCheckpoints, remaining.contains(input),
+                       owner?.ledger == true || VideoWorkDirectory.regular(VideoSegmentCheckpointStore.fileURL(in: normalized)) {
+                        try VideoWorkDirectory.safeContents(normalized)
+                        continue
+                    }
+                    try VideoWorkDirectory.removeLocked(normalized)
+                    continue
+                }
                 try manager.removeItem(at: normalized)
             } catch {
                 if Self.isConfirmedMissingFileError(error) { continue }
@@ -768,6 +1015,20 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             }
         }
         return failures
+    }
+
+    /// Explicit cache cleanup leaves the queue, publication receipts, preset
+    /// locks and all finished outputs intact. Never widen the on-disk scope
+    /// from a stale card or accept a different owner's request.
+    public func clearVideoCaches(for session: PendingProcessingSession) throws -> [URL] {
+        try withExclusiveAccess {
+            guard !session.mode.expectsImages, let stored = session.refreshed(from: try loadUnlocked()),
+                  stored.publishedVideoRanges == session.publishedVideoRanges else { throw ProcessingSessionStoreError.queueChanged }
+            let mounted = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: []) ?? []
+            let missing = Self.unmountedVolumeRoots(for: stored, mountedVolumeURLs: mounted)
+            guard missing.isEmpty else { throw ProcessingSessionStoreError.unmountedVolumes(missing.map(\.path)) }
+            return cleanupWorkDirectories(in: [stored], videoCachesOnly: true)
+        }
     }
 
     /// The caller's session plus the durable record with the same identity
@@ -867,7 +1128,18 @@ public final class ProcessingSessionStore: @unchecked Sendable {
                     actual: actual
                 )
             }
-            let scopes = cleanupScopesUnlocked(for: session)
+            // A prepared card may omit confirmed-missing files. It may not
+            // undo a later edit or replay a job that has since committed.
+            guard let recorded = session.refreshed(from: try loadUnlocked()),
+                  recorded.publishedVideoRanges == session.publishedVideoRanges else {
+                throw ProcessingSessionStoreError.queueChanged
+            }
+            let expected = session.remainingInputs.map(\.standardizedFileURL)
+            let paths = Set(expected)
+            guard recorded.remainingInputs.map(\.standardizedFileURL).filter(paths.contains) == expected else {
+                throw ProcessingSessionStoreError.queueChanged
+            }
+            let scopes = [session, recorded]
             let mountedVolumes = mountedVolumeURLs ?? FileManager.default.mountedVolumeURLs(
                 includingResourceValuesForKeys: nil,
                 options: []
@@ -1140,6 +1412,7 @@ public enum AtomicOutputCommitter {
         stagedOutput: URL,
         preferredDestination: URL,
         beforeCommit: () throws -> Void = {},
+        beforeRename: (URL) throws -> Void = { _ in },
         afterCommit: (URL) throws -> Void = { _ in },
         directorySynchronizer: ((URL) throws -> Void)? = nil
     ) throws -> URL {
@@ -1179,6 +1452,7 @@ public enum AtomicOutputCommitter {
             }
             // This is the final cancellable boundary. The potentially long
             // staged-file fsync has completed, but no destination exists yet.
+            try beforeRename(destination)
             try beforeCommit()
             if try renameExclusively(stagedOutput, to: destination) {
                 // Once rename succeeds the output is committed. Persist the

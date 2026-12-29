@@ -11,6 +11,11 @@ struct ImageResult: Identifiable, Sendable {
     let completedAt: Date
     let sourceSize: ComparisonPixelSize?
     let outputSize: ComparisonPixelSize?
+    var reviewModelTitle: String = ""
+
+    var reviewLabel: String {
+        [output.lastPathComponent, reviewModelTitle].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
 
     var dimensions: String {
         outputSize.map { "\($0.width)×\($0.height)" } ?? "尺寸未知"

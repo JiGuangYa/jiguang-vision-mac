@@ -64,7 +64,18 @@ public struct VideoRange: Codable, Sendable, Equatable, Hashable {
     }
 
     public func displayString() -> String {
-        "\(Self.display(start))–\(end.map(Self.display) ?? "片尾")"
+        "\(Self.marker(start))–\(end.map(Self.marker) ?? "片尾")"
+    }
+
+    /// Preserve typed sub-millisecond marks in filenames and history. Other
+    /// player clocks continue to use the compact millisecond representation.
+    package static func marker(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0, seconds <= maximumSeconds else { return display(seconds) }
+        let micros = Int((seconds * 1_000_000).rounded())
+        guard !micros.isMultiple(of: 1_000) else { return display(seconds) }
+        var fraction = String(format: "%06d", micros % 1_000_000)
+        while fraction.last == "0" { fraction.removeLast() }
+        return display(Double(micros / 1_000_000)) + "." + fraction
     }
 
     /// `mm:ss`, with hours and milliseconds only when there are any. The
@@ -82,24 +93,53 @@ public struct VideoRangeSelection: Codable, Sendable, Equatable, Hashable {
     public let input: URL
     public let range: VideoRange
 
-    public init(input: URL, range: VideoRange) {
+    // Keep the original single-range coding keys intact. The 128-entry
+    // history remains per source, so eviction can never split a selection.
+    private let additionalRanges: [VideoRange]?
+    public var ranges: [VideoRange] { [range] + (additionalRanges ?? []) }
+    public static let maximumCount = 32
+
+    public init(input: URL, range: VideoRange, additionalRanges: [VideoRange] = []) {
         self.input = input.standardizedFileURL
         self.range = range
+        self.additionalRanges = additionalRanges.isEmpty ? nil : additionalRanges
+    }
+
+    public static func issue(_ ranges: [VideoRange], duration: Double = .infinity) -> String? {
+        guard ranges.count <= maximumCount else { return "每个视频最多标记 \(maximumCount) 个区间" }
+        for (index, range) in ranges.enumerated() {
+            if let reason = range.issue(forDuration: duration) { return "区间 \(index + 1) 的\(reason)" }
+            guard range.start <= VideoRange.maximumSeconds, (range.end ?? 0) <= VideoRange.maximumSeconds else {
+                return "区间 \(index + 1) 的时间超出可处理范围"
+            }
+            if index > 0, range.start < (ranges[index - 1].end ?? .infinity) {
+                return "请按时间顺序标记处理范围，区间 \(index + 1) 不得与前一区间重叠"
+            }
+        }
+        return nil
     }
 }
 
 extension ProcessingOptions {
     /// Ranges are kept per file; the oldest go first when there are more.
-    static let maximumVideoRangeSelections = 128
+    package static let maximumVideoRangeSelections = 128
 
     public func videoRange(for input: URL) -> VideoRange? {
         videoRangeSelections.last { $0.input.standardizedFileURL == input.standardizedFileURL }?.range
     }
 
+    public func videoRanges(for input: URL) -> [VideoRange] {
+        videoRangeSelections.last { $0.input.standardizedFileURL == input.standardizedFileURL }?.ranges ?? []
+    }
+
     public mutating func setVideoRange(_ range: VideoRange?, for input: URL) {
+        setVideoRanges(range.map { [$0] } ?? [], for: input)
+    }
+
+    public mutating func setVideoRanges(_ ranges: [VideoRange], for input: URL) {
         videoRangeSelections.removeAll { $0.input.standardizedFileURL == input.standardizedFileURL }
-        if let range, !range.isWholeVideo {
-            videoRangeSelections.append(VideoRangeSelection(input: input, range: range))
+        if let first = ranges.first, !first.isWholeVideo || ranges.count > 1 {
+            videoRangeSelections.append(VideoRangeSelection(input: input, range: first, additionalRanges: Array(ranges.dropFirst())))
         }
         videoRangeSelections = videoRangeSelections.suffix(Self.maximumVideoRangeSelections)
     }
@@ -131,16 +171,34 @@ package struct VideoRangeWindow: Sendable, Equatable {
 }
 
 extension VideoRange {
+    static func frameCount(in probe: MediaProbe) throws -> Int {
+        guard MediaProcessor.videoFrameRateRange.contains(probe.fps),
+              let count = Int(exactly: MediaProcessor.videoSourceFrameEstimate(for: probe).rounded()),
+              (0...MediaProcessor.videoFrameCountRange.upperBound).contains(count) else {
+            throw ProcessorError.invalidMedia("视频帧率或总帧数超出可处理范围")
+        }
+        return max(1, count)
+    }
+
+    /// A millisecond typed from the display should select the original
+    /// picture. Finer CLI times must keep their precision, including the
+    /// difference between a boundary and a point just after that boundary.
+    static func firstFrame(at seconds: Double, fps: Double, total: Int) -> Int {
+        let scaled = min(Double(total), max(0, seconds * fps))
+        let nearest = scaled.rounded()
+        if abs(nearest - scaled) <= max(scaled.ulp, nearest.ulp) * 2 { return Int(nearest) }
+        let milliseconds = seconds * 1000
+        if fps < 1000, abs(milliseconds - milliseconds.rounded()) <= milliseconds.ulp * 2,
+           (nearest / fps * 1000).rounded() == milliseconds.rounded() { return Int(nearest) }
+        return Int(scaled.rounded(.up))
+    }
+
     /// `nil` when the range covers every picture, which is then an ordinary
     /// run on the whole file.
     package func window(in probe: MediaProbe) throws -> VideoRangeWindow? {
         if let issue = issue(forDuration: probe.duration) { throw ProcessorError.invalidOptions(issue) }
-        let total = max(1, Int(MediaProcessor.videoSourceFrameEstimate(for: probe).rounded()))
-        // Times are shown and typed in milliseconds, so a picture at
-        // 41.666667 s must still belong to a range that starts at 41.667.
-        func frame(at seconds: Double) -> Int {
-            Int(min(Double(total), max(0, ((seconds - 0.0006) * probe.fps).rounded(.up))))
-        }
+        let total = try Self.frameCount(in: probe)
+        func frame(at seconds: Double) -> Int { Self.firstFrame(at: seconds, fps: probe.fps, total: total) }
         let first = frame(at: start), last = end.map(frame(at:)) ?? total
         guard first < last else {
             throw ProcessorError.invalidOptions("处理范围 \(displayString()) 内没有画面，请把范围设长一些")

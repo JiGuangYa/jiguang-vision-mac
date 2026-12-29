@@ -14,7 +14,11 @@ struct InspectorQuality: InspectorSection {
     let seed: Int
     let alignment: GenerativeColorAlignment
     let strength: Double
+    let photo: PhotoAdjustments
+    let lockedPhoto: ProcessingOptions?
     let protectText: Bool
+    let protectFaces: Bool
+    let featherRadius: Int
     let selections: [ImageProtectionSelection]
     let canEdit: Bool
     let files: [URL]
@@ -23,17 +27,39 @@ struct InspectorQuality: InspectorSection {
 
     var body: some View {
         Section {
+            if let lockedPhoto {
+                Text("当前素材已锁定预设。下方设置用于未锁定素材，尺寸和文件名预览按当前素材的锁定参数显示。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if lockedPhoto.photoAdjustments.isActive {
+                    Text(lockedPhoto.photoAdjustments.summary).font(.caption)
+                }
+                if generative, let size = pixelSize, size.width > 0, size.height > 0 {
+                    let plan = ImageTargetPlan.plan(sourceWidth: Int(size.width), sourceHeight: Int(size.height),
+                        sizing: lockedPhoto.imageOutputSizing, scale: lockedPhoto.imageEngine == .generative ? 4 : lockedPhoto.scale,
+                        crop: lockedPhoto.photoAdjustments.crop)
+                    Text("当前素材结果：\(plan.pixelSizeText)").font(.caption).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("settings.photo.dimensions")
+                }
+            }
             if faithfulImage {
                 photoFidelityRows.disabled(sizing != .scale)
                 if sizing != .scale {
-                    Text("适配显示器暂不能与低 AI 感预设或文字保护同时使用")
+                    Text("按倍率输出时可使用低 AI 感预设和区域保护")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                PhotoAdjustmentRows(photo: actions.options.photoAdjustments, sizing: sizing, strength: strength)
                 DisplaySizingRows(model: model, displayCatalog: actions.displayCatalog,
                                   sizing: sizing, scale: scale, pixelSize: pixelSize,
+                                  crop: photo.crop, lockedPhoto: lockedPhoto,
                                   hasFidelity: model.options.hasDisplaySizingConflict(for: files))
             }
             if generative {
+                if photo.isActive {
+                    Button("关闭照片调整和裁切以使用生成式重绘") {
+                        model.options.photoAdjustments = PhotoAdjustments()
+                    }
+                    .accessibilityIdentifier("settings.photo.disableForGenerative")
+                }
                 LabeledContent("放大倍率") {
                     Label("4x · VOSR 固定", systemImage: "lock.fill")
                         .foregroundStyle(.secondary)
@@ -81,7 +107,7 @@ struct InspectorQuality: InspectorSection {
             Text("质量")
         } footer: {
             if faithfulImage {
-                Text("局部模型对比显示原始模型结果，不含此处的融合和文字保护。")
+                Text("局部模型对比在保留画面内取样，应用当前照片调整和区域保护。")
             }
         }
     }
@@ -116,9 +142,23 @@ struct InspectorQuality: InspectorSection {
         .help("检测文字位置并保留原图插值，不使用识别结果重画文字。模糊小字可能漏检。")
         .accessibilityLabel("自动保护文字")
         .accessibilityIdentifier("settings.protectImageText")
+        Toggle(isOn: actions.options.protectImageFaces) {
+            Text("自动保护人脸")
+            Text("在本机查找人脸并保留原图插值。侧脸或遮挡处可手动补框。")
+        }
+        .accessibilityLabel("自动保护人脸")
+        .accessibilityIdentifier("settings.protectImageFaces")
+        Stepper("保护区羽化 \(featherRadius) 像素", value: actions.options.imageProtectionFeatherRadius,
+                in: PhotoFidelityProcessor.featherRange)
+            .help("在保护框外侧平滑过渡，按输出像素计算。0 表示硬边。")
+            .accessibilityLabel("保护区外侧羽化半径")
+            .accessibilityValue("\(featherRadius) 个输出像素")
+            .accessibilityIdentifier("settings.protectionFeather")
         HStack {
             Button("框选保护区域…", action: actions.openImageProtectionEditor)
-                .disabled(!canEdit || input == nil)
+                .disabled(!canEdit || input == nil || lockedPhoto.map {
+                    $0.imageOutputSizing != .scale || $0.imageEngine != .faithful
+                } == true)
                 .accessibilityIdentifier("settings.editImageProtection")
             Spacer()
             if let input,
@@ -138,6 +178,8 @@ private struct DisplaySizingRows: View {
     let sizing: ImageOutputSizing
     let scale: Int
     let pixelSize: CGSize?
+    let crop: PhotoCrop
+    let lockedPhoto: ProcessingOptions?
     let hasFidelity: Bool
     @State private var targetPixelsDraft = ""
     @State private var targetPixelsError: String?
@@ -178,7 +220,7 @@ private struct DisplaySizingRows: View {
         )
         Picker("输出尺寸", selection: kind) {
             Text("按倍率").tag("scale")
-            Text("适配显示器").tag("display").disabled(hasFidelity)
+            Text("适配显示器").tag("display").disabled(hasFidelity || crop.isActive)
             Text("长边像素").tag("longEdge").disabled(hasFidelity)
             Text("短边像素").tag("shortEdge").disabled(hasFidelity)
             Text("宽度像素").tag("width").disabled(hasFidelity)
@@ -186,7 +228,7 @@ private struct DisplaySizingRows: View {
         }
         .accessibilityIdentifier("settings.imageOutputSizing")
         if hasFidelity {
-            Text("当前低 AI 感或文字保护设置与指定尺寸冲突，请先切换到按倍率并调整。")
+            Text("使用指定尺寸前，请恢复 100% AI 强度并关闭文字、人脸和手动区域保护。")
                 .font(.caption).foregroundStyle(.secondary)
         }
         if case .display(let target, _) = model.options.imageOutputSizing {
@@ -227,14 +269,32 @@ private struct DisplaySizingRows: View {
             }
         }
         if let size = pixelSize, size.width > 0, size.height > 0 {
-            let plan = ImageTargetPlan.plan(sourceWidth: Int(size.width), sourceHeight: Int(size.height), sizing: sizing, scale: scale)
-            Text("当前素材结果：\(plan.pixelSizeText)").font(.caption).foregroundStyle(.secondary)
-            if plan.requestedScale == nil, model.options.imageOutputSizing != .scale {
+            let effective = lockedPhoto?.imageOutputSizing ?? sizing
+            let plan = ImageTargetPlan.plan(sourceWidth: Int(size.width), sourceHeight: Int(size.height),
+                                            sizing: effective, scale: lockedPhoto?.imageEngine == .generative ? 4 : lockedPhoto?.scale ?? scale,
+                                            crop: lockedPhoto?.photoAdjustments.crop ?? crop)
+            if let region = plan.sourceCrop {
+                Text("保留范围从左上 \(region.x), \(region.y) 开始，宽 \(region.width) 高 \(region.height) 像素。")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("settings.photo.retained")
+            }
+            if plan.finalWidth > 0 {
+                Text("当前素材结果：\(plan.pixelSizeText)").font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("settings.photo.dimensions")
+            }
+            if plan.requestedScale == nil, effective != .scale, !plan.outputLimitExceeded {
                 Text("原图已覆盖目标尺寸，将直接缩放、不经过 AI").font(.caption).foregroundStyle(.secondary)
             }
-            if plan.outputLimitExceeded {
+            if plan.finalWidth == 0 {
+                Text("原图太小，无法保留所选画幅，请改用自由裁切。").font(.caption).foregroundStyle(.red)
+            } else if plan.outputLimitExceeded {
                 Text("目标尺寸超出限制（\(ImageTargetPlan.outputLimitText)），这张图片会处理失败。")
                     .font(.caption).foregroundStyle(.red)
+            } else if let issue = (lockedPhoto ?? model.options).photoAdjustments.sizeIssue(
+                width: Int(size.width), height: Int(size.height), plan: plan
+            ) {
+                Text(issue).font(.caption).foregroundStyle(.red)
+                    .accessibilityIdentifier("settings.photo.sizeIssue")
             } else if plan.exceedsModel {
                 Text("目标超过 4×，AI 放大 4× 后继续用 Lanczos 放大").font(.caption).foregroundStyle(.secondary)
             }
@@ -266,6 +326,8 @@ struct InspectorImageOutput: InspectorSection {
     let actions: InspectorActions
     let format: ImageOutputFormat
     let quality: ImageOutputQuality
+    let compression: ImageCompression
+    let sizePresentation: ImageSizePresentation
     let colorSpace: ImageColorSpace
     let preserveMetadata: Bool
     let preserveLocation: Bool
@@ -277,11 +339,12 @@ struct InspectorImageOutput: InspectorSection {
     let selections: [ImageProtectionSelection]
 
     var body: some View {
+        let bindings = ImageOutputBindings(options: actions.options)
         Section("图片输出") {
-            Picker("输出格式", selection: actions.options.imageOutputFormat) {
+            Picker("输出格式", selection: bindings.format) {
                 ForEach(ImageOutputFormat.allCases) { format in
                     Text(format.title).tag(format)
-                        .disabled([.avif, .jpegXL, .tiff].contains(format) && !format.isAvailable)
+                        .disabled(!format.isAvailable)
                 }
             }
             .accessibilityIdentifier("settings.imageOutputFormat")
@@ -293,11 +356,11 @@ struct InspectorImageOutput: InspectorSection {
                 Text("JPEG XL 需要 macOS 14 或更新版本，请改选 HEIC 或 PNG")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if format.isLossy {
-                Picker("输出质量", selection: actions.options.imageOutputQuality) {
-                    ForEach(ImageOutputQuality.allCases) { Text($0.title).tag($0) }
-                }
-                .accessibilityIdentifier("settings.imageOutputQuality")
+            ImageQualityControls(bindings: bindings, format: format, quality: quality, compression: compression)
+            sizePresentation.row
+            if format == .jpegXL && preserveMetadata {
+                Text("JPEG XL 暂不写入拍摄信息，需要保留时请改选其他格式。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             if format == .jpeg {
                 Text("含透明像素的图片会自动改存 PNG")
@@ -335,6 +398,16 @@ struct InspectorImageOutput: InspectorSection {
         }
         .accessibilityLabel("动图格式")
         .accessibilityIdentifier("settings.animatedImageFormat")
+        if animationFormat == .webp || (animationFormat == nil && animations.values.contains { $0.format == .webp }) {
+            Picker("WebP 动图质量", selection: actions.options.imageOutputQuality) {
+                ForEach(ImageOutputQuality.allCases) { quality in
+                    Text(quality == .maximum ? "最高（无损）" : quality.title).tag(quality)
+                }
+            }
+            .accessibilityIdentifier("settings.animatedWebPQuality")
+        }
+        Text("质量滑块、无损开关和 TIFF 压缩只用于静态图片。")
+            .font(.caption).foregroundStyle(.secondary)
         if animationFormat == .gif, animations.values.contains(where: { $0.format != .gif }) {
             Text("GIF 每帧最多 256 色，半透明像素会变成全透明或不透明")
                 .font(.caption).foregroundStyle(.secondary)

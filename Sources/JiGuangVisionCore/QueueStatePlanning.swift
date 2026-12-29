@@ -1,14 +1,17 @@
 import Foundation
 
-public struct MediaQueueState: Sendable {
+public struct MediaQueueState: Sendable, Codable, Equatable {
     public let files: [URL]
     public let folderDiscoveredInputPaths: Set<String>
     public let browsingURL: URL?
+    public let locks: QueuePresetLocks
 
-    public init(files: [URL] = [], folderDiscoveredInputPaths: Set<String> = [], browsingURL: URL? = nil) {
+    public init(files: [URL] = [], folderDiscoveredInputPaths: Set<String> = [], browsingURL: URL? = nil,
+                locks: QueuePresetLocks = QueuePresetLocks()) {
         self.files = files
         self.folderDiscoveredInputPaths = folderDiscoveredInputPaths
         self.browsingURL = browsingURL
+        self.locks = locks
     }
 
     public func supported(in mode: TaskMode) -> Self {
@@ -26,7 +29,8 @@ public struct MediaQueueState: Sendable {
         return Self(
             files: files,
             folderDiscoveredInputPaths: folderDiscoveredInputPaths.intersection(paths),
-            browsingURL: browsingURL.flatMap { files.contains($0) ? $0 : nil } ?? files.first
+            browsingURL: browsingURL.flatMap { files.contains($0) ? $0 : nil } ?? files.first,
+            locks: locks.keeping(files)
         )
     }
 
@@ -45,6 +49,27 @@ public struct ParkedMediaQueues: Sendable {
     public init() {}
 
     public var files: [URL] { images.files + videos.files }
+
+    /// Route the other media family to its own queue. An explicit drop
+    /// upgrades a file previously found by a folder scan.
+    @discardableResult
+    public mutating func park(_ urls: [URL], fromFolder: Bool, whileProcessing mode: TaskMode) -> Int {
+        let target: TaskMode = mode.expectsImages ? .videoUpscale : .imageUpscale
+        let queue = mode.expectsImages ? videos : images
+        var seen = Set(queue.files.map(\.standardizedFileURL))
+        var discovered = queue.folderDiscoveredInputPaths
+        var added: [URL] = []
+        for url in urls.map(\.standardizedFileURL) where SupportedMedia.accepts(url, for: target) {
+            if !fromFolder { discovered.remove(url.path) }
+            guard seen.insert(url).inserted else { continue }
+            if fromFolder { discovered.insert(url.path) }
+            added.append(url)
+        }
+        let updated = MediaQueueState(files: queue.files + added, folderDiscoveredInputPaths: discovered,
+                                      browsingURL: queue.browsingURL ?? added.first, locks: queue.locks)
+        if mode.expectsImages { videos = updated } else { images = updated }
+        return added.count
+    }
 
     public mutating func swap(outgoing: MediaQueueState, from mode: TaskMode) -> MediaQueueState {
         // Move the incoming queue out of its slot. A stale parked copy would
@@ -70,9 +95,9 @@ public struct ParkedMediaQueues: Sendable {
     }
 }
 
-public struct FailedRetryPlan: Sendable {
-    private let queue: MediaQueueState
-    public let inputs: [URL]
+public struct FailedRetryPlan: Sendable, Codable, Equatable {
+    private var queue: MediaQueueState
+    public private(set) var inputs: [URL]
 
     public init?(queue: MediaQueueState, failures: [BatchProcessingFailure], mode: TaskMode) {
         guard let retryInputs = BatchProcessingFailure.retryableInputs(failures, for: mode) else { return nil }
@@ -84,19 +109,54 @@ public struct FailedRetryPlan: Sendable {
 
     public var coversQueue: Bool { inputs.count == queue.files.count }
 
+    /// A running retry only exposes its own waiting rows. Mirror those edits
+    /// in their slots in the full queue, leaving deferred rows in place.
+    mutating func apply(_ edit: QueueEdit) {
+        var files = queue.files
+        var locks = queue.locks
+        switch edit {
+        case .append(let added):
+            files += added
+            inputs += added
+        case .remove(let removed):
+            let paths = Set(removed.map(\.standardizedFileURL))
+            files.removeAll { paths.contains($0.standardizedFileURL) }
+            inputs.removeAll { paths.contains($0.standardizedFileURL) }
+            locks.assign(nil, to: removed)
+        case .order(let order):
+            let paths = Set(order.map(\.standardizedFileURL))
+            func reordering(_ source: [URL]) -> [URL] {
+                var iterator = order.makeIterator()
+                return source.map { paths.contains($0.standardizedFileURL) ? iterator.next() ?? $0 : $0 }
+            }
+            files = reordering(files)
+            inputs = reordering(inputs)
+        case .assign(let preset, let items):
+            locks.assign(preset, to: items)
+        }
+        queue = MediaQueueState(files: files,
+            folderDiscoveredInputPaths: queue.folderDiscoveredInputPaths.intersection(files.map { $0.standardizedFileURL.path }),
+            browsingURL: queue.browsingURL.flatMap { files.contains($0) ? $0 : nil } ?? files.first, locks: locks)
+    }
+
     /// Only the retry inputs belong to the run and its recovery record.
     /// Keep the other files in their original positions even after a pause.
     public func remainingQueue(after failures: [BatchProcessingFailure]) -> MediaQueueState {
         var finished = Set(inputs.map { $0.standardizedFileURL.path })
         finished.subtract(failures.map { $0.input.standardizedFileURL.path })
-        return queue.keeping(queue.files.filter { !finished.contains($0.standardizedFileURL.path) })
+        let kept = queue.keeping(queue.files.filter { !finished.contains($0.standardizedFileURL.path) })
+        // Inputs appended to the running retry may themselves have failed.
+        let known = Set(queue.files.map(\.standardizedFileURL))
+        let appended = failures.map(\.input).filter { !known.contains($0.standardizedFileURL) }
+        return MediaQueueState(files: kept.files + appended, folderDiscoveredInputPaths: kept.folderDiscoveredInputPaths,
+                               browsingURL: kept.browsingURL ?? appended.first, locks: kept.locks)
     }
 }
 
 extension ProcessingOptions {
     /// Callers without an input list still validate the entire recipe.
     public func hasDisplaySizingConflict(for inputs: [URL]?) -> Bool {
-        if imageAIStrength != 1 || protectImageText { return true }
+        if imageAIStrength != 1 || protectImageText || protectImageFaces { return true }
         let protected = Set(imageProtectionSelections.compactMap {
             $0.rectangles.isEmpty ? nil : $0.input.standardizedFileURL
         })
@@ -133,7 +193,9 @@ public enum RecoveryCardAction: Sendable {
 extension PendingProcessingSession {
     public func refreshed(from session: Self?) -> Self? {
         guard let session, session.identifier == identifier,
-              session.mode == mode, session.options == options else { return nil }
+              session.mode == mode, session.options == options,
+              session.queueRevision == queueRevision, session.retryPlan == retryPlan,
+              session.presetLocks.keeping(remainingInputs) == presetLocks.keeping(session.remainingInputs) else { return nil }
         return session
     }
 }

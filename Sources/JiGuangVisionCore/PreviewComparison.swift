@@ -13,6 +13,10 @@ public struct PreviewComparison: Identifiable, Sendable {
     public let leftModel: UpscaleModel
     public let rightModel: UpscaleModel
     public let workingDirectory: URL
+    public let video: ComparisonVideoRequest?
+    public let photoOutput: String
+    public var leftTitle: String { video?.left.title ?? leftModel.title }
+    public var rightTitle: String { video?.right.title ?? rightModel.title }
 
     public init(
         inputName: String,
@@ -22,7 +26,9 @@ public struct PreviewComparison: Identifiable, Sendable {
         rightURL: URL,
         leftModel: UpscaleModel,
         rightModel: UpscaleModel,
-        workingDirectory: URL
+        workingDirectory: URL,
+        video: ComparisonVideoRequest? = nil,
+        photoOutput: String = "4 倍局部"
     ) {
         self.inputName = inputName
         self.cropKind = cropKind
@@ -32,6 +38,8 @@ public struct PreviewComparison: Identifiable, Sendable {
         self.leftModel = leftModel
         self.rightModel = rightModel
         self.workingDirectory = workingDirectory
+        self.video = video
+        self.photoOutput = photoOutput
     }
 }
 
@@ -78,52 +86,61 @@ public enum PreviewComparisonGenerator {
         input: URL,
         family: VisualContentFamily,
         processor: MediaProcessor,
+        options: ProcessingOptions? = nil,
         parentDirectory: URL? = nil,
         progress: @escaping @Sendable (String) -> Void
     ) async throws -> PreviewComparison {
         let parent = parentDirectory ?? FileManager.default.temporaryDirectory
         let root = parent.appendingPathComponent("jgv-preview-\(UUID().uuidString)", isDirectory: true)
         do {
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
             progress("寻找人脸或画面主体")
-            let crop = try await Task.detached(priority: .userInitiated) {
-                try SmartPreviewCropper.makeCrop(from: input, in: root)
-            }.value
+            let crop = try await PhotoPreview.make(input: input, directory: root, processor: processor, options: options)
 
-            let models: (UpscaleModel, UpscaleModel) = family == .illustration
-                ? (.general, .animeDetailed)
-                : (.general, .fidelity)
+            let selected = options?.customModelName == nil ? options?.model ?? .general : .general
+            let alternative: UpscaleModel = family == .illustration ? .animeDetailed : .fidelity
+            let models = (selected, selected == alternative ? UpscaleModel.general : alternative)
             let leftDirectory = root.appendingPathComponent("left", isDirectory: true)
             let rightDirectory = root.appendingPathComponent("right", isDirectory: true)
             try FileManager.default.createDirectory(at: leftDirectory, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: rightDirectory, withIntermediateDirectories: true)
 
             progress("生成左侧：\(models.0.title)")
-            let left = try await processor.process(
-                inputs: [crop.url],
-                mode: .imageUpscale,
-                options: previewOptions(model: models.0, outputDirectory: leftDirectory)
-            ) { _ in }
+            try processor.checkCancellation()
+            let left = try await CameraRAW.withModelInput(crop.inferenceInput, fromCamera: CameraRAW.isCandidate(input)) {
+                try await processor.process(
+                    inputs: [crop.inferenceInput],
+                    mode: .imageUpscale,
+                    options: crop.options(model: models.0, directory: leftDirectory)
+                ) { _ in }
+            }
             guard let leftURL = left.first else { throw PreviewError.noOutput }
 
             progress("生成右侧：\(models.1.title)")
-            let right = try await processor.process(
-                inputs: [crop.url],
-                mode: .imageUpscale,
-                options: previewOptions(model: models.1, outputDirectory: rightDirectory)
-            ) { _ in }
+            try processor.checkCancellation()
+            let right = try await CameraRAW.withModelInput(crop.inferenceInput, fromCamera: CameraRAW.isCandidate(input)) {
+                try await processor.process(
+                    inputs: [crop.inferenceInput],
+                    mode: .imageUpscale,
+                    options: crop.options(model: models.1, directory: rightDirectory)
+                ) { _ in }
+            }
             guard let rightURL = right.first else { throw PreviewError.noOutput }
+            try crop.removeSnapshot()
+            try processor.checkCancellation()
 
             progress("局部对比已完成")
             return PreviewComparison(
                 inputName: input.lastPathComponent,
                 cropKind: crop.kind,
-                originalURL: crop.url,
+                originalURL: crop.original,
                 leftURL: leftURL,
                 rightURL: rightURL,
                 leftModel: models.0,
                 rightModel: models.1,
-                workingDirectory: root
+                workingDirectory: root,
+                photoOutput: crop.outputDescription
             )
         } catch {
             try? FileManager.default.removeItem(at: root)
@@ -131,15 +148,6 @@ public enum PreviewComparisonGenerator {
         }
     }
 
-    private static func previewOptions(model: UpscaleModel, outputDirectory: URL) -> ProcessingOptions {
-        ProcessingOptions(
-            scale: 4,
-            model: model,
-            tileSize: 0,
-            outputDirectory: outputDirectory,
-            useTTA: false
-        )
-    }
 }
 
 public enum EnginePreviewComparisonGenerator {
@@ -152,17 +160,18 @@ public enum EnginePreviewComparisonGenerator {
         seed: Int,
         colorAlignment: GenerativeColorAlignment,
         processor: MediaProcessor,
+        options: ProcessingOptions? = nil,
         parentDirectory: URL? = nil,
         progress: @escaping @Sendable (String) -> Void
     ) async throws -> EnginePreviewComparison {
         let parent = parentDirectory ?? FileManager.default.temporaryDirectory
         let root = parent.appendingPathComponent("jgv-engine-preview-\(UUID().uuidString)", isDirectory: true)
         do {
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
             progress("寻找人脸或画面主体")
-            let crop = try await Task.detached(priority: .userInitiated) {
-                try SmartPreviewCropper.makeCrop(from: input, in: root, targetSize: cropSize)
-            }.value
+            let crop = try await PhotoPreview.make(input: input, directory: root, processor: processor,
+                                                   options: options, limit: cropSize, engineComparison: true)
 
             let faithfulDirectory = root.appendingPathComponent("faithful", isDirectory: true)
             let generativeDirectory = root.appendingPathComponent("generative", isDirectory: true)
@@ -171,24 +180,21 @@ public enum EnginePreviewComparisonGenerator {
 
             let faithfulTitle = faithfulCustomModelName.map { "\($0)（自定义模型）" } ?? faithfulModel.title
             progress("生成忠实超分：\(faithfulTitle)")
-            let faithful = try await processor.process(
-                inputs: [crop.url],
-                mode: .imageUpscale,
-                options: ProcessingOptions(
-                    imageEngine: .faithful,
-                    scale: 4,
-                    model: faithfulModel,
-                    customModelName: faithfulCustomModelName,
-                    tileSize: 0,
-                    outputDirectory: faithfulDirectory,
-                    useTTA: false
-                )
-            ) { _ in }
+            try processor.checkCancellation()
+            let faithful = try await CameraRAW.withModelInput(crop.inferenceInput, fromCamera: CameraRAW.isCandidate(input)) {
+                try await processor.process(
+                    inputs: [crop.inferenceInput],
+                    mode: .imageUpscale,
+                    options: crop.options(model: faithfulModel, directory: faithfulDirectory, custom: faithfulCustomModelName)
+                ) { _ in }
+            }
             guard let faithfulURL = faithful.first else { throw PreviewError.noOutput }
+            try crop.removeSnapshot()
 
             progress("生成式重绘：种子 \(seed)")
+            try processor.checkCancellation()
             let generative = try await processor.process(
-                inputs: [crop.url],
+                inputs: [crop.original],
                 mode: .imageUpscale,
                 options: ProcessingOptions(
                     imageEngine: .generative,
@@ -202,12 +208,13 @@ public enum EnginePreviewComparisonGenerator {
                 progress("生成式重绘：\(update.detail)")
             }
             guard let generativeURL = generative.first else { throw PreviewError.noOutput }
+            try processor.checkCancellation()
 
             progress("双引擎局部对比已完成")
             return EnginePreviewComparison(
                 inputName: input.lastPathComponent,
                 cropKind: crop.kind,
-                originalURL: crop.url,
+                originalURL: crop.original,
                 faithfulURL: faithfulURL,
                 generativeURL: generativeURL,
                 faithfulModel: faithfulModel,
@@ -224,12 +231,17 @@ public enum EnginePreviewComparisonGenerator {
 }
 
 public enum SmartPreviewCropper {
-    public static func makeCrop(
-        from input: URL,
-        in directory: URL,
-        targetSize: Int = 320
-    ) throws -> (url: URL, kind: String) {
-        guard (64...512).contains(targetSize) else { throw PreviewError.invalidCropSize }
+    static func prepare(from input: URL, in directory: URL, targetSize: Int = 320) async throws -> (url: URL, kind: String) {
+        let worker = Task.detached(priority: .userInitiated) {
+            try makeCrop(from: input, in: directory, targetSize: targetSize)
+        }
+        return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+    }
+
+    private static func previewImage(at input: URL) throws -> CGImage {
+        if CameraRAW.isCandidate(input) {
+            return try CameraRAW.render(at: input, maximumPixelDimension: 2048).image
+        }
         guard let source = CGImageSourceCreateWithURL(input as CFURL, nil) else {
             throw PreviewError.cannotReadImage
         }
@@ -242,8 +254,19 @@ public enum SmartPreviewCropper {
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
             throw PreviewError.cannotReadImage
         }
+        return cgImage
+    }
 
+    public static func makeCrop(
+        from input: URL,
+        in directory: URL,
+        targetSize: Int = 320
+    ) throws -> (url: URL, kind: String) {
+        guard (64...512).contains(targetSize) else { throw PreviewError.invalidCropSize }
+        let cgImage = try previewImage(at: input)
+        try Task.checkCancellation()
         let focus = focusRegion(in: cgImage)
+        try Task.checkCancellation()
         let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
         // Vision coordinates are normalized independently on each axis. A square
         // there is not a pixel square in a landscape or portrait image.
@@ -255,6 +278,11 @@ public enum SmartPreviewCropper {
             imageSize: image.size,
             margin: focus.margin
         )
+        if CameraRAW.isCandidate(input) {
+            let output = directory.appendingPathComponent("preview-source.png")
+            try CameraRAW.writeCrop(cgImage, sourceRect: sourceRect, side: targetSize, to: output)
+            return (output, focus.kind)
+        }
         guard let bitmap = NSBitmapImageRep(
             bitmapDataPlanes: nil,
             pixelsWide: targetSize,
@@ -293,7 +321,7 @@ public enum SmartPreviewCropper {
         return (output, focus.kind)
     }
 
-    private static func focusRegion(in image: CGImage) -> (rect: CGRect, margin: CGFloat, kind: String) {
+    static func focusRegion(in image: CGImage) -> (rect: CGRect, margin: CGFloat, kind: String) {
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
         let faceRequest = VNDetectFaceRectanglesRequest()
         if (try? handler.perform([faceRequest])) != nil,

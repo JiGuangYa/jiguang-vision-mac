@@ -38,6 +38,7 @@ final class AppModel: ObservableObject {
             // A family change restores its own cursor and schedules one refresh.
             guard !isSwappingQueues else { return }
             reconcileBrowsingSelection(previousFiles: oldValue)
+            reconcileQueueSelection()
             refreshUpscaleEstimates()
         }
     }
@@ -98,10 +99,13 @@ final class AppModel: ObservableObject {
             if mode.expectsImages {
                 // Strength only changes the final blend, unless it reaches zero.
                 if costChanged || oldValue.imageEngine != options.imageEngine || oldValue.imageOutputSizing != options.imageOutputSizing
+                    || oldValue.photoAdjustments != options.photoAdjustments
                     || (oldValue.imageAIStrength > 0) != (options.imageAIStrength > 0) {
                     refreshImageUpscaleEstimate()
                 }
-            } else if costChanged || oldValue.videoRangeSelections != options.videoRangeSelections {
+            } else if costChanged || oldValue.videoRangeSelections != options.videoRangeSelections
+                        || oldValue.videoInputHandling.geometry != options.videoInputHandling.geometry {
+                if oldValue.videoInputHandling.geometry != options.videoInputHandling.geometry { closePreview() }
                 refreshVideoUpscaleEstimate()
             }
             saveSettings()
@@ -115,7 +119,7 @@ final class AppModel: ObservableObject {
             guard oldValue != isProcessing else { return }
             if isProcessing {
                 // Do not seed a retry or a newly edited recipe with a stale whole-queue estimate.
-                let estimate = imageWorkloadTask == nil && activeRetryPlan == nil ? imageUpscaleEstimate?.seconds : nil
+                let estimate = initialProcessingEstimateSeconds
                 videoWorkloadTask?.cancel()
                 imageWorkloadTask?.cancel()
                 if runningQueue != nil { invalidateModelRecommendation() }
@@ -156,10 +160,20 @@ final class AppModel: ObservableObject {
     @Published var imageUpscaleEstimate: ImageUpscaleEstimateSummary?
     var imageWorkloadTask: Task<Void, Never>?
     let aiCalibration: AIUpscaleCalibrationStore
+    var imageQueueTimeEstimate: QueueTimeEstimate?
+    var videoQueueTimeEstimate: QueueTimeEstimate?
+    let localPerformance = LocalPerformance()
+    @Published var interpolationEstimateSeconds: Double?
     let completionNotifier = CompletionNotifier()
     var completionCounts = CompletionBadge(total: 0)
     let live = LiveProgress()
     @Published var imageResults: [ImageResult] = []
+    @Published var batchReview: BatchReviewReport?
+    @Published var reviewSelection: Set<Int> = []
+    @Published var preparingReviewRerun = false
+    var reviewGeneration: UUID?
+    var reviewTask: Task<Void, Never>?
+    var deferredReviewFailures: [BatchProcessingFailure] = []
     @Published var showsImageResults = false
     @Published var selectedImageResultID: UUID?
     var wallpaperSetter = WallpaperSetter()
@@ -199,6 +213,10 @@ final class AppModel: ObservableObject {
     @Published var modelInstallDetail = ""
     @Published var interruptedSession: PendingProcessingSession?
     @Published var videoSegmentRecoverySummary: String?
+    @Published var activeVideoSegmentSummary: String?
+    @Published var invalidVideoRangeInput: URL?
+    var pendingVideoRangeEdit: (input: URL, original: [VideoRange], updated: [VideoRange])?
+    var videoRecoveryCheck: Task<Void, Never>?
     @Published var takeoverPreflightFailed = false
     @Published var recoveryPersistenceWarning: String?
     @Published var recoveryRecordCleanupWarning: String?
@@ -233,6 +251,29 @@ final class AppModel: ObservableObject {
     private var pendingSettingsSave: Task<Void, Never>?
     private var cachedOptionsValid: Bool?
     var isSwappingQueues = false
+    @Published var showsMenuBarProgress = false {
+        didSet { if showsMenuBarProgress != oldValue { saveSettings() } }
+    }
+    @Published var energySaving = false {
+        didSet { if energySaving != oldValue { saveSettings() } }
+    }
+    let watchFolder: WatchFolderService
+    let queueStatusItem = QueueStatusItem()
+    var activeQueuePolicy: QueueExecutionPolicy = .standard
+    @Published var queueSelection = Set<URL>()
+    @Published var queuePresetLocks = QueuePresetLocks() {
+        didSet {
+            cachedOptionsValid = nil
+            // A whole-queue estimate uses a single recipe. Withdraw it when
+            // the first override is added and recompute after the last clears.
+            if !isSwappingQueues && oldValue.isEmpty != queuePresetLocks.isEmpty { refreshUpscaleEstimates() }
+        }
+    }
+    var parkedFailures: [BatchProcessingFailure] = []
+    let historyStore: ProcessingHistoryStore
+    var historyRecoveryTask: Task<Void, Never>?
+    @Published var isFinishingQueue = false
+    @Published var showsProcessingHistory = false
     let presetStore: ProcessingPresetStore
     @Published var availablePresets: [ProcessingPreset] = []
     var presetLoadIssue: String?
@@ -249,8 +290,9 @@ final class AppModel: ObservableObject {
     @Published var startedInputs: [URL] = []
     var restoredSessionPendingTakeover: PendingProcessingSession?
     var completedOutputPaths = Set<String>()
-    /// Shown among the finished files but not part of any batch.
-    var sampleOutputs = Set<URL>()
+    /// Samples own a player and never enter the batch or its recovery journal.
+    @Published var sampleSeconds = 5
+    lazy var sampleComparison = VideoSampleComparison()
     var processingActivity: NSObjectProtocol?
     var preservesSessionForTermination = false
     var preservesRecoveredOutputsOnNextStart = false
@@ -309,6 +351,11 @@ final class AppModel: ObservableObject {
         }
         self.settingsStore = settingsStore
         self.presetStore = presetStore
+        let support = uiSmokeTestRoot?.appendingPathComponent("Library/Application Support", isDirectory: true)
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        self.historyStore = ProcessingHistoryStore(fileURL: support.appendingPathComponent("JiGuang Vision Mac/history.json"))
+        self.watchFolder = WatchFolderService(directory: support.appendingPathComponent("JiGuang Vision Mac", isDirectory: true))
         let presetLoadReport = presetStore.loadReport()
         self.availablePresets = presetLoadReport.presets
         self.presetLoadIssue = presetLoadReport.issue
@@ -319,6 +366,8 @@ final class AppModel: ObservableObject {
         if let saved = settingsStore?.load() {
             mode = saved.mode
             options = saved.options
+            showsMenuBarProgress = saved.showsMenuBarProgress
+            energySaving = saved.energySaving
         } else {
             mode = .imageUpscale
             options = ProcessingOptions()
@@ -345,7 +394,14 @@ final class AppModel: ObservableObject {
             break
         case .session(let session):
             interruptedSession = session
-            videoSegmentRecoverySummary = readVideoSegmentRecoverySummary(for: session)
+            refreshVideoRecoverySummary(for: session)
+            if !session.pendingHistory.isEmpty {
+                historyRecoveryTask = Task(priority: .utility) { [weak self, historyStore, ffprobe = toolStatus.ffprobe] in
+                    defer { self?.historyRecoveryTask = nil }
+                    do { try await historyStore.recover(session.pendingHistory, ffprobe: ffprobe) }
+                    catch { self?.alertMessage = "未能补全上次的任务历史，已完成的文件和恢复记录仍然保留。" }
+                }
+            }
         case .corruptFilesArchived(let archive):
             alertMessage = """
             检测到上次任务的恢复记录已损坏，未自动继续，以免错误清理或覆盖文件。
@@ -376,6 +432,7 @@ final class AppModel: ObservableObject {
             presetLoadIssueReported = true
         }
         selectMatchingPreset()
+        localPerformance.start(observing: self)
     }
 
     @Published var isWaitingForTermination = false
@@ -392,7 +449,7 @@ final class AppModel: ObservableObject {
         if let cachedOptionsValid { return cachedOptionsValid }
         // The button, its accessibility hint and the video sample share this
         // result. The actual start still validates the precise batch afresh.
-        let valid = options.validationIssue(for: mode, inputs: selectedFiles) == nil
+        let valid = queuePreflightIssue(inputs: selectedFiles) == nil
         cachedOptionsValid = valid
         return valid
     }
@@ -403,15 +460,17 @@ final class AppModel: ObservableObject {
         return processInstanceLease.isHeld &&
             !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isInstallingGenerativeModels && !isScanningFiles &&
             interruptedSessionIsPrepared && !recoveryCleanupPending && !continuationSavePending && !isCleaningRecoveryArtifacts &&
-            !selectedFiles.isEmpty && toolStatus.isReady(for: mode, options: options)
+            !selectedFiles.isEmpty && !isWaitingForTermination && !showsProcessingHistory
     }
 
     var isTaskConfigurationLocked: Bool {
         guard hasPreparedSessionIdentity, let interruptedSession else { return false }
+        let watched = currentWatchClaim?.configuration
         return interruptedSession.matchesPreparedResume(
-            mode: mode,
-            options: options,
-            remainingInputs: selectedFiles
+            mode: watched?.preset.mode ?? mode,
+            options: watched?.options ?? queueOptionsWithRoots,
+            remainingInputs: selectedFiles,
+            presetLocks: queuePresetLocks
         )
     }
 
@@ -472,12 +531,20 @@ final class AppModel: ObservableObject {
     }
 
     var canGeneratePreview: Bool {
-        mode == .imageUpscale && options.imageEngine == .faithful && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isInstallingGenerativeModels &&
-            !isScanningFiles && !isAnalyzingRecommendation && !isLoadingWorkspacePreview && environmentReady
+        let execution = browsingURL.flatMap { queuePresetLocks[$0]?.applying(to: options) } ?? options
+        let ready = mode.expectsImages
+            ? execution.imageEngine == .faithful && toolStatus.isReady(for: mode, options: execution)
+            : mode.performsUpscale && toolStatus.videoUpscaleReady
+        return ready && browsingURL != nil && !selectedFiles.isEmpty && !isWaitingForTermination && !isProcessing && !isGeneratingPreview &&
+            !isEditingImageProtection && !isInstallingGenerativeModels && !isScanningFiles &&
+            !isAnalyzingRecommendation && !isLoadingWorkspacePreview && !isTaskConfigurationFrozen
     }
 
     var canGenerateEnginePreview: Bool {
-        mode == .imageUpscale && options.imageOutputSizing == .scale && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isInstallingGenerativeModels &&
+        let execution = browsingURL.flatMap { queuePresetLocks[$0]?.applying(to: options) } ?? options
+        return mode == .imageUpscale && execution.imageOutputSizing == .scale && browsingURL != nil &&
+            !isTaskConfigurationFrozen && !isWaitingForTermination && !selectedFiles.isEmpty &&
+            !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isInstallingGenerativeModels &&
             !isScanningFiles && !isLoadingWorkspacePreview && toolStatus.imageReady && toolStatus.generativeImageReady
     }
 
@@ -529,7 +596,8 @@ final class AppModel: ObservableObject {
         // the same file is opened again.
         var saved = options
         saved.videoRangeSelections = []
-        return SavedAppSettings(mode: mode, options: saved)
+        return SavedAppSettings(mode: mode, options: saved, showsMenuBarProgress: showsMenuBarProgress,
+                                energySaving: energySaving)
     }
 
     func saveSettings() {

@@ -10,6 +10,11 @@ struct SelfTest {
         guard setenv("JGV_ISOLATED_TOOL_DISCOVERY", "1", 1) == 0,
               unsetenv("JGV_GENERATIVE_MODELS_DIR") == 0 else { exit(1) }
         let arguments = ProcessInfo.processInfo.arguments
+        if arguments.count == 3, arguments[1] == "--energy-policy-fixture" {
+            do { try await EnergyPolicyFixture.run(arguments[2]) }
+            catch { FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8)); exit(1) }
+            return
+        }
         if arguments.count == 5, arguments[1] == "--process-fidelity-fixture" {
             do {
                 var options = try JSONDecoder().decode(ProcessingOptions.self, from: Data(contentsOf: URL(fileURLWithPath: arguments[3])))
@@ -103,7 +108,9 @@ struct SelfTest {
         runVideoContainerTests(into: &failures)
         runVideoProResTests(into: &failures)
         runVideoDirectTests(into: &failures)
+        await runVideoCoreMLStreamTests(into: &failures)
         runQueueStateTests(into: &failures)
+        await runQueueProductivityTests(into: &failures)
         await runQueueControlTests(into: &failures)
         runCompletionNotifierTests(into: &failures)
         runFastPhotoModelTests(into: &failures)
@@ -111,13 +118,19 @@ struct SelfTest {
         await runCustomModelTests(into: &failures)
         await runRealESRGANRetryTests(into: &failures)
         await runEnginePerformanceTests(into: &failures)
+        await runPhotoPerformanceTests(into: &failures)
         await runImageOutputFormatTests(into: &failures)
+        await runImageQualityOptionsTests(into: &failures)
         await runImageMetadataTests(into: &failures)
+        await runCameraRAWTests(into: &failures)
         await runAnimatedImageTests(into: &failures)
         runVideoRangeTests(into: &failures)
+        runVideoWorkflowTests(into: &failures)
         await runDisplayFitTests(into: &failures)
+        runPhotoWorkflowTests(into: &failures)
         runOutputNamingTests(into: &failures)
         await runComparisonTests(into: &failures)
+        runBatchReviewTests(into: &failures)
         runVideoChunkTests(into: &failures)
         runVideoSegmentCheckpointTests(into: &failures)
         runPreviewCropTests(into: &failures)
@@ -130,7 +143,9 @@ struct SelfTest {
         runInterpolationSettingsTests(into: &failures)
         await runVideoTimelineTests(into: &failures)
         runVideoSourceTests(into: &failures)
+        runVideoGeometryTests(into: &failures)
         runRecoveryTests(into: &failures)
+        runAutomationTests(into: &failures)
         runRecoveryBaselineCacheTests(into: &failures)
         await runCoreConcurrencyReviewTests(into: &failures)
         await runFaithfulGroupFailureTests(into: &failures)

@@ -210,7 +210,7 @@ public enum VideoQuality: String, CaseIterable, Codable, Identifiable, Sendable 
 }
 
 public enum ImageOutputFormat: String, CaseIterable, Codable, Identifiable, Sendable {
-    case png, heic, jpeg, avif, tiff
+    case png, heic, jpeg, webp, avif, tiff
     case jpegXL = "jpegxl"
 
     public var id: String { rawValue }
@@ -219,6 +219,7 @@ public enum ImageOutputFormat: String, CaseIterable, Codable, Identifiable, Send
         case .png: "PNG（无损）"
         case .heic: "HEIC（高效）"
         case .jpeg: "JPEG（兼容）"
+        case .webp: "WebP（静态）"
         case .avif: "AVIF（高效）"
         case .jpegXL: "JPEG XL（高效）"
         case .tiff: "TIFF（16 位，无损）"
@@ -235,19 +236,25 @@ public enum ImageOutputFormat: String, CaseIterable, Codable, Identifiable, Send
     public var typeIdentifier: String {
         switch self {
         case .jpegXL: return "public.jpeg-xl"
+        case .webp: return "org.webmproject.webp"
         case .tiff: return "public.tiff"
         default: return "public.\(rawValue)"
         }
     }
     public var isLossy: Bool { ![.png, .tiff].contains(self) }
+    public var supportsLosslessOption: Bool { self == .webp || self == .jpegXL }
+    package var usesFFmpeg: Bool { self == .webp || self == .jpegXL }
     public var supportsAlpha: Bool { self != .jpeg }
 
-    /// The system writes every format but JPEG XL. FFmpeg writes that one, and
-    /// the system only has to read it back.
-    public static let available: [ImageOutputFormat] = supportedFormats(
-        typeIdentifiers: (CGImageDestinationCopyTypeIdentifiers() as? [String] ?? [])
-            + (SupportedMedia.readsJPEGXL ? [ImageOutputFormat.jpegXL.typeIdentifier] : [])
-    )
+    /// FFmpeg writes static WebP and JPEG XL. ImageIO must still be able to
+    /// decode the result for the same integrity gate as the system codecs.
+    public static let available: [ImageOutputFormat] = {
+        let readable = CGImageSourceCopyTypeIdentifiers() as? [String] ?? []
+        let writable = CGImageDestinationCopyTypeIdentifiers() as? [String] ?? []
+        return allCases.filter {
+            readable.contains($0.typeIdentifier) && ($0.usesFFmpeg || writable.contains($0.typeIdentifier))
+        }
+    }()
     public var isAvailable: Bool { Self.available.contains(self) }
 
     public static func supportedFormats(typeIdentifiers: [String]) -> [ImageOutputFormat] {
@@ -277,14 +284,7 @@ public enum ImageOutputQuality: String, CaseIterable, Codable, Identifiable, Sen
         case .maximum: 0.97
         }
     }
-    /// Distance 1 is visually lossless.
-    var jpegXLDistance: Double {
-        switch self {
-        case .standard: 2
-        case .high: 1
-        case .maximum: 0.3
-        }
-    }
+    public var percent: Int { Int((compressionQuality * 100).rounded()) }
     public init(from decoder: any Decoder) throws {
         self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .high
     }
@@ -303,6 +303,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     public var imageOutputSizing: ImageOutputSizing
     public var imageOutputFormat: ImageOutputFormat
     public var imageOutputQuality: ImageOutputQuality
+    public var imageCompression: ImageCompression
     /// The container for animations; nil keeps the one of each input.
     public var animatedImageFormat: AnimatedImage.Format?
     public var scale: Int
@@ -331,7 +332,10 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     public var generativeColorAlignment: GenerativeColorAlignment
     /// 1 keeps the existing AI output; 0 uses only interpolation of the source.
     public var imageAIStrength: Double
+    public var photoAdjustments: PhotoAdjustments
     public var protectImageText: Bool
+    public var protectImageFaces: Bool
+    public var imageProtectionFeatherRadius: Int
     public var imageProtectionSelections: [ImageProtectionSelection]
     public var outputNaming: OutputNaming
     public var videoInputHandling: VideoInputHandling
@@ -345,6 +349,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         imageOutputSizing: ImageOutputSizing = .scale,
         imageOutputFormat: ImageOutputFormat = .png,
         imageOutputQuality: ImageOutputQuality = .high,
+        imageCompression: ImageCompression = .init(),
         scale: Int = 2,
         interpolationFactor: Int = 2,
         interpolationSettings: InterpolationSettings = InterpolationSettings(),
@@ -363,7 +368,10 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         generativeSeed: Int = 42,
         generativeColorAlignment: GenerativeColorAlignment = .adaptive,
         imageAIStrength: Double = 1,
+        photoAdjustments: PhotoAdjustments = PhotoAdjustments(),
         protectImageText: Bool = false,
+        protectImageFaces: Bool = false,
+        imageProtectionFeatherRadius: Int = 4,
         imageProtectionSelections: [ImageProtectionSelection] = [],
         outputNaming: OutputNaming = OutputNaming(),
         videoInputHandling: VideoInputHandling = VideoInputHandling(),
@@ -375,6 +383,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.imageOutputSizing = imageOutputSizing
         self.imageOutputFormat = imageOutputFormat
         self.imageOutputQuality = imageOutputQuality
+        self.imageCompression = imageCompression
         self.scale = scale
         self.interpolationFactor = interpolationFactor
         self.interpolationSettings = interpolationSettings
@@ -394,7 +403,10 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         self.generativeSeed = generativeSeed
         self.generativeColorAlignment = generativeColorAlignment
         self.imageAIStrength = imageAIStrength
+        self.photoAdjustments = photoAdjustments
         self.protectImageText = protectImageText
+        self.protectImageFaces = protectImageFaces
+        self.imageProtectionFeatherRadius = imageProtectionFeatherRadius
         self.imageProtectionSelections = imageProtectionSelections
         self.outputNaming = outputNaming
         self.videoInputHandling = videoInputHandling
@@ -409,6 +421,16 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         availableImageFormats: [ImageOutputFormat] = ImageOutputFormat.available
     ) -> String? {
         if mode == .imageUpscale {
+            if let issue = photoAdjustments.validationIssue { return issue }
+            if photoAdjustments.isActive, imageEngine != .faithful {
+                return "照片调整和裁切仅适用于忠实超分，请关闭照片调整或切换引擎"
+            }
+            if photoAdjustments.crop.isActive, case .display = imageOutputSizing {
+                return "画幅裁切与适配显示器不能同时使用，请改用倍率或指定像素"
+            }
+            if imageOutputSizing != .scale, protectImageFaces {
+                return "自动保护人脸需要按倍率输出，请改用倍率或关闭人脸保护"
+            }
             switch imageOutputSizing {
             case .display(let target, _):
                 guard target.isValid else { return "目标显示器尺寸必须在 1–32768 像素之间" }
@@ -424,6 +446,12 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         if mode == .imageUpscale, imageOutputFormat == .avif, !availableImageFormats.contains(.avif) {
             return "此 Mac 不支持 AVIF 编码，请改选 HEIC 或 PNG"
         }
+        if mode == .imageUpscale, imageOutputFormat == .webp, !availableImageFormats.contains(.webp) {
+            return "此 Mac 无法验证 WebP 成品，请改选 PNG"
+        }
+        if mode == .imageUpscale, let issue = imageCompressionIssue {
+            return issue
+        }
         if mode == .imageUpscale, imageOutputFormat == .jpegXL, !availableImageFormats.contains(.jpegXL) {
             return "JPEG XL 需要 macOS 14 或更新版本，请改选 HEIC 或 PNG"
         }
@@ -436,6 +464,9 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         if mode == .imageUpscale && imageEngine == .faithful {
             guard imageAIStrength.isFinite, (0...1).contains(imageAIStrength) else {
                 return "AI 增强强度必须在 0%–100% 之间"
+            }
+            guard PhotoFidelityProcessor.featherRange.contains(imageProtectionFeatherRadius) else {
+                return "保护区羽化半径必须是 0–64 个输出像素"
             }
             guard imageProtectionSelections.count <= 128,
                   Set(imageProtectionSelections.map { $0.input.standardizedFileURL }).count == imageProtectionSelections.count,
@@ -465,9 +496,20 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         if mode.performsInterpolation && ![2, 4].contains(interpolationFactor) {
             return "补帧倍率必须是 2x 或 4x"
         }
+        if !mode.expectsImages, let issue = videoInputHandling.geometry.validationIssue { return issue }
         if let issue = interpolationSettings.validationIssue(for: mode) { return issue }
         if tileSize != 0 && tileSize < 32 {
             return "显存分块必须为自动或至少 32"
+        }
+        if !mode.expectsImages, !videoRangeSelections.isEmpty {
+            guard videoRangeSelections.count <= Self.maximumVideoRangeSelections,
+                  videoRangeSelections.allSatisfy({ $0.input.isFileURL }),
+                  Set(videoRangeSelections.map(\.input.standardizedFileURL)).count == videoRangeSelections.count else {
+                return "视频处理范围重复或过多，请重新标记"
+            }
+            for item in videoRangeSelections {
+                if let reason = VideoRangeSelection.issue(item.ranges) { return reason }
+            }
         }
         if !mode.expectsImages && !(1...64).contains(chunkStorageLimitGB) {
             return "每段临时空间上限必须在 1–64 GB 之间"
@@ -480,11 +522,12 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     }
 
     public enum CodingKeys: String, CodingKey, CaseIterable {
-        case imageOutputSizing, imageOutputFormat, imageOutputQuality, animatedImageFormat
+        case imageOutputSizing, imageOutputFormat, imageOutputQuality, imageCompression, animatedImageFormat
         case imageEngine, scale, interpolationFactor, interpolationSettings, model, customModelName, tileSize, outputDirectory
         case chunkStorageLimitGB, useTTA, videoCodec, videoQuality, preserveMetadata, preserveLocation, imageColorSpace, videoContainerSettings
         case generativeSeed, generativeColorAlignment
-        case imageAIStrength, protectImageText, imageProtectionSelections, outputNaming
+        case imageAIStrength, photoAdjustments, protectImageText, protectImageFaces, imageProtectionFeatherRadius
+        case imageProtectionSelections, outputNaming
         case videoInputHandling, videoRangeSelections
     }
 
@@ -493,6 +536,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         imageOutputSizing = (try? values.decodeIfPresent(ImageOutputSizing.self, forKey: .imageOutputSizing)) ?? .scale
         imageOutputFormat = try values.decodeIfPresent(ImageOutputFormat.self, forKey: .imageOutputFormat) ?? .png
         imageOutputQuality = try values.decodeIfPresent(ImageOutputQuality.self, forKey: .imageOutputQuality) ?? .high
+        imageCompression = try values.decodeIfPresent(ImageCompression.self, forKey: .imageCompression) ?? .init()
         animatedImageFormat = (try? values.decodeIfPresent(AnimatedImage.Format.self, forKey: .animatedImageFormat)) ?? nil
         imageEngine = try values.decodeIfPresent(ImageProcessingEngine.self, forKey: .imageEngine) ?? .faithful
         scale = try values.decodeIfPresent(Int.self, forKey: .scale) ?? 2
@@ -514,7 +558,13 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         generativeColorAlignment = try values.decodeIfPresent(GenerativeColorAlignment.self, forKey: .generativeColorAlignment) ?? .adaptive
         // Old settings and recovery recipes must retain their original output.
         imageAIStrength = try values.decodeIfPresent(Double.self, forKey: .imageAIStrength) ?? 1
+        photoAdjustments = try values.decodeIfPresent(PhotoAdjustments.self, forKey: .photoAdjustments) ?? PhotoAdjustments()
+        if let issue = photoAdjustments.validationIssue {
+            throw DecodingError.dataCorruptedError(forKey: .photoAdjustments, in: values, debugDescription: issue)
+        }
         protectImageText = try values.decodeIfPresent(Bool.self, forKey: .protectImageText) ?? false
+        protectImageFaces = try values.decodeIfPresent(Bool.self, forKey: .protectImageFaces) ?? false
+        imageProtectionFeatherRadius = try values.decodeIfPresent(Int.self, forKey: .imageProtectionFeatherRadius) ?? 4
         imageProtectionSelections = try values.decodeIfPresent([ImageProtectionSelection].self, forKey: .imageProtectionSelections) ?? []
         outputNaming = try values.decodeIfPresent(OutputNaming.self, forKey: .outputNaming) ?? OutputNaming()
         videoInputHandling = try values.decodeIfPresent(VideoInputHandling.self, forKey: .videoInputHandling) ?? VideoInputHandling()
@@ -524,7 +574,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     }
 
     public func requiresPhotoFidelityProcessing(for input: URL) -> Bool {
-        imageEngine == .faithful && (imageAIStrength < 1 || protectImageText ||
+        imageEngine == .faithful && (photoAdjustments.isActive || imageAIStrength < 1 || protectImageText || protectImageFaces ||
             imageProtectionSelections.contains { $0.input.standardizedFileURL == input.standardizedFileURL && !$0.rectangles.isEmpty })
     }
 }
@@ -771,6 +821,11 @@ public struct ProgressUpdate: Sendable {
     /// AI upscaling speed measured so far in a video chunk, for calibrating
     /// time estimates on this Mac.
     public let aiCostSample: AIUpscaleCostSample?
+    public let videoRange: VideoRangePosition?
+    public let videoSegments: VideoSegmentProgress?
+    public var finishesInput: Bool {
+        kind == .failedFile || (kind == .completedFile && (videoRange?.isLast ?? true))
+    }
 
     public init(
         fraction: Double,
@@ -778,7 +833,9 @@ public struct ProgressUpdate: Sendable {
         detail: String = "",
         kind: Kind = .stage,
         input: URL? = nil,
-        aiCostSample: AIUpscaleCostSample? = nil
+        aiCostSample: AIUpscaleCostSample? = nil,
+        videoRange: VideoRangePosition? = nil,
+        videoSegments: VideoSegmentProgress? = nil
     ) {
         self.fraction = min(1, max(0, fraction))
         self.stage = stage
@@ -786,6 +843,8 @@ public struct ProgressUpdate: Sendable {
         self.kind = kind
         self.input = input
         self.aiCostSample = aiCostSample
+        self.videoRange = videoRange
+        self.videoSegments = videoSegments
     }
 }
 
@@ -812,9 +871,12 @@ public struct BatchProcessingCompletion: Sendable, Equatable {
     public let input: URL
     public let output: URL
 
-    public init(input: URL, output: URL) {
+    public let videoRange: VideoRangePosition?
+
+    public init(input: URL, output: URL, videoRange: VideoRangePosition? = nil) {
         self.input = input
         self.output = output
+        self.videoRange = videoRange
     }
 }
 
@@ -927,7 +989,7 @@ public enum ProcessorError: LocalizedError {
 public enum SupportedMedia {
     public static let imageExtensions: Set<String> = Set([
         "jpg", "jpeg", "png", "webp", "heic", "heif", "tif", "tiff", "bmp", "gif", "apng", "avif",
-    ] + (readsJPEGXL ? ["jxl"] : []))
+    ] + (readsJPEGXL ? ["jxl"] : [])).union(CameraRAW.extensions)
     /// macOS 13 cannot read JPEG XL.
     static let readsJPEGXL = (CGImageSourceCopyTypeIdentifiers() as? [String] ?? []).contains(ImageOutputFormat.jpegXL.typeIdentifier)
     public static let nativeUpscaleExtensions: Set<String> = ["jpg", "jpeg", "png", "webp"]

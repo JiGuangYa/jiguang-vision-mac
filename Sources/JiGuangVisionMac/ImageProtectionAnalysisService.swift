@@ -5,6 +5,7 @@ struct ProtectionEditorMedia: @unchecked Sendable {
     let media: WorkspaceMedia
     let hash: String
     let automatic: [ImageProtectionRectangle]
+    let faces: [ImageProtectionRectangle]
     let detectionFailed: Bool
 }
 
@@ -28,10 +29,10 @@ final class ImageProtectionAnalysisService: @unchecked Sendable {
     struct Diagnostics: Sendable { let active: Int; let peak: Int }
     var diagnostics: Diagnostics { lock.withLock { Diagnostics(active: active, peak: peak) } }
 
-    func load(_ input: URL, automatic: Bool) async throws -> ProtectionEditorMedia {
+    func load(_ input: URL, automatic: Bool, faces: Bool = false) async throws -> ProtectionEditorMedia {
         try Task.checkCancellation()
         let cancellation = ProtectionAnalysisCancellation()
-        let task = enqueue(input, automatic: automatic, cancellation: cancellation)
+        let task = enqueue(input, automatic: automatic, faces: faces, cancellation: cancellation)
         return try await withTaskCancellationHandler {
             try await task.value
         } onCancel: {
@@ -39,7 +40,7 @@ final class ImageProtectionAnalysisService: @unchecked Sendable {
         }
     }
 
-    private func enqueue(_ input: URL, automatic: Bool,
+    private func enqueue(_ input: URL, automatic: Bool, faces: Bool,
                          cancellation: ProtectionAnalysisCancellation) -> Task<ProtectionEditorMedia, Error> {
         lock.withLock {
             let previous = tail
@@ -55,7 +56,20 @@ final class ImageProtectionAnalysisService: @unchecked Sendable {
                 var boxes: [ImageProtectionRectangle] = [], failed = false
                 if automatic {
                     do {
-                        boxes = try PhotoFidelityProcessor.detectText(in: media.image, checkCancellation: { try cancellation.check() })
+                        boxes = try autoreleasepool {
+                            try PhotoFidelityProcessor.detectText(in: media.image, checkCancellation: { try cancellation.check() })
+                        }
+                    } catch {
+                        try cancellation.check()
+                        failed = true
+                    }
+                }
+                var detectedFaces: [ImageProtectionRectangle] = []
+                if faces {
+                    do {
+                        detectedFaces = try autoreleasepool {
+                            try PhotoFidelityProcessor.detectFaces(in: media.image, checkCancellation: { try cancellation.check() })
+                        }
                     } catch {
                         try cancellation.check()
                         failed = true
@@ -65,7 +79,7 @@ final class ImageProtectionAnalysisService: @unchecked Sendable {
                 guard before == media.sourceRevision, before == (try WorkspaceSourceRevision(input)) else {
                     throw WorkspaceMediaError.sourceChanged
                 }
-                return ProtectionEditorMedia(media: media, hash: hash, automatic: boxes, detectionFailed: failed)
+                return ProtectionEditorMedia(media: media, hash: hash, automatic: boxes, faces: detectedFaces, detectionFailed: failed)
             }
             tail = Task { _ = try? await task.value }
             return task

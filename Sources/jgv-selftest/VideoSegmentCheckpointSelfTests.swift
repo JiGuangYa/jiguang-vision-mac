@@ -28,6 +28,10 @@ extension SelfTest {
               "检查点从损坏分段起截断后续记录", into: &failures)
         let data = try? JSONEncoder().encode(checkpoint)
         let decoded = data.flatMap { try? JSONDecoder().decode(VideoSegmentCheckpoint.self, from: $0) }
+        let legacyJSON = data.map { String(decoding: $0, as: UTF8.self) } ?? ""
+        check(legacyJSON.contains("videoInputHandling") && !legacyJSON.contains("geometry")
+              && decoded?.signature.geometry == nil && decoded?.signature.videoInputHandling.geometry == .init(),
+              "默认视频分段沿用旧签名，未写入画面几何字段", into: &failures)
         check(decoded == checkpoint && decoded?.formatVersion == VideoSegmentCheckpoint.currentFormatVersion,
               "检查点格式可编码并保留版本", into: &failures)
 
@@ -65,7 +69,7 @@ extension SelfTest {
               "取消、磁盘写满和工具失败保留检查点，校验失败按规则处理", into: &failures)
 
         let signed: Set<String> = ["scale", "interpolationFactor", "interpolationSettings", "model", "customModelName", "tileSize", "chunkStorageLimitGB", "useTTA", "videoCodec", "videoQuality", "videoInputHandling", "videoRangeSelections"]
-        let packagingOnly: Set<String> = ["imageOutputSizing", "imageOutputFormat", "imageOutputQuality", "animatedImageFormat", "imageEngine", "outputDirectory", "preserveMetadata", "preserveLocation", "imageColorSpace", "videoContainerSettings", "generativeSeed", "generativeColorAlignment", "imageAIStrength", "protectImageText", "imageProtectionSelections", "outputNaming"]
+        let packagingOnly: Set<String> = ["imageOutputSizing", "imageOutputFormat", "imageOutputQuality", "imageCompression", "animatedImageFormat", "imageEngine", "outputDirectory", "preserveMetadata", "preserveLocation", "imageColorSpace", "videoContainerSettings", "generativeSeed", "generativeColorAlignment", "imageAIStrength", "photoAdjustments", "protectImageText", "protectImageFaces", "imageProtectionFeatherRadius", "imageProtectionSelections", "outputNaming"]
         let runtimeOnly: Set<String> = ["resumeVideoSegments"]
         let all = Set(ProcessingOptions.CodingKeys.allCases.map(\.rawValue))
         check(all == signed.union(packagingOnly) && signed.isDisjoint(with: packagingOnly)

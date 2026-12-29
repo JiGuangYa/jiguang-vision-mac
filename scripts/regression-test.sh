@@ -200,13 +200,13 @@ set +e
   "$test_dir/multi-folder-a/a-2.png" \
   "$test_dir/multi-folder-b/b-1.png" \
   "$test_dir/multi-folder-b/b-2.png" -- \
-  --scale 4 --model realesrgan-x4plus-anime \
+  --scale 3 --model realesrgan-x4plus-anime \
   >"$test_dir/multi-folder.log" 2>&1
 multi_folder_status=$?
 set -e
 assert_equal "$multi_folder_status" "2" "跨文件夹部分成功退出码"
 assert_equal \
-  "$(find "$test_dir/multi-folder-a/JiGuang Vision Output" "$test_dir/multi-folder-b/JiGuang Vision Output" -type f -name '*-AI-4x.png' | wc -l | tr -d ' ')" \
+  "$(find "$test_dir/multi-folder-a/JiGuang Vision Output" "$test_dir/multi-folder-b/JiGuang Vision Output" -type f -name '*-AI-3x.png' | wc -l | tr -d ' ')" \
   "4" \
   "跨文件夹分组失败隔离后的成功输出数"
 assert_equal \
@@ -472,12 +472,12 @@ rg -q "结构不一致" "$test_dir/qa-rotated.log" || fail "错位图片审计�
 
 "$cli" compare "$test_dir/input.png" --output "$test_dir/preview" >/dev/null
 preview_source="$(find "$test_dir/preview" -type f -name 'preview-source.png' -print -quit)"
-preview_count="$(find "$test_dir/preview" -type f -name '*-AI-4x.png' | wc -l | tr -d ' ')"
+preview_count="$(find "$test_dir/preview" -type f -name 'preview-*.png' ! -name 'preview-source.png' | wc -l | tr -d ' ')"
 assert_equal "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$preview_source")" "320x320" "智能预览裁切尺寸"
 assert_equal "$preview_count" "2" "智能预览双模型输出数量"
 while IFS= read -r preview_output; do
   assert_equal "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$preview_output")" "1280x1280" "智能预览 4x 尺寸"
-done < <(find "$test_dir/preview" -type f -name '*-AI-4x.png')
+done < <(find "$test_dir/preview" -type f -name 'preview-*.png' ! -name 'preview-source.png')
 
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i "testsrc2=size=64x48:rate=4:duration=1" \
@@ -565,6 +565,7 @@ assert_equal \
 png_compression_output="$test_dir/png-compression-output"
 mkdir -p "$png_compression_output"
 env \
+  JGV_DISABLE_COREML_VIDEO_STREAM=1 \
   JGV_RESOURCES_DIR="$encoder_failure_resources" \
   JGV_REAL_FFMPEG="$packaged_resources/tools/ffmpeg" \
   JGV_FAIL_ENCODER_SIZE="1x1" \
@@ -600,6 +601,28 @@ assert_equal \
   "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$png_compression_output/input-AI-2x.mp4")" \
   "128x96" \
   "快速中间 PNG 后的视频输出尺寸"
+
+# 默认 Core ML 直连仍应在编码时从原生 4x 缩放到 2x，两个进程之间不写图片。
+stream_output="$test_dir/video-stream-output"
+stream_calls="$test_dir/video-stream-calls.log"
+mkdir -p "$stream_output"
+env \
+  JGV_RESOURCES_DIR="$encoder_failure_resources" \
+  JGV_REAL_FFMPEG="$packaged_resources/tools/ffmpeg" \
+  JGV_FAIL_ENCODER_SIZE="1x1" \
+  JGV_FFMPEG_CALL_LOG="$stream_calls" \
+  "$cli" video-upscale "$test_dir/input.mp4" \
+    --scale 2 --model realesrgan-x4plus --codec h264 --video-quality compact \
+    --output "$stream_output" >"$test_dir/video-stream.log"
+rg -q 'Core ML 直连' "$test_dir/video-stream.log" || fail "视频超分没有默认使用 Core ML 直连"
+rg -q -- 'format=rgba .* -f rawvideo pipe:1$' "$stream_calls" || fail "没有通过管道提取原始画面"
+rg -q -- '-f rawvideo -pixel_format rgb0 -video_size 256x192 .* -i pipe:0 .*scale=iw\*2/4:ih\*2/4:flags=lanczos,format=gbrp,.*out_color_matrix=bt709:out_range=tv' \
+  "$stream_calls" || fail "没有直接编码并缩放 Core ML 原生倍率画面"
+if rg -q -- '/(source|upscaled|resized)/.*\.png' "$stream_calls"; then fail "视频直连仍在读写图片序列"; fi
+assert_equal \
+  "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$stream_output/input-AI-2x.mp4")" \
+  "128x96" \
+  "Core ML 视频直连编码缩放尺寸"
 
 # 76 秒、8 FPS 会超过 600 帧上限并拆成两个分段；分段和音轨必须一次封装为成品。
 ffmpeg -hide_banner -loglevel error -y \

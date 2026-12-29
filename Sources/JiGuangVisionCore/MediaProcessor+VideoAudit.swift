@@ -4,14 +4,27 @@ import ImageIO
 
 private final class CSVTimeAccumulator: @unchecked Sendable {
     private let lock = NSLock()
-    private(set) var values: [Double] = []
-    private(set) var lines: [String] = []
+    private let packetTimesOnly: Bool
+    private var values: [Double] = []
+    private var textLines: [String] = []
+    var lines: [String] { lock.withLock { textLines } }
+
+    init(packetTimesOnly: Bool = false) { self.packetTimesOnly = packetTimesOnly }
+
     func append(_ text: String) {
         lock.lock(); defer { lock.unlock() }
         for line in text.split(whereSeparator: \.isNewline) {
             let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            lines.append(clean)
-            if let value = Double(clean), value.isFinite { values.append(value) }
+            if packetTimesOnly {
+                if let value = Double(clean), value.isFinite { values.append(value) }
+            } else { textLines.append(clean) }
+        }
+    }
+
+    func sortedPacketTimes() -> [Double] {
+        lock.withLock {
+            values.sort()
+            return values
         }
     }
 }
@@ -25,7 +38,8 @@ extension MediaProcessor {
         output: URL,
         expectedScale: Int,
         expectedFPS: Double,
-        expectedFrameCount: Int? = nil
+        expectedFrameCount: Int? = nil,
+        geometry settings: VideoGeometry = .init()
     ) async throws {
         guard (1...4).contains(expectedScale) else {
             throw ProcessorError.invalidOptions("视频验收倍率必须在 1–4 之间")
@@ -40,7 +54,9 @@ extension MediaProcessor {
         guard let ffmpeg = tools.ffmpeg, let ffprobe = tools.ffprobe else {
             throw ProcessorError.missingTools("缺少 FFmpeg/FFprobe")
         }
-        let inputProbe = try await probe(input, ffprobe: ffprobe)
+        let original = try await probe(input, ffprobe: ffprobe)
+        let geometry = try await resolveVideoGeometry(input, probe: original, settings: settings, ffmpeg: ffmpeg)
+        let inputProbe = original.applying(geometry)
         guard let expectedFrames = expectedFrameCount ?? Self.estimatedFrameCount(
             duration: inputProbe.duration, fps: expectedFPS
         ) else {
@@ -50,6 +66,7 @@ extension MediaProcessor {
             output,
             input: input,
             inputProbe: inputProbe,
+            geometry: geometry,
             expectedScale: expectedScale,
             expectedFPS: expectedFPS,
             expectedFrameCount: expectedFrames,
@@ -67,6 +84,7 @@ extension MediaProcessor {
         _ output: URL,
         input: URL,
         inputProbe: MediaProbe,
+        geometry: VideoGeometryPlan? = nil,
         expectedScale: Int,
         expectedFPS: Double,
         expectedFrameCount: Int,
@@ -201,6 +219,7 @@ extension MediaProcessor {
             in: output,
             windows: windows,
             includesLumaSamples: true,
+            largeFrames: max(result.width, result.height) >= 3840,
             videoDelay: Self.muxVideoStartOffset(for: result, preservesSubtitles: preservesSubtitles),
             ffmpeg: ffmpeg
         )
@@ -211,11 +230,12 @@ extension MediaProcessor {
             input: rangePictures?.source ?? input,
             windows: windows,
             outputFreezeDurations: outputAnalysis.freezeDurations,
+            largeFrames: max(geometry?.canvasWidth ?? inputProbe.width, geometry?.canvasHeight ?? inputProbe.height) >= 3840,
             timeline: inputProbe.source.timeline,
             timelineStart: rangePictures?.start ?? 0,
             videoStreamOrdinal: inputProbe.source.streamOrdinal,
             videoDelay: rangePictures?.seek ?? Self.muxVideoStartOffset(for: inputProbe, preservesSubtitles: preservesSubtitles),
-            slowMotionFactor: slowMotionFactor,
+            slowMotionFactor: slowMotionFactor, geometry: geometry,
             ffmpeg: ffmpeg
         )
     }
@@ -325,7 +345,9 @@ extension MediaProcessor {
         expectedFrameCount: Int,
         ffprobe: URL
     ) async throws -> MatroskaFrameAudit {
-        let accumulator = CSVTimeAccumulator()
+        // Preserve the full packet audit without retaining one string per
+        // frame and a second copy of the timestamp array on long videos.
+        let accumulator = CSVTimeAccumulator(packetTimesOnly: true)
         _ = try await runner.run(
             executable: ffprobe,
             arguments: ["-v", "error", "-select_streams", "v:0", "-show_packets",
@@ -333,7 +355,7 @@ extension MediaProcessor {
             maximumCapturedOutputBytes: 4_096,
             separatesStandardError: true
         ) { accumulator.append($0) }
-        let times = accumulator.values.sorted()
+        let times = accumulator.sortedPacketTimes()
         guard times.count == expectedFrameCount, let first = times.first else {
             return MatroskaFrameAudit(frameCount: times.count)
         }
@@ -588,11 +610,13 @@ extension MediaProcessor {
         input: URL,
         windows: [TemporalSampleWindow],
         outputFreezeDurations: [Double],
+        largeFrames: Bool,
         timeline: VariableFrameTimeline? = nil,
         timelineStart: Double = 0,
         videoStreamOrdinal: Int = 0,
         videoDelay: Double = 0,
         slowMotionFactor: Int = 1,
+        geometry: VideoGeometryPlan? = nil,
         ffmpeg: URL
     ) async throws {
         let suspiciousIndices = windows.indices.filter {
@@ -605,9 +629,10 @@ extension MediaProcessor {
             in: input,
             windows: suspiciousWindows,
             includesLumaSamples: false,
+            largeFrames: largeFrames,
             slowMotionFactor: slowMotionFactor,
             videoStreamOrdinal: videoStreamOrdinal,
-            videoDelay: videoDelay,
+            videoDelay: videoDelay, geometry: geometry,
             ffmpeg: ffmpeg
         )
         for (position, outputIndex) in suspiciousIndices.enumerated() {
@@ -639,14 +664,35 @@ extension MediaProcessor {
         in video: URL,
         windows: [TemporalSampleWindow],
         includesLumaSamples: Bool,
+        largeFrames: Bool,
         slowMotionFactor: Int = 1,
         videoStreamOrdinal: Int = 0,
         videoDelay: Double = 0,
+        geometry: VideoGeometryPlan? = nil,
         ffmpeg: URL
     ) async throws -> TemporalWindowAnalysis {
         guard !windows.isEmpty else { return TemporalWindowAnalysis(lumaSamples: [], freezeDurations: []) }
+        // A long video normally opens up to five decoders at once. At 4K
+        // and above keep just one reference-frame pool. Sample exactly the
+        // same windows, including full-resolution luma on the first one.
+        if (largeFrames || !QueueExecutionPolicy.current.allowsOverlap) && windows.count > 1 {
+            var samples: [Double] = [], freezes: [Double] = []
+            for (index, window) in windows.enumerated() {
+                try checkCancellation()
+                let single = try await analyzeTemporalWindows(
+                    in: video, windows: [window], includesLumaSamples: includesLumaSamples && index == 0,
+                    largeFrames: true, slowMotionFactor: slowMotionFactor, videoStreamOrdinal: videoStreamOrdinal,
+                    videoDelay: videoDelay, geometry: geometry, ffmpeg: ffmpeg
+                )
+                samples += single.lumaSamples
+                freezes += single.freezeDurations
+            }
+            return TemporalWindowAnalysis(lumaSamples: samples, freezeDurations: freezes)
+        }
         var arguments = ["-hide_banner", "-loglevel", "info", "-nostats"]
         for window in windows {
+            if largeFrames { arguments += ["-threads:v", "2"] }
+            if geometry != nil { arguments.append("-noautorotate") }
             arguments += [
                 "-ss", formatDecimal(videoDelay + window.start / Double(slowMotionFactor)),
                 "-t", formatDecimal(window.duration / Double(slowMotionFactor)),
@@ -656,6 +702,7 @@ extension MediaProcessor {
 
         var filters: [String] = []
         var outputLabels: [String] = []
+        let transform = geometry.map { $0.filters.joined(separator: ",") + "," } ?? ""
         for index in windows.indices {
             let freezeInput: String
             if index == 0, includesLumaSamples {
@@ -668,7 +715,7 @@ extension MediaProcessor {
             }
             let outputLabel = "jgv_freeze_\(index)"
             filters.append(
-                "[\(freezeInput)]\(slowMotionFactor > 1 ? "setpts=\(slowMotionFactor)*PTS," : "")scale=320:-2:force_original_aspect_ratio=decrease," +
+                "[\(freezeInput)]\(transform)\(slowMotionFactor > 1 ? "setpts=\(slowMotionFactor)*PTS," : "")scale=320:-2:force_original_aspect_ratio=decrease," +
                 "freezedetect@jgv\(index)=n=-50dB:d=1[\(outputLabel)]"
             )
             outputLabels.append(outputLabel)
@@ -694,8 +741,9 @@ extension MediaProcessor {
             for window in windows {
                 try checkCancellation()
                 let single = try await analyzeTemporalWindows(
-                    in: video, windows: [window], includesLumaSamples: false,
-                    slowMotionFactor: slowMotionFactor, videoStreamOrdinal: videoStreamOrdinal, videoDelay: videoDelay, ffmpeg: ffmpeg
+                    in: video, windows: [window], includesLumaSamples: false, largeFrames: largeFrames,
+                    slowMotionFactor: slowMotionFactor, videoStreamOrdinal: videoStreamOrdinal, videoDelay: videoDelay,
+                    geometry: geometry, ffmpeg: ffmpeg
                 )
                 freezeDurations.append(single.freezeDurations.first ?? 0)
             }

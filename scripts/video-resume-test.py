@@ -87,9 +87,9 @@ def whole(name, source, command, *options, real_network=False):
     t = Tools(name + "-whole", real_network); out = ROOT / f"{name}-whole"; finish(start(t, out, source, command, *options)); return product(out)
 def gpu(function):
     """One case at a time uses the GPU, together with the other scripts of the project."""
-    import fcntl
     def run():
-        with open("/tmp/jgv-gpu.lock", "a") as f: fcntl.flock(f, fcntl.LOCK_EX); function()
+        with video_gpu_lock():
+            return function()
     return run
 
 
@@ -136,7 +136,6 @@ def _():
 
 
 @case("interpolated")
-@gpu
 def _():
     """The pictures at the seam of two chunks are those of the uninterrupted job."""
     s = ROOT / "smooth.mp4"; numbered(s, 1300, size=(BITS * 16, 96))
@@ -146,7 +145,6 @@ def _():
 
 
 @case("seam")
-@gpu
 def _():
     """Killed before, during and after the engine of the last chunks: the seam never loses its neighbour picture."""
     s = ROOT / "seam.mp4"; numbered(s, 1300, size=(BITS * 16, 96)); command = ("interpolate", "--fps-factor", "2"); once = whole("seam", s, command, real_network=True)
@@ -187,7 +185,6 @@ def _():
 
 
 @case("range")
-@gpu
 def _():
     s = ROOT / "part.mp4"; numbered(s, 2000); options = ("--start", "10", "--end", "70"); t = Tools("part", True); out = ROOT / "part"; once = whole("part", s, UPSCALE, *options, real_network=True); interrupt(t, out, s, UPSCALE, 3, signal.SIGKILL, "--resume", *options)
     finish(start(t, out, s, UPSCALE, "--resume", *options)); need(len(t.seen()) == 1, f"应只处理最后一段，实际 {t.seen()}"); need(picture(product(out)) == list(range(240, 1680)), "画面不对"); alike(once, product(out))
@@ -204,4 +201,7 @@ def _():
     need(first.poll() is None, "第一个任务被影响"); os.killpg(first.pid, signal.SIGKILL); first.wait(); a.reset(); product(out).unlink(); log = finish(start(a, out, s, UPSCALE, "--resume")); need(a.seen() == [600, 100], f"第一个任务应从第 2 段接着做，实际 {a.seen()}")
 
 
+# Even jobs with the FFmpeg stand-in use VideoToolbox for encoding. Acquire
+# once per case so neighbours can still exercise two overlapping processes.
+CASES = {name: gpu(test) for name, test in CASES.items()}
 exec(compile("chosen = args.only" + runner, "video-container-test.py", "exec"))

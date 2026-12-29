@@ -27,6 +27,20 @@ public struct OutputNaming: Codable, Sendable, Equatable, Hashable {
         self.folderRoots = folderRoots.map { $0.standardizedFileURL }
     }
 
+    /// Reserve space for the distinguishing part even with a long custom template.
+    func videoBase(_ base: String, position: VideoRangePosition?) -> String {
+        var tail = suffix
+        if let position {
+            let range = position.range
+            let start = VideoRange.marker(range.start).replacingOccurrences(of: ":", with: "-")
+            let end = range.end.map { VideoRange.marker($0).replacingOccurrences(of: ":", with: "-") } ?? "片尾"
+            tail += String(format: "-区间%02d-", position.index + 1) + start + "至" + end
+        }
+        if tail.isEmpty { return isTemplateEnabled ? Self.sanitize(base) : base }
+        let safeTail = Self.sanitize(tail, maxUTF8Bytes: 96)
+        return Self.sanitize(base, maxUTF8Bytes: 240 - safeTail.utf8.count) + safeTail
+    }
+
     public var isTemplateEnabled: Bool {
         guard let nameTemplate else { return false }
         return !nameTemplate.isEmpty
@@ -219,13 +233,34 @@ extension MediaProcessor {
         } else {
             scaleText = String(mode.performsUpscale ? options.scale : 1)
         }
+        // The inspector passes the entire selection. Each real pass carries
+        // only its own range, with its ordinal supplied by the range runner.
+        if !mode.expectsImages {
+            let ranges = options.videoRanges(for: input)
+            if let first = ranges.first, ranges.count > 1 {
+                var single = options
+                single.setVideoRange(first, for: input)
+                let base = outputBaseName(for: input, mode: mode, options: single, width: width, height: height,
+                                          fps: fps, date: date, interpolationSuffix: interpolationSuffix)
+                return options.outputNaming.videoBase(base, position: .init(range: first, index: 0, count: ranges.count))
+            }
+        }
+        let cropSuffix = mode == .imageUpscale ? options.photoAdjustments.crop.fileSuffix : ""
+        func croppedName(_ name: String) -> String {
+            guard !cropSuffix.isEmpty else { return name }
+            return OutputNaming.sanitize(name, maxUTF8Bytes: 240 - cropSuffix.utf8.count) + cropSuffix
+        }
         if let custom = options.outputNaming.renderedBaseName(
             input: input, mode: mode, model: options.model, scale: options.scale,
             width: width, height: height, fps: fps, date: date ?? Date(), scaleText: scaleText, modelText: modelText
-        ) { return custom }
+        ) { return croppedName(custom) }
         switch mode {
         case .imageUpscale where options.usesGenerativeImageEngine(for: mode): return "\(input.deletingPathExtension().lastPathComponent)-GenAI-4x"
-        case .imageUpscale: return "\(input.deletingPathExtension().lastPathComponent)-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.imageOutputSizing.fileSuffix(scale: options.scale))"
+        case .imageUpscale:
+            let suffix = "-\(options.requiresPhotoFidelityProcessing(for: input) ? "Natural" : "AI")-\(options.imageOutputSizing.fileSuffix(scale: options.scale))"
+            let name = input.deletingPathExtension().lastPathComponent
+            guard !cropSuffix.isEmpty else { return name + suffix }
+            return OutputNaming.sanitize(name, maxUTF8Bytes: 240 - suffix.utf8.count - cropSuffix.utf8.count) + suffix + cropSuffix
         case .videoUpscale: return "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x"
         case .videoInterpolate: return "\(input.deletingPathExtension().lastPathComponent)-\(interpolationSuffix)"
         case .videoEnhance: return "\(input.deletingPathExtension().lastPathComponent)-AI-\(options.scale)x-\(interpolationSuffix)"

@@ -18,6 +18,12 @@ package struct EnginePerformanceProfile: Sendable {
 
     private var lowMemory: Bool { physicalMemory <= 8 * 1_024 * 1_024 * 1_024 }
 
+    /// Limit queue overlap independently of the model cache. Leave room for
+    /// the source, codec scratch space and the subsequent full decode.
+    package func mayOverlapImageEncoding(bytes: Int) -> Bool {
+        QueueExecutionPolicy.current.allowsOverlap && bytes > 0 && UInt64(bytes) <= min(128 << 20, physicalMemory / 128)
+    }
+
     package func realESRGANTileSizes(
         requested: Int, model: CurrentUpscaleModel, inferenceScale: Int, longestEdge: Int?
     ) -> [Int] {
@@ -37,11 +43,13 @@ package struct EnginePerformanceProfile: Sendable {
     }
 
     package func realESRGANJobs(outputIsDirectory: Bool) -> String {
+        if QueueExecutionPolicy.current == .energySaving { return "1:1:1" }
         guard outputIsDirectory, !lowMemory, activeProcessorCount >= 8 else { return "1:2:2" }
         return activeProcessorCount >= 10 ? "4:2:4" : "2:2:4"
     }
 
     package func rifeJobs(width: Int, height: Int) -> String {
+        if QueueExecutionPolicy.current == .energySaving { return "1:1:1" }
         guard activeProcessorCount >= 8, !lowMemory else { return "1:2:2" }
         // Four loaders help with textured 1080p PNGs. On 4K they instead
         // increase the working set and compete with output compression.

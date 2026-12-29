@@ -6,6 +6,8 @@ import JiGuangVisionCore
 extension SelfTest {
     static func runComparisonTests(into failures: inout [String]) async {
         checkComparisonGeometry(into: &failures)
+        checkVideoFrameComparison(into: &failures)
+        checkReviewControls(into: &failures)
         let root = URL(fileURLWithPath: "/tmp/jgv-phase4/selftest-\(UUID().uuidString)", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -20,6 +22,93 @@ extension SelfTest {
                   "旧报告构造方式兼容", into: &failures)
             try await checkComparisonBatches(root: root, into: &failures)
         } catch { failures.append("结果对比自检异常：\(error)") }
+    }
+
+    static func checkReviewControls(into failures: inout [String]) {
+        var state = ComparisonReviewState()
+        state.mode = .grid
+        let panes = ComparisonReviewState.cells(count: 5, selected: 3)
+        check(panes.map(\.index) == [3, 4, 0, 1] && panes.allSatisfy { !$0.original },
+              "四宫格以当前选择开始，四个不同结果循环排布", into: &failures)
+        let pair = ComparisonReviewState.cells(count: 2, selected: 0)
+        check(pair.map(\.index) == [0, 1, 0, 1] && pair.map(\.original) == [false, false, true, true]
+              && ComparisonReviewState.cells(count: 0, selected: 0).isEmpty, "双模型以对应原图补位，空结果不伪造内容", into: &failures)
+        let same = ComparisonReviewState.cells(count: 2, selected: 1, shareSource: { _, _ in true })
+        check(same.map(\.index) == [1, 0, 1] && same.map(\.original) == [false, false, true]
+              && ComparisonReviewState.cells(count: -1, selected: 0).isEmpty
+              && ComparisonReviewState.cells(count: Int.max, selected: Int.max - 1).map(\.index) == [Int.max-1, 0, 1, 2],
+              "同一来源只补一格原图，数量越界时不创建无效区间", into: &failures)
+        let pane = state.paneSize(in: CGSize(width: 801, height: 601))
+        check(pane == CGSize(width: 400, height: 300), "四宫格按两个轴分配等大画布", into: &failures)
+        let images = [ComparisonPixelSize(width: 3200, height: 1800), .init(width: 1900, height: 2400),
+                      .init(width: 1300, height: 1300), .init(width: 2000, height: 1800)]
+        let offset = CGSize(width: 35, height: -60)
+        for scale in [1, 2, 4] {
+            state.actualPixels(scale)
+            state.move(to: offset, images: images, pane: pane, backing: 2)
+            check(images.allSatisfy { image in
+                let viewport = state.viewport(for: image, pane: pane, backing: 2)
+                guard let crop = viewport.crop(imageSize: image, rasterSize: image) else { return false }
+                return viewport.offset == offset && abs(2 * crop.frame.width / crop.pixels.width - CGFloat(scale)) < 0.0001
+            }, "四个不同尺寸结果同步平移，物理像素倍率 \(scale)", into: &failures)
+        }
+        state.actualPixels(2)
+        check(state.pan == CGSize(width: 17.5, height: -30), "从四倍回到两倍时保持同一处画面居中", into: &failures)
+        state.magnify(by: 2)
+        check(state.pan == offset && state.pixelMultiplier == 4, "触控缩放和预设倍率联动保持中心点", into: &failures)
+        check(state.key(code: 49, down: true) == .consume && state.holdingOriginal,
+              "按住空格显示对应原图", into: &failures)
+        _ = state.key(code: 49, down: true, repeated: true)
+        check(state.holdingOriginal && state.key(code: 49, down: false, modified: true) == .consume
+              && !state.holdingOriginal, "忽略空格连发，更改修饰键后松开也恢复", into: &failures)
+        _ = state.key(code: 49, down: true)
+        state.releaseKeys()
+        check(!state.holdingOriginal && state.key(code: 49, down: true, modified: true) == .pass,
+              "窗口失焦恢复原状态，不拦截系统组合键", into: &failures)
+        check(state.key(code: 123, down: true) == .previous && state.key(code: 125, down: true) == .next
+              && state.key(code: 126, down: true, shift: true) == .pan(CGSize(width: 0, height: -64))
+              && ComparisonReviewState.neighbor(0, count: 5, next: false) == 4
+              && ComparisonReviewState.neighbor(4, count: 5, next: true) == 0
+              && ComparisonReviewState.neighbor(0, count: 1, next: true) == nil,
+              "方向键循环切换、换挡键平移，单项无越界", into: &failures)
+        state.fit()
+        check(state.pan == .zero && state.pixelMultiplier == nil && state.relativeZoom == 1,
+              "适应窗口同时重置平移与缩放", into: &failures)
+    }
+
+    private static func checkVideoFrameComparison(into failures: inout [String]) {
+        let probe = MediaProbe(width: 640, height: 480, fps: 12, duration: 2, frameCount: 24,
+                               audioStreamCount: 0, videoStartTime: 5)
+        var request = ComparisonVideoRequest(seconds: 1.25, center: CGPoint(x: 0, y: 1))
+        let frame = try? request.sample(in: probe)
+        check(frame?.frame == 15 && frame?.x == 0 && frame?.y == 160 && frame?.side == 320,
+              "视频对比按第一帧计时并裁切同一原生像素区域", into: &failures)
+        check((try? ComparisonVideoRequest(seconds: 0.24999999).sample(in: probe).frame) == 2
+              && (try? ComparisonVideoRequest(seconds: 0.25).sample(in: probe).frame) == 3,
+              "帧起点之前不可提前进入下一帧", into: &failures)
+        let timeline = VariableFrameTimeline(timestamps: [2.75, 2.8, 2.95, 3.1, 3.45, 3.85, 4, 4.5, 4.7], endTime: 4.75)
+        let vfr = MediaProbe(width: 192, height: 384, fps: 10, duration: 2, frameCount: 20,
+                             audioStreamCount: 0, videoStartTime: 2.75,
+                             source: VideoSourceTraits(orientation: .counterclockwise, timeline: timeline))
+        let moments = [0.0, 0.05, 0.349999, 0.35, 1.999999].map { seconds in
+            try? ComparisonVideoRequest(seconds: seconds).sample(in: vfr).frame
+        }
+        check(moments == [0, 1, 2, 3, 8], "变帧率按原始显示时间取帧，保留短帧和末帧", into: &failures)
+        check([-1, .nan, .infinity, 2, 3].allSatisfy { seconds in
+            (try? ComparisonVideoRequest(seconds: seconds).sample(in: probe)) == nil
+        }, "视频参考帧拒绝越界和非有限秒数", into: &failures)
+        request.right = request.left
+        check((try? request.validate()) == nil, "对比拒绝完全相同的双侧设置", into: &failures)
+        request.right.denoise = .strong
+        request.useTTA = true
+        request.tileSize = 128
+        let inference = request.options(for: request.right, directory: URL(fileURLWithPath: "/tmp"))
+        check(inference.useTTA && inference.tileSize == 128 && inference.model == request.right.model
+              && inference.scale == request.scale, "预览推理使用所选分块、增强与模型倍率", into: &failures)
+        let configuration = request.right.applying(to: ProcessingOptions(customModelName: "old", protectImageText: true))
+        check((try? request.validate()) != nil && configuration.customModelName == nil
+              && configuration.videoInputHandling.denoise == .strong && configuration.protectImageText,
+              "同模型不同降噪可选用，不覆盖其他图片配置", into: &failures)
     }
 
     private static func checkComparisonGeometry(into failures: inout [String]) {
@@ -262,6 +351,9 @@ extension SelfTest {
     }
 
     static func runComparisonBatchFixture(root: URL, grouped: Bool) async -> Int32 {
+        if let kind = CommandLine.arguments.last, kind.hasPrefix("review-") {
+            return await runReviewFixture(root: root, scenario: kind)
+        }
         do {
             guard ToolLocator.discover().realESRGAN?.standardizedFileURL ==
                 root.appendingPathComponent("tools/realesrgan-ncnn-vulkan").standardizedFileURL else {

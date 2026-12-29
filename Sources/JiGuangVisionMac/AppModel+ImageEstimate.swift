@@ -10,8 +10,9 @@ extension AppModel {
     func refreshImageUpscaleEstimate() {
         imageWorkloadTask?.cancel()
         imageWorkloadTask = nil
-        guard !isProcessing else { return }
-        guard mode.expectsImages, options.imageEngine == .faithful,
+        imageQueueTimeEstimate = nil
+        guard !isProcessing || !queuePresetLocks.isEmpty else { return }
+        guard mode.expectsImages, queuePresetLocks.isEmpty, options.imageEngine == .faithful,
               options.imageAIStrength > 0, !selectedFiles.isEmpty else {
             if imageUpscaleEstimate != nil { imageUpscaleEstimate = nil }
             return
@@ -28,6 +29,7 @@ extension AppModel {
                 ImageUpscaleEstimate.summary(for: workloads, options: options, tools: tools, measured: calibration.secondsPerInputMegapixel)
             }.value
             guard !Task.isCancelled, let self else { return }
+            self.imageQueueTimeEstimate = QueueTimeEstimate(inputs: files, options: options, tools: tools, image: estimate)
             if self.imageUpscaleEstimate != estimate { self.imageUpscaleEstimate = estimate }
             self.imageWorkloadTask = nil
         }

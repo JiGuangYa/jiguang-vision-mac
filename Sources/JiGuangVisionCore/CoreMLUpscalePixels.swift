@@ -1,6 +1,7 @@
 import Accelerate
 import CoreGraphics
 import CoreML
+import Darwin
 import Foundation
 import ImageIO
 
@@ -17,6 +18,10 @@ package struct CoreMLTilePlan: Sendable {
     package let tiles: [Tile]
 
     package init(width: Int, height: Int, tileWidth: Int, tileHeight: Int, overlap: Int = 16) {
+        guard width > 0, height > 0, tileWidth > 0, tileHeight > 0, overlap >= 0 else {
+            tiles = []
+            return
+        }
         func axis(_ length: Int, _ size: Int) -> [(Range<Int>, Int)] {
             if length <= size { return [(0..<length, (size - length) / 2)] }
             let margin = min(overlap, (size - 1) / 2)
@@ -40,6 +45,9 @@ package struct CoreMLTilePlan: Sendable {
 
 package enum CoreMLUpscalePixels {
     package static let normalized = (0...255).map { Float16(Float($0) / 255) }
+    // Only camera tiles need this 128 KiB table. Round to the model's actual
+    // precision once, without passing the 16-bit code through an 8-bit image.
+    private static let cameraValues = (0...UInt16.max).map { Float16(Double($0) / 65535) }
     // Quantize once per half-float bit pattern. The normal path needs just
     // three table reads per output pixel, including clamping and rounding.
     private static let bytes: [UInt8] = (0...UInt16.max).map { bits in
@@ -73,6 +81,25 @@ package enum CoreMLUpscalePixels {
         _ input: MLMultiArray, rgba: Data, width: Int, height: Int,
         tile: CoreMLTilePlan.Tile, transform: Int
     ) {
+        prepare(input, rgba: rgba, width: width, height: height, tile: tile, transform: transform,
+                component: UInt8.self, normalized: normalized)
+    }
+
+    package static func prepare(
+        _ input: MLMultiArray, image: CoreMLUpscaleImage, tile: CoreMLTilePlan.Tile, transform: Int
+    ) {
+        if image.cameraRGB16 {
+            prepare(input, rgba: image.rgba, width: image.width, height: image.height, tile: tile, transform: transform,
+                    component: UInt16.self, normalized: cameraValues)
+        } else {
+            prepare(input, rgba: image.rgba, width: image.width, height: image.height, tile: tile, transform: transform)
+        }
+    }
+
+    private static func prepare<Component: UnsignedInteger>(
+        _ input: MLMultiArray, rgba: Data, width: Int, height: Int,
+        tile: CoreMLTilePlan.Tile, transform: Int, component: Component.Type, normalized: [Float16]
+    ) {
         let shape = input.shape.map(\.intValue)
         input.withUnsafeMutableBytes { storage, strides in
             let buffer = storage.bindMemory(to: Float16.self)
@@ -82,7 +109,7 @@ package enum CoreMLUpscalePixels {
                 4 * CoreMLTilePlan.reflect(tile.x.lowerBound - tile.left + $0, length: width)
             }
             rgba.withUnsafeBytes { raw in
-                let pixels = raw.bindMemory(to: UInt8.self).baseAddress!
+                let pixels = raw.bindMemory(to: component).baseAddress!
                 normalized.withUnsafeBufferPointer { table in
                     let values = table.baseAddress!
                     for y in 0..<layout.height {
@@ -169,44 +196,73 @@ package enum CoreMLUpscalePixels {
     }
 }
 
-struct CoreMLUpscaleImage: Sendable {
+package struct CoreMLUpscaleImage: Sendable {
     let width: Int, height: Int
     let space: CGColorSpace
     let hasAlpha: Bool
     var rgba: Data
+    // Source-only. Output canvases, video frames and prewarm inputs retain
+    // the existing UInt8 RGBA initializer and representation.
+    var cameraRGB16 = false
 
-    static func decode(_ url: URL, scale: Int) throws -> Self {
+    /// Large malloc blocks can stay resident after free, overlapping the
+    /// final decoder's two full-size surfaces. Anonymous, zero-filled pages
+    /// return to the kernel on the last Data/CGDataProvider release.
+    private static func storage(bytes: Int) throws -> Data {
+        guard bytes >= 32 << 20 else { return Data(count: bytes) }
+        guard let base = mmap(nil, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0),
+              base != MAP_FAILED else { throw ProcessorError.invalidMedia("可用内存不足，无法创建超分画布") }
+        return Data(bytesNoCopy: base, count: bytes, deallocator: .unmap)
+    }
+
+    package static func decode(_ url: URL, scale: Int, cameraRGB16: Bool = false) throws -> Self {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw ProcessorError.invalidMedia("无法解码图片：\(url.lastPathComponent)")
         }
         let width = image.width, height = image.height
-        guard width > 0, height > 0, width <= Int.max / 4 / scale / scale / height else {
+        guard (1...4).contains(scale), width > 0, height > 0, width <= Int.max / 4 / scale / scale / height else {
             throw ProcessorError.invalidMedia("Core ML 图片尺寸无效")
         }
         // Preserve the working RGB space and request straight RGBA, including
         // for partly transparent PNGs. No intermediate sRGB drawing context.
         let space = image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpaceCreateDeviceRGB()
+        let hasAlpha = ![.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo)
+        if cameraRGB16 {
+            guard image.bitsPerComponent == 16, image.colorSpace?.model == .rgb, !hasAlpha,
+                  !image.bitmapInfo.contains(.floatComponents), max(width, height) <= 32_768,
+                  width * height <= 100_000_000 else {
+                throw ProcessorError.invalidMedia("相机 RAW 工作图尺寸、色彩或位深异常，请重新显影。")
+            }
+        }
+        let stride = cameraRGB16 ? 8 : 4
         var format = vImage_CGImageFormat(
-            bitsPerComponent: 8, bitsPerPixel: 32, colorSpace: Unmanaged.passUnretained(space),
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+            bitsPerComponent: cameraRGB16 ? 16 : 8, bitsPerPixel: cameraRGB16 ? 64 : 32,
+            colorSpace: Unmanaged.passUnretained(space),
+            bitmapInfo: cameraRGB16
+                ? [.byteOrder16Little, CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)]
+                : CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
             version: 0, decode: nil, renderingIntent: .defaultIntent
         )
-        var rgba = Data(count: width * height * 4)
+        var rgba = try storage(bytes: width * height * stride)
         let error = rgba.withUnsafeMutableBytes { storage in
-            var buffer = vImage_Buffer(data: storage.baseAddress!, height: UInt(height), width: UInt(width), rowBytes: width * 4)
+            var buffer = vImage_Buffer(data: storage.baseAddress!, height: UInt(height), width: UInt(width), rowBytes: width * stride)
             return vImageBuffer_InitWithCGImage(&buffer, &format, nil, image, vImage_Flags(kvImageNoAllocate))
         }
         guard error == kvImageNoError, CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
             throw ProcessorError.invalidMedia("Core ML 无法读取图片像素：\(url.lastPathComponent)（\(error)）")
         }
-        let hasAlpha = ![.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo)
-        return Self(width: width, height: height, space: space, hasAlpha: hasAlpha, rgba: rgba)
+        return Self(width: width, height: height, space: space, hasAlpha: hasAlpha, rgba: rgba, cameraRGB16: cameraRGB16)
     }
 
     func canvas(scale: Int) throws -> Self {
+        guard (1...4).contains(scale), width > 0, height > 0, width <= Int.max / 4 / scale / scale / height,
+              !cameraRGB16 || (!hasAlpha && width <= Int.max / 8 / height),
+              rgba.count == width * height * (cameraRGB16 ? 8 : 4) else {
+            throw ProcessorError.invalidMedia("超分源图像素或尺寸不完整")
+        }
         let w = width * scale, h = height * scale
-        var data = Data(count: w * h * 4)
+        var data = try Self.storage(bytes: w * h * 4)
         let alpha = hasAlpha ? try CoreMLUpscalePixels.scaledAlpha(rgba, width: width, height: height, scale: scale) : nil
         if let alpha {
             data.withUnsafeMutableBytes { raw in
@@ -217,16 +273,21 @@ struct CoreMLUpscaleImage: Sendable {
         return Self(width: w, height: h, space: space, hasAlpha: alpha != nil, rgba: data)
     }
 
-    func writePNG(to url: URL, finalPNG: ImageMetadata.Input?, preserveLocation: Bool) throws {
+    func cgImage(in workingSpace: CGColorSpace? = nil) throws -> CGImage {
+        guard !cameraRGB16 else { throw ProcessorError.outputValidationFailed("不能把相机 RAW 输入当作超分成品") }
         let alpha: CGImageAlphaInfo = hasAlpha ? .last : .noneSkipLast
         guard let provider = CGDataProvider(data: rgba as CFData),
               let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
-                                  bytesPerRow: width * 4, space: finalPNG?.workingColorSpace ?? space,
+                                  bytesPerRow: width * 4, space: workingSpace ?? space,
                                   bitmapInfo: CGBitmapInfo(rawValue: alpha.rawValue),
                                   provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else {
             throw ProcessorError.outputValidationFailed("Core ML 无法创建输出图片")
         }
-        try ImageOutputEncoder.write(image, to: url, format: .png, quality: .high,
+        return image
+    }
+
+    func writePNG(to url: URL, finalPNG: ImageMetadata.Input?, preserveLocation: Bool) throws {
+        try ImageOutputEncoder.write(cgImage(in: finalPNG?.workingColorSpace), to: url, format: .png, quality: .high,
                                      capture: finalPNG?.capture, preserveLocation: preserveLocation)
     }
 }

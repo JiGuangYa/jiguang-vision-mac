@@ -175,7 +175,7 @@ public final class MediaProcessor: @unchecked Sendable {
         let tools = try validatedTools(for: mode, options: options)
         guard !inputs.isEmpty else { return [] }
 
-        var outputs: [URL] = []
+        var completions: [BatchProcessingCompletion] = []
         let encoderSelections = EncoderSelectionCache()
         for (index, input) in inputs.enumerated() {
             try checkCancellation()
@@ -185,8 +185,8 @@ public final class MediaProcessor: @unchecked Sendable {
                 input: input,
                 progress: progress
             )
-            let output = try await processSingle(
-                input,
+            try await processInput(
+                input, completions: &completions, videoQueue: nil,
                 mode: mode,
                 options: options,
                 tools: tools,
@@ -195,9 +195,8 @@ public final class MediaProcessor: @unchecked Sendable {
                 recoveryCheckpointHandler: recoveryCheckpointHandler,
                 progress: mappedProgress
             )
-            outputs.append(output)
         }
-        return outputs
+        return completions.map(\.output)
     }
 
     /// Processes every file independently. Invalid media or a failed quality
@@ -245,33 +244,85 @@ public final class MediaProcessor: @unchecked Sendable {
         _ queue: RunningQueue,
         mode: TaskMode,
         options: ProcessingOptions,
+        policy: QueueExecutionPolicy = .standard,
+        preflight: QueuePreflight? = nil,
         encoderFallbackHandler: EncoderFallbackHandler? = nil,
         recoveryCheckpointHandler: RecoveryCheckpointHandler? = nil,
         progress: @escaping ProgressHandler
     ) async throws -> BatchProcessingReport {
+        try queue.beginDraining()
         resetCancellation()
         defer { queue.seal() }
-        let tools = try validatedTools(for: mode, options: options)
+        let checkpoint: RecoveryCheckpointHandler = recoveryCheckpointHandler ?? { try queue.record($0) }
+        return try await policy.run {
+            try await self.drainQueue(queue, mode: mode, options: options, preflight: preflight,
+                                      encoderFallbackHandler: encoderFallbackHandler,
+                                      recoveryCheckpointHandler: checkpoint, progress: progress)
+        }
+    }
+
+    private func drainQueue(
+        _ queue: RunningQueue, mode: TaskMode, options: ProcessingOptions, preflight: QueuePreflight?,
+        encoderFallbackHandler: EncoderFallbackHandler?, recoveryCheckpointHandler: RecoveryCheckpointHandler?,
+        progress: @escaping ProgressHandler
+    ) async throws -> BatchProcessingReport {
+        let initial = queue.planningSnapshot
+        var prepared = preflight ?? QueuePreflight()
+        var revision = initial.revision
+        var finishedInputs = 0
+        if revision != prepared.revision { prepared = QueuePreflight() }
+        try checkCancellation()
+        try prepareQueueRecipes(&prepared, inputs: initial.waiting, locks: initial.locks, mode: mode, options: options)
         let encoderSelections = EncoderSelectionCache()
         var completions: [BatchProcessingCompletion] = []
         var failures: [BatchProcessingFailure] = []
         while true {
             try checkCancellation()
-            let waiting = queue.unstartedInputs
-            let planned = usesFaithfulGroups(mode: mode, options: options)
-                ? nextFaithfulWave(of: waiting, options: options) : Array(waiting.prefix(1))
-            guard let inputs = queue.claim(planned) else { continue }
-            guard !inputs.isEmpty else { break }
+            let snapshot = queue.planningSnapshot
+            guard let first = snapshot.waiting.first else {
+                if queue.claim([], revision: snapshot.revision) != nil { break }
+                continue
+            }
+            let recipe = snapshot.locks.recipe(for: first, mode: mode, options: options)
+            if snapshot.revision != revision {
+                // Edits can reintroduce an earlier recipe after the model or
+                // its files changed. Don't reuse a stale tool/model snapshot.
+                prepared = QueuePreflight()
+                revision = snapshot.revision
+            }
+            let validated: QueuePreflight.Entry
+            do {
+                validated = try prepareQueueRecipe(recipe, in: &prepared)
+            } catch {
+                if queue.planningSnapshot.revision != snapshot.revision { continue }
+                throw error
+            }
+            let grouped = usesFaithfulGroups(mode: recipe.mode, options: recipe.options)
+            let limit = QueueExecutionPolicy.current.concurrency(grouped ? faithfulInferenceTaskLimit * 32 : 1)
+            let candidates = recipe.prefix(of: snapshot.waiting, limit: limit, locks: snapshot.locks,
+                                           mode: mode, options: options)
+            guard !candidates.isEmpty else { throw ProcessorError.invalidOptions("队列参数无效，请检查处理设置") }
+            var planningOptions = recipe.options
+            planningOptions.resolvedCurrentModel = validated.model
+            let planned = candidates.count > 1 ? nextFaithfulWave(of: candidates, options: planningOptions) : candidates
+            guard let inputs = queue.claim(planned, revision: snapshot.revision, recipe: recipe) else { continue }
+            // A running edit may introduce a recipe or file after preflight.
+            try recipe.validate(inputs: inputs)
+            let mode = recipe.mode
+            let options = planningOptions.scopedToQueueInputs(inputs)
+            let tools = validated.tools
+            try checkCancellation()
 
             // One bar for the whole queue, whose length may change meanwhile.
-            let finished = completions.count + failures.count
+            let finished = finishedInputs
             let queueProgress: ProgressHandler = { update in
-                if update.kind == .completedFile || update.kind == .failedFile, let input = update.input { queue.finish(input) }
+                if update.finishesInput, let input = update.input { queue.finish(input) }
                 let total = Double(finished + inputs.count + queue.unstartedInputs.count)
                 progress(ProgressUpdate(
                     fraction: min(1, (Double(finished) + update.fraction * Double(inputs.count)) / total),
                     stage: update.stage, detail: update.detail, kind: update.kind,
-                    input: update.input, aiCostSample: update.aiCostSample
+                    input: update.input, aiCostSample: update.aiCostSample,
+                    videoRange: update.videoRange, videoSegments: update.videoSegments
                 ))
             }
             let report = if inputs.count > 1 {
@@ -283,19 +334,64 @@ public final class MediaProcessor: @unchecked Sendable {
                 try await processBatchIndividually(
                     inputs: inputs, mode: mode, options: options, tools: tools,
                     encoderFallbackHandler: encoderFallbackHandler, encoderSelections: encoderSelections,
+                    videoQueue: mode.expectsImages ? nil : queue,
                     recoveryCheckpointHandler: recoveryCheckpointHandler, progress: queueProgress
                 )
             }
             inputs.forEach(queue.finish)
+            finishedInputs += inputs.count
             completions += report.completions
             failures += report.failures
         }
         return BatchProcessingReport(completions: completions, failures: failures)
     }
 
+    /// Preflight all distinct effective recipes before the GUI takes over
+    /// recovery state. Never require an unused global model to be installed.
+    public struct QueuePreflight: Sendable {
+        fileprivate struct Entry: Sendable {
+            let recipe: QueueRecipe
+            let model: CurrentUpscaleModel?
+            let tools: ToolchainStatus
+        }
+        fileprivate var entries: [Entry] = []
+        fileprivate var revision: UInt64 = 0
+    }
+
+    public func preflightQueue(inputs: [URL], locks: QueuePresetLocks, mode: TaskMode,
+                               options: ProcessingOptions, revision: UInt64 = 0) throws -> QueuePreflight {
+        var result = QueuePreflight()
+        result.revision = revision
+        try prepareQueueRecipes(&result, inputs: inputs, locks: locks, mode: mode, options: options)
+        return result
+    }
+
+    private func prepareQueueRecipes(_ cache: inout QueuePreflight, inputs: [URL], locks: QueuePresetLocks,
+                                     mode: TaskMode, options: ProcessingOptions) throws {
+        for recipe in try locks.recipes(for: inputs, mode: mode, options: options) {
+            _ = try prepareQueueRecipe(recipe, in: &cache)
+        }
+    }
+
+    private func prepareQueueRecipe(_ recipe: QueueRecipe, in cache: inout QueuePreflight) throws -> QueuePreflight.Entry {
+        if let entry = cache.entries.first(where: { $0.recipe == recipe }) { return entry }
+        // File-specific selections are validated against their own inputs,
+        // above. Revalidating another recipe's boxes here could reject a
+        // valid display-fit job. Tool discovery is independent of them.
+        var copy = recipe.options.scopedToQueueInputs([])
+        if recipe.mode.performsUpscale, !copy.usesGenerativeImageEngine(for: recipe.mode) {
+            copy.resolvedCurrentModel = try copy.resolvedModelForTask()
+        }
+        let tools = try validatedTools(for: recipe.mode, options: copy)
+        let entry = QueuePreflight.Entry(recipe: recipe, model: copy.resolvedCurrentModel, tools: tools)
+        cache.entries.append(entry)
+        return entry
+    }
+
     func usesFaithfulGroups(mode: TaskMode, options: ProcessingOptions) -> Bool {
         mode == .imageUpscale && options.imageEngine == .faithful
             && options.imageOutputSizing == .scale && options.imageAIStrength > 0
+            && !options.photoAdjustments.isActive
     }
 
     func processBatchIndividually(
@@ -305,6 +401,7 @@ public final class MediaProcessor: @unchecked Sendable {
         tools: ToolchainStatus,
         encoderFallbackHandler: EncoderFallbackHandler?,
         encoderSelections: EncoderSelectionCache = EncoderSelectionCache(),
+        videoQueue: RunningQueue? = nil,
         recoveryCheckpointHandler: RecoveryCheckpointHandler?,
         progress: @escaping ProgressHandler
     ) async throws -> BatchProcessingReport {
@@ -319,8 +416,8 @@ public final class MediaProcessor: @unchecked Sendable {
                 progress: progress
             )
             do {
-                let output = try await processSingle(
-                    input,
+                try await processInput(
+                    input, completions: &completions, videoQueue: videoQueue,
                     mode: mode,
                     options: options,
                     tools: tools,
@@ -329,7 +426,6 @@ public final class MediaProcessor: @unchecked Sendable {
                     recoveryCheckpointHandler: recoveryCheckpointHandler,
                     progress: mappedProgress
                 )
-                completions.append(BatchProcessingCompletion(input: input, output: output))
             } catch is CancellationError {
                 throw CancellationError()
             } catch let error as ProcessorError {
@@ -404,13 +500,17 @@ public final class MediaProcessor: @unchecked Sendable {
                 detail: update.detail,
                 kind: update.kind,
                 input: update.input ?? input,
-                aiCostSample: update.aiCostSample
+                aiCostSample: update.aiCostSample,
+                videoRange: update.videoRange,
+                videoSegments: update.videoSegments
             ))
         }
     }
 
-    func processSingle(
+    func processInput(
         _ input: URL,
+        completions: inout [BatchProcessingCompletion],
+        videoQueue: RunningQueue?,
         mode: TaskMode,
         options: ProcessingOptions,
         tools: ToolchainStatus,
@@ -418,11 +518,17 @@ public final class MediaProcessor: @unchecked Sendable {
         encoderFallbackHandler: EncoderFallbackHandler?,
         recoveryCheckpointHandler: RecoveryCheckpointHandler?,
         progress: @escaping ProgressHandler
-    ) async throws -> URL {
+    ) async throws {
         guard SupportedMedia.accepts(input, for: mode) else {
             throw ProcessorError.unsupportedInput(input)
         }
-        if mode == .imageUpscale {
+        guard mode == .imageUpscale else {
+            try await processVideoRanges(input, completions: &completions, videoQueue: videoQueue,
+                mode: mode, options: options, tools: tools, encoderSelections: encoderSelections,
+                encoderFallbackHandler: encoderFallbackHandler, recoveryCheckpointHandler: recoveryCheckpointHandler, progress: progress)
+            return
+        }
+        func singleImage() async throws -> URL {
             if let animation = try AnimatedImage.read(input) {
                 return try await processAnimatedImage(
                     input,
@@ -450,16 +556,8 @@ public final class MediaProcessor: @unchecked Sendable {
                 progress: progress
             )
         }
-        return try await processVideo(
-            input,
-            mode: mode,
-            options: options,
-            tools: tools,
-            encoderSelections: encoderSelections,
-            encoderFallbackHandler: encoderFallbackHandler,
-            recoveryCheckpointHandler: recoveryCheckpointHandler,
-            progress: progress
-        )
+        let output = try await singleImage()
+        completions.append(BatchProcessingCompletion(input: input, output: output))
     }
 
     func prepareOutputDirectory(for input: URL, override: URL?, options: ProcessingOptions? = nil) throws -> URL {
@@ -564,6 +662,7 @@ public final class MediaProcessor: @unchecked Sendable {
         stagedOutput: URL,
         preferredDestination: URL,
         input: URL,
+        beforeRename: (URL) throws -> Void = { _ in },
         recoveryCheckpointHandler: RecoveryCheckpointHandler?
     ) throws -> URL {
         try checkCancellation()
@@ -571,6 +670,7 @@ public final class MediaProcessor: @unchecked Sendable {
             stagedOutput: stagedOutput,
             preferredDestination: preferredDestination,
             beforeCommit: { try self.checkCancellation() },
+            beforeRename: beforeRename,
             afterCommit: { output in
                 try self.persistRecoveryCheckpoint(
                     .completed(input: input, output: output),

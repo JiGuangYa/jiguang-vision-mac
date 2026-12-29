@@ -934,10 +934,10 @@ extension SelfTest {
             isDirectory: true
         )
         let retainedWorkDirectory = retainedOutputDirectory.appendingPathComponent(
-            ".jgv-video-retained",
+            ".jgv-video-\(UUID().uuidString)",
             isDirectory: true
         )
-        let retainedSentinel = retainedWorkDirectory.appendingPathComponent("locked-frame.png")
+        let retainedSentinel = retainedWorkDirectory.appendingPathComponent("context_00000.png")
         try? FileManager.default.createDirectory(at: retainedWorkDirectory, withIntermediateDirectories: true)
         try? Data("temporary".utf8).write(to: retainedSentinel)
         let retainedCleanupSession = PendingProcessingSession(
@@ -950,6 +950,12 @@ extension SelfTest {
         let retainedCleanupStore = ProcessingSessionStore(
             fileURL: recoveryFixture.appendingPathComponent("retained-cleanup-session.json")
         )
+        // Use the same owner/lock proof as a real interrupted video. Keep
+        // the immutable-file failure and both retry assertions below.
+        try? VideoWorkDirectory.register(retainedWorkDirectory, input: retainedCleanupSession.remainingInputs[0],
+                                         session: retainedCleanupSession.identifier)
+        let retainedLock = try? AdvisoryFileLock.acquire(at: VideoSegmentCheckpointStore.lockURL(in: retainedWorkDirectory), blocking: false)
+        retainedLock?.release()
         try? retainedCleanupStore.save(retainedCleanupSession)
         let retainedSentinelWasLocked = setUserImmutable(true, at: retainedSentinel)
         let retainedCleanupFailures = try? retainedCleanupStore.clearSessionArtifacts(

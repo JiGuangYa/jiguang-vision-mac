@@ -32,9 +32,17 @@ public final class RunningQueue: @unchecked Sendable {
     private var unstartedPaths: Set<String>
     private var active: [URL] = []
     private var sealed = false
+    private var draining = false
+    private let onCommit: (@Sendable (ProcessingHistoryEntry) -> Void)?
+    private var waveClock: ProcessingTimeEstimate?
+    private var waveRecipe: QueueRecipe?
+    private var grouped = false
+    private var paused = false
 
     /// `session` must already be saved in `store`.
-    public init(session: PendingProcessingSession, store: ProcessingSessionStore) {
+    public init(session: PendingProcessingSession, store: ProcessingSessionStore,
+                onCommit: (@Sendable (ProcessingHistoryEntry) -> Void)? = nil) {
+        self.onCommit = onCommit
         self.store = store
         currentSession = session
         var paths = Set<String>()
@@ -53,7 +61,9 @@ public final class RunningQueue: @unchecked Sendable {
 
     public func isEditable(_ input: URL) -> Bool {
         let path = input.standardizedFileURL.path
-        return stateLock.withLock { !sealed && unstartedPaths.contains(path) }
+        return stateLock.withLock {
+            !sealed && unstartedPaths.contains(path) && currentSession.publishedRanges(for: input).isEmpty
+        }
     }
 
     // MARK: Edits
@@ -61,13 +71,13 @@ public final class RunningQueue: @unchecked Sendable {
     public func append(_ inputs: [URL]) throws -> (added: [URL], duplicates: [URL]) {
         try editLock.withLock {
             guard !isSealed else { throw RunningQueueError.sealed }
-            var next = session
-            var added: [URL] = [], duplicates: [URL] = []
-            for input in inputs.map(\.standardizedFileURL) {
-                if next.appendPendingInputs([input]).isEmpty { duplicates.append(input) } else { added.append(input) }
-            }
+            var candidate = session
+            let normalized = inputs.map(\.standardizedFileURL)
+            let added = candidate.appendPendingInputs(normalized)
+            var unique = Set(added)
+            let duplicates = normalized.filter { unique.remove($0) == nil }
             guard !added.isEmpty else { return (added, duplicates) }
-            try store.append([.appendedInputs(added)], to: next.identifier)
+            let next = try commit(.append(added))
             stateLock.withLock {
                 currentSession = next
                 unstarted += added
@@ -78,17 +88,44 @@ public final class RunningQueue: @unchecked Sendable {
     }
 
     public func remove(_ input: URL) throws {
+        try remove([input])
+    }
+
+    public func remove(_ inputs: [URL]) throws {
+        guard !inputs.isEmpty else { return }
         try editLock.withLock {
-            let (item, _) = try editableItem(input)
-            var next = session
-            guard next.removePendingInput(item) else { throw RunningQueueError.notInQueue }
-            try store.append([.removedInput(item)], to: next.identifier)
+            let items = try inputs.map { try editableItem($0).item }
+            let paths = Set(items.map(\.path))
+            let next = try commit(.remove(items))
             stateLock.withLock {
                 currentSession = next
-                unstarted.removeAll { $0.path == item.path }
-                unstartedPaths.remove(item.path)
+                unstarted.removeAll { paths.contains($0.path) }
+                unstartedPaths.subtract(paths)
             }
         }
+    }
+
+    public func assign(_ preset: ProcessingPreset?, to inputs: [URL]) throws {
+        guard !inputs.isEmpty else { return }
+        try editLock.withLock {
+            let items = try inputs.map { try editableItem($0).item }
+            let snapshot = session
+            var locks = snapshot.presetLocks
+            locks.assign(preset, to: items)
+            _ = try locks.recipes(for: items, mode: snapshot.mode, options: snapshot.options)
+            let next = try commit(.assign(locks[items[0]], items))
+            stateLock.withLock { currentSession = next }
+        }
+    }
+
+    /// Call with editLock held. Publish only after the whole change is durable.
+    private func commit(_ edit: QueueEdit) throws -> PendingProcessingSession {
+        var next = session
+        guard next.queueRevision < .max else { throw RunningQueueError.sealed }
+        let revision = next.queueRevision + 1
+        next.apply(edit, revision: revision)
+        try store.appendEdit(edit, revision: revision, to: next.identifier)
+        return next
     }
 
     /// `index` is the wanted position among `unstartedInputs`.
@@ -104,26 +141,25 @@ public final class RunningQueue: @unchecked Sendable {
 
     /// Moves several waiting inputs together, keeping their relative order.
     /// `index` counts the waiting inputs that stay in front of them.
-    public func move(_ inputs: [URL], after index: Int) throws {
+    @discardableResult
+    public func move(_ inputs: [URL], after index: Int) throws -> [URL] {
         try editLock.withLock {
             let items = try inputs.map { try editableItem($0).item }
             let moving = Set(items.map(\.path)), waiting = unstartedInputs
             var order = waiting.filter { !moving.contains($0.path) }
             order.insert(contentsOf: waiting.filter { moving.contains($0.path) }, at: min(max(0, index), order.count))
-            guard order != waiting else { return }
-            try reorder(order)
+            if order != waiting { try reorder(order) }
+            return order
         }
     }
 
     /// Call with `editLock` held.
     private func reorder(_ order: [URL]) throws {
-        var next = session
         let waiting = Set(order.map(\.path))
         var iterator = order.makeIterator()
         // Started and failed inputs keep their place in the recovery record.
-        let remaining = next.remainingInputs.map { waiting.contains($0.standardizedFileURL.path) ? iterator.next() ?? $0 : $0 }
-        guard next.reorderPendingInputs(remaining) else { throw RunningQueueError.notInQueue }
-        try store.append([.reorderedInputs(remaining)], to: next.identifier)
+        let remaining = session.remainingInputs.map { waiting.contains($0.standardizedFileURL.path) ? iterator.next() ?? $0 : $0 }
+        let next = try commit(.order(remaining))
         stateLock.withLock {
             currentSession = next
             unstarted = order
@@ -137,39 +173,120 @@ public final class RunningQueue: @unchecked Sendable {
             guard !sealed else { throw RunningQueueError.sealed }
             guard !active.contains(where: { $0.path == item.path }) else { throw RunningQueueError.alreadyStarted }
             guard unstartedPaths.contains(item.path) else { throw RunningQueueError.notInQueue }
+            guard currentSession.publishedRanges(for: item).isEmpty else { throw RunningQueueError.alreadyStarted }
             return (item, unstarted)
         }
     }
 
     // MARK: Processing
 
+    /// A second consumer could otherwise claim subsequent waves, overwriting
+    /// the first wave's timer and bypassing its concurrency and ordering limits.
+    package func beginDraining() throws {
+        try editLock.withLock {
+            try stateLock.withLock {
+                guard !sealed, !draining else { throw RunningQueueError.sealed }
+                draining = true
+            }
+        }
+    }
+
+    public func setTimingPaused(_ value: Bool) {
+        stateLock.withLock {
+            paused = value
+            waveClock?.setPaused(value, at: ProcessInfo.processInfo.systemUptime)
+        }
+    }
+
+    /// Called with stateLock held. A restored rename and a normal completion
+    /// must enqueue the very same history entry, including its UUID.
+    private func historyEntry(input: URL, output: URL) -> ProcessingHistoryEntry? {
+        guard onCommit != nil, let waveClock else { return nil }
+        if let intent = currentSession.videoIntent, intent.input == input.standardizedFileURL,
+           intent.output == output.standardizedFileURL { return intent.history }
+        let elapsed = waveClock.elapsed(at: ProcessInfo.processInfo.systemUptime)
+        return ProcessingHistoryEntry(input: input, output: output, elapsed: elapsed,
+                                      grouped: grouped, session: currentSession, executed: waveRecipe)
+    }
+
+    package func prepareVideoPublication(input: URL, staged: URL, output: URL, job: String?) throws {
+        try editLock.withLock {
+            let (id, index, history) = try stateLock.withLock {
+                guard !sealed, !currentSession.mode.expectsImages, active == [input.standardizedFileURL] else {
+                    throw RunningQueueError.sealed
+                }
+                return (currentSession.identifier, currentSession.publishedRanges(for: input).count,
+                        historyEntry(input: input, output: output))
+            }
+            let intent = try VideoPublicationIntent(staged: staged, output: output, input: input,
+                                                    index: index, job: job, history: history)
+            try store.appendVideoPublication(intent, to: id)
+            stateLock.withLock { currentSession.prepareVideoPublication(intent) }
+        }
+    }
+
     /// Durable acknowledgement for a processing checkpoint: the change is in
     /// the recovery journal before memory shows it.
     public func record(_ change: ProcessingSessionChange) throws {
+        switch change {
+        case .completed, .workDirectory: break
+        case .appendedInputs, .reorderedInputs, .removedInput:
+            throw ProcessorError.invalidOptions("请通过运行队列调整素材")
+        }
+        var entry: ProcessingHistoryEntry?
+        // The rename already succeeded, including when the journal write
+        // below fails and the GUI must repair the complete snapshot.
+        defer { if let entry { onCommit?(entry) } }
         try editLock.withLock {
-            try store.append([change], to: session.identifier)
+            if onCommit != nil, case .completed(let input, let output) = change {
+                entry = stateLock.withLock { historyEntry(input: input, output: output) }
+            }
+            if let entry {
+                try store.appendCompletion(change, history: entry, to: session.identifier)
+            } else {
+                try store.append([change], to: session.identifier)
+            }
             stateLock.withLock {
                 switch change {
-                case .completed(let input, let output): currentSession.markCompleted(input: input, output: output)
+                case .completed(let input, let output):
+                    currentSession.markCompleted(input: input, output: output)
+                    if !grouped, waveClock != nil, currentSession.nextVideoRange(for: input) != nil {
+                        let now = ProcessInfo.processInfo.systemUptime
+                        waveClock = ProcessingTimeEstimate(start: now, estimatedSeconds: nil)
+                        waveClock?.setPaused(paused, at: now)
+                    }
                 case .workDirectory(let directory): currentSession.registerWorkDirectory(directory)
-                case .appendedInputs, .reorderedInputs, .removedInput: assertionFailure("Queue edits use their own methods")
+                case .appendedInputs, .reorderedInputs, .removedInput: break
                 }
             }
         }
     }
 
+    var planningSnapshot: (waiting: [URL], locks: QueuePresetLocks, revision: UInt64) {
+        stateLock.withLock { (unstarted, currentSession.presetLocks, currentSession.queueRevision) }
+    }
+
     /// Hands out the first `count` waiting inputs if they are still the ones
     /// the caller planned for. Returns nil when an edit changed them in the
     /// meantime, and an empty list, sealing the queue, when nothing waits.
-    func claim(_ planned: [URL]) -> [URL]? {
+    package func claim(_ planned: [URL], revision: UInt64, recipe: QueueRecipe? = nil) -> [URL]? {
         editLock.withLock {
             stateLock.withLock {
+                guard !sealed else { return [] }
+                guard revision == currentSession.queueRevision else { return nil }
                 guard !unstarted.isEmpty else { sealed = true; return [] }
                 guard !planned.isEmpty, planned.count <= unstarted.count,
                       zip(planned, unstarted).allSatisfy({ $0 == $1 }) else { return nil }
                 unstarted.removeFirst(planned.count)
                 unstartedPaths.subtract(planned.map(\.path))
                 active += planned
+                if onCommit != nil {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    waveClock = ProcessingTimeEstimate(start: now, estimatedSeconds: nil)
+                    waveRecipe = recipe
+                    waveClock?.setPaused(paused, at: now)
+                    grouped = planned.count > 1
+                }
                 return planned
             }
         }
@@ -182,7 +299,14 @@ public final class RunningQueue: @unchecked Sendable {
     }
 
     /// No more edits: the batch ended early.
-    func seal() {
-        editLock.withLock { stateLock.withLock { sealed = true } }
+    package func seal() {
+        editLock.withLock {
+            stateLock.withLock {
+                sealed = true
+                active.removeAll()
+                waveRecipe = nil
+                waveClock = nil
+            }
+        }
     }
 }

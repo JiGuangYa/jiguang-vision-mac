@@ -104,6 +104,7 @@ extension SelfTest {
         try? Data(repeating: 0, count: ProcessingPresetStore.maximumFileBytes + 1).write(to: file)
         check(store.load().count == builtIns.count, "超大预设文件被拒绝读取", into: &failures)
 
+        runStandalonePresetTests(folder: root, into: &failures)
         runPresetNameTests(folder: root, into: &failures)
         runPresetConcurrencyTests(folder: root, into: &failures)
 
@@ -123,6 +124,88 @@ extension SelfTest {
             check(false, "超过粘贴上限的图片在解码前拒绝", into: &failures)
         } catch { check(error as? PasteboardIntakeError == .imageTooLarge(pixels: 4), "超过粘贴上限的图片在解码前拒绝", into: &failures) }
         runPasteboardReadingTests(tiff: tiff, folder: root, into: &failures)
+    }
+
+    private static func runStandalonePresetTests(folder: URL, into failures: inout [String]) {
+        let store = ProcessingPresetStore(fileURL: folder.appendingPathComponent("exchange.json"))
+        let url = folder.appendingPathComponent("example.jgvpreset")
+        do {
+            var preset = ProcessingPreset(name: "我的预设", mode: .imageUpscale, options: .init(scale: 3))
+            preset.options.outputDirectory = folder
+            preset.options.outputNaming.folderRoots = [folder]
+            preset.options.setVideoRange(VideoRange(start: 1), for: folder.appendingPathComponent("private.mov"))
+            try store.export(preset, to: url)
+            let data = try Data(contentsOf: url)
+            let text = String(decoding: data, as: UTF8.self)
+            let imported = try store.importPreset(from: url)
+            let copy = try store.importPreset(from: url, keepBoth: true)
+            check(!text.contains("private.mov") && !text.contains("outputDirectory") && !text.contains("folderRoots")
+                  && !text.contains("videoRangeSelections") && !text.contains("imageProtectionSelections")
+                  && imported.options.scale == 3 && imported.id != preset.id,
+                  "独立预设过滤单文件隐私路径并重新分配标识", into: &failures)
+            check(copy.name == "我的预设（2）" && copy.id != imported.id && store.preset(named: imported.name) == imported
+                  && (try? store.importPreset(from: url)) == nil, "导入冲突默认拒绝，可原子保留副本", into: &failures)
+            let before = try Data(contentsOf: store.fileURL)
+            let mutations = [
+                text.replacingOccurrences(of: "\"scale\":3", with: "\"scale\":3,\"sc\\u0061le\":3"),
+                text.replacingOccurrences(of: "\"schemaVersion\":1", with: "\"schemaVersion\":0"),
+                text.replacingOccurrences(of: "\"schemaVersion\":1", with: "\"schemaVersion\":2"),
+                text.replacingOccurrences(of: "\"schemaVersion\":1", with: "\"future\":1"),
+                text.replacingOccurrences(of: "\"kind\":\"scale\"", with: "\"kind\":\"unknown\""),
+                text.replacingOccurrences(of: "\"scale\":3", with: "\"scale\":3,\"future\":true"),
+                text.replacingOccurrences(of: "\"scale\":3", with: "\"scale\":3,\"outputDirectory\":\"file:///tmp\""),
+                text.replacingOccurrences(of: "\"scale\":3", with: "\"scale\":3,\"customModelName\":\"../bad\""),
+                text.replacingOccurrences(of: "\"scale\":3", with: "\"scale\":999"),
+                text.replacingOccurrences(of: "\"scale\":3", with: "\"scale\":true"),
+                text.replacingOccurrences(of: "\"scale\":3", with: "\"scale\":3.5"),
+                text.replacingOccurrences(of: "\"scale\":3", with: "\"scale\":null"),
+                text.replacingOccurrences(of: "\"container\":\"auto\"", with: "\"container\":\"broken\""),
+                text.replacingOccurrences(of: "\"scale\":3", with: "\"scale\":3,\"animatedImageFormat\":\"unknown\""),
+                text.replacingOccurrences(of: "\"tileSize\":0", with: "\"tileSize\":9223372036854775807"),
+                text.replacingOccurrences(of: "\"chunkStorageLimitGB\":6", with: "\"chunkStorageLimitGB\":65"),
+                text.replacingOccurrences(of: "\"slowMotionFactor\":1", with: "\"slowMotionFactor\":0"),
+                text.replacingOccurrences(of: "\"imageAIStrength\":1", with: "\"imageAIStrength\":1e309"),
+                String(text.dropLast()) + ",}",
+                #"{"schemaVersion":1,"mode":"imageUpscale","name":"缺参数"}"#,
+            ]
+            for (index, mutation) in mutations.enumerated() {
+                try Data(mutation.utf8).write(to: url)
+                check(mutation != text && (try? store.importPreset(from: url, keepBoth: true)) == nil
+                      && (try? store.preset(fromReference: url.path)) == nil,
+                      "严格校验独立预设变体 \(index)", into: &failures)
+            }
+            try Data(repeating: 32, count: ProcessingPresetStore.maximumFileBytes + 1).write(to: url)
+            check((try? store.importPreset(from: url)) == nil && (try? Data(contentsOf: store.fileURL)) == before,
+                  "拒绝超限或损坏的预设不改写库", into: &failures)
+            let device = DisplayTarget(width: 320, height: 200, name: "私有设备名", displayUUID: "设备标识")
+            preset.options.imageOutputSizing = .display(device, .fill)
+            try store.export(preset, to: url)
+            let exported = try String(contentsOf: url, encoding: .utf8)
+            let display = try store.preset(fromReference: url.path)
+            check(!exported.contains("设备标识") && !exported.contains("私有设备名")
+                  && display.options.imageOutputSizing == .display(.init(width: 320, height: 200, name: "320×200"), .fill),
+                  "共享的显示器预设保留尺寸，剔除设备 UUID 与设备名称", into: &failures)
+            let pipe = folder.appendingPathComponent("blocked.jgvpreset")
+            check(mkfifo(pipe.path, 0o600) == 0 && (try? store.importPreset(from: pipe)) == nil,
+                  "拒绝读取非普通预设文件，不等待管道写端", into: &failures)
+            let legacy = folder.appendingPathComponent("v112.json")
+            try Data(#"{"name":"旧导入","mode":"imageUpscale","options":{"scale":4,"outputDirectory":"file:///private/secret/","videoRangeSelections":[{"input":"file:///private/secret/video.mp4","range":{"start":0.5}}]}}"#.utf8).write(to: legacy)
+            let legacyResult = try store.importPreset(from: legacy)
+            let library = try String(contentsOf: store.fileURL, encoding: .utf8)
+            check(legacyResult.options.scale == 4 && legacyResult.options.videoRangeSelections.isEmpty
+                  && !library.contains("secret"), "旧 JSON 可缺省字段，外部隐私路径不写入本机预设库", into: &failures)
+            var long = ProcessingPreset(name: String(repeating: "甲", count: 80), mode: .imageUpscale, options: .init())
+            long.options.videoRangeSelections = [.init(input: folder.appendingPathComponent("private.mov"), range: .init(start: 1))]
+            try store.saveCustom(long)
+            try store.export(long, to: url)
+            let longDuplicate = try store.importPreset(from: url, keepBoth: true)
+            let savedLibrary = try String(contentsOf: store.fileURL, encoding: .utf8)
+            check(longDuplicate.name.count == 80 && longDuplicate.name.hasSuffix("（2）")
+                  && !savedLibrary.contains("private.mov"),
+                  "最长同名预设另存保留序号，保存时再次剔除修改后携带的路径", into: &failures)
+        } catch {
+            failures.append("独立预设交换失败，\(error.localizedDescription)")
+        }
     }
 
     private static func runPresetNameTests(folder: URL, into failures: inout [String]) {

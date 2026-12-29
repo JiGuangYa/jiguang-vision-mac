@@ -106,7 +106,7 @@ struct EnginePreviewComparisonSheet: View {
                 Text("忠实 / 生成式局部对比")
                     .font(.title2.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
-                Text("\(comparison.inputName) · \(comparison.cropKind) · 同一 128×128 局部、同为 4x")
+                Text("\(comparison.inputName) · \(comparison.cropKind) · 相同局部，均放大 4 倍")
                     .accessibilityIdentifier("preview.engineSheet.input")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -145,7 +145,7 @@ struct EnginePreviewComparisonSheet: View {
             subtitle: "仅供对照",
             url: comparison.originalURL,
             imageAccessibilityLabel: "原始局部预览图",
-            imageAccessibilityValue: "\(comparison.inputName)，\(comparison.cropKind)，128×128 裁切，仅供对照"
+            imageAccessibilityValue: "\(comparison.inputName)，\(comparison.cropKind)，仅供对照"
         )
         imageCard(
             title: "忠实超分",
@@ -224,7 +224,7 @@ struct EnginePreviewComparisonSheet: View {
 struct PreviewComparisonSheet: View {
     let comparison: PreviewComparison
     let parentWindowSize: CGSize
-    let chooseModel: (UpscaleModel) -> Void
+    let chooseModel: (Bool) -> Void
     let close: () -> Void
     @State private var showsIndividualPreviews = false
 
@@ -232,8 +232,8 @@ struct PreviewComparisonSheet: View {
         PreviewSheetFrame(windowSize: parentWindowSize, header: { header }, content: { size in
                 VStack(alignment: .leading, spacing: 18) {
                     InteractivePreviewComparison(
-                        leftTitle: comparison.leftModel.title,
-                        rightTitle: comparison.rightModel.title,
+                        leftTitle: comparison.leftTitle,
+                        rightTitle: comparison.rightTitle,
                         leftURL: comparison.leftURL,
                         rightURL: comparison.rightURL,
                         accessibilityIdentifier: "preview.modelSheet.comparison",
@@ -247,31 +247,36 @@ struct PreviewComparisonSheet: View {
                 }
         }, actions: {
             VStack(spacing: 10) {
-                Text("同一局部 · 原生 4x 对比；选择只更新设置，不会开始整图处理。")
+                Text(comparison.video.map { "同一参考帧 · \($0.scale) 倍。采用一侧的模型与清理参数后，可继续调整再处理全片。" }
+                     ?? "\(comparison.photoOutput)。选择模型只更新未锁定素材的设置。")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 VisionGlassEffectGroup(spacing: 12) {
                     HStack(spacing: 12) {
-                        modelAction(comparison.leftModel)
-                        modelAction(comparison.rightModel)
+                        modelAction(left: true)
+                        modelAction(left: false)
                     }
                 }
             }
         })
     }
 
-    private func modelAction(_ model: UpscaleModel) -> some View {
-        Button { chooseModel(model) } label: {
-            Text("使用\(model.title)").frame(maxWidth: .infinity)
+    private func modelAction(left: Bool) -> some View {
+        let model = left ? comparison.leftModel : comparison.rightModel
+        let side = left ? "左侧" : "右侧"
+        let video = comparison.video != nil
+        return Button { chooseModel(left) } label: {
+            Text(video ? "使用\(side)设置" : "使用\(model.title)").frame(maxWidth: .infinity)
         }
         .visionSecondaryButtonStyle()
-        .accessibilityIdentifier("preview.chooseModel.\(model.rawValue)")
+        .accessibilityLabel(video ? "使用\(side)设置，\(left ? comparison.leftTitle : comparison.rightTitle)" : "使用\(model.title)")
+        .accessibilityIdentifier(video ? (left ? "preview.chooseLeft" : "preview.chooseRight") : "preview.chooseModel.\(model.rawValue)")
     }
 
     private var header: some View {
         HStack(alignment: .top, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("智能局部对比")
+                Text(comparison.video == nil ? "智能局部对比" : "视频参考帧局部对比")
                     .font(.title2.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
                 Text("\(comparison.inputName) · \(comparison.cropKind)")
@@ -310,25 +315,29 @@ struct PreviewComparisonSheet: View {
     private var modelCards: some View {
         imageCard(
             title: "原始局部",
-            subtitle: "320×320 裁切",
+            subtitle: comparison.video == nil ? "调整前的局部" : "清理前的参考帧",
             url: comparison.originalURL,
             imageAccessibilityLabel: "原始局部预览图",
-            imageAccessibilityValue: "\(comparison.inputName)，\(comparison.cropKind)，320×320 裁切"
+            imageAccessibilityValue: "\(comparison.inputName)，\(comparison.cropKind)"
         )
         imageCard(
-            title: comparison.leftModel.title,
+            title: comparison.leftTitle,
             subtitle: comparison.leftModel.summary,
             url: comparison.leftURL,
-            imageAccessibilityLabel: "\(comparison.leftModel.title)预览图",
-            imageAccessibilityValue: "\(comparison.leftModel.summary)，同一局部的 4 倍推理结果"
+            imageAccessibilityLabel: "\(comparison.leftTitle)预览图",
+            imageAccessibilityValue: "\(comparison.leftModel.summary)，\(outputDescription)"
         )
         imageCard(
-            title: comparison.rightModel.title,
+            title: comparison.rightTitle,
             subtitle: comparison.rightModel.summary,
             url: comparison.rightURL,
-            imageAccessibilityLabel: "\(comparison.rightModel.title)预览图",
-            imageAccessibilityValue: "\(comparison.rightModel.summary)，同一局部的 4 倍推理结果"
+            imageAccessibilityLabel: "\(comparison.rightTitle)预览图",
+            imageAccessibilityValue: "\(comparison.rightModel.summary)，\(outputDescription)"
         )
+    }
+
+    private var outputDescription: String {
+        comparison.video.map { "同一局部的 \($0.scale) 倍推理结果" } ?? comparison.photoOutput
     }
 
     private func imageCard(

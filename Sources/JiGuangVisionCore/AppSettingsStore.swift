@@ -4,9 +4,23 @@ public struct SavedAppSettings: Codable, Sendable, Equatable {
     public let mode: TaskMode
     public let options: ProcessingOptions
 
-    public init(mode: TaskMode, options: ProcessingOptions) {
+    public let showsMenuBarProgress: Bool
+    public let energySaving: Bool
+
+    public init(mode: TaskMode, options: ProcessingOptions, showsMenuBarProgress: Bool = false,
+                energySaving: Bool = false) {
         self.mode = mode
         self.options = options
+        self.showsMenuBarProgress = showsMenuBarProgress
+        self.energySaving = energySaving
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try values.decode(TaskMode.self, forKey: .mode)
+        options = try values.decode(ProcessingOptions.self, forKey: .options)
+        showsMenuBarProgress = try values.decodeIfPresent(Bool.self, forKey: .showsMenuBarProgress) ?? false
+        energySaving = try values.decodeIfPresent(Bool.self, forKey: .energySaving) ?? false
     }
 }
 

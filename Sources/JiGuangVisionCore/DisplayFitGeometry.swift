@@ -126,9 +126,21 @@ public struct ImageTargetPlan: Sendable, Equatable {
     public var pixelSizeText: String { "\(String(finalWidth))×\(String(finalHeight))" }
 
     /// Callers validate source dimensions and the saved target before planning.
-    public static func plan(sourceWidth: Int, sourceHeight: Int, sizing: ImageOutputSizing, scale: Int) -> Self {
+    public static func plan(sourceWidth: Int, sourceHeight: Int, sizing: ImageOutputSizing, scale: Int,
+                            crop: PhotoCrop = PhotoCrop()) -> Self {
         precondition(sourceWidth > 0 && sourceHeight > 0)
         let whole = CGRect(x: 0, y: 0, width: 1, height: 1)
+        if crop.isActive {
+            guard let retained = crop.region(width: sourceWidth, height: sourceHeight) else {
+                return Self(sourceCrop: nil, requestedScale: nil, finalWidth: 0, finalHeight: 0,
+                            exceedsModel: false, normalizedSourceRegion: whole, outputLimitExceeded: true)
+            }
+            let target = plan(sourceWidth: retained.width, sourceHeight: retained.height, sizing: sizing, scale: scale)
+            return Self(sourceCrop: retained, requestedScale: target.requestedScale,
+                        finalWidth: target.finalWidth, finalHeight: target.finalHeight, exceedsModel: target.exceedsModel,
+                        normalizedSourceRegion: retained.normalized(width: sourceWidth, height: sourceHeight),
+                        outputLimitExceeded: target.outputLimitExceeded)
+        }
         switch sizing {
         case .scale:
             let width = Self.safelyMultiplied(sourceWidth, scale)

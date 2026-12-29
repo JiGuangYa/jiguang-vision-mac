@@ -52,7 +52,7 @@ struct FaithfulImageResize: Sendable {
 
     func finish() async throws {
         guard !useLanczos || finalizePNG else { return }
-        try await Task.detached(priority: .userInitiated) {
+        try await QueueExecutionPolicy.detached {
             try autoreleasepool {
                 defer { if useLanczos { try? FileManager.default.removeItem(at: rawURL) } }
                 let resized = try useLanczos ? mappedRGB() : ImageMetadata.resizedImage(

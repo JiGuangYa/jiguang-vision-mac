@@ -61,6 +61,11 @@ public enum ImageMetadata {
         let metadata: CGImageMetadata?
 
         init?(at url: URL) {
+            if CameraRAW.isCandidate(url) {
+                guard let properties = ImageMetadata.sourceProperties(at: url) else { return nil }
+                self.init(raw: properties, url: url)
+                return
+            }
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                   let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return nil }
             self.init(url: url, source: source, properties: properties)
@@ -70,6 +75,31 @@ public enum ImageMetadata {
             self.url = url
             self.properties = properties
             metadata = CGImageSourceCopyMetadataAtIndex(source, 0, nil)
+        }
+
+        init(raw properties: [CFString: Any], url: URL) {
+            self.url = url
+            // DNG private data, maker dictionaries, embedded previews and
+            // camera editing instructions are not output metadata. Avoid
+            // copying an unfiltered second copy of GPS in the RAW XMP block.
+            var capture = properties.filter { key, _ in
+                [kCGImagePropertyTIFFDictionary, kCGImagePropertyExifDictionary,
+                 kCGImagePropertyExifAuxDictionary, kCGImagePropertyIPTCDictionary,
+                 kCGImagePropertyGPSDictionary].contains(key)
+            }
+            if var tiff = capture[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+                tiff.removeValue(forKey: kCGImagePropertyTIFFCompression)
+                tiff.removeValue(forKey: kCGImagePropertyTIFFPhotometricInterpretation)
+                capture[kCGImagePropertyTIFFDictionary] = tiff
+            }
+            if var exif = capture[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+                exif.removeValue(forKey: kCGImagePropertyExifCFAPattern)
+                exif.removeValue(forKey: kCGImagePropertyExifColorSpace)
+                exif.removeValue(forKey: "MakerNote" as CFString)
+                capture[kCGImagePropertyExifDictionary] = exif
+            }
+            self.properties = capture
+            metadata = nil
         }
 
         var hasLocationData: Bool {
@@ -83,6 +113,8 @@ public enum ImageMetadata {
 
     package struct Input: Sendable {
         let url: URL
+        let isCameraRAW: Bool
+        let cameraRevision: CameraRAW.Revision?
         let orientedSize: (width: Int, height: Int)
         let orientation: Int
         let workingColorSpace: CGColorSpace
@@ -90,7 +122,22 @@ public enum ImageMetadata {
         let hasLocationData: Bool
         let capture: Capture?
 
-        init(at url: URL, options: ProcessingOptions) throws {
+        package init(at url: URL, options: ProcessingOptions, rawSnapshot: URL? = nil) throws {
+            isCameraRAW = CameraRAW.isCandidate(url)
+            if isCameraRAW {
+                let raw = try CameraRAW.Negative(rawSnapshot ?? url)
+                cameraRevision = raw.revision
+                self.url = url
+                orientation = raw.orientation
+                orientedSize = raw.orientedSize
+                workingColorSpace = options.imageColorSpace == .source ? CameraRAW.workingSpace : sRGB
+                hasNonSRGBColorProfile = true
+                let original = options.preserveMetadata ? Capture(raw: raw.properties, url: url) : nil
+                hasLocationData = original?.hasLocationData == true
+                capture = original
+                return
+            }
+            cameraRevision = nil
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                   let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                   let width = properties[kCGImagePropertyPixelWidth] as? Int,
@@ -138,6 +185,7 @@ public enum ImageMetadata {
     }
 
     static func colorInfo(at url: URL) -> (space: CGColorSpace, nonSRGB: Bool) {
+        if CameraRAW.isCandidate(url) { return (CameraRAW.workingSpace, true) }
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
             return (sRGB, false)
@@ -169,6 +217,7 @@ public enum ImageMetadata {
     }
 
     public static func sourceProperties(at url: URL) -> [CFString: Any]? {
+        if CameraRAW.isCandidate(url) { return try? CameraRAW.Negative(url).properties }
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         return CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
     }
@@ -178,7 +227,10 @@ public enum ImageMetadata {
     public static func sanitizedProperties(
         sourceURL: URL?, size: (width: Int, height: Int), preserveLocation: Bool
     ) -> [CFString: Any] {
-        sanitizedProperties(sourceURL.flatMap(sourceProperties), size: size, preserveLocation: preserveLocation)
+        if let sourceURL, CameraRAW.isCandidate(sourceURL) {
+            return sanitizedProperties(Capture(at: sourceURL)?.properties, size: size, preserveLocation: preserveLocation)
+        }
+        return sanitizedProperties(sourceURL.flatMap(sourceProperties), size: size, preserveLocation: preserveLocation)
     }
 
     static func sanitizedProperties(

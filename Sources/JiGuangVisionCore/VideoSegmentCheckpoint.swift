@@ -29,6 +29,7 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
     public let interpolationFactor: Int
     public let interpolationSettings: InterpolationSettings
     public let videoInputHandling: VideoInputHandling
+    public let geometry: VideoGeometryIdentity?
     public let rangeFirstFrame: Int?
     public let rangeFrameCount: Int?
     public let rangeReachesEnd: Bool?
@@ -40,6 +41,10 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
     public let sourceFrameEstimate: Double
     public let toolchain: [FileFingerprint]
     public let encoderIdentifier: String
+    /// Absent on v2 picture sequences and the 16-bit interpolation route.
+    /// The Core ML pipe may resample before VT with a different kernel and
+    /// reconstructs the preceding anchor instead of reading a context PNG.
+    public let coreMLStreamVersion: Int?
     public let applicationBuild: String
     public let systemVersion: String
 
@@ -53,6 +58,7 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
         interpolationFactor: Int,
         interpolationSettings: InterpolationSettings,
         videoInputHandling: VideoInputHandling,
+        geometry: VideoGeometryIdentity? = nil,
         rangeFirstFrame: Int? = nil,
         rangeFrameCount: Int? = nil,
         rangeReachesEnd: Bool? = nil,
@@ -64,6 +70,7 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
         sourceFrameEstimate: Double,
         toolchain: [FileFingerprint],
         encoderIdentifier: String = "unknown",
+        coreMLStreamVersion: Int? = nil,
         applicationBuild: String,
         systemVersion: String = "unknown"
     ) {
@@ -77,6 +84,7 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
         self.interpolationFactor = interpolationFactor
         self.interpolationSettings = interpolationSettings
         self.videoInputHandling = videoInputHandling
+        self.geometry = geometry
         self.rangeFirstFrame = rangeFirstFrame
         self.rangeFrameCount = rangeFrameCount
         self.rangeReachesEnd = rangeReachesEnd
@@ -88,6 +96,7 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
         self.sourceFrameEstimate = sourceFrameEstimate
         self.toolchain = toolchain
         self.encoderIdentifier = encoderIdentifier
+        self.coreMLStreamVersion = coreMLStreamVersion
         self.applicationBuild = applicationBuild
         self.systemVersion = systemVersion
     }
@@ -102,14 +111,19 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
         plan: (framesPerChunk: Int, chunkCount: Int, sourceFrameEstimate: Double),
         tools: ToolchainStatus,
         encoderIdentifier: String = "unknown",
+        streamsCoreML: Bool = false,
+        geometry: VideoGeometryIdentity? = nil,
         rangeWindow: (firstFrame: Int, frameCount: Int, reachesEnd: Bool)? = nil,
         applicationBuild: String? = nil,
         systemVersion: String? = nil
     ) throws -> Self {
+        guard (options.videoInputHandling.geometry == .init()) == (geometry == nil) else {
+            throw ProcessorError.invalidOptions("视频分段需要已确认的画面方向和裁切结果")
+        }
         let inputFingerprint = try fingerprint(of: input)
         let range = rangeWindow
         let coreMLModel = mode.performsUpscale
-            ? tools.coreMLModelURL(for: options, inferenceScale: options.model.inferenceScale(for: options.scale)) : nil
+            ? tools.coreMLModelURL(for: options, inferenceScale: options.currentModel.inferenceScale(for: options.scale)) : nil
         let relevantTools: [URL] = [
             tools.ffmpeg, tools.ffprobe, coreMLModel == nil ? tools.realESRGAN : nil,
             coreMLModel ?? tools.modelDirectory(for: options), tools.rife, tools.rifeModel
@@ -124,6 +138,7 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
             interpolationFactor: options.interpolationFactor,
             interpolationSettings: options.interpolationSettings,
             videoInputHandling: options.videoInputHandling,
+            geometry: geometry,
             rangeFirstFrame: range?.firstFrame,
             rangeFrameCount: range?.frameCount,
             rangeReachesEnd: range?.reachesEnd,
@@ -135,6 +150,7 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
             sourceFrameEstimate: plan.sourceFrameEstimate,
             toolchain: try relevantTools.map(fingerprint(of:)),
             encoderIdentifier: encoderIdentifier,
+            coreMLStreamVersion: streamsCoreML ? 1 : nil,
             applicationBuild: applicationBuild ?? Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "development",
             systemVersion: systemVersion ?? ProcessInfo.processInfo.operatingSystemVersionString
         )
@@ -142,13 +158,16 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
 
     public static func fingerprint(of url: URL) throws -> FileFingerprint {
         let normalized = url.standardizedFileURL
-        let values = try normalized.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey])
+        // Keep the selected path for queue identity but fingerprint what the
+        // decoder actually opens, not a symbolic link's short path string.
+        let target = normalized.resolvingSymlinksInPath()
+        let values = try target.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey])
         var directoryFlag = ObjCBool(false)
         _ = FileManager.default.fileExists(atPath: normalized.path, isDirectory: &directoryFlag)
         let isDirectory = values.isDirectory == true || directoryFlag.boolValue
         let size = Int64(values.fileSize ?? 0)
         let modification = values.contentModificationDate?.timeIntervalSince1970 ?? 0
-        let digest = isDirectory ? try directoryDigest(of: normalized) : try headTailDigest(of: normalized, size: size)
+        let digest = isDirectory ? try directoryDigest(of: target) : try headTailDigest(of: target, size: size)
         return FileFingerprint(path: normalized.path, size: size, modificationTime: modification, headTailSHA256: digest)
     }
 
@@ -184,9 +203,12 @@ public struct VideoSegmentCheckpointRecord: Codable, Equatable, Sendable {
     public let relativePath: String
     public let frameCount: Int
     public let byteCount: Int64
+    public let segmentSHA256: String?
+    public let directInterpolation: Bool?
     public let sourceFrameCount: Int?
     public let contextRelativePath: String?
     public let contextSHA256: String?
+    public let contextFileSHA256: String?
     public let trailingSceneSignature: InterpolationSceneSignature?
     /// Set when repeated animation pictures were removed: the context file is
     /// this key picture instead of the segment's last picture.
@@ -195,23 +217,31 @@ public struct VideoSegmentCheckpointRecord: Codable, Equatable, Sendable {
 
     package init(
         index: Int, relativePath: String, frameCount: Int, byteCount: Int64,
+        segmentSHA256: String? = nil, directInterpolation: Bool? = nil,
         sourceFrameCount: Int? = nil, contextRelativePath: String? = nil,
-        contextSHA256: String? = nil, trailingSceneSignature: InterpolationSceneSignature? = nil,
+        contextSHA256: String? = nil, contextFileSHA256: String? = nil,
+        trailingSceneSignature: InterpolationSceneSignature? = nil,
         encoderIdentifier: String? = nil, animationKey: AnimationKeyframes.Handover? = nil
     ) {
         self.index = index
         self.relativePath = relativePath
         self.frameCount = frameCount
         self.byteCount = byteCount
+        self.segmentSHA256 = segmentSHA256
+        self.directInterpolation = directInterpolation
         self.sourceFrameCount = sourceFrameCount
         self.contextRelativePath = contextRelativePath
         self.contextSHA256 = contextSHA256
+        self.contextFileSHA256 = contextFileSHA256
         self.trailingSceneSignature = trailingSceneSignature
         self.animationKey = animationKey
         self.encoderIdentifier = encoderIdentifier
     }
 
-    private enum CodingKeys: String, CodingKey { case index, relativePath, frameCount, byteCount, sourceFrameCount, contextRelativePath, contextSHA256, trailingSceneSignature, encoderIdentifier, animationKey }
+    private enum CodingKeys: String, CodingKey {
+        case index, relativePath, frameCount, byteCount, segmentSHA256, directInterpolation, sourceFrameCount
+        case contextRelativePath, contextSHA256, contextFileSHA256, trailingSceneSignature, encoderIdentifier, animationKey
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -219,9 +249,12 @@ public struct VideoSegmentCheckpointRecord: Codable, Equatable, Sendable {
         relativePath = try c.decode(String.self, forKey: .relativePath)
         frameCount = try c.decode(Int.self, forKey: .frameCount)
         byteCount = try c.decode(Int64.self, forKey: .byteCount)
+        segmentSHA256 = try c.decodeIfPresent(String.self, forKey: .segmentSHA256)
+        directInterpolation = try c.decodeIfPresent(Bool.self, forKey: .directInterpolation)
         sourceFrameCount = try c.decodeIfPresent(Int.self, forKey: .sourceFrameCount)
         contextRelativePath = try c.decodeIfPresent(String.self, forKey: .contextRelativePath)
         contextSHA256 = try c.decodeIfPresent(String.self, forKey: .contextSHA256)
+        contextFileSHA256 = try c.decodeIfPresent(String.self, forKey: .contextFileSHA256)
         trailingSceneSignature = try c.decodeIfPresent(InterpolationSceneSignature.self, forKey: .trailingSceneSignature)
         animationKey = try c.decodeIfPresent(AnimationKeyframes.Handover.self, forKey: .animationKey)
         encoderIdentifier = try c.decodeIfPresent(String.self, forKey: .encoderIdentifier)
@@ -254,7 +287,9 @@ public struct VideoSegmentCheckpoint: Codable, Equatable, Sendable {
     /// Drops the first invalid record and every later record. Files are removed
     /// by the caller while holding the work-directory lock.
     public mutating func truncate(after index: Int) {
-        records.removeAll { $0.index >= index }
+        // A damaged or duplicated stored index must never survive a prefix
+        // repair. Only positions before the first rejected record are valid.
+        records = Array(records.prefix(max(0, index)))
     }
 }
 
@@ -280,7 +315,19 @@ public enum VideoSegmentCheckpointStore {
     }
 
     public static func load(from root: URL) throws -> VideoSegmentCheckpoint {
-        try JSONDecoder().decode(VideoSegmentCheckpoint.self, from: Data(contentsOf: fileURL(in: root)))
+        let url = fileURL(in: root)
+        guard VideoWorkDirectory.regular(url) else { throw CocoaError(.fileReadCorruptFile) }
+        return try JSONDecoder().decode(VideoSegmentCheckpoint.self, from: QueueLocalFile.read(url, limit: 128 * 1024 * 1024))
+    }
+
+    static func isDirectory(_ url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return false }
+        return values.isDirectory == true && values.isSymbolicLink != true
+    }
+
+    static func isFile(_ url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
+        return values.isRegularFile == true && values.isSymbolicLink != true
     }
 
     public static func save(_ checkpoint: VideoSegmentCheckpoint, in root: URL) throws {
@@ -301,10 +348,11 @@ public enum VideoSegmentCheckpointStore {
             options: []
         ) else { return [] }
         return entries
-            .filter { $0.lastPathComponent.hasPrefix(".jgv-video-") }
+            .filter(VideoWorkDirectory.isRoot)
             .compactMap { root in
-                guard let values = try? root.resourceValues(forKeys: [.isDirectoryKey]), values.isDirectory == true,
-                      let checkpoint = try? load(from: root), checkpoint.signature == signature else { return nil }
+                guard isDirectory(root), isFile(fileURL(in: root)),
+                      let checkpoint = try? load(from: root), checkpoint.signature == signature,
+                      checkpoint.formatVersion == VideoSegmentCheckpoint.currentFormatVersion else { return nil }
                 return (root, checkpoint)
             }
             .sorted { ($1.checkpoint.completedCount, $0.root.path) < ($0.checkpoint.completedCount, $1.root.path) }
@@ -319,21 +367,19 @@ public enum VideoSegmentCheckpointStore {
         excluding excludedRoot: URL? = nil
     ) {
         guard let entries = try? FileManager.default.contentsOfDirectory(at: outputDirectory, includingPropertiesForKeys: nil, options: []) else { return }
-        for root in entries where root.lastPathComponent.hasPrefix(".jgv-video-") {
+        // This legacy sweep is for a single, standalone CLI task only.
+        // A GUI task and a multi-range task each own separate directories.
+        for root in entries where VideoWorkDirectory.isRoot(root) {
             if let excludedRoot, root.standardizedFileURL == excludedRoot.standardizedFileURL { continue }
-            guard let lock = try? AdvisoryFileLock.acquire(at: lockURL(in: root), blocking: false) else { continue }
+            guard let owner = VideoWorkDirectory.owner(root), owner.session == nil, owner.rangeJob == nil,
+                  !owner.ledger, owner.input == inputPath, VideoWorkDirectory.markedInput(root) == inputPath,
+                  let lock = try? VideoWorkDirectory.acquire(root) else { continue }
             defer { lock.release() }
-            let loaded = try? load(from: root)
-            let belongs: Bool
-            if let loaded {
-                belongs = loaded.signature.input.path == inputPath
-                // The furthest progress of the same task was taken over; what is
-                // left without a segment is of no use to anyone.
-                if !belongs || (loaded.signature == signature && loaded.completedCount > 0) { continue }
-            } else {
-                guard let sidecar = try? String(contentsOf: inputURL(in: root), encoding: .utf8), sidecar == inputPath else { continue }
+            if let loaded = try? load(from: root) {
+                guard loaded.signature.input.path == inputPath,
+                      loaded.signature != signature || loaded.completedCount == 0 else { continue }
             }
-            try? FileManager.default.removeItem(at: root)
+            try? VideoWorkDirectory.removeLocked(root)
         }
     }
 
@@ -342,15 +388,35 @@ public enum VideoSegmentCheckpointStore {
         in root: URL,
         checkpoint: inout VideoSegmentCheckpoint
     ) throws {
-        for record in checkpoint.records where record.index >= index {
-            let url = root.appendingPathComponent(record.relativePath)
-            try? FileManager.default.removeItem(at: url)
-            if let contextRelativePath = record.contextRelativePath {
-                try? FileManager.default.removeItem(at: root.appendingPathComponent(contextRelativePath))
+        let segments = root.appendingPathComponent("segments", isDirectory: true)
+        guard VideoWorkDirectory.info(root, kind: S_IFDIR) != nil else { throw CocoaError(.fileReadNoPermission) }
+        // An interrupted first segment can leave no segment directory yet.
+        // Never traverse a link, even when the stored relative name looks valid.
+        let localSegments = VideoWorkDirectory.info(segments, kind: S_IFDIR) != nil
+        for (ordinal, record) in checkpoint.records.enumerated() where ordinal >= max(0, index) {
+            let number = String(format: "%05d", ordinal)
+            if localSegments, ["mp4", "mov"].contains(where: { record.relativePath == "segments/segment_\(number).\($0)" }) {
+                let url = root.appendingPathComponent(record.relativePath)
+                if VideoWorkDirectory.regular(url) { try FileManager.default.removeItem(at: url) }
+            }
+            if record.contextRelativePath == "context_\(number).png" {
+                let url = root.appendingPathComponent("context_\(number).png")
+                if VideoWorkDirectory.regular(url) { try FileManager.default.removeItem(at: url) }
             }
         }
         checkpoint.truncate(after: index)
         try save(checkpoint, in: root)
+    }
+
+    static func digest(_ url: URL, check: () throws -> Void) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hash = SHA256()
+        while let part = try handle.read(upToCount: 1024 * 1024), !part.isEmpty {
+            try check()
+            hash.update(data: part)
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     public static func byteCount(of url: URL) -> Int64? {

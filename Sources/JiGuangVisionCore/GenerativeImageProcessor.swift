@@ -35,7 +35,7 @@ public final class GenerativeImageProcessor: @unchecked Sendable {
         progress: @escaping ProgressHandler,
         checkCancellation: @escaping CancellationCheck
     ) async throws {
-        try await Task.detached(priority: .userInitiated) { [self] in
+        try await QueueExecutionPolicy.detached { [self] in
             try processSynchronously(
                 input: input,
                 output: output,

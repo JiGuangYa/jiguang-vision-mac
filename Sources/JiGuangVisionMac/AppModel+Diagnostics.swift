@@ -16,10 +16,16 @@ extension AppModel {
         NSWorkspace.shared.activateFileViewerSelecting([output])
     }
 
+    private var diagnosticPasteboard: NSPasteboard {
+        guard let session = GUISmokeSession.current else { return .general }
+        return NSPasteboard(name: .init(session.diagnosticPasteboardName))
+    }
+
     func copyLog() {
         let report = diagnosticReport()
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(report, forType: .string)
+        let pasteboard = diagnosticPasteboard
+        pasteboard.clearContents()
+        pasteboard.setString(report, forType: .string)
         alertMessage = "已复制脱敏诊断摘要。文件名、路径、工具命令与原始日志均未进入剪贴板。"
     }
 
@@ -32,8 +38,9 @@ extension AppModel {
             escapeButton: 1
         )) == 0 else { return }
 
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(live.logLines.joined(separator: "\n"), forType: .string)
+        let pasteboard = diagnosticPasteboard
+        pasteboard.clearContents()
+        pasteboard.setString(live.logLines.joined(separator: "\n"), forType: .string)
         alertMessage = "已按你的选择复制完整日志。"
     }
 
@@ -77,19 +84,22 @@ extension AppModel {
         dialogs.choose(AppDialog(
             style: .warning,
             message: "确认导出完整诊断报告？",
-            detail: "报告将包含文件与文件夹名、绝对路径、工具位置、完整命令、错误输出和逐行日志。仅在可信支持人员明确需要时分享。",
+            detail: "报告包含文件名、工具位置、命令和原始日志。当前主目录会简写为 ~，其他路径仍可能暴露身份。请核对后再分享。",
             buttons: ["继续导出完整报告", "返回"],
             escapeButton: 1
         )) == 0
     }
 
     private func diagnosticReport(disclosure: DiagnosticDisclosure = .redacted) -> String {
+        let body: String
         switch disclosure {
         case .redacted:
-            return DiagnosticPrivacy.redactedReport(from: redactedDiagnosticSnapshot())
+            body = DiagnosticPrivacy.redactedReport(from: redactedDiagnosticSnapshot())
         case .full:
-            return fullDiagnosticReport()
+            body = fullDiagnosticReport()
         }
+        let engines = DiagnosticPrivacy.engineSummary(toolStatus.coreMLUpscaleModels, calibration: localPerformance.report)
+        return DiagnosticPrivacy.abbreviatingHome(body + "\n\n本机性能与模型\n" + engines + "\n")
     }
 
     private func redactedDiagnosticSnapshot() -> RedactedDiagnosticSnapshot {
