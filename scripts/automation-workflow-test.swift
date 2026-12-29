@@ -384,6 +384,10 @@ enum AutomationFixture {
         model.selectImageResult(firstResult)
         model.restoreInterruptedSession()
         try require(model.canStart && model.isTaskConfigurationLocked, "原恢复流程未接管取消的监视任务")
+        model.addURLs([image])
+        try require(model.alertMessage?.contains("监视任务") == true && model.selectedFiles == [secondVideo]
+                    && model.parkedQueues.files.isEmpty, "已准备恢复的监视会话未明确提示拒绝手动追加")
+        model.alertMessage = nil
         try intact()
         model.start()
         try await wait("手动恢复后的真实视频队列") { model.isProcessing && model.runningQueue?.isSealed == false }

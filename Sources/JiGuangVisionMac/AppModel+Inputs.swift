@@ -318,7 +318,7 @@ extension AppModel {
     /// Adding inputs is possible before a run and, through the running queue,
     /// during one.
     func queueIntakeAllowed() -> Bool {
-        guard !isWaitingForTermination, !isCleaningRecoveryArtifacts, allowManualQueueChanges() else { return false }
+        guard !isWaitingForTermination, allowManualQueueChanges(), !isCleaningRecoveryArtifacts else { return false }
         guard isProcessing else { return allowTaskConfigurationEditing() }
         guard let runningQueue, !runningQueue.isSealed, processingTask?.isCancelled != true else {
             alertMessage = isRunningSample ? "正在试做，请在它完成后再添加素材。" : "当前批次即将结束，请在它完成后再添加素材。"

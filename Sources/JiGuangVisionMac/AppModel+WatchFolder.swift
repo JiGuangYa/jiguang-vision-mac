@@ -26,8 +26,10 @@ extension AppModel {
     /// A watch session can never adopt an extra input. A file added by the
     /// user must have its own foreground recipe and output boundary.
     func allowManualQueueChanges() -> Bool {
-        guard watchFolder.run == nil else {
-            alertMessage = "正在处理监视文件夹的素材。为保留手动预设和输出目录，请等待完成或取消监视任务后再调整队列。"
+        guard currentWatchClaim == nil else {
+            alertMessage = watchFolder.run == nil
+                ? "已载入监视任务的恢复记录。请先继续处理或放弃剩余任务，再调整手动队列。"
+                : "正在处理监视文件夹的素材。为保留手动预设和输出目录，请等待完成或取消监视任务后再调整队列。"
             return false
         }
         return true
