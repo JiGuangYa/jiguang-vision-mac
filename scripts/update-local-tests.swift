@@ -49,12 +49,15 @@ private func run() throws {
     }
     let domain = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
     guard let value = domain["UpdateFeedURL"] as? String, value == args[5],
-          let url = URL(string: value), url.scheme == "http", url.host == "127.0.0.1", url.port != nil else {
+          let url = URL(string: value), url.scheme == "http", url.host == "127.0.0.1",
+          let port = url.port, (1...65535).contains(port), url.pathComponents.count == 3,
+          url.pathComponents[1].count == 32, url.pathComponents[1].allSatisfy(\.isHexDigit),
+          url.lastPathComponent == "update.json" else {
         throw Failure("参数域未指向本地清单")
     }
     guard AXIsProcessTrusted() else { throw Failure("当前进程没有辅助功能权限，未启动应用") }
     if args[3] == "preflight" {
-        print("隔离路径和本地参数域已确认，外观参数 \(args[9])")
+        print("隔离路径和本地参数域已确认，127.0.0.1:\(port)，外观参数 \(args[9])")
         return
     }
     guard let pid = pid_t(args[3]), pid > 1 else { throw Failure("无效测试进程") }
@@ -92,6 +95,20 @@ private func run() throws {
         guard result == .success || result == .cannotComplete else { throw Failure("点击 \(id) 失败：\(result)") }
     }
     func tap(_ id: String) throws { try press(control("update." + id), id) }
+    func shortcut(_ key: CGKeyCode, flags: CGEventFlags = []) throws {
+        guard let app = NSRunningApplication(processIdentifier: pid), app.bundleIdentifier == args[2],
+              let window = panel(), let focused = attribute(root, kAXFocusedWindowAttribute),
+              CFEqual(window, focused),
+              let down = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false) else {
+            throw Failure("无法将快捷键限定在测试更新窗口")
+        }
+        down.flags = flags
+        up.flags = flags
+        down.postToPid(pid)
+        Thread.sleep(forTimeInterval: 0.035)
+        up.postToPid(pid)
+    }
     func mode(_ value: String) throws {
         try value.write(to: home.appendingPathComponent("mode"), atomically: true, encoding: .utf8)
     }
@@ -99,12 +116,41 @@ private func run() throws {
         let log = try? String(contentsOf: home.appendingPathComponent("events"), encoding: .utf8)
         return log?.components(separatedBy: .newlines).filter { !$0.isEmpty } ?? []
     }
+    func retry(_ scenario: String, checking: Bool) throws {
+        try mode(scenario)
+        try tap("retry")
+        let request = scenario + (checking ? " /update.json full" : " /fixture.zip full")
+        try wait("确认新请求已开始 \(scenario)", timeout: 7) {
+            guard let panel = panel(), events().last == request, find(panel, "update.retry") == nil else { return false }
+            return find(panel, checking ? "update.close" : "update.cancel") != nil
+        }
+        try Data().write(to: home.appendingPathComponent("started-" + scenario))
+    }
     func expectSignatureError(timeout: Double = 14) throws {
         try wait("实际公钥拒绝本地无效签名，未进入安装", timeout: timeout) {
             guard let panel = panel(), find(panel, "update.retry") != nil else { return false }
             return strings(panel).contains { $0.contains("签名") && $0.contains("拒绝安装") }
                 && find(panel, "update.restartNow") == nil
         }
+    }
+    func expectSpeed(_ name: String, scenario: String, offset: Int, timeout: Double = 12) throws {
+        let size = Int64(4 * 1024 * 1024).formatted(.byteCount(style: .file).locale(Locale(identifier: "zh_CN")))
+        try wait("\(name) 重新取样，字节、速度与剩余时间有效", timeout: timeout) {
+            guard let panel = panel(), let speed = find(panel, "update.speed"), let bytes = find(panel, "update.bytes"),
+                  let reading = strings(speed).first(where: { $0.contains("MB/s") && $0.contains("预计还需") }),
+                  let rate = reading.split(separator: " ").first.flatMap({ Double($0) }),
+                  let eta = reading.split(separator: " ").dropLast().last.flatMap({ Int($0) }),
+                  let percentage = strings(panel).compactMap({ $0.hasSuffix("%") ? Int($0.dropLast()) : nil }).first,
+                  let counts = strings(bytes).first(where: { $0.hasSuffix(" / " + size) }) else { return false }
+            // 64 KiB every 100 ms. Counting the 1 MiB offset as fresh
+            // data would inflate the first 0.5 second sample by ~2 MB/s.
+            let expected = (4.194304 * Double(100 - percentage) / 100 / rate).rounded(.up)
+            guard rate > 0, rate < 1.5, abs(Double(eta) - expected) <= 1,
+                  (offset == 0 ? 1...19 : 26...44).contains(percentage) else { return false }
+            print("\(name) 实际读数：\(counts)，\(percentage)%，\(reading)")
+            return true
+        }
+        try Data().write(to: home.appendingPathComponent("observed-" + scenario))
     }
     try wait("独立本地测试实例启动") {
         NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == args[2]
@@ -116,12 +162,47 @@ private func run() throws {
     }
     try tap("skip")
     try wait("跳过后无窗口和横幅") { panel() == nil && control("update.view") == nil }
+    try mode("late")
+    try tap("check")
+    try wait("手动检查在途") { events().last == "late /update.json full" && control("update.close") != nil }
+    try tap("check")
+    try tap("close")
+    try wait("关闭检查仅撤销本轮请求") { panel() == nil && events().filter { $0.hasPrefix("late ") }.count == 1 }
+    try mode("malformed")
+    try tap("check")
+    try wait("新检查拒绝损坏的清单") {
+        guard let panel = panel(), find(panel, "update.retry") != nil else { return false }
+        return strings(panel).contains { $0.contains("无法读取更新信息") }
+    }
+    Thread.sleep(forTimeInterval: 2.1)
+    guard control("update.retry") != nil && control("update.start") == nil else {
+        throw Failure("关闭后的迟到清单覆盖了新请求")
+    }
+    for scenario in ["unsafe-archive", "oversized"] {
+        try retry(scenario, checking: true)
+        try wait("检查重试拒绝 \(scenario)") {
+            guard let panel = panel(), events().last == scenario + " /update.json full",
+                  find(panel, "update.retry") != nil, find(panel, "update.start") == nil else { return false }
+            return strings(panel).contains { $0.contains("无效响应") }
+        }
+    }
+    try tap("close")
+    try wait("关闭清单错误窗口") { panel() == nil && control("update.banner") == nil }
+    try mode("offer")
     try tap("check")
     try wait("菜单手动重查已跳过版本") {
-        control("update.start") != nil && events() == Array(repeating: "offer /update.json full", count: 2)
+        control("update.start") != nil && events() == ["offer", "late", "malformed", "unsafe-archive", "oversized", "offer"]
+            .map { $0 + " /update.json full" }
     }
     try tap("later")
     try wait("稍后进入横幅") { panel() == nil && control("update.view") != nil }
+    try tap("dismiss")
+    try wait("隐藏横幅") { control("update.banner") == nil }
+    let before = events()
+    try tap("check")
+    try wait("手动重开已隐藏的更新且不重复请求") { control("update.start") != nil && events() == before }
+    try tap("later")
+    try wait("再次稍后恢复横幅") { panel() == nil && control("update.view") != nil }
     try tap("view")
     try wait("从横幅重开") { control("update.start") != nil }
     try mode("slow")
@@ -148,6 +229,12 @@ private func run() throws {
     try wait("后台下载按钮保留横幅") { panel() == nil && control("update.viewProgress") != nil }
     try tap("viewProgress")
     try wait("从进度横幅再次打开") { control("update.cancel") != nil }
+    try shortcut(13, flags: .maskCommand)
+    try wait("⌘W 关闭仅转入后台") { panel() == nil && control("update.viewProgress") != nil }
+    try tap("viewProgress")
+    try wait("⌘W 后重开仍只有一次下载") {
+        control("update.cancel") != nil && events().filter { $0.contains("fixture.zip") }.count == 1
+    }
     try wait("停流后撤销陈旧读数") {
         guard let speed = control("update.speed") else { return false }
         return strings(speed).joined().contains("正在估算")
@@ -163,13 +250,14 @@ private func run() throws {
     try mode("cancel-retry")
     try tap("start")
     try wait("断网后显示自动重试倒计时") { control("update.retryStatus") != nil }
-    try tap("cancel")
-    try wait("取消倒计时也可重开") { panel() == nil && control("update.view") != nil }
+    try shortcut(53)
+    try wait("Escape 取消倒计时也可重开") { panel() == nil && control("update.view") != nil }
     try tap("view")
     try wait("第二次取消后重新下载入口") { control("update.start") != nil }
     try mode("lost")
     try tap("start")
     try wait("重新下载再次遭遇真实断流") { control("update.retryStatus") != nil }
+    try expectSpeed("206", scenario: "lost", offset: 1)
     try expectSignatureError()
     guard events().filter({ $0.hasPrefix("lost ") }) == ["lost /fixture.zip full", "lost /fixture.zip bytes=1048576-"],
           events().filter({ $0.hasPrefix("cancel-retry ") }).count == 1 else {
@@ -178,6 +266,7 @@ private func run() throws {
     try mode("no-range")
     try tap("retry")
     try wait("无续传条件的断流") { control("update.retryStatus") != nil }
+    try expectSpeed("无断点重下", scenario: "no-range", offset: 0)
     try expectSignatureError()
     guard events().filter({ $0.hasPrefix("no-range ") }) == Array(repeating: "no-range /fixture.zip full", count: 2) else {
         throw Failure("没有续传条件时未完整重下")
@@ -185,6 +274,7 @@ private func run() throws {
     try mode("ignored")
     try tap("retry")
     try wait("服务器忽略续传请求前的断流") { control("update.retryStatus") != nil }
+    try expectSpeed("忽略区间的 200", scenario: "ignored", offset: 0)
     try expectSignatureError()
     guard events().filter({ $0.hasPrefix("ignored ") }) == ["ignored /fixture.zip full", "ignored /fixture.zip bytes=1048576-"] else {
         throw Failure("服务器忽略 Range 时没有正确接收全量响应")
@@ -192,15 +282,22 @@ private func run() throws {
     try mode("reject")
     try tap("retry")
     try wait("请求已失效区间前的断流") { control("update.retryStatus") != nil }
+    try wait("416 后进入第三次重试并撤下旧速率") {
+        guard let retry = control("update.retryStatus") else { return false }
+        return strings(retry).joined().contains("3/4") && control("update.speed") == nil
+    }
+    try expectSpeed("416 后重下", scenario: "reject", offset: 0, timeout: 22)
     try expectSignatureError(timeout: 32)
     guard events().filter({ $0.hasPrefix("reject ") }) == [
         "reject /fixture.zip full", "reject /fixture.zip bytes=1048576-", "reject /fixture.zip full"
     ] else { throw Failure("416 后没有正确回退全量请求") }
-    try mode("missing")
-    try tap("retry")
-    try wait("404 响应被拒绝") {
-        guard let panel = panel() else { return false }
-        return strings(panel).contains { $0.contains("无效响应") } && find(panel, "update.retry") != nil
+    for scenario in ["short", "unsolicited", "overflow", "missing"] {
+        try retry(scenario, checking: false)
+        try wait("拒绝异常响应 \(scenario)，未进入安装") {
+            guard let panel = panel(), find(panel, "update.retry") != nil,
+                  find(panel, "update.restartNow") == nil, events().last == scenario + " /fixture.zip full" else { return false }
+            return strings(panel).contains { $0.contains(scenario == "short" ? "已损坏" : "无效响应") }
+        }
     }
     try tap("close")
     try wait("关闭错误窗口后不遗留下载或重启横幅") { panel() == nil && control("update.banner") == nil }
