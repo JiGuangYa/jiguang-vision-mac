@@ -688,6 +688,14 @@ extension MediaProcessor {
         let width = plan.sourceCrop?.width ?? inputSize.width
         let height = plan.sourceCrop?.height ?? inputSize.height
         let inputMegapixels = Double(width) * Double(height) / 1_000_000
+        if let model = Self.directPhotoModel(for: input, options: options, tools: tools) {
+            let result = try await encodeCoreMLPhoto(
+                input: input, prepared: preparedInput, model: model, workRoot: workRoot,
+                options: options, features: features, plan: plan, ffmpeg: ffmpeg, progress: progress
+            )
+            return try publishImage(result, input: input, output: output, options: options,
+                                    recoveryCheckpointHandler: recoveryCheckpointHandler, progress: progress)
+        }
         var finalizedPNG = false
         if options.imageOutputSizing != .scale {
             let resizeInput: URL
@@ -809,6 +817,14 @@ extension MediaProcessor {
             input: input, ffmpeg: ffmpeg, features: features, finalizedPNG: finalizedPNG, progress: progress
         )
         PhotoPerformance.record("encode", since: encodeStart)
+        return try publishImage(encoded, input: input, output: output, options: options,
+                                recoveryCheckpointHandler: recoveryCheckpointHandler, progress: progress)
+    }
+
+    private func publishImage(
+        _ encoded: EncodedImageOutput, input: URL, output: URL, options: ProcessingOptions,
+        recoveryCheckpointHandler: RecoveryCheckpointHandler?, progress: @escaping ProgressHandler
+    ) throws -> URL {
         let committedOutput = try commitValidatedOutput(
             stagedOutput: encoded.url,
             preferredDestination: output.deletingPathExtension().appendingPathExtension(encoded.format.fileExtension),

@@ -97,8 +97,20 @@ public enum ImageQualityAuditor {
     }
 
     public static func analyze(input: URL, output: URL) throws -> ImageQualityMetrics {
-        let inputImage = try orientedThumbnail(at: input)
-        let outputImage = try orientedThumbnail(at: output)
+        try autoreleasepool {
+            try analyze(inputImage: orientedThumbnail(at: input), outputImage: orientedThumbnail(at: output))
+        }
+    }
+
+    static func audit(input: URL, rendered: CGImage, profile: ImageQualityProfile) throws -> ImageQualityMetrics {
+        let metrics = try analyze(inputImage: orientedThumbnail(at: input), outputImage: rendered)
+        if let issue = validationIssue(for: metrics, profile: profile) {
+            throw ProcessorError.outputValidationFailed(issue)
+        }
+        return metrics
+    }
+
+    private static func analyze(inputImage: CGImage, outputImage: CGImage) throws -> ImageQualityMetrics {
         // Compare both images in the source's working RGB space. Drawing a P3
         // source and an untagged engine output into separate implicit spaces
         // makes the audit report a false colour shift.

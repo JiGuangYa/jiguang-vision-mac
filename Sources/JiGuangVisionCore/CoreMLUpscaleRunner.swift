@@ -143,6 +143,20 @@ package actor CoreMLUpscaleRunner {
         return (canvas, seconds)
     }
 
+    /// A still only needs its input until prediction finishes. Keep decoding
+    /// outside the serial model lane and release the source before encoding.
+    static func renderPhoto(
+        modelURL: URL, input: URL, scale: Int, useTTA: Bool,
+        checkCancellation: @Sendable () throws -> Void, progress: @Sendable (Double) -> Void
+    ) async throws -> (image: CoreMLUpscaleImage, seconds: Double) {
+        try checkCancellation()
+        let start = PhotoPerformance.now
+        let source = try autoreleasepool { try CoreMLUpscaleImage.decode(input, scale: scale) }
+        PhotoPerformance.record("decode", since: start)
+        return try await shared.infer(source, modelURL: modelURL, expectedScale: scale, useTTA: useTTA,
+                                      checkCancellation: checkCancellation, progress: progress)
+    }
+
     /// The caller owns the staging paths. Join both I/O tasks on every error
     /// before it can remove the directory or retry individual files.
     static func run(

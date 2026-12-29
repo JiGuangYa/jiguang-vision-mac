@@ -337,14 +337,7 @@ public enum ImageOutputEncoder {
         context.interpolationQuality = .high
         let drawable = ImageMetadata.retaggedImage(image, as: colorSpace)
         context.draw(drawable, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        guard let data = context.data.map({ Data(bytes: $0, count: bytesPerRow * image.height) }),
-              let provider = CGDataProvider(data: data as CFData),
-              let result = CGImage(width: image.width, height: image.height,
-                                   bitsPerComponent: 16, bitsPerPixel: 64,
-                                   bytesPerRow: bytesPerRow, space: colorSpace,
-                                   bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
-                                   provider: provider, decode: nil, shouldInterpolate: true,
-                                   intent: .defaultIntent) else {
+        guard let result = context.makeImage(), result.bitsPerComponent == 16 else {
             throw ProcessorError.outputValidationFailed("无法生成 16 位 TIFF")
         }
         return result

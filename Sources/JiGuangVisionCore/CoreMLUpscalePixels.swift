@@ -217,16 +217,20 @@ struct CoreMLUpscaleImage: Sendable {
         return Self(width: w, height: h, space: space, hasAlpha: alpha != nil, rgba: data)
     }
 
-    func writePNG(to url: URL, finalPNG: ImageMetadata.Input?, preserveLocation: Bool) throws {
+    func cgImage(in workingSpace: CGColorSpace? = nil) throws -> CGImage {
         let alpha: CGImageAlphaInfo = hasAlpha ? .last : .noneSkipLast
         guard let provider = CGDataProvider(data: rgba as CFData),
               let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
-                                  bytesPerRow: width * 4, space: finalPNG?.workingColorSpace ?? space,
+                                  bytesPerRow: width * 4, space: workingSpace ?? space,
                                   bitmapInfo: CGBitmapInfo(rawValue: alpha.rawValue),
                                   provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else {
             throw ProcessorError.outputValidationFailed("Core ML 无法创建输出图片")
         }
-        try ImageOutputEncoder.write(image, to: url, format: .png, quality: .high,
+        return image
+    }
+
+    func writePNG(to url: URL, finalPNG: ImageMetadata.Input?, preserveLocation: Bool) throws {
+        try ImageOutputEncoder.write(cgImage(in: finalPNG?.workingColorSpace), to: url, format: .png, quality: .high,
                                      capture: finalPNG?.capture, preserveLocation: preserveLocation)
     }
 }
