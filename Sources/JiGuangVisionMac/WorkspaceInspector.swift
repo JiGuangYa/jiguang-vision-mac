@@ -152,6 +152,7 @@ private struct InspectorForm: View, Equatable {
         ) : nil
         imageOutput = images ? InspectorImageOutput(
             actions: actions, format: options.imageOutputFormat, quality: options.imageOutputQuality,
+            compression: options.imageCompression, sizePresentation: ImageSizePresentation(model: model, animations: animations),
             colorSpace: options.imageColorSpace, preserveMetadata: options.preserveMetadata,
             preserveLocation: options.preserveLocation, animationFormat: options.animatedImageFormat, animations: animations,
             engine: options.imageEngine, sizing: options.imageOutputSizing, protectText: options.protectImageText,
