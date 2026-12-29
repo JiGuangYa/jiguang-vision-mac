@@ -18,6 +18,10 @@ extension AppModel {
 
     func openExternalURLs(_ urls: [URL]) {
         guard queueIntakeAllowed() else { return }
+        let presetFiles = urls.filter { $0.isFileURL && $0.pathExtension.lowercased() == "jgvpreset" }
+        for file in presetFiles { importPreset(from: file) }
+        let urls = urls.filter { $0.isFileURL && $0.pathExtension.lowercased() != "jgvpreset" }
+        guard !urls.isEmpty else { return }
         let directories = urls.filter { url in
             var isDirectory: ObjCBool = false
             return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
@@ -49,15 +53,7 @@ extension AppModel {
         }
         if !isProcessing, mode != targetMode { mode = targetMode }
 
-        let accepted = urls.filter {
-            !directoryPaths.contains($0.standardizedFileURL.path)
-                && SupportedMedia.accepts($0, for: targetMode)
-        }
-        addURLs(accepted + directories)
-        let skippedCount = urls.count - accepted.count - directories.count
-        if skippedCount > 0 {
-            alertMessage = "已添加 \(accepted.count) 个素材；另有 \(skippedCount) 个与当前任务类型不兼容，已跳过。"
-        }
+        addURLs(urls)
     }
 
     func chooseFolder() {
@@ -78,6 +74,8 @@ extension AppModel {
         var skippedCount = 0
         var existing = Set(selectedFiles.map(\.standardizedFileURL))
         var filesToAdd: [URL] = []
+        let otherMode: TaskMode = intakeMode.expectsImages ? .videoUpscale : .imageUpscale
+        var alternate: [URL] = []
         var directories: [URL] = []
         for url in urls {
             var isDirectory: ObjCBool = false
@@ -88,7 +86,9 @@ extension AppModel {
                 // An explicitly selected file is intentional even if the same
                 // path was previously found by a folder scan.
                 folderDiscoveredInputPaths.remove(standardized.path)
-                if SupportedMedia.accepts(standardized, for: intakeMode), existing.insert(standardized).inserted {
+                if SupportedMedia.accepts(standardized, for: otherMode) {
+                    alternate.append(standardized)
+                } else if SupportedMedia.accepts(standardized, for: intakeMode), existing.insert(standardized).inserted {
                     filesToAdd.append(standardized)
                 } else {
                     skippedCount += 1
@@ -99,19 +99,26 @@ extension AppModel {
             // The running queue decides; nothing is listed that will not run.
             if !filesToAdd.isEmpty {
                 do {
-                    selectedFiles += try appendToRunningQueue(filesToAdd)
+                    filesToAdd = try appendToRunningQueue(filesToAdd)
+                    selectedFiles += filesToAdd
                 } catch {
+                    filesToAdd = []
                     alertMessage = "没有添加素材：\(error.localizedDescription)"
                 }
-            }
-            if skippedCount > 0, alertMessage == nil {
-                alertMessage = "已向当前任务添加 \(filesToAdd.count) 个素材；另有 \(skippedCount) 个类型不符或已在队列中，已跳过。"
             }
         } else if !filesToAdd.isEmpty {
             selectedFiles.append(contentsOf: filesToAdd)
             cancelCompletionAction()
             closePreview()
             if directories.isEmpty { refreshModelRecommendation() }
+        }
+        let parked = parkedQueues.park(alternate, fromFolder: false, whileProcessing: intakeMode)
+        if parked > 0 {
+            cancelCompletionAction()
+            explainSplit(currentCount: filesToAdd.count, parkedCount: parked, mode: intakeMode)
+        }
+        if skippedCount > 0, alertMessage == nil {
+            alertMessage = "已添加 \(filesToAdd.count) 个素材，另有 \(skippedCount) 个格式不支持或已在队列中。"
         }
         if !directories.isEmpty { scanDirectories(directories) }
     }
@@ -126,25 +133,15 @@ extension AppModel {
         refreshModelRecommendation()
     }
 
+    private func explainSplit(currentCount: Int, parkedCount: Int, mode: TaskMode) {
+        let current = mode.expectsImages ? "图片" : "视频"
+        let other = mode.expectsImages ? "视频" : "图片"
+        let prefix = currentCount > 0 ? "当前\(current)队列新增 \(currentCount) 个素材。" : ""
+        alertMessage = "\(prefix)已将 \(parkedCount) 个\(other)加入\(other)队列。切换到\(other)任务即可查看和处理。"
+    }
+
     func remove(_ url: URL) {
-        if isProcessing {
-            guard let runningQueue else { return }
-            do {
-                try runningQueue.remove(url)
-            } catch {
-                alertMessage = "没有移除素材：\(error.localizedDescription)"
-                return
-            }
-            activeProcessingSession = runningQueue.session
-            completionCounts.changeTotal(by: -1)
-            completionNotifier.updateBadge(remaining: completionCounts.remaining)
-        } else {
-            guard allowTaskConfigurationEditing() else { return }
-        }
-        selectedFiles.removeAll { $0 == url }
-        folderDiscoveredInputPaths.remove(url.standardizedFileURL.path)
-        closePreview()
-        refreshModelRecommendation()
+        removeQueueItems([url])
     }
 
     func clearFiles() {
@@ -202,15 +199,17 @@ extension AppModel {
             : "正在扫描 \(scannableDirectories.count) 个文件夹…"
 
         let discoveryTask = Task.detached(priority: .utility) {
-            try MediaFileDiscovery.discover(
-                in: scannableDirectories,
-                mode: selectedMode,
-                excludingSubtrees: excludedOutputSubtrees
-            )
+            // Use the same discovery and output exclusions for both families.
+            let primary = try MediaFileDiscovery.discover(in: scannableDirectories, mode: selectedMode,
+                                                           excludingSubtrees: excludedOutputSubtrees)
+            let other = try MediaFileDiscovery.discover(in: scannableDirectories,
+                mode: selectedMode.expectsImages ? .videoUpscale : .imageUpscale,
+                excludingSubtrees: excludedOutputSubtrees)
+            return (primary, other.files)
         }
         fileScanTask = Task { [weak self] in
             do {
-                let result = try await withTaskCancellationHandler {
+                let (result, alternate) = try await withTaskCancellationHandler {
                     try await discoveryTask.value
                 } onCancel: {
                     discoveryTask.cancel()
@@ -240,7 +239,9 @@ extension AppModel {
                         if !filesToAdd.isEmpty, !self.allowTaskConfigurationEditing() { filesToAdd = [] }
                     }
                 }
-                if !filesToAdd.isEmpty { self.recordFolderRoots(scannableDirectories) }
+                let parked = self.parkedQueues.park(alternate, fromFolder: true, whileProcessing: selectedMode)
+                if parked > 0 { self.cancelCompletionAction() }
+                if !filesToAdd.isEmpty || parked > 0 { self.recordFolderRoots(scannableDirectories) }
                 let addedCount = filesToAdd.count
                 if !filesToAdd.isEmpty {
                     self.selectedFiles.append(contentsOf: filesToAdd)
@@ -262,6 +263,14 @@ extension AppModel {
                 let layoutSuffix = joinsRunningBatch && addedCount > 0 && self.options.outputNaming.preserveFolderStructure
                     ? "；处理中加入的文件夹不保留目录层级" : ""
                 self.fileScanDetail = "已检查 \(result.examinedEntryCount) 项，新增 \(addedCount) 个素材\(skippedSuffix)\(blockedSuffix)\(layoutSuffix)"
+                if parked > 0 {
+                    if self.selectedFiles.isEmpty, !self.isProcessing, !self.isTaskConfigurationFrozen {
+                        self.mode = selectedMode.expectsImages ? .videoUpscale : .imageUpscale
+                        self.fileScanDetail = "已自动切换到\(self.mode.title)，新增 \(parked) 个素材"
+                    } else {
+                        self.explainSplit(currentCount: addedCount, parkedCount: parked, mode: selectedMode)
+                    }
+                }
                 if !self.selectedFiles.isEmpty {
                     self.refreshModelRecommendation()
                 } else {
@@ -298,7 +307,8 @@ extension AppModel {
     }
 
     var currentQueue: MediaQueueState {
-        MediaQueueState(files: selectedFiles, folderDiscoveredInputPaths: folderDiscoveredInputPaths, browsingURL: browsingURL)
+        MediaQueueState(files: selectedFiles, folderDiscoveredInputPaths: folderDiscoveredInputPaths,
+                        browsingURL: browsingURL, locks: queuePresetLocks)
     }
 
     /// Adding inputs is possible before a run and, through the running queue,
@@ -321,6 +331,9 @@ extension AppModel {
     /// Accepts inputs into the running batch and returns those that joined it.
     private func appendToRunningQueue(_ inputs: [URL]) throws -> [URL] {
         guard let runningQueue else { throw RunningQueueError.sealed }
+        if let issue = queuePreflightIssue(inputs: inputs, locks: QueuePresetLocks()) {
+            throw ProcessorError.invalidOptions(issue)
+        }
         let added = try runningQueue.append(inputs).added
         activeProcessingSession = runningQueue.session
         completionCounts.changeTotal(by: added.count)
@@ -403,6 +416,11 @@ extension AppModel {
         if let outputDirectory = options.outputDirectory?.standardizedFileURL {
             let filtered = parkedQueues.applyOutputBoundary(outputDirectory, current: currentQueue)
             removedCount = filtered.removedCount
+            if removedCount > 0 {
+                let retained = Set(filtered.queue.files + parkedQueues.files)
+                parkedFailures.removeAll { !retained.contains($0.input) }
+                failedItems.removeAll { !retained.contains($0.input) }
+            }
             if filtered.queue.files.count != selectedFiles.count {
                 selectedFiles = filtered.queue.files
                 folderDiscoveredInputPaths = filtered.queue.folderDiscoveredInputPaths
@@ -455,6 +473,11 @@ extension AppModel {
         if selectedFiles != incoming.files { selectedFiles = incoming.files }
         if browsingURL != incoming.browsingURL { browsingURL = incoming.browsingURL }
         folderDiscoveredInputPaths = incoming.folderDiscoveredInputPaths
+        queuePresetLocks = incoming.locks
+        queueSelection = Set([incoming.browsingURL].compactMap { $0 })
+        let outgoingFailures = failedItems
+        failedItems = parkedFailures
+        parkedFailures = outgoingFailures
     }
 
     func selectBrowsingFile(_ url: URL) {

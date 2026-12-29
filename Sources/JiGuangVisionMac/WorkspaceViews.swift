@@ -424,6 +424,7 @@ struct WorkspaceQueue: View {
                     Text("\(model.selectedFiles.count) 个文件").foregroundStyle(.secondary)
                         .accessibilityIdentifier("workspace.queue.count")
                     Spacer()
+                    QueueSelectionMenu(model: model)
                     Button("清空", action: model.clearFiles)
                         .visionIconButtonStyle()
                         .disabled(model.isProcessing || model.isScanningFiles || model.isTaskConfigurationFrozen)
@@ -431,10 +432,8 @@ struct WorkspaceQueue: View {
                         .accessibilityIdentifier("queue.clear")
                 }.font(.caption.weight(.medium)).padding(.horizontal, 16).padding(.vertical, 10)
                 if expanded && !model.selectedFiles.isEmpty {
-                    List(selection: Binding<URL?>(
-                        get: { model.browsingURL },
-                        set: { if let url = $0 { model.selectBrowsingFile(url) } }
-                    )) {
+                    let failed = Set(model.failedItems.map(\.input))
+                    List(selection: Binding(get: { model.queueSelection }, set: model.selectQueueItems)) {
                         ForEach(model.selectedFiles, id: \.self) { url in
                             let canEdit = model.canEditQueueItem(url)
                             WorkspaceQueueRow(
@@ -442,6 +441,8 @@ struct WorkspaceQueue: View {
                                 previewRevision: url == model.browsingURL ? previewRevision : 0,
                                 canEdit: canEdit,
                                 isStarted: model.startedInputs.contains(url.standardizedFileURL),
+                                isFailed: failed.contains(url),
+                                presetName: model.queuePresetLocks[url]?.name,
                                 range: model.options.videoRange(for: url),
                                 owner: model
                             )
@@ -455,6 +456,10 @@ struct WorkspaceQueue: View {
                     // One content background under the floating glass controls.
                     .scrollContentBackground(accessibility.floatsControlsOnGlass ? .hidden : .automatic)
                     .frame(height: max(60, height - 42))
+                    .onDeleteCommand {
+                        if model.canEditQueueSelection { model.removeQueueItems(model.selectedQueueItems) }
+                    }
+                    .accessibilityHint("按住 ⌘ 或 ⇧ 多选，用批量操作菜单锁定预设、重置或移除")
                     .accessibilityIdentifier("queue.list")
                 }
             }
@@ -498,12 +503,15 @@ private struct WorkspaceQueueRow: View, Equatable {
     let previewRevision: UInt64
     let canEdit: Bool
     let isStarted: Bool
+    let isFailed: Bool
+    let presetName: String?
     let range: VideoRange?
     let owner: AppModel
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.url == rhs.url && lhs.previewRevision == rhs.previewRevision &&
-            lhs.canEdit == rhs.canEdit && lhs.isStarted == rhs.isStarted && lhs.range == rhs.range && lhs.owner === rhs.owner
+            lhs.canEdit == rhs.canEdit && lhs.isStarted == rhs.isStarted && lhs.isFailed == rhs.isFailed &&
+            lhs.presetName == rhs.presetName && lhs.range == rhs.range && lhs.owner === rhs.owner
     }
 
     var body: some View {
@@ -521,7 +529,15 @@ private struct WorkspaceQueueRow: View, Equatable {
             }
             .help(url.path)
             Spacer(minLength: 4)
+            if let presetName {
+                Label(presetName, systemImage: "lock.fill")
+                    .font(.caption).lineLimit(1).frame(maxWidth: 150, alignment: .trailing)
+                    .help("已锁定预设“\(presetName)”")
+                    .accessibilityLabel("已锁定预设，\(presetName)")
+                    .accessibilityIdentifier("queue.lockedPreset")
+            }
             if isStarted { Text("处理中").font(.caption2).foregroundStyle(.secondary) }
+            if isFailed { Label("失败", systemImage: "exclamationmark.circle").font(.caption2).foregroundStyle(.orange) }
             Button { owner.remove(url) } label: { Image(systemName: "xmark") }
                 .visionIconButtonStyle()
                 .help("从队列移除")

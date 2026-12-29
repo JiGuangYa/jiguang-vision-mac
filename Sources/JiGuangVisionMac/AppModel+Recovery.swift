@@ -119,7 +119,10 @@ extension AppModel {
             options: session.options,
             remainingInputs: remaining,
             completedOutputs: outputs,
-            workDirectories: session.workDirectories
+            workDirectories: session.workDirectories,
+            presetLocks: session.presetLocks,
+            retryPlan: session.retryPlan,
+            queueRevision: session.queueRevision
         )
 
         // Keep the on-disk session and its recovery card until Start has
@@ -141,6 +144,8 @@ extension AppModel {
             folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
         }
         selectedFiles = remaining
+        queuePresetLocks = preparedSession.presetLocks
+        activeRetryPlan = preparedSession.retryPlan
         retainFolderDiscoveryMarkersForCurrentQueue()
         continuationSavePending = false
         completedOutputs = outputs
@@ -354,6 +359,10 @@ extension AppModel {
         videoSegmentRecoverySummary = readVideoSegmentRecoverySummary(for: session)
         restoredSessionPendingTakeover = session
         selectedFiles = remaining
+        queuePresetLocks = session.presetLocks
+        if session.options.outputNaming.preserveFolderStructure {
+            folderRoots = session.options.outputNaming.folderRoots
+        }
         retainFolderDiscoveryMarkersForCurrentQueue()
         preservesRecoveredOutputsOnNextStart = !completedOutputs.isEmpty
         live.progress = completedOutputs.isEmpty

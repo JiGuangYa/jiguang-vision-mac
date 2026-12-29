@@ -38,6 +38,7 @@ final class AppModel: ObservableObject {
             // A family change restores its own cursor and schedules one refresh.
             guard !isSwappingQueues else { return }
             reconcileBrowsingSelection(previousFiles: oldValue)
+            reconcileQueueSelection()
             refreshUpscaleEstimates()
         }
     }
@@ -115,7 +116,7 @@ final class AppModel: ObservableObject {
             guard oldValue != isProcessing else { return }
             if isProcessing {
                 // Do not seed a retry or a newly edited recipe with a stale whole-queue estimate.
-                let estimate = imageWorkloadTask == nil && activeRetryPlan == nil ? imageUpscaleEstimate?.seconds : nil
+                let estimate = imageWorkloadTask == nil && activeRetryPlan == nil && queuePresetLocks.isEmpty ? imageUpscaleEstimate?.seconds : nil
                 videoWorkloadTask?.cancel()
                 imageWorkloadTask?.cancel()
                 if runningQueue != nil { invalidateModelRecommendation() }
@@ -233,6 +234,18 @@ final class AppModel: ObservableObject {
     private var pendingSettingsSave: Task<Void, Never>?
     private var cachedOptionsValid: Bool?
     var isSwappingQueues = false
+    @Published var showsMenuBarProgress = false {
+        didSet { if showsMenuBarProgress != oldValue { saveSettings() } }
+    }
+    @Published var energySaving = false {
+        didSet { if energySaving != oldValue { saveSettings() } }
+    }
+    var activeQueuePolicy: QueueExecutionPolicy = .standard
+    @Published var queueSelection = Set<URL>()
+    @Published var queuePresetLocks = QueuePresetLocks() {
+        didSet { cachedOptionsValid = nil }
+    }
+    var parkedFailures: [BatchProcessingFailure] = []
     let presetStore: ProcessingPresetStore
     @Published var availablePresets: [ProcessingPreset] = []
     var presetLoadIssue: String?
@@ -319,6 +332,8 @@ final class AppModel: ObservableObject {
         if let saved = settingsStore?.load() {
             mode = saved.mode
             options = saved.options
+            showsMenuBarProgress = saved.showsMenuBarProgress
+            energySaving = saved.energySaving
         } else {
             mode = .imageUpscale
             options = ProcessingOptions()
@@ -392,7 +407,7 @@ final class AppModel: ObservableObject {
         if let cachedOptionsValid { return cachedOptionsValid }
         // The button, its accessibility hint and the video sample share this
         // result. The actual start still validates the precise batch afresh.
-        let valid = options.validationIssue(for: mode, inputs: selectedFiles) == nil
+        let valid = queuePreflightIssue(inputs: selectedFiles) == nil
         cachedOptionsValid = valid
         return valid
     }
@@ -403,15 +418,16 @@ final class AppModel: ObservableObject {
         return processInstanceLease.isHeld &&
             !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isInstallingGenerativeModels && !isScanningFiles &&
             interruptedSessionIsPrepared && !recoveryCleanupPending && !continuationSavePending && !isCleaningRecoveryArtifacts &&
-            !selectedFiles.isEmpty && toolStatus.isReady(for: mode, options: options)
+            !selectedFiles.isEmpty && !isWaitingForTermination
     }
 
     var isTaskConfigurationLocked: Bool {
         guard hasPreparedSessionIdentity, let interruptedSession else { return false }
         return interruptedSession.matchesPreparedResume(
             mode: mode,
-            options: options,
-            remainingInputs: selectedFiles
+            options: queueOptionsWithRoots,
+            remainingInputs: selectedFiles,
+            presetLocks: queuePresetLocks
         )
     }
 
@@ -529,7 +545,8 @@ final class AppModel: ObservableObject {
         // the same file is opened again.
         var saved = options
         saved.videoRangeSelections = []
-        return SavedAppSettings(mode: mode, options: saved)
+        return SavedAppSettings(mode: mode, options: saved, showsMenuBarProgress: showsMenuBarProgress,
+                                energySaving: energySaving)
     }
 
     func saveSettings() {
