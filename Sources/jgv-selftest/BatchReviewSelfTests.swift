@@ -34,6 +34,37 @@ extension SelfTest {
             check(review.inputBytes == 6 && review.outputBytes == 4 && review.unknownInputSizes == 1
                   && review.unknownOutputSizes == 0 && review.elapsedSeconds >= 0,
                   "统计真实文件大小，无法访问单列，失败项无输出", into: &failures)
+            let movie = root.appendingPathComponent("两个区间.mp4")
+            let clips = [VideoRange(start: 0, end: 1), VideoRange(start: 2, end: 4)]
+            try Data([1, 2, 3]).write(to: movie)
+            let second = root.appendingPathComponent("第二段.mp4")
+            try Data([1, 2]).write(to: second)
+            var settings = ProcessingOptions()
+            settings.setVideoRanges(clips, for: movie)
+            var movieSession = PendingProcessingSession(mode: .videoUpscale, options: settings, remainingInputs: [movie])
+            let positions = clips.enumerated().map { VideoRangePosition(range: $1, index: $0, count: 2) }
+            let delivered = [output, second].enumerated().map {
+                BatchProcessingCompletion(input: movie, output: $1, videoRange: positions[$0])
+            }
+            movieSession.markCompleted(input: movie, output: output)
+            let partial = try BatchReviewRecorder().finish(report: .init(completions: [delivered[0]],
+                failures: [.init(input: movie, message: "第二段失败")]), session: movieSession).build()
+            check(partial.outcome == .partial && partial.rows.map(\.videoRange) == positions &&
+                  partial.succeeded == 1 && partial.failed == 1, "首段已发布，后段失败不得覆盖同一来源的成品", into: &failures)
+            let stopped = BatchReviewRecorder()
+            stopped.record(.init(fraction: 0.5, stage: "", detail: output.path, kind: .completedFile,
+                                 input: movie, videoRange: positions[0]))
+            let paused = try stopped.finish(report: nil, session: movieSession).build()
+            check(paused.succeeded == 1 && paused.unfinished == 1 && paused.rows.last?.videoRange == positions[1],
+                  "视频取消按区间区分已发布与未完成", into: &failures)
+            movieSession.markCompleted(input: movie, output: second)
+            let all = try BatchReviewRecorder().finish(report: .init(completions: delivered, failures: []),
+                                                       session: movieSession).build()
+            let retry = all.rerunPlan(selected: [0, 1], queue: .init(files: [movie]), mode: .videoUpscale)
+            let clipCSV = String(decoding: try all.data(.csv), as: UTF8.self)
+            check(all.succeeded == 2 && all.inputBytes == 3 && all.outputBytes == 6 && retry?.inputs == [movie] &&
+                  all.selectedVideoRanges([1])[movie] == [clips[1]] && all.selectedVideoRanges([0, 1])[movie] == clips &&
+                  clipCSV.contains(clips[1].displayString()), "区间逐件导出，同一原片仅统计和入队一次，可单选重跑", into: &failures)
             let untouched = PendingProcessingSession(mode: .imageUpscale, options: ProcessingOptions(),
                 remainingInputs: [input, other], completedOutputs: [output])
             let noEvents = try BatchReviewRecorder().finish(report: nil, session: untouched).build()

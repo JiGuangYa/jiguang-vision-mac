@@ -50,28 +50,38 @@ public struct BatchReviewSnapshot: Sendable {
     /// Run on a utility task. Stats are optional, a moved file is not zero bytes.
     public func build() throws -> BatchReviewReport {
         var rows: [BatchReviewReport.Row] = []
-        var seen = Set<String>()
+        // The running queue owns one row per source, but an edited timeline
+        // publishes one output per window. Duplicate notifications for the
+        // same window must still collapse into one terminal event.
+        var seen = [String: Set<Int>]()
         func bytes(_ url: URL) -> Int64? {
             var info = stat()
             guard url.isFileURL, stat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
             return max(0, info.st_size)
         }
-        func append(_ input: URL, output: URL? = nil, failure: String? = nil) throws {
+        func append(_ input: URL, output: URL? = nil, failure: String? = nil,
+                    position: VideoRangePosition? = nil) throws {
             try Task.checkCancellation()
             let path = input.standardizedFileURL.path
-            guard seen.insert(path).inserted else { return }
+            let ranges = mode.expectsImages ? [] : session.options.videoRanges(for: input)
+            let single = ranges.count == 1 ? VideoRangePosition(range: ranges[0], index: 0, count: 1) : nil
+            let clip = position ?? single ?? (output == nil ? session.nextVideoRange(for: input) : nil)
+            guard seen[path, default: []].insert(clip?.index ?? 0).inserted else { return }
             rows.append(.init(id: rows.count, status: output != nil ? .success : failure != nil ? .failure : .unfinished,
                               input: path, output: output?.standardizedFileURL.path,
+                              videoRange: clip,
                               inputBytes: bytes(input), outputBytes: output.flatMap(bytes),
                               reason: failure.map(DiagnosticPrivacy.safeFailureSummary), detail: failure))
         }
         if let report {
-            for completion in report.completions { try append(completion.input, output: completion.output) }
+            for completion in report.completions {
+                try append(completion.input, output: completion.output, position: completion.videoRange)
+            }
             for failed in report.failures { try append(failed.input, failure: failed.message) }
         } else {
             for event in events where event.kind == .completedFile {
                 guard let input = event.input, event.detail.hasPrefix("/") else { continue }
-                try append(input, output: URL(fileURLWithPath: event.detail))
+                try append(input, output: URL(fileURLWithPath: event.detail), position: event.videoRange)
             }
             for event in events where event.kind == .failedFile {
                 guard let input = event.input else { continue }
@@ -79,7 +89,7 @@ public struct BatchReviewSnapshot: Sendable {
                 // a column here and may contain words used to classify errors.
                 let prefix = input.lastPathComponent + "："
                 let detail = event.detail.hasPrefix(prefix) ? String(event.detail.dropFirst(prefix.count)) : event.detail
-                try append(input, failure: detail)
+                try append(input, failure: detail, position: event.videoRange)
             }
             for pending in session.remainingInputs { try append(pending) }
         }
@@ -110,6 +120,7 @@ public struct BatchReviewReport: Identifiable, Encodable, Sendable {
         public let status: Status
         public let input: String
         public let output: String?
+        public let videoRange: VideoRangePosition?
         public let inputBytes: Int64?
         public let outputBytes: Int64?
         public let reason: String?
@@ -149,9 +160,12 @@ public struct BatchReviewReport: Identifiable, Encodable, Sendable {
         self.rows = rows
         var totals = (input: Int64(0), output: Int64(0), unknownInputs: 0, unknownOutputs: 0)
         var reasons = [String: Int]()
+        var countedInputs = Set<String>()
         for row in rows {
-            if let bytes = row.inputBytes { totals.input += min(bytes, Int64.max - totals.input) }
-            else { totals.unknownInputs += 1 }
+            if countedInputs.insert(row.input).inserted {
+                if let bytes = row.inputBytes { totals.input += min(bytes, Int64.max - totals.input) }
+                else { totals.unknownInputs += 1 }
+            }
             if let bytes = row.outputBytes { totals.output += min(bytes, Int64.max - totals.output) }
             else if row.output != nil { totals.unknownOutputs += 1 }
             if let reason = row.reason { reasons[reason, default: 0] += 1 }
@@ -186,8 +200,19 @@ public struct BatchReviewReport: Identifiable, Encodable, Sendable {
         guard !selected.isEmpty, selected.count == ids.count else { return nil }
         let selectors = selected.map { BatchProcessingFailure(input: $0, message: "已选中重新处理") }
         guard let plan = FailedRetryPlan(queue: queue, failures: selectors, mode: mode),
-              plan.inputs.count == selected.count else { return nil }
+              plan.inputs.count == Set(selected).count else { return nil }
         return plan
+    }
+
+    /// Keep clip identity while applying new processing settings. Do not
+    /// change the user's timeline, including when several clips share a file.
+    public func selectedVideoRanges(_ ids: Set<Int>) -> [URL: [VideoRange]] {
+        var result: [URL: [VideoRange]] = [:]
+        for row in rows where ids.contains(row.id) && row.status != .unfinished {
+            guard let clip = row.videoRange else { continue }
+            result[URL(fileURLWithPath: row.input).standardizedFileURL, default: []].append(clip.range)
+        }
+        return result
     }
 
     public func data(_ format: Format) throws -> Data {
@@ -199,14 +224,14 @@ public struct BatchReviewReport: Identifiable, Encodable, Sendable {
             encoder.dateEncodingStrategy = .iso8601
             return try encoder.encode(self)
         case .csv:
-            var data = Data("批次状态,开始时间,任务,总耗时秒,总输入字节,总输出字节,状态,输入路径,输出路径,输入字节,输出字节,失败分组,失败详情\r\n".utf8)
+            var data = Data("批次状态,开始时间,任务,总耗时秒,总输入字节,总输出字节,状态,输入路径,输出路径,输入字节,输出字节,失败分组,失败详情,视频区间\r\n".utf8)
             let prefix = [outcome.rawValue, startedAt.ISO8601Format(), mode.title, String(elapsedSeconds),
                           String(inputBytes), String(outputBytes)]
             for row in rows {
                 try Task.checkCancellation()
                 let fields = prefix + [row.status.rawValue, row.input, row.output ?? "",
                     row.inputBytes.map(String.init) ?? "", row.outputBytes.map(String.init) ?? "",
-                    row.reason ?? "", row.detail ?? ""]
+                    row.reason ?? "", row.detail ?? "", row.videoRange?.range.displayString() ?? ""]
                 data.append(contentsOf: (fields.map(Self.quoted).joined(separator: ",") + "\r\n").utf8)
             }
             return data

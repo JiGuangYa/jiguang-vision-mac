@@ -566,12 +566,19 @@ extension MediaProcessor {
         encoderSelections: EncoderSelectionCache,
         encoderFallbackHandler: EncoderFallbackHandler?,
         recoveryCheckpointHandler: RecoveryCheckpointHandler?,
+        videoQueue: RunningQueue?,
+        sourceProbe: MediaProbe? = nil,
+        position: VideoRangePosition? = nil,
+        publication: VideoRangePublication? = nil,
         progress: @escaping ProgressHandler
     ) async throws -> URL {
         guard let ffmpeg = tools.ffmpeg, let ffprobe = tools.ffprobe else {
             throw ProcessorError.missingTools(tools.missingSummary)
         }
-        let wholeProbe = try await probe(input, ffprobe: ffprobe)
+        let session = videoQueue?.session
+        let wholeProbe: MediaProbe
+        if let sourceProbe { wholeProbe = sourceProbe }
+        else { wholeProbe = try await probe(input, ffprobe: ffprobe) }
         guard wholeProbe.width > 0, wholeProbe.height > 0, Self.videoFrameRateRange.contains(wholeProbe.fps),
               wholeProbe.duration > 0, Self.videoFrameCountRange.contains(wholeProbe.frameCount),
               Self.estimatedFrameCount(duration: wholeProbe.duration, fps: wholeProbe.fps) != nil else {
@@ -668,8 +675,10 @@ extension MediaProcessor {
             fps: targetFPS,
             date: processingDate,
             interpolationSuffix: interpolationSuffix
-        ) + options.outputNaming.suffix
-        let output = uniqueOutputURL(directory: outputDirectory, baseName: options.outputNaming.isTemplateEnabled ? OutputNaming.sanitize(outputBase) : outputBase, extension: outputContainer.fileExtension)
+        )
+        let output = uniqueOutputURL(directory: outputDirectory,
+                                     baseName: options.outputNaming.videoBase(outputBase, position: position),
+                                     extension: outputContainer.fileExtension)
 
         let fieldOrder = options.videoInputHandling.deinterlace == .automatic
             ? try await detectedFieldOrder(input, probe: wholeProbe, ffmpeg: ffmpeg) : nil
@@ -687,7 +696,7 @@ extension MediaProcessor {
             ? try DirectInterpolationPipeline(width: probe.width * outputScale, height: probe.height * outputScale,
                 dynamicRange: keepsColor ? wholeProbe.source.color.dynamicRange : .sdr, upscaler: upscaler) : nil
         let plan = try makeChunkPlan(probe: probe, mode: mode, options: options, outputDirectory: outputDirectory, streaming: route.isDirect)
-        let segmentResumeEnabled = options.resumeVideoSegments && plan.chunkCount > 1
+        let segmentResumeEnabled = options.resumeVideoSegments && (session != nil || plan.chunkCount > 1)
         progress(ProgressUpdate(
             fraction: 0.01,
             stage: "分析视频",
@@ -723,21 +732,23 @@ extension MediaProcessor {
             handler: recoveryCheckpointHandler,
             progress: progress
         )
-        try FileManager.default.createDirectory(at: initialWorkRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: initialWorkRoot, withIntermediateDirectories: false)
+        guard let createdRoot = VideoWorkDirectory.info(initialWorkRoot, kind: S_IFDIR) else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
         var checkpoint: VideoSegmentCheckpoint?
         var workRoot = initialWorkRoot
         var segmentLock: AdvisoryFileLock?
         var retainCheckpoint = false
-        var cleanupRoot = initialWorkRoot
         defer {
             if retainCheckpoint, let checkpoint, checkpoint.completedCount > 0 {
-                try? FileManager.default.removeItem(at: workRoot.appendingPathComponent("chunk", isDirectory: true))
-                try? FileManager.default.removeItem(at: workRoot.appendingPathComponent("final.\(outputContainer.fileExtension)"))
+                if (try? VideoWorkDirectory.safeContents(workRoot)) != nil {
+                    try? FileManager.default.removeItem(at: workRoot.appendingPathComponent("chunk", isDirectory: true))
+                    let partial = workRoot.appendingPathComponent("final.\(outputContainer.fileExtension)")
+                    if VideoWorkDirectory.regular(partial) { try? FileManager.default.removeItem(at: partial) }
+                }
             } else {
-                try? FileManager.default.removeItem(at: cleanupRoot)
-            }
-            if cleanupRoot.standardizedFileURL != initialWorkRoot.standardizedFileURL {
-                try? FileManager.default.removeItem(at: initialWorkRoot)
+                try? VideoWorkDirectory.removeLocked(workRoot, created: workRoot == initialWorkRoot ? createdRoot : nil)
             }
             segmentLock?.release()
         }
@@ -746,7 +757,7 @@ extension MediaProcessor {
             // input marker lets the next --resume run recognize and remove it
             // when this one is killed while it still tries out encoders.
             segmentLock = try AdvisoryFileLock.acquire(at: VideoSegmentCheckpointStore.lockURL(in: initialWorkRoot), blocking: true)
-            try VideoSegmentCheckpointStore.writeInput(input, in: initialWorkRoot)
+            try VideoWorkDirectory.register(initialWorkRoot, input: input, session: session?.identifier, rangeJob: publication?.job)
         }
         if options.preserveMetadata, outputContainer == .mov, !wholeProbe.coverArts.isEmpty {
             progress(ProgressUpdate(fraction: 0.018, stage: "封面图", detail: "MOV 无法携带原有封面图，已略过", kind: .log))
@@ -778,15 +789,13 @@ extension MediaProcessor {
             rangeWindow: window.map { ($0.firstFrame, $0.frameCount, $0.reachesEnd) }
         ) : nil
         if segmentResumeEnabled, let signature,
-           let candidate = VideoSegmentCheckpointStore.discover(in: outputDirectory, matching: signature).first,
-           let acquired = try? AdvisoryFileLock.acquire(at: VideoSegmentCheckpointStore.lockURL(in: candidate.root), blocking: false),
-           let locked = try? VideoSegmentCheckpointStore.load(from: candidate.root),
-           locked.formatVersion == VideoSegmentCheckpoint.currentFormatVersion, locked.signature == signature {
-            workRoot = candidate.root
-            cleanupRoot = workRoot
+           let candidate = try VideoSegmentCheckpointStore.acquireCandidate(in: outputDirectory, signature: signature,
+                input: input, session: session, job: publication?.job) {
+            try VideoWorkDirectory.removeLocked(initialWorkRoot, created: createdRoot)
             segmentLock?.release()
-            segmentLock = acquired
-            checkpoint = locked
+            workRoot = candidate.root
+            segmentLock = candidate.lock
+            checkpoint = candidate.checkpoint
             retainCheckpoint = true
             // The adopted directory may have come from another process or a
             // previous CLI run. Register it before doing any more work so a
@@ -797,7 +806,6 @@ extension MediaProcessor {
                 handler: recoveryCheckpointHandler,
                 progress: progress
             )
-            try? FileManager.default.removeItem(at: initialWorkRoot)
         } else {
             if segmentResumeEnabled, let signature {
                 checkpoint = VideoSegmentCheckpoint(signature: signature)
@@ -805,7 +813,7 @@ extension MediaProcessor {
                 retainCheckpoint = true
             }
         }
-        if let signature {
+        if let signature, session == nil, publication == nil {
             // Also after taking over earlier progress: a run that was killed
             // before its first segment leaves a directory next to it.
             VideoSegmentCheckpointStore.removeMismatched(
@@ -857,93 +865,13 @@ extension MediaProcessor {
         // key picture, which may lie a few pictures before the chunk.
         var precedingAnimationKey: AnimationKeyframes.Handover?
 
-        // Recheck every recorded segment with ffprobe before trusting it. A
-        // truncated file or a record written after an interrupted rename makes
-        // that segment and all later segments start over.
-        if var saved = checkpoint {
-            var candidates: [(record: VideoSegmentCheckpointRecord, url: URL)] = []
-            for record in saved.records {
-                try checkCancellation()
-                guard record.index == candidates.count, record.index < plan.chunkCount,
-                      Self.videoFrameCountRange.contains(record.frameCount), record.byteCount > 0,
-                      record.relativePath == "segments/" + segmentName(record.index) else { break }
-                if let sourceCount = record.sourceFrameCount {
-                    guard Self.videoFrameCountRange.contains(sourceCount),
-                          record.index == plan.chunkCount - 1 || sourceCount == plan.framesPerChunk,
-                          interpolationEnabled || sourceCount == record.frameCount else { break }
-                    if record.index + 1 == plan.chunkCount, probe.frameCountIsReported,
-                       record.index * plan.framesPerChunk + sourceCount != probe.frameCount { break }
-                } else if route.isDirect || interpolationEnabled { break }
-                if interpolationEnabled {
-                    guard let scene = record.trailingSceneSignature, scene.rgb.count == 32 * 32 * 3,
-                          scene.histogram.count == 24 else { break }
-                    if let key = record.animationKey {
-                        guard options.interpolationSettings.deduplicateAnimationFrames,
-                              key.runStart >= 0, key.runStart <= key.frame,
-                              key.frame >= record.index * plan.framesPerChunk,
-                              key.frame < (record.index + 1) * plan.framesPerChunk else { break }
-                    }
-                    if let contextRelativePath = record.contextRelativePath {
-                        let context = contextURL(for: record.index)
-                        guard direct == nil, contextRelativePath == context.lastPathComponent,
-                              VideoSegmentCheckpointStore.isFile(context), let digest = record.contextSHA256,
-                              digest == (try? VideoSegmentTaskSignature.fingerprint(of: context).headTailSHA256) else { break }
-                    } else if record.index + 1 < plan.chunkCount, direct == nil {
-                        break
-                    }
-                }
-                guard record.encoderIdentifier == nil || record.encoderIdentifier == encoder.identifier else { break }
-                let segment = workRoot.appendingPathComponent(record.relativePath)
-                guard VideoSegmentCheckpointStore.isFile(segment),
-                      VideoSegmentCheckpointStore.byteCount(of: segment) == record.byteCount else { break }
-                candidates.append((record, segment))
-            }
-
-            // Process a few ffprobe calls concurrently. This keeps startup
-            // bounded on small machines while avoiding one process launch per
-            // segment in series for very long videos.
-            var probeResults: [Int: (frameCount: Int, reported: Bool)] = [:]
-            let expectedSize = Self.evenEncoderSize(width: probe.width * outputScale, height: probe.height * outputScale)
-            let probeBatchSize = 4
-            var batchStart = 0
-            while batchStart < candidates.count {
-                let batch = candidates[batchStart ..< min(batchStart + probeBatchSize, candidates.count)]
-                await withTaskGroup(of: (Int, Int, Bool)?.self) { group in
-                    for candidate in batch {
-                        group.addTask {
-                            // Each outstanding probe needs its own process
-                            // token so pause and cancel reach every child.
-                            let child = MediaProcessor(runner: self.runner.makeIndependentRunner())
-                            let id = UUID()
-                            guard self.registerChildProcessor(child, identifier: id) else { return nil }
-                            defer { self.unregisterChildProcessor(identifier: id) }
-                            guard let segmentProbe = try? await child.probe(candidate.url, ffprobe: ffprobe),
-                                  segmentProbe.width == expectedSize.width, segmentProbe.height == expectedSize.height else { return nil }
-                            return (candidate.record.index, segmentProbe.frameCount, segmentProbe.frameCountIsReported)
-                        }
-                    }
-                    for await result in group {
-                        if let result {
-                            probeResults[result.0] = (result.1, result.2)
-                        }
-                    }
-                }
-                // A cancelled probe says nothing about the stored video.
-                try checkCancellation()
-                batchStart += probeBatchSize
-            }
-
-            var validCount = 0
-            for candidate in candidates {
-                guard let segmentProbe = probeResults[candidate.record.index],
-                      !segmentProbe.reported || segmentProbe.frameCount == candidate.record.frameCount else { break }
-                segmentURLs.append(candidate.url)
-                totalOutputFrames += candidate.record.frameCount
-                validCount += 1
-            }
+        if var saved = checkpoint, !saved.records.isEmpty {
+            let valid = try await verifiedVideoPrefix(saved, root: workRoot, probe: probe, ffprobe: ffprobe,
+                                                      directInterpolation: direct != nil)
             try checkCancellation()
-            if validCount != saved.records.count {
-                try VideoSegmentCheckpointStore.removeRecordsAndFiles(after: validCount, in: workRoot, checkpoint: &saved)
+            if valid != saved.completedCount {
+                try VideoSegmentCheckpointStore.removeRecordsAndFiles(after: valid, in: workRoot, checkpoint: &saved)
+                progress(.init(fraction: 0.02, stage: "分段校验", detail: "从第 \(valid + 1) 段起重新处理", kind: .log))
             }
             // Older upscale-only checkpoints have no sourceFrameCount. There
             // is one output frame per input frame in this case.
@@ -951,13 +879,17 @@ extension MediaProcessor {
             precedingInterpolationSceneSignature = saved.records.last?.trailingSceneSignature
             precedingAnimationKey = saved.records.last?.animationKey
             checkpoint = saved
-            if validCount > 0 {
-                progress(ProgressUpdate(
-                    fraction: 0.02 + 0.9 * Double(validCount) / Double(plan.chunkCount),
-                    stage: "接着上次的进度", detail: "已完成 \(validCount)/\(plan.chunkCount) 段"
-                ))
-            }
+            segmentURLs = saved.records.map { workRoot.appendingPathComponent($0.relativePath) }
+            totalOutputFrames = saved.records.reduce(0) { $0 + $1.frameCount }
         }
+
+        func reportSegments(_ count: Int, continuing: Bool = false) {
+            let state = VideoSegmentProgress(completed: count, total: plan.chunkCount)
+            progress(.init(fraction: 0.02 + 0.9 * Double(count) / Double(plan.chunkCount),
+                           stage: continuing ? "接着上次的进度" : "分段进度",
+                           detail: state.activeSummary, kind: .log, input: input, videoSegments: state))
+        }
+        reportSegments(segmentURLs.count, continuing: !segmentURLs.isEmpty)
 
         do {
             for chunkIndex in 0..<plan.chunkCount {
@@ -1454,7 +1386,7 @@ extension MediaProcessor {
                     try DurableFileSystem.synchronize(pendingContextTemporary, level: .full)
                     if FileManager.default.fileExists(atPath: committedContext.path) { try FileManager.default.removeItem(at: committedContext) }
                     try DurableFileSystem.rename(pendingContextTemporary, to: committedContext)
-                currentTemporaryContextURL = nil
+                    currentTemporaryContextURL = nil
                     try DurableFileSystem.synchronizeDirectory(workRoot)
                     committedContextSHA256 = try VideoSegmentTaskSignature.fingerprint(of: committedContext).headTailSHA256
                 }
@@ -1464,9 +1396,14 @@ extension MediaProcessor {
                         relativePath: "segments/" + segmentURL.lastPathComponent,
                         frameCount: outputFrameCount,
                         byteCount: byteCount,
+                        segmentSHA256: try VideoSegmentCheckpointStore.digest(segmentURL, check: checkCancellation),
+                        directInterpolation: direct != nil,
                         sourceFrameCount: sourceCount,
                         contextRelativePath: pendingContextRelativePath,
                         contextSHA256: committedContextSHA256,
+                        contextFileSHA256: try pendingContextRelativePath.map {
+                            try VideoSegmentCheckpointStore.digest(workRoot.appendingPathComponent($0), check: checkCancellation)
+                        },
                         trailingSceneSignature: chunkTrailingSceneSignature,
                         encoderIdentifier: encoder.identifier,
                         animationKey: animationKey
@@ -1476,6 +1413,7 @@ extension MediaProcessor {
                 }
                 totalOutputFrames += outputFrameCount
                 segmentURLs.append(segmentURL)
+                reportSegments(segmentURLs.count)
                 do {
                     if !route.isDirect { try FileManager.default.removeItem(at: chunkDirectory) }
                     progress(ProgressUpdate(
@@ -1736,6 +1674,18 @@ extension MediaProcessor {
                 stagedOutput: finalTemporary,
                 preferredDestination: output,
                 input: input,
+                beforeRename: { destination in
+                    if let signature {
+                        guard try VideoSegmentTaskSignature.fingerprint(of: input) == signature.input else {
+                            throw ProcessorError.invalidMedia("视频处理期间原片发生变化，请重新检查素材")
+                        }
+                    }
+                    if let position {
+                        try publication?.prepare(index: position.index, staged: finalTemporary, destination: destination)
+                    }
+                    try videoQueue?.prepareVideoPublication(input: input, staged: finalTemporary, output: destination,
+                                                            job: publication?.job)
+                },
                 recoveryCheckpointHandler: recoveryCheckpointHandler
             )
             retainCheckpoint = false

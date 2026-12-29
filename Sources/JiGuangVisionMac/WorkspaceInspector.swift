@@ -162,8 +162,8 @@ private struct InspectorForm: View, Equatable {
         interpolation = mode.performsInterpolation ? InspectorInterpolation(
             actions: actions, settings: options.interpolationSettings, factor: options.interpolationFactor
         ) : nil
-        let storedRange = images ? nil : input.flatMap(options.videoRange(for:))
-        range = images ? nil : VideoRangeSection(model: model, input: input, range: storedRange, duration: model.browsingVideoDuration)
+        let ranges = input.map(options.videoRanges(for:)) ?? []
+        range = images ? nil : VideoRangeSection(model: model, input: input, ranges: ranges, duration: model.browsingVideoDuration)
         video = images ? nil : InspectorVideo(
             actions: actions, mode: mode, finding: inspection.finding,
             container: options.videoContainerSettings, codec: options.videoCodec, quality: options.videoQuality,

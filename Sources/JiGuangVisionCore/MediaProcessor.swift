@@ -175,7 +175,7 @@ public final class MediaProcessor: @unchecked Sendable {
         let tools = try validatedTools(for: mode, options: options)
         guard !inputs.isEmpty else { return [] }
 
-        var outputs: [URL] = []
+        var completions: [BatchProcessingCompletion] = []
         let encoderSelections = EncoderSelectionCache()
         for (index, input) in inputs.enumerated() {
             try checkCancellation()
@@ -185,8 +185,8 @@ public final class MediaProcessor: @unchecked Sendable {
                 input: input,
                 progress: progress
             )
-            let output = try await processSingle(
-                input,
+            try await processInput(
+                input, completions: &completions, videoQueue: nil,
                 mode: mode,
                 options: options,
                 tools: tools,
@@ -195,9 +195,8 @@ public final class MediaProcessor: @unchecked Sendable {
                 recoveryCheckpointHandler: recoveryCheckpointHandler,
                 progress: mappedProgress
             )
-            outputs.append(output)
         }
-        return outputs
+        return completions.map(\.output)
     }
 
     /// Processes every file independently. Invalid media or a failed quality
@@ -270,6 +269,7 @@ public final class MediaProcessor: @unchecked Sendable {
         let initial = queue.planningSnapshot
         var prepared = preflight ?? QueuePreflight()
         var revision = initial.revision
+        var finishedInputs = 0
         if revision != prepared.revision { prepared = QueuePreflight() }
         try checkCancellation()
         try prepareQueueRecipes(&prepared, inputs: initial.waiting, locks: initial.locks, mode: mode, options: options)
@@ -314,14 +314,15 @@ public final class MediaProcessor: @unchecked Sendable {
             try checkCancellation()
 
             // One bar for the whole queue, whose length may change meanwhile.
-            let finished = completions.count + failures.count
+            let finished = finishedInputs
             let queueProgress: ProgressHandler = { update in
-                if update.kind == .completedFile || update.kind == .failedFile, let input = update.input { queue.finish(input) }
+                if update.finishesInput, let input = update.input { queue.finish(input) }
                 let total = Double(finished + inputs.count + queue.unstartedInputs.count)
                 progress(ProgressUpdate(
                     fraction: min(1, (Double(finished) + update.fraction * Double(inputs.count)) / total),
                     stage: update.stage, detail: update.detail, kind: update.kind,
-                    input: update.input, aiCostSample: update.aiCostSample
+                    input: update.input, aiCostSample: update.aiCostSample,
+                    videoRange: update.videoRange, videoSegments: update.videoSegments
                 ))
             }
             let report = if inputs.count > 1 {
@@ -333,10 +334,12 @@ public final class MediaProcessor: @unchecked Sendable {
                 try await processBatchIndividually(
                     inputs: inputs, mode: mode, options: options, tools: tools,
                     encoderFallbackHandler: encoderFallbackHandler, encoderSelections: encoderSelections,
+                    videoQueue: mode.expectsImages ? nil : queue,
                     recoveryCheckpointHandler: recoveryCheckpointHandler, progress: queueProgress
                 )
             }
             inputs.forEach(queue.finish)
+            finishedInputs += inputs.count
             completions += report.completions
             failures += report.failures
         }
@@ -397,6 +400,7 @@ public final class MediaProcessor: @unchecked Sendable {
         tools: ToolchainStatus,
         encoderFallbackHandler: EncoderFallbackHandler?,
         encoderSelections: EncoderSelectionCache = EncoderSelectionCache(),
+        videoQueue: RunningQueue? = nil,
         recoveryCheckpointHandler: RecoveryCheckpointHandler?,
         progress: @escaping ProgressHandler
     ) async throws -> BatchProcessingReport {
@@ -411,8 +415,8 @@ public final class MediaProcessor: @unchecked Sendable {
                 progress: progress
             )
             do {
-                let output = try await processSingle(
-                    input,
+                try await processInput(
+                    input, completions: &completions, videoQueue: videoQueue,
                     mode: mode,
                     options: options,
                     tools: tools,
@@ -421,7 +425,6 @@ public final class MediaProcessor: @unchecked Sendable {
                     recoveryCheckpointHandler: recoveryCheckpointHandler,
                     progress: mappedProgress
                 )
-                completions.append(BatchProcessingCompletion(input: input, output: output))
             } catch is CancellationError {
                 throw CancellationError()
             } catch let error as ProcessorError {
@@ -496,13 +499,17 @@ public final class MediaProcessor: @unchecked Sendable {
                 detail: update.detail,
                 kind: update.kind,
                 input: update.input ?? input,
-                aiCostSample: update.aiCostSample
+                aiCostSample: update.aiCostSample,
+                videoRange: update.videoRange,
+                videoSegments: update.videoSegments
             ))
         }
     }
 
-    func processSingle(
+    func processInput(
         _ input: URL,
+        completions: inout [BatchProcessingCompletion],
+        videoQueue: RunningQueue?,
         mode: TaskMode,
         options: ProcessingOptions,
         tools: ToolchainStatus,
@@ -510,11 +517,17 @@ public final class MediaProcessor: @unchecked Sendable {
         encoderFallbackHandler: EncoderFallbackHandler?,
         recoveryCheckpointHandler: RecoveryCheckpointHandler?,
         progress: @escaping ProgressHandler
-    ) async throws -> URL {
+    ) async throws {
         guard SupportedMedia.accepts(input, for: mode) else {
             throw ProcessorError.unsupportedInput(input)
         }
-        if mode == .imageUpscale {
+        guard mode == .imageUpscale else {
+            try await processVideoRanges(input, completions: &completions, videoQueue: videoQueue,
+                mode: mode, options: options, tools: tools, encoderSelections: encoderSelections,
+                encoderFallbackHandler: encoderFallbackHandler, recoveryCheckpointHandler: recoveryCheckpointHandler, progress: progress)
+            return
+        }
+        func singleImage() async throws -> URL {
             if let animation = try AnimatedImage.read(input) {
                 return try await processAnimatedImage(
                     input,
@@ -542,16 +555,8 @@ public final class MediaProcessor: @unchecked Sendable {
                 progress: progress
             )
         }
-        return try await processVideo(
-            input,
-            mode: mode,
-            options: options,
-            tools: tools,
-            encoderSelections: encoderSelections,
-            encoderFallbackHandler: encoderFallbackHandler,
-            recoveryCheckpointHandler: recoveryCheckpointHandler,
-            progress: progress
-        )
+        let output = try await singleImage()
+        completions.append(BatchProcessingCompletion(input: input, output: output))
     }
 
     func prepareOutputDirectory(for input: URL, override: URL?, options: ProcessingOptions? = nil) throws -> URL {
@@ -656,6 +661,7 @@ public final class MediaProcessor: @unchecked Sendable {
         stagedOutput: URL,
         preferredDestination: URL,
         input: URL,
+        beforeRename: (URL) throws -> Void = { _ in },
         recoveryCheckpointHandler: RecoveryCheckpointHandler?
     ) throws -> URL {
         try checkCancellation()
@@ -663,6 +669,7 @@ public final class MediaProcessor: @unchecked Sendable {
             stagedOutput: stagedOutput,
             preferredDestination: preferredDestination,
             beforeCommit: { try self.checkCancellation() },
+            beforeRename: beforeRename,
             afterCommit: { output in
                 try self.persistRecoveryCheckpoint(
                     .completed(input: input, output: output),

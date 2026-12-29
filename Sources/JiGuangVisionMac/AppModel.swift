@@ -210,6 +210,10 @@ final class AppModel: ObservableObject {
     @Published var modelInstallDetail = ""
     @Published var interruptedSession: PendingProcessingSession?
     @Published var videoSegmentRecoverySummary: String?
+    @Published var activeVideoSegmentSummary: String?
+    @Published var invalidVideoRangeInput: URL?
+    var pendingVideoRangeEdit: (input: URL, original: [VideoRange], updated: [VideoRange])?
+    var videoRecoveryCheck: Task<Void, Never>?
     @Published var takeoverPreflightFailed = false
     @Published var recoveryPersistenceWarning: String?
     @Published var recoveryRecordCleanupWarning: String?
@@ -282,8 +286,9 @@ final class AppModel: ObservableObject {
     @Published var startedInputs: [URL] = []
     var restoredSessionPendingTakeover: PendingProcessingSession?
     var completedOutputPaths = Set<String>()
-    /// Shown among the finished files but not part of any batch.
-    var sampleOutputs = Set<URL>()
+    /// Samples own a player and never enter the batch or its recovery journal.
+    @Published var sampleSeconds = 5
+    lazy var sampleComparison = VideoSampleComparison()
     var processingActivity: NSObjectProtocol?
     var preservesSessionForTermination = false
     var preservesRecoveredOutputsOnNextStart = false
@@ -384,7 +389,7 @@ final class AppModel: ObservableObject {
             break
         case .session(let session):
             interruptedSession = session
-            videoSegmentRecoverySummary = readVideoSegmentRecoverySummary(for: session)
+            refreshVideoRecoverySummary(for: session)
             if !session.pendingHistory.isEmpty {
                 historyRecoveryTask = Task(priority: .utility) { [weak self, historyStore, ffprobe = toolStatus.ffprobe] in
                     defer { self?.historyRecoveryTask = nil }

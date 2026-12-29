@@ -215,6 +215,9 @@ private struct BatchReviewRow: View {
             Label(row.status.rawValue, systemImage: label).frame(minWidth: 64, alignment: .leading)
             VStack(alignment: .leading, spacing: 3) {
                 Text(row.input).lineLimit(1).truncationMode(.middle).help(row.input)
+                if let clip = row.videoRange {
+                    Text("\(clip.title) · \(clip.range.displayString())").font(.caption.monospacedDigit())
+                }
                 if let output = row.output {
                     Text(output).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(output)
                 } else if let reason = row.reason {

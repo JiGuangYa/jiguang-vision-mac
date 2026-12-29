@@ -475,6 +475,7 @@ struct JiGuangVisionCLI {
         var sawDedupe = false
         var rangeStart: String?
         var rangeEnd: String?
+        var ranges: [VideoRange] = []
         var index = 0
         while index < optionArguments.count {
             let flag = optionArguments[index]
@@ -699,7 +700,24 @@ struct JiGuangVisionCLI {
                     throw CLIError("--container 仅支持视频，值为 auto|mp4|mov|mkv")
                 }
                 options.videoContainerSettings.container = container
+            case "--range":
+                guard !mode.expectsImages, rangeStart == nil, rangeEnd == nil else {
+                    throw CLIError("--range 仅用于视频，不能与 --start 或 --end 混用")
+                }
+                let pair = value.split(separator: "-", omittingEmptySubsequences: false)
+                guard pair.count == 2, !pair[0].isEmpty, !pair[1].isEmpty else {
+                    throw CLIError("--range 需要起点-终点，例如 --range 0-3 --range 5-10")
+                }
+                guard ranges.count < VideoRangeSelection.maximumCount else {
+                    throw CLIError("每个视频最多标记 \(VideoRangeSelection.maximumCount) 个区间")
+                }
+                ranges.append(VideoRange(start: try VideoRange.parse(String(pair[0]), field: "起点"),
+                                         end: try VideoRange.parse(String(pair[1]), field: "终点")))
             case "--start", "--end":
+                guard ranges.isEmpty else { throw CLIError("--start 或 --end 不能与 --range 混用") }
+                guard flag == "--start" ? rangeStart == nil : rangeEnd == nil else {
+                    throw CLIError("请用多个 --range 起点-终点 标记多段处理范围")
+                }
                 guard !mode.expectsImages else { throw CLIError("\(flag) 仅用于视频，指定只处理哪一段") }
                 if flag == "--start" { rangeStart = value } else { rangeEnd = value }
             default: throw CLIError("未知选项：\(flag)")
@@ -723,7 +741,9 @@ struct JiGuangVisionCLI {
         if sawDedupe, explicitInterpolationEngine == .rife {
             throw CLIError("--dedupe 只支持系统补帧引擎，请改用 --interpolation-engine system")
         }
-        if let input { options.setVideoRange(try VideoRange.parse(start: rangeStart, end: rangeEnd), for: input) }
+        if let legacy = try VideoRange.parse(start: rangeStart, end: rangeEnd) { ranges = [legacy] }
+        if let issue = VideoRangeSelection.issue(ranges) { throw CLIError(issue) }
+        if let input { options.setVideoRanges(ranges, for: input) }
         // RIFE stays usable for exact 2x/4x targets; processing checks the ratio
         // once the source frame rate is known.
         if sawTargetFPS, explicitInterpolationEngine == nil { options.interpolationSettings.engine = .system }
@@ -804,6 +824,8 @@ struct JiGuangVisionCLI {
           --video-quality compact|balanced|high
           --container auto|mp4|mov|mkv（默认 auto）
           --no-subtitles（视频：不保留字幕与字体附件）
+          --range 起点-终点（视频：可重复，按时间排序且不重叠，最多 \(VideoRangeSelection.maximumCount) 段，各自输出；不可混用 --start/--end）
+            例如 --range 0-3 --range 00:05-00:10.5，含起点、不含终点，--resume 接续未完成区间
           --start 时间 --end 时间（视频：只处理这一段，从第一帧画面算起；写秒数或 [时:]分:秒，可只写一个）
           --deinterlace auto|off（隔行视频，默认 auto）
           --hdr sdr|keep|stop（HDR 视频转换为 SDR、保留 HDR 或停止，默认 sdr；keep 只用于系统补帧）

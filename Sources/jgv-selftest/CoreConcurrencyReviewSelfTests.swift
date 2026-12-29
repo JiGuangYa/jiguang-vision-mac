@@ -96,12 +96,23 @@ extension SelfTest {
         func makeWorkDirectory(in outputFolder: URL, kind: String) -> URL {
             let work = outputFolder.appendingPathComponent(".jgv-\(kind)-\(UUID().uuidString)", isDirectory: true)
             try? manager.createDirectory(at: work, withIntermediateDirectories: true)
-            try? Data(count: 1_024).write(to: work.appendingPathComponent("frame.png"))
+            let frame = kind == "video" ? "context_00000.png" : "frame.png"
+            try? Data(count: 1_024).write(to: work.appendingPathComponent(frame))
             return work
         }
-        func session(_ identifier: UUID = UUID(), inputs: [URL], work: [URL], output: URL? = nil) -> PendingProcessingSession {
+        // A directory name alone is not evidence of ownership. Use the same
+        // lock and input/owner markers as a job killed during encoder preflight.
+        func markVideoWork(_ work: URL, input: URL, session: PendingProcessingSession) {
+            do {
+                let lock = try AdvisoryFileLock.acquire(at: VideoSegmentCheckpointStore.lockURL(in: work), blocking: false)
+                defer { lock.release() }
+                try VideoWorkDirectory.register(work, input: input, session: session.identifier)
+            } catch { check(false, "未能创建恢复清理测试所需的视频归属记录", into: &failures) }
+        }
+        func session(_ identifier: UUID = UUID(), inputs: [URL], work: [URL], output: URL? = nil,
+                     mode: TaskMode = .videoUpscale) -> PendingProcessingSession {
             PendingProcessingSession(
-                identifier: identifier, startedAt: Date(timeIntervalSince1970: 3_000), mode: .videoUpscale,
+                identifier: identifier, startedAt: Date(timeIntervalSince1970: 3_000), mode: mode,
                 options: ProcessingOptions(scale: 2, outputDirectory: output),
                 remainingInputs: inputs, workDirectories: work
             )
@@ -120,6 +131,7 @@ extension SelfTest {
             let orphan = makeWorkDirectory(in: folderA.appendingPathComponent("JiGuang Vision Output"), kind: "video")
             let store = ProcessingSessionStore(fileURL: directory.appendingPathComponent("\(path).json"))
             let original = session(inputs: [missing, kept], work: [orphan])
+            markVideoWork(orphan, input: missing, session: original)
             try? store.save(original)
             let prepared = session(original.identifier, inputs: [kept], work: [orphan])
             let failuresReported: [URL]?
@@ -145,7 +157,7 @@ extension SelfTest {
         try? Data("image".utf8).write(to: linkedInput)
         let resolvedWork = makeWorkDirectory(in: realFolder.appendingPathComponent("JiGuang Vision Output"), kind: "image-batch")
         let linkStore = ProcessingSessionStore(fileURL: directory.appendingPathComponent("linked.json"))
-        let linked = session(inputs: [linkedInput], work: [resolvedWork])
+        let linked = session(inputs: [linkedInput], work: [resolvedWork], mode: .imageUpscale)
         try? linkStore.save(linked)
         let linkFailures = try? linkStore.clearSessionArtifacts(for: linked, mountedVolumeURLs: [])
         check(
@@ -161,6 +173,7 @@ extension SelfTest {
         let localWork = makeWorkDirectory(in: localOutput, kind: "video")
         let offlineStore = ProcessingSessionStore(fileURL: directory.appendingPathComponent("offline.json"))
         let offlineSession = session(inputs: [offline.appendingPathComponent("clip.mp4")], work: [localWork], output: localOutput)
+        markVideoWork(localWork, input: offlineSession.remainingInputs[0], session: offlineSession)
         try? offlineStore.save(offlineSession)
         var guarded = false
         do {

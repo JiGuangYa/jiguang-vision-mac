@@ -85,8 +85,11 @@ extension AppModel {
     func startReviewSelection(_ report: BatchReviewReport) {
         guard !preparingReviewRerun, canPrepareReview(report), !reviewSelection.isEmpty else { return }
         let ids = reviewSelection
-        let inputs = report.inputs(selected: ids, mode: mode)
-        guard inputs.count == ids.count else { return }
+        let selected = report.inputs(selected: ids, mode: mode)
+        guard selected.count == ids.count else { return }
+        var seen = Set<URL>()
+        let inputs = selected.filter { seen.insert($0).inserted }
+        let clips = report.selectedVideoRanges(ids)
         let launchOptions = options
         let queue = currentQueue
         preparingReviewRerun = true
@@ -129,7 +132,7 @@ extension AppModel {
             // by a directory must never turn this selection into a folder scan.
             if !adding.isEmpty { self.selectedFiles = proposed.files }
             self.queuePresetLocks = locks
-            if !(await self.beginProcessing(retry: plan, preservingCompletedOutputs: true)) {
+            if !(await self.beginProcessing(retry: plan, preservingCompletedOutputs: true, reviewRanges: clips)) {
                 self.selectedFiles = queue.files
                 self.queuePresetLocks = queue.locks
                 self.queueSelection = selection

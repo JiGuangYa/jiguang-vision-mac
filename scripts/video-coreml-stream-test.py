@@ -406,12 +406,19 @@ exec "$REAL_FFPROBE" "$@"
          and not any(work[0].rglob("*.tmp.*")), f"{name} 留下待处理画面或未完成分段")
     if combo and not args.baseline:
         switched = root / "switch-out"
-        shutil.copytree(work[0], switched / work[0].name)
+        copied = switched / work[0].name
+        shutil.copytree(work[0], copied)
+        # This is an independent, owned job. A copy with the old inode would
+        # be ignored before the test reaches the route-signature comparison.
+        marker = copied / "video-work-owner"
+        identity = json.loads(marker.read_bytes())
+        identity["inode"] = copied.stat().st_ino
+        marker.write_text(json.dumps(identity))
         run("切换到分段图片", source, options, legacy=True, combo=True, out=switched,
             resume=True, cancel=signal.SIGINT, probe_tools=resources)
     segment = work[0] / records[0]["relativePath"]
     identity = segment.stat()
-    stale = segment.with_name(f".segment_00001-aborted.tmp{segment.suffix}")
+    stale = segment.with_name(f".segment_00001-8FE1D39A-E0F7-45DD-8DC6-A4C4338EDEAB.tmp{segment.suffix}")
     stale.write_bytes(b"interrupted encode")
     run(name + "-probe", source, options, combo=combo, out=out, resume=True,
         cancel=signal.SIGTERM, probe_tools=resources, action="probe", timeout=30)
