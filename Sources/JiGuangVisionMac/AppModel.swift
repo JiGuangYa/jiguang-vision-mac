@@ -270,8 +270,10 @@ final class AppModel: ObservableObject {
     @Published var startedInputs: [URL] = []
     var restoredSessionPendingTakeover: PendingProcessingSession?
     var completedOutputPaths = Set<String>()
-    /// Shown among the finished files but not part of any batch.
+    /// Samples own a player and never enter the batch or its recovery journal.
     var sampleOutputs = Set<URL>()
+    @Published var sampleSeconds = 5
+    lazy var sampleComparison = VideoSampleComparison()
     var processingActivity: NSObjectProtocol?
     var preservesSessionForTermination = false
     var preservesRecoveredOutputsOnNextStart = false

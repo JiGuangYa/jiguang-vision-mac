@@ -717,11 +717,20 @@ struct ContentView: View {
                     .accessibilityIdentifier("processing.cancelCompletionAction")
             } else {
                 if !model.mode.expectsImages {
-                    Button("试做 5 秒", action: model.startSample)
+                    Picker("试做时长", selection: $model.sampleSeconds) {
+                        ForEach(VideoSamplePlan.durations, id: \.self) { Text("\($0) 秒").tag($0) }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                    .accessibilityLabel("试做时长")
+                    .accessibilityIdentifier("processing.sampleSeconds")
+                    Button("试做", action: model.startSample)
                         .buttonStyle(.bordered)
+                        .keyboardShortcut("t", modifiers: [.command, .option])
                         .disabled(!model.canStartSample)
-                        .help("从预览的当前画面开始处理 5 秒，先看效果；不改变队列、处理范围和设置")
-                        .accessibilityHint("从预览的当前画面开始处理 5 秒，不改变队列、处理范围和设置")
+                        .help("用当前素材的实际配方试做 \(model.sampleSeconds) 秒，自动同步对比原片与成品")
+                        .accessibilityLabel("试做 \(model.sampleSeconds) 秒")
+                        .accessibilityHint("从当前画面开始，临近片尾时向前取景，不改变队列和处理范围")
                         .accessibilityIdentifier("processing.sample")
                 }
                 Button(action: model.start) {
