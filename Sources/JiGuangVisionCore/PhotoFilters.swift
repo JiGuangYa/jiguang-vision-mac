@@ -4,12 +4,12 @@ import Foundation
 /// All buffers are premultiplied RGBA in the chosen RGB space. A three-row
 /// window holds the original samples while updating a single owned canvas.
 /// Neighbourhoods, noise and JPEG phases are independent of strip boundaries.
-enum PhotoFilters {
-    struct BlockGrid {
+package enum PhotoFilters {
+    package struct BlockGrid {
         let x: Int
         let y: Int
 
-        init(crop: PixelRect?, width: Int, height: Int, orientation: Int) {
+        package init(crop: PixelRect?, width: Int, height: Int, orientation: Int) {
             // After mirroring, a partial last JPEG block is now the first.
             x = (crop?.x ?? 0) - ([2, 3, 6, 7].contains(orientation) ? width : 0)
             y = (crop?.y ?? 0) - ([3, 4, 7, 8].contains(orientation) ? height : 0)
@@ -45,7 +45,7 @@ enum PhotoFilters {
     /// Range-weighted smoothing rejects large colour steps, including
     /// isoluminant ones. Extra support across weak 8-pixel seams attenuates
     /// blocking more than other variation at the exact same contrast.
-    static func clean(_ pixels: UnsafeMutablePointer<UInt16>, width: Int, height: Int,
+    package static func clean(_ pixels: UnsafeMutablePointer<UInt16>, width: Int, height: Int,
                       level: PhotoFilterLevel, grid: BlockGrid, checkCancellation: () throws -> Void) throws {
         guard level != .off else { return }
         let threshold = (level == .light ? 32 : 52) * 257
