@@ -21,9 +21,17 @@ package struct UpdateSessionState: Sendable {
         case showCurrent
     }
 
+    /// A retry initiated by the user can target exactly the same manifest.
+    /// Keep its identity through network backoff and detached staging.
+    package struct Download: Sendable, Equatable {
+        package let manifest: UpdateManifest
+        package let id = UUID()
+    }
+
     package var phase: Phase = .idle
     package var isBannerDismissed = false
     package private(set) var deferredBuild: Int?
+    private var download: Download?
 
     package init() {}
 
@@ -68,11 +76,41 @@ package struct UpdateSessionState: Sendable {
         }
     }
 
-    package mutating func beginDownload() -> UpdateManifest? {
+    package mutating func beginDownload() -> Download? {
         guard case .available(let manifest) = phase else { return nil }
+        download = Download(manifest: manifest)
         phase = .downloading(manifest, UpdateDownloadProgress(bytesWritten: 0, manifestLength: manifest.length))
         isBannerDismissed = false
-        return manifest
+        return download
+    }
+
+    @discardableResult
+    package mutating func report(_ progress: UpdateDownloadProgress, for request: Download) -> Bool {
+        guard download == request, case .downloading = phase else { return false }
+        phase = .downloading(request.manifest, progress)
+        return true
+    }
+
+    package mutating func prepare(_ request: Download) -> Bool {
+        guard download == request, case .downloading = phase else { return false }
+        phase = .preparing(request.manifest)
+        return true
+    }
+
+    /// Only an accepted result can supersede the previous verified package.
+    package mutating func finish(_ update: StagedUpdate, for request: Download) -> Bool {
+        guard download == request, case .preparing = phase, update.manifest == request.manifest else { return false }
+        download = nil
+        phase = .ready(update)
+        isBannerDismissed = false
+        return true
+    }
+
+    package mutating func fail(_ request: Download, message: String) -> Bool {
+        guard download == request else { return false }
+        download = nil
+        phase = .failed(manifest: request.manifest, message: message)
+        return true
     }
 
     package mutating func cancelDownload() -> Bool {
@@ -81,6 +119,7 @@ package struct UpdateSessionState: Sendable {
         case .downloading(let current, _), .preparing(let current): manifest = current
         default: return false
         }
+        download = nil
         phase = .available(manifest)
         deferredBuild = manifest.build
         isBannerDismissed = false

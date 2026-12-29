@@ -68,7 +68,7 @@ final class UpdateWindow: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        controller?.windowWillClose()
+        controller?.windowWillClose(self)
     }
 }
 

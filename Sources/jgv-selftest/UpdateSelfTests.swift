@@ -63,6 +63,9 @@ extension SelfTest {
             let (archive, manifest) = try fixture.makeUpdate(build: 113)
             let staged = try fixture.stage(archive, manifest)
             runUpdateSessionTests(ready: staged, into: &failures)
+            let (newArchive, newManifest) = try fixture.makeUpdate(build: 114)
+            let replacement = try fixture.stage(newArchive, newManifest)
+            runUpdateGenerationTests(ready: staged, replacement: replacement, into: &failures)
             check(staged.manifest == manifest && staged.bundleURL.lastPathComponent == "JiGuang Vision.app",
                   "更新暂存接受签名有效的新应用", into: &failures)
 

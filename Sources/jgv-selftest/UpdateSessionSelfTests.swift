@@ -31,7 +31,7 @@ extension SelfTest {
         check(state.deferredBuild == offer.build && !state.isBannerDismissed
               && state.manualCheck(skippedBuild: skipped) == .showCurrent && state.phase == .available(offer),
               "稍后可经横幅直接重开，不覆盖新版清单", into: &failures)
-        check(state.beginDownload() == offer && state.isActivelyUpdating && state.beginDownload() == nil,
+        check(state.beginDownload()?.manifest == offer && state.isActivelyUpdating && state.beginDownload() == nil,
               "立即更新只创建一个下载", into: &failures)
         for ongoing: UpdateSessionState.Phase in [
             .downloading(offer, UpdateDownloadProgress(bytesWritten: 4_000_000, manifestLength: offer.length)),
@@ -49,7 +49,7 @@ extension SelfTest {
             check(cancelled && !state.cancelDownload() && state.phase == .available(offer) && !state.isActivelyUpdating
                   && !state.isBannerDismissed && state.deferredBuild == offer.build,
                   "取消后保留当前版本横幅，重复取消无效", into: &failures)
-            check(state.manualCheck(skippedBuild: nil) == .showCurrent && state.beginDownload() == offer
+            check(state.manualCheck(skippedBuild: nil) == .showCurrent && state.beginDownload()?.manifest == offer
                   && state.phase == .downloading(offer, UpdateDownloadProgress(bytesWritten: 0, manifestLength: offer.length)),
                   "取消后重开并从零下载，不沿用旧尝试的字节与倒计时", into: &failures)
         }
@@ -60,6 +60,41 @@ extension SelfTest {
         state.close(ready: ready)
         check(!state.cancelDownload() && state.isActivelyUpdating && state.phase == .installing(ready),
               "关闭窗口和取消下载不能中途撤销安装", into: &failures)
+    }
+
+    static func runUpdateGenerationTests(
+        ready: StagedUpdate, replacement: StagedUpdate, into failures: inout [String]
+    ) {
+        var state = UpdateSessionState()
+        let manifest = replacement.manifest
+        let progress = UpdateDownloadProgress(bytesWritten: 100, manifestLength: manifest.length)
+        state.phase = .available(manifest)
+        guard let first = state.beginDownload(), state.report(progress, for: first), state.prepare(first),
+              state.cancelDownload(), let second = state.beginDownload() else {
+            check(false, "生成独立的两次同版本更新请求", into: &failures)
+            return
+        }
+        let reset = state.phase
+        check(first != second && !state.report(progress, for: first) && !state.prepare(first)
+              && !state.fail(first, message: "迟到的错误") && !state.finish(replacement, for: first)
+              && state.phase == reset, "同一版本取消后立即重开，迟到的进度、完成和失败均失效", into: &failures)
+        check(state.prepare(second) && !state.report(progress, for: second) && !state.finish(ready, for: second)
+              && !state.finish(replacement, for: first) && state.phase == .preparing(manifest),
+              "准备中不接受进度倒退、异版暂存包和上一代的验签结果", into: &failures)
+        check(state.fail(second, message: "校验失败") && !state.finish(replacement, for: second),
+              "失败后不再接受同代的完成事件", into: &failures)
+        state.close(ready: ready)
+        check(state.phase == .ready(ready) && !state.isBannerDismissed
+              && FileManager.default.fileExists(atPath: ready.bundleURL.path),
+              "关闭失败窗口仍能访问先前真实验签的更新包", into: &failures)
+        state.phase = .available(manifest)
+        guard let third = state.beginDownload() else {
+            check(false, "失败后重试创建新请求", into: &failures)
+            return
+        }
+        check(!state.finish(replacement, for: third) && state.prepare(third) && state.finish(replacement, for: third)
+              && !state.fail(second, message: "旧请求失败") && !state.cancelDownload()
+              && state.phase == .ready(replacement), "只接受当前代准备后的暂存结果且仅结算一次", into: &failures)
     }
 
     static func runUpdateMeterTests(into failures: inout [String]) {
