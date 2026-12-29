@@ -211,8 +211,8 @@ package actor CoreMLUpscaleRunner {
         @Sendable func prepare(_ first: Int) {
             for index in first..<min(first + batch, count) {
                 inputs[index % inputs.count].withLockUnchecked { input in
-                    CoreMLUpscalePixels.prepare(input, rgba: image.rgba, width: image.width, height: image.height,
-                                                tile: tiles[index / passes], transform: index % passes)
+                    CoreMLUpscalePixels.prepare(input, image: image, tile: tiles[index / passes], transform: index % passes)
+                    if index == 0 && image.cameraRGB16 { PhotoPerformance.record("cameraRGB16ToFloat16", seconds: 0) }
                 }
             }
         }
@@ -397,7 +397,9 @@ package actor CoreMLUpscaleRunner {
     ) async throws -> (image: CoreMLUpscaleImage, seconds: Double) {
         try checkCancellation()
         let start = PhotoPerformance.now
-        let source = try autoreleasepool { try CoreMLUpscaleImage.decode(input, scale: scale) }
+        let source = try autoreleasepool {
+            try CoreMLUpscaleImage.decode(input, scale: scale, cameraRGB16: CameraRAW.isPrepared(input))
+        }
         PhotoPerformance.record("decode", since: start)
         return try await $photoBatching.withValue(true) {
             try await shared.infer(source, modelURL: modelURL, expectedScale: scale, useTTA: useTTA,
@@ -425,6 +427,7 @@ package actor CoreMLUpscaleRunner {
         }
         guard let first = files.first else { throw ProcessorError.noFrames }
         let prefetch = QueueExecutionPolicy.current.allowsOverlap
+        let cameraInputs = CameraRAW.modelInputs
         func decode(_ file: URL) -> Task<CoreMLUpscaleImage, Error> {
             QueueExecutionPolicy.detached {
                 try Task.checkCancellation()
@@ -433,19 +436,24 @@ package actor CoreMLUpscaleRunner {
                     PhotoPerformance.record("decode", since: start)
                     QueueExecutionPolicy.observe?(.decode, 1)
                 }
-                return try autoreleasepool { try CoreMLUpscaleImage.decode(file, scale: scale) }
+                return try autoreleasepool {
+                    let camera = !cameraInputs.isEmpty && cameraInputs.contains(file.standardizedFileURL.path)
+                    return try CoreMLUpscaleImage.decode(file, scale: scale, cameraRGB16: camera)
+                }
             }
         }
 
-        var next = decode(first)
+        var next: Task<CoreMLUpscaleImage, Error>? = decode(first)
         var encoding: Task<Void, Error>?
         var seconds = 0.0, megapixels = 0.0
         do {
             for (index, file) in files.enumerated() {
                 try checkCancellation()
-                let source = try await next.value
+                let source = try await (next ?? decode(file)).value
                 let hasNext = index + 1 < files.count
-                if hasNext && prefetch { next = decode(files[index + 1]) }
+                // A camera input costs eight bytes per pixel. Do not prefetch
+                // another full raster alongside it or the previous canvas.
+                next = prefetch && cameraInputs.isEmpty && hasNext ? decode(files[index + 1]) : nil
                 let result = try await shared.infer(source, modelURL: modelURL, expectedScale: scale,
                                                     useTTA: useTTA, checkCancellation: checkCancellation) { fraction in
                     progress((Double(index) + fraction) / Double(files.count))
@@ -467,7 +475,7 @@ package actor CoreMLUpscaleRunner {
                     }
                 }
                 // For very large photos, never keep two output canvases alive.
-                if !EnginePerformanceProfile.current.mayOverlapImageEncoding(bytes: result.image.rgba.count) {
+                if !cameraInputs.isEmpty || !EnginePerformanceProfile.current.mayOverlapImageEncoding(bytes: result.image.rgba.count) {
                     try await encoding?.value
                     encoding = nil
                 }
@@ -480,9 +488,9 @@ package actor CoreMLUpscaleRunner {
             try checkCancellation()
             return (seconds, seconds / megapixels)
         } catch {
-            next.cancel()
+            next?.cancel()
             encoding?.cancel()
-            _ = await next.result
+            _ = await next?.result
             _ = await encoding?.result
             throw error
         }

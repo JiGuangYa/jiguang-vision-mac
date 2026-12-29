@@ -69,7 +69,7 @@ struct PhotoPreview: Sendable {
         processor.resetCancellation()
         try Task.checkCancellation()
         guard var options, options.imageEngine == .faithful else {
-            let crop = try SmartPreviewCropper.makeCrop(from: input, in: directory, targetSize: limit)
+            let crop = try await SmartPreviewCropper.prepare(from: input, in: directory, targetSize: limit)
             return Self(original: crop.url, inferenceInput: crop.url, kind: crop.kind, recipe: nil)
         }
         options = options.scopedToQueueInputs([input])
@@ -79,12 +79,13 @@ struct PhotoPreview: Sendable {
             throw ProcessorError.invalidOptions(issue)
         }
         options.imageOutputFormat = options.imageOutputFormat == .tiff ? .tiff : .png
+        options.imageCompression = ImageCompression()
         options.outputNaming = OutputNaming(nameTemplate: "preview-{model}")
         options.preserveMetadata = false
         options.preserveLocation = false
         if !options.requiresPhotoFidelityProcessing(for: input), options.imageOutputSizing == .scale,
            options.imageOutputFormat == .png, options.imageColorSpace == .source {
-            let crop = try SmartPreviewCropper.makeCrop(from: input, in: directory, targetSize: limit)
+            let crop = try await SmartPreviewCropper.prepare(from: input, in: directory, targetSize: limit)
             return Self(original: crop.url, inferenceInput: crop.url, kind: crop.kind, recipe: options)
         }
         // Pixel-sized and high-depth previews also need the original even

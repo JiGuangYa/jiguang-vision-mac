@@ -11,7 +11,7 @@ extension AppModel {
             title: mode.expectsImages ? "选择要超分的图片" : "选择要处理的视频",
             prompt: "添加",
             allowsMultipleSelection: true,
-            allowedContentTypes: mode.expectsImages ? [.image] : [.movie, .video]
+            allowedContentTypes: mode.expectsImages ? CameraRAW.imageContentTypes : [.movie, .video]
         ))
         if !urls.isEmpty { addURLs(urls) }
     }

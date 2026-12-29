@@ -2,6 +2,9 @@ import AVFoundation
 import Darwin
 import Foundation
 import ImageIO
+#if canImport(JiGuangVisionCore)
+import JiGuangVisionCore
+#endif
 import UniformTypeIdentifiers
 
 struct WorkspaceMedia: @unchecked Sendable {
@@ -189,7 +192,7 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
                         let type = UTType(filenameExtension: url.pathExtension)
                         let media = type?.conforms(to: .movie) == true
                             ? try Self.video(url, moment: moment, limit: limit, revision: revision, cancellation: cancellation)
-                            : try Self.picture(url, limit: limit, revision: revision)
+                            : try Self.picture(url, limit: limit, revision: revision, cancellation: cancellation)
                         try cancellation.check()
                         guard try WorkspaceSourceRevision(url) == revision else { throw WorkspaceMediaError.sourceChanged }
                         if moment == nil { self.insert(media, key: key, generation: generation) }
@@ -235,7 +238,13 @@ final class WorkspaceMediaLoader: @unchecked Sendable {
         }
         clock += 1; cache[key] = Entry(media: media, cost: bytes, accessed: clock); cost += bytes
     }
-    private static func picture(_ url: URL, limit: Int, revision: WorkspaceSourceRevision) throws -> WorkspaceMedia {
+    private static func picture(_ url: URL, limit: Int, revision: WorkspaceSourceRevision,
+                                cancellation: MediaCancellation? = nil) throws -> WorkspaceMedia {
+        if CameraRAW.isCandidate(url) {
+            let frame = try CameraRAW.render(at: url, maximumPixelDimension: limit) { try cancellation?.check() }
+            return WorkspaceMedia(image: frame.image, pixelWidth: frame.width, pixelHeight: frame.height,
+                                  isVideo: false, hasAlpha: false, sourceRevision: revision)
+        }
         guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,

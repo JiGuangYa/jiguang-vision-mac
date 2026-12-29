@@ -122,6 +122,7 @@ struct SelfTest {
         await runImageOutputFormatTests(into: &failures)
         await runImageQualityOptionsTests(into: &failures)
         await runImageMetadataTests(into: &failures)
+        await runCameraRAWTests(into: &failures)
         await runAnimatedImageTests(into: &failures)
         runVideoRangeTests(into: &failures)
         runVideoWorkflowTests(into: &failures)
