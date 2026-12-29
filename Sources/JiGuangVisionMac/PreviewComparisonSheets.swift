@@ -106,7 +106,7 @@ struct EnginePreviewComparisonSheet: View {
                 Text("忠实 / 生成式局部对比")
                     .font(.title2.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
-                Text("\(comparison.inputName) · \(comparison.cropKind) · 同一 128×128 局部、同为 4x")
+                Text("\(comparison.inputName) · \(comparison.cropKind) · 相同局部，均放大 4 倍")
                     .accessibilityIdentifier("preview.engineSheet.input")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -145,7 +145,7 @@ struct EnginePreviewComparisonSheet: View {
             subtitle: "仅供对照",
             url: comparison.originalURL,
             imageAccessibilityLabel: "原始局部预览图",
-            imageAccessibilityValue: "\(comparison.inputName)，\(comparison.cropKind)，128×128 裁切，仅供对照"
+            imageAccessibilityValue: "\(comparison.inputName)，\(comparison.cropKind)，仅供对照"
         )
         imageCard(
             title: "忠实超分",
@@ -248,7 +248,7 @@ struct PreviewComparisonSheet: View {
         }, actions: {
             VStack(spacing: 10) {
                 Text(comparison.video.map { "同一参考帧 · \($0.scale) 倍。采用一侧的模型与清理参数后，可继续调整再处理全片。" }
-                     ?? "同一局部 · 原生 4x 对比；选择只更新设置，不会开始整图处理。")
+                     ?? "\(comparison.photoOutput)。选择模型只更新未锁定素材的设置。")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 VisionGlassEffectGroup(spacing: 12) {
@@ -315,7 +315,7 @@ struct PreviewComparisonSheet: View {
     private var modelCards: some View {
         imageCard(
             title: "原始局部",
-            subtitle: comparison.video == nil ? "320×320 裁切" : "清理前的参考帧",
+            subtitle: comparison.video == nil ? "调整前的局部" : "清理前的参考帧",
             url: comparison.originalURL,
             imageAccessibilityLabel: "原始局部预览图",
             imageAccessibilityValue: "\(comparison.inputName)，\(comparison.cropKind)"
@@ -325,15 +325,19 @@ struct PreviewComparisonSheet: View {
             subtitle: comparison.leftModel.summary,
             url: comparison.leftURL,
             imageAccessibilityLabel: "\(comparison.leftTitle)预览图",
-            imageAccessibilityValue: "\(comparison.leftModel.summary)，同一局部的 \(comparison.video?.scale ?? 4) 倍推理结果"
+            imageAccessibilityValue: "\(comparison.leftModel.summary)，\(outputDescription)"
         )
         imageCard(
             title: comparison.rightTitle,
             subtitle: comparison.rightModel.summary,
             url: comparison.rightURL,
             imageAccessibilityLabel: "\(comparison.rightTitle)预览图",
-            imageAccessibilityValue: "\(comparison.rightModel.summary)，同一局部的 \(comparison.video?.scale ?? 4) 倍推理结果"
+            imageAccessibilityValue: "\(comparison.rightModel.summary)，\(outputDescription)"
         )
+    }
+
+    private var outputDescription: String {
+        comparison.video.map { "同一局部的 \($0.scale) 倍推理结果" } ?? comparison.photoOutput
     }
 
     private func imageCard(

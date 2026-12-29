@@ -20,10 +20,6 @@ extension AppModel {
         guard canGeneratePreview, let input = browsingURL, mode.expectsImages == (video == nil) else { return }
         let selectedMode = mode
         let execution = queuePresetLocks.recipe(for: input, mode: mode, options: options).options
-        if video == nil && execution.imageEngine != .faithful {
-            alertMessage = "当前素材锁定了生成式重绘。请先解除锁定或选择忠实超分预设。"
-            return
-        }
         if let video {
             do { try video.validate() }
             catch { alertMessage = error.localizedDescription; return }
@@ -68,7 +64,9 @@ extension AppModel {
                 } else {
                     let advice = await WorkspaceRecommendationService.shared.analyze(input, expectsImages: true)
                     try Task.checkCancellation()
-                    guard let advice else { throw WorkspaceMediaError.sourceChanged }
+                    guard let advice, expectedRevision == nil || expectedRevision == advice.sourceRevision else {
+                        throw WorkspaceMediaError.sourceChanged
+                    }
                     revision = advice.sourceRevision
                     comparison = try await PreviewComparisonGenerator.generate(input: input,
                         family: advice.decision?.family ?? fallbackFamily, processor: previewProcessor,
@@ -80,6 +78,7 @@ extension AppModel {
                 try Task.checkCancellation()
                 guard self.previewGeneration == generation, self.browsingURL == input, self.mode == selectedMode else { return }
                 guard currentRevision == revision else { throw WorkspaceMediaError.sourceChanged }
+                if video == nil && !self.previewRecipeIsCurrent(execution, for: input) { return }
                 self.previewComparison = comparison
                 unpresentedDirectory = nil
                 self.live.previewStage = "局部对比已完成"
@@ -147,6 +146,7 @@ extension AppModel {
                 guard currentRevision == sourceRevision else {
                     throw WorkspaceMediaError.sourceChanged
                 }
+                guard self.previewRecipeIsCurrent(execution, for: input) else { return }
                 self.enginePreviewComparison = comparison
                 unpresentedDirectory = nil
                 self.live.previewStage = "双引擎局部对比已完成"
@@ -160,6 +160,15 @@ extension AppModel {
                 self.alertMessage = "双引擎局部对比生成失败：\(error.localizedDescription)"
             }
         }
+    }
+
+    private func previewRecipeIsCurrent(_ snapshot: ProcessingOptions, for input: URL) -> Bool {
+        let current = queuePresetLocks.recipe(for: input, mode: mode, options: options).options
+        guard mode.expectsImages, current.scopedToQueueInputs([input]) == snapshot.scopedToQueueInputs([input]) else {
+            live.previewStage = "照片设置已改变，请重新生成局部对比"
+            return false
+        }
+        return true
     }
 
     private static func isPreviewCancellation(_ error: Error) -> Bool {

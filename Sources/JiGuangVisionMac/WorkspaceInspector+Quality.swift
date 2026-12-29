@@ -27,14 +27,21 @@ struct InspectorQuality: InspectorSection {
 
     var body: some View {
         Section {
-            if faithfulImage {
-                if let lockedPhoto {
-                    Text("当前素材已锁定预设。下方设置用于未锁定素材，尺寸和文件名预览按当前素材的锁定参数显示。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if lockedPhoto.photoAdjustments.isActive {
-                        Text(lockedPhoto.photoAdjustments.summary).font(.caption)
-                    }
+            if let lockedPhoto {
+                Text("当前素材已锁定预设。下方设置用于未锁定素材，尺寸和文件名预览按当前素材的锁定参数显示。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if lockedPhoto.photoAdjustments.isActive {
+                    Text(lockedPhoto.photoAdjustments.summary).font(.caption)
                 }
+                if generative, let size = pixelSize, size.width > 0, size.height > 0 {
+                    let plan = ImageTargetPlan.plan(sourceWidth: Int(size.width), sourceHeight: Int(size.height),
+                        sizing: lockedPhoto.imageOutputSizing, scale: lockedPhoto.imageEngine == .generative ? 4 : lockedPhoto.scale,
+                        crop: lockedPhoto.photoAdjustments.crop)
+                    Text("当前素材结果：\(plan.pixelSizeText)").font(.caption).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("settings.photo.dimensions")
+                }
+            }
+            if faithfulImage {
                 photoFidelityRows.disabled(sizing != .scale)
                 if sizing != .scale {
                     Text("按倍率输出时可使用低 AI 感预设和区域保护")
@@ -149,7 +156,9 @@ struct InspectorQuality: InspectorSection {
             .accessibilityIdentifier("settings.protectionFeather")
         HStack {
             Button("框选保护区域…", action: actions.openImageProtectionEditor)
-                .disabled(!canEdit || input == nil)
+                .disabled(!canEdit || input == nil || lockedPhoto.map {
+                    $0.imageOutputSizing != .scale || $0.imageEngine != .faithful
+                } == true)
                 .accessibilityIdentifier("settings.editImageProtection")
             Spacer()
             if let input,
@@ -262,7 +271,7 @@ private struct DisplaySizingRows: View {
         if let size = pixelSize, size.width > 0, size.height > 0 {
             let effective = lockedPhoto?.imageOutputSizing ?? sizing
             let plan = ImageTargetPlan.plan(sourceWidth: Int(size.width), sourceHeight: Int(size.height),
-                                            sizing: effective, scale: lockedPhoto?.scale ?? scale,
+                                            sizing: effective, scale: lockedPhoto?.imageEngine == .generative ? 4 : lockedPhoto?.scale ?? scale,
                                             crop: lockedPhoto?.photoAdjustments.crop ?? crop)
             if let region = plan.sourceCrop {
                 Text("保留范围从左上 \(region.x), \(region.y) 开始，宽 \(region.width) 高 \(region.height) 像素。")
@@ -281,6 +290,11 @@ private struct DisplaySizingRows: View {
             } else if plan.outputLimitExceeded {
                 Text("目标尺寸超出限制（\(ImageTargetPlan.outputLimitText)），这张图片会处理失败。")
                     .font(.caption).foregroundStyle(.red)
+            } else if let issue = (lockedPhoto ?? model.options).photoAdjustments.sizeIssue(
+                width: Int(size.width), height: Int(size.height), plan: plan
+            ) {
+                Text(issue).font(.caption).foregroundStyle(.red)
+                    .accessibilityIdentifier("settings.photo.sizeIssue")
             } else if plan.exceedsModel {
                 Text("目标超过 4×，AI 放大 4× 后继续用 Lanczos 放大").font(.caption).foregroundStyle(.secondary)
             }

@@ -14,7 +14,8 @@ extension AppModel {
         mode.expectsImages && browsingURL == input && queuePresetLocks[input] == nil &&
             options.imageEngine == .faithful && options.photoAdjustments.crop.isActive &&
             options.photoAdjustments.crop.position == .focus && !isTaskConfigurationFrozen &&
-            !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isScanningFiles
+            !isProcessing && !isGeneratingPreview && !isEditingImageProtection && !isScanningFiles &&
+            !isInstallingGenerativeModels && !isWaitingForTermination && !isLoadingWorkspacePreview
     }
 
     var canEditPhotoFidelity: Bool {
@@ -48,6 +49,11 @@ extension AppModel {
         updated.imageProtectionFeatherRadius = featherRadius
         updated.imageProtectionSelections.removeAll { $0.input.standardizedFileURL == selection.input.standardizedFileURL }
         if !selection.rectangles.isEmpty { updated.imageProtectionSelections.append(selection) }
+        if !selection.rectangles.isEmpty, let lock = queuePresetLocks[selection.input],
+           lock.options.imageEngine != .faithful || lock.options.imageOutputSizing != .scale {
+            alertMessage = "当前素材锁定的预设不支持区域保护，请先解除锁定或改用按倍率输出的忠实超分。"
+            return false
+        }
         if let issue = updated.validationIssue(for: mode, inputs: selectedFiles) { alertMessage = issue; return false }
         options = updated
         return true

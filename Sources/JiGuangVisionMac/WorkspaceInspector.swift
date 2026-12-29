@@ -174,12 +174,14 @@ private struct InspectorForm: View, Equatable {
             chunkLimit: options.chunkStorageLimitGB
         )
         output = InspectorOutput(actions: actions, mode: mode, input: input, directory: options.outputDirectory,
-                                 naming: options.outputNaming, modelName: options.model, customName: options.customModelName,
-                                 scale: outputOptions.scale, sizing: outputOptions.imageOutputSizing,
+                                 naming: options.outputNaming, modelName: outputOptions.model, customName: outputOptions.customModelName,
+                                 scale: outputOptions.usesGenerativeImageEngine(for: mode) ? 4 : outputOptions.scale,
+                                 sizing: outputOptions.imageOutputSizing,
                                  crop: outputOptions.photoAdjustments.crop, lockedPhoto: lockedPhoto,
                                  imageFormat: outputOptions.imageOutputFormat,
-                                 animationFormat: options.animatedImageFormat, animation: input.flatMap { animations[$0] },
-                                 engine: options.imageEngine, natural: images && (input.map(options.requiresPhotoFidelityProcessing) ?? false),
+                                 animationFormat: outputOptions.animatedImageFormat, animation: input.flatMap { animations[$0] },
+                                 engine: outputOptions.imageEngine,
+                                 natural: images && (input.map(outputOptions.requiresPhotoFidelityProcessing) ?? false),
                                  pixelSize: images ? model.workspacePreviewPixelSize : nil, codec: options.videoCodec,
                                  container: options.videoContainerSettings.container, detectedContainer: images ? .unknown : inspection.container,
                                  interpolationSuffix: options.interpolationOutputSuffix)
