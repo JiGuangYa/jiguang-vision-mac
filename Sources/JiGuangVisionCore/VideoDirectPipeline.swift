@@ -14,13 +14,6 @@ import VideoToolbox
 // picture of the part before it, so parts meet without a gap and need nothing
 // from each other.
 
-/// One decoded picture: 16-bit RGBA as it came through the pipe.
-private final class PipePicture: @unchecked Sendable {
-    let bytes: UnsafeMutableRawBufferPointer
-    init(byteCount: Int) { bytes = .allocate(byteCount: byteCount, alignment: 64) }
-    deinit { bytes.deallocate() }
-}
-
 package final class DirectInterpolationPipeline: Sendable {
     struct Result: Sendable {
         /// Pictures that belong to this part, without the one before it.
@@ -42,7 +35,7 @@ package final class DirectInterpolationPipeline: Sendable {
 
     /// Everything known about one source picture.
     private struct Source: Sendable {
-        let picture: PipePicture
+        let picture: Data
         let buffer: UncheckedBuffer
         let signature: InterpolationSceneSignature
     }
@@ -89,23 +82,9 @@ package final class DirectInterpolationPipeline: Sendable {
         guard #available(macOS 15.4, *), SystemInterpolationEngineAvailability.isSupported else {
             throw ProcessorError.invalidOptions(SystemInterpolationEngineAvailability.unavailableReason)
         }
-        let pipes = DirectPipePair(ffmpeg: ffmpeg, decoderArguments: decoderArguments, encoderArguments: encoderArguments) { [processor] in
-            processor.isCancellationRequested
-        }
-        do {
-            try pipes.start()
-            let result = try await withTaskCancellationHandler {
-                try await interpolate(pipes: pipes, part: part, sourceFrameRate: sourceFrameRate, targetFrameRate: targetFrameRate, progress: progress)
-            } onCancel: {
-                pipes.stop()
-            }
-            await pipes.close()
-            return result
-        } catch {
-            pipes.stop()
-            await pipes.close()
-            if processor.isCancellationRequested || Task.isCancelled { throw ProcessorError.cancelled }
-            throw error
+        let pipes = DirectPipePair(ffmpeg: ffmpeg, decoderArguments: decoderArguments, encoderArguments: encoderArguments, processor: processor)
+        return try await pipes.run {
+            try await interpolate(pipes: pipes, part: part, sourceFrameRate: sourceFrameRate, targetFrameRate: targetFrameRate, progress: progress)
         }
     }
 
@@ -124,7 +103,15 @@ package final class DirectInterpolationPipeline: Sendable {
             return plan
         }
         let plan = try timeline(total: part.firstFrame + part.expectedFrameCount + 1_000)
-        let expectedOutputCount = max(1, try timeline(total: part.firstFrame + max(1, part.expectedFrameCount)).outputFrameCount)
+        func outputCount(for count: Int) throws -> Int {
+            let owned = count + (part.hasLeadingFrame ? 1 : 0) - (part.isLast ? 0 : 1)
+            guard let segment = InterpolationTimelinePlan(
+                sourceFrameCount: part.firstFrame + count, sourceFrameRate: sourceFrameRate, targetFrameRate: targetFrameRate,
+                chunkFirstFrame: decodedFirst, chunkFrameCount: owned
+            ) else { throw ProcessorError.outputValidationFailed("无法建立系统补帧分段时间计划") }
+            return segment.outputFrameCount
+        }
+        let expectedOutputCount = max(1, try outputCount(for: part.expectedFrameCount))
         guard let configuration = VTFrameRateConversionConfiguration(
             frameWidth: width, frameHeight: height, usePrecomputedFlow: false,
             qualityPrioritization: .normal, revision: VTFrameRateConversionConfiguration.defaultRevision
@@ -139,9 +126,9 @@ package final class DirectInterpolationPipeline: Sendable {
         var writing: Task<Void, Error>?
         var reading: Task<Source?, Error>?
         func read() -> Task<Source?, Error> { Task { try await self.nextSource(from: pipes) } }
-        func write(_ make: @escaping @Sendable () throws -> [PipePicture]) async throws {
+        func write(count: Int, _ make: @escaping @Sendable (Int) throws -> Data) async throws {
             try await writing?.value
-            writing = Task { try await pipes.write(make) }
+            writing = Task { try await pipes.write(count: count, make) }
         }
 
         do {
@@ -156,29 +143,37 @@ package final class DirectInterpolationPipeline: Sendable {
                 reading = read()
                 let isCut = MediaProcessor.isInterpolationSceneCut(current.signature, following.signature)
                 if isCut { cutCount += 1 }
-                var repeats = 0
-                var between: [(index: Int, phase: Float)] = []
-                while true {
-                    let place = plan.sourcePosition(forOutputIndex: output)
-                    guard place.left == position else { break }
-                    if isCut || place.phaseNumerator == 0 { repeats += 1 }
-                    else { between.append((output, Float(place.phaseNumerator) / Float(place.phaseDenominator))) }
-                    output += 1
-                }
-                if repeats > 0 {
-                    let pictures = Array(repeating: current.picture, count: repeats)
-                    try await write { pictures }
-                }
                 if isCut { previousPair = nil }
-                if !between.isEmpty {
-                    let made = try await convert(
-                        from: current, to: following, phases: between.map(\.phase),
-                        times: (plan.sourceRate.time(ofFrame: position), plan.sourceRate.time(ofFrame: position + 1)),
-                        destinationTimes: between.map { plan.targetRate.time(ofFrame: $0.index) },
-                        continues: previousPair == position - 1, session: session
-                    )
-                    previousPair = position
-                    try await write { try made.map { try self.picture(from: $0.value) } }
+                // A low source rate can put many destinations between two
+                // anchors. Never allocate a whole second of 4K/8K surfaces.
+                let limit = Self.destinationBatchLimit(width: width, height: height)
+                while plan.sourcePosition(forOutputIndex: output).left == position {
+                    try pipes.check()
+                    var repeats = 0
+                    var between: [(index: Int, phase: Float)] = []
+                    while repeats + between.count < limit {
+                        let place = plan.sourcePosition(forOutputIndex: output)
+                        guard place.left == position else { break }
+                        if isCut || place.phaseNumerator == 0 { repeats += 1 }
+                        else { between.append((output, Float(place.phaseNumerator) / Float(place.phaseDenominator))) }
+                        output += 1
+                    }
+                    if repeats > 0 {
+                        let picture = current.picture
+                        try await write(count: repeats) { _ in picture }
+                    }
+                    if !between.isEmpty {
+                        let made = try await convert(
+                            from: current, to: following, phases: between.map(\.phase),
+                            times: (plan.sourceRate.time(ofFrame: position), plan.sourceRate.time(ofFrame: position + 1)),
+                            destinationTimes: between.map { plan.targetRate.time(ofFrame: $0.index) },
+                            submissionMode: previousPair == position ? .sequentialReferencesUnchanged
+                                : previousPair == position - 1 ? .sequential : .random,
+                            session: session
+                        )
+                        previousPair = position
+                        try await write(count: made.count) { try self.picture(from: made[$0].value) }
+                    }
                 }
                 progress(min(output - plan.outputStart, expectedOutputCount), expectedOutputCount)
                 current = following
@@ -191,13 +186,16 @@ package final class DirectInterpolationPipeline: Sendable {
                 // The last picture stays up until the end, as in the other way.
                 let end = try timeline(total: position + 1).outputEnd
                 if output < end {
-                    let pictures = Array(repeating: current.picture, count: end - output)
-                    try await write { pictures }
+                    let picture = current.picture
+                    try await write(count: end - output) { _ in picture }
                     output = end
                 }
             }
             try await writing?.value
             writing = nil
+            guard output - plan.outputStart == (try outputCount(for: sourceFrameCount)) else {
+                throw ProcessorError.outputValidationFailed("系统补帧分段输出帧数不完整")
+            }
             try await pipes.finishEncoding()
             return Result(
                 sourceFrameCount: sourceFrameCount, outputFrameCount: output - plan.outputStart,
@@ -212,16 +210,21 @@ package final class DirectInterpolationPipeline: Sendable {
     }
 
     private func nextSource(from pipes: DirectPipePair) async throws -> Source? {
-        try await pipes.read(byteCount: width * height * 8) { [self] picture in
+        guard let picture = try await pipes.read(byteCount: width * height * 8) else { return nil }
+        return try autoreleasepool {
             Source(picture: picture, buffer: UncheckedBuffer(value: try halfFloatBuffer(from: picture)), signature: sceneSignature(of: picture))
         }
     }
 
-    /// Everything between the same two pictures goes in one request.
+    package static func destinationBatchLimit(width: Int, height: Int) -> Int {
+        max(1, min(8, 128 * 1_024 * 1_024 / 8 / width / height))
+    }
+
+    /// Preserve the same references when a large pair spans multiple requests.
     @available(macOS 15.4, *)
     private func convert(
         from current: Source, to following: Source, phases: [Float], times: (CMTime, CMTime), destinationTimes: [CMTime],
-        continues: Bool, session: VTFrameProcessor
+        submissionMode: VTFrameRateConversionParameters.SubmissionMode, session: VTFrameProcessor
     ) async throws -> [UncheckedBuffer] {
         let buffers = try destinationTimes.map { _ in UncheckedBuffer(value: try makeBuffer()) }
         let destinations = zip(buffers, destinationTimes).compactMap { VTFrameProcessorFrame(buffer: $0.value, presentationTimeStamp: $1) }
@@ -230,7 +233,7 @@ package final class DirectInterpolationPipeline: Sendable {
               let next = VTFrameProcessorFrame(buffer: following.buffer.value, presentationTimeStamp: times.1),
               let parameters = VTFrameRateConversionParameters(
                 sourceFrame: source, nextFrame: next, opticalFlow: nil, interpolationPhase: phases,
-                submissionMode: continues ? .sequential : .random, destinationFrames: destinations
+                submissionMode: submissionMode, destinationFrames: destinations
               ) else { throw ProcessorError.outputValidationFailed("系统补帧无法创建 RGhA 帧") }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             session.process(parameters: parameters) { _, error in
@@ -286,42 +289,47 @@ package final class DirectInterpolationPipeline: Sendable {
         vImage_Buffer(data: base + row * rowBytes, height: vImagePixelCount(rows), width: vImagePixelCount(width * 4), rowBytes: rowBytes)
     }
 
-    private func halfFloatBuffer(from picture: PipePicture) throws -> CVPixelBuffer {
+    private func halfFloatBuffer(from picture: Data) throws -> CVPixelBuffer {
         let buffer = try makeBuffer()
         guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else {
             throw ProcessorError.outputValidationFailed("系统补帧无法锁定画面内存")
         }
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
-        guard let address = CVPixelBufferGetBaseAddress(buffer), let source = picture.bytes.baseAddress else {
+        guard let address = CVPixelBufferGetBaseAddress(buffer) else {
             throw ProcessorError.outputValidationFailed("系统补帧无法读写画面内存")
         }
         let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
         let flags = vImage_Flags(kvImageDoNotTile)
-        try readScratch.forEachStrip(height: height) { row, rows, floats in
-            var integers = strip(source, rowBytes: width * 8, row: row, rows: rows)
-            var halves = strip(address, rowBytes: rowBytes, row: row, rows: rows)
-            return vImageConvert_16UToF(&integers, &floats, 0, 1 / 65_535, flags) == kvImageNoError
-                && vImageConvert_PlanarFtoPlanar16F(&floats, &halves, flags) == kvImageNoError
+        try picture.withUnsafeBytes { bytes in
+            let source = UnsafeMutableRawPointer(mutating: bytes.baseAddress!)
+            try readScratch.forEachStrip(height: height) { row, rows, floats in
+                var integers = strip(source, rowBytes: width * 8, row: row, rows: rows)
+                var halves = strip(address, rowBytes: rowBytes, row: row, rows: rows)
+                return vImageConvert_16UToF(&integers, &floats, 0, 1 / 65_535, flags) == kvImageNoError
+                    && vImageConvert_PlanarFtoPlanar16F(&floats, &halves, flags) == kvImageNoError
+            }
         }
         return buffer
     }
 
-    private func picture(from buffer: CVPixelBuffer) throws -> PipePicture {
-        let picture = PipePicture(byteCount: width * height * 8)
+    private func picture(from buffer: CVPixelBuffer) throws -> Data {
+        var picture = Data(count: width * height * 8)
         guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
             throw ProcessorError.outputValidationFailed("系统补帧无法锁定画面内存")
         }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        guard let address = CVPixelBufferGetBaseAddress(buffer), let target = picture.bytes.baseAddress else {
+        guard let address = CVPixelBufferGetBaseAddress(buffer) else {
             throw ProcessorError.outputValidationFailed("系统补帧无法读写画面内存")
         }
         let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
         let flags = vImage_Flags(kvImageDoNotTile)
-        try writeScratch.forEachStrip(height: height) { row, rows, floats in
-            var halves = strip(address, rowBytes: rowBytes, row: row, rows: rows)
-            var integers = strip(target, rowBytes: width * 8, row: row, rows: rows)
-            return vImageConvert_Planar16FtoPlanarF(&halves, &floats, flags) == kvImageNoError
-                && vImageConvert_FTo16U(&floats, &integers, 0, 1 / 65_535, flags) == kvImageNoError
+        try picture.withUnsafeMutableBytes { bytes in
+            try writeScratch.forEachStrip(height: height) { row, rows, floats in
+                var halves = strip(address, rowBytes: rowBytes, row: row, rows: rows)
+                var integers = strip(bytes.baseAddress!, rowBytes: width * 8, row: row, rows: rows)
+                return vImageConvert_Planar16FtoPlanarF(&halves, &floats, flags) == kvImageNoError
+                    && vImageConvert_FTo16U(&floats, &integers, 0, 1 / 65_535, flags) == kvImageNoError
+            }
         }
         return picture
     }
@@ -347,9 +355,8 @@ package final class DirectInterpolationPipeline: Sendable {
 
     /// The counterpart of `MediaProcessor.interpolationSceneSignature`: 32×32
     /// averages, here of up to 8×8 points each.
-    private func sceneSignature(of picture: PipePicture) -> InterpolationSceneSignature {
-        Self.sceneSignature(of: UnsafeRawBufferPointer(picture.bytes).bindMemory(to: UInt16.self),
-                            grid: sceneGrid, curve: sceneCurve)
+    private func sceneSignature(of picture: Data) -> InterpolationSceneSignature {
+        picture.withUnsafeBytes { Self.sceneSignature(of: $0.bindMemory(to: UInt16.self), grid: sceneGrid, curve: sceneCurve) }
     }
 
     private struct SceneGrid: Sendable {
@@ -407,7 +414,7 @@ package final class DirectInterpolationPipeline: Sendable {
 
 // MARK: - The two FFmpeg processes
 
-private final class DirectPipePair: @unchecked Sendable {
+final class DirectPipePair: @unchecked Sendable {
     /// One FFmpeg with the text it wrote about its problems.
     private final class Child: @unchecked Sendable {
         let process = Process()
@@ -416,7 +423,7 @@ private final class DirectPipePair: @unchecked Sendable {
         private let exited = DispatchGroup()
         private let saidEverything = DispatchGroup()
         private let lock = NSLock()
-        private var text = Data()
+        private let text = LockedOutput(maximumBytes: ProcessRunner.maximumDiagnosticOutputBytes)
         private var started = false
 
         init(name: String, executable: URL, arguments: [String]) {
@@ -435,14 +442,7 @@ private final class DirectPipePair: @unchecked Sendable {
             errors.fileHandleForReading.readabilityHandler = { [weak self, saidEverything] handle in
                 let data = handle.availableData
                 guard !data.isEmpty else { handle.readabilityHandler = nil; saidEverything.leave(); return }
-                self?.append(data)
-            }
-        }
-
-        private func append(_ data: Data) {
-            lock.withLock {
-                text.append(data)
-                if text.count > 2 * ProcessRunner.maximumDiagnosticOutputBytes { text = Data(text.suffix(ProcessRunner.maximumDiagnosticOutputBytes)) }
+                self?.text.append(data)
             }
         }
 
@@ -451,17 +451,20 @@ private final class DirectPipePair: @unchecked Sendable {
         /// Asks the process to end, and makes it end if it does not listen.
         func stop() {
             guard lock.withLock({ started }), process.isRunning else { return }
-            process.terminate()
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2) { [self] in
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            let pid = process.processIdentifier
+            guard pid > 0 else { return }
+            let target = getpgid(pid) == pid ? -pid : pid
+            kill(target, SIGTERM)
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.25) { [self] in
+                if process.isRunning { kill(target, SIGKILL) }
             }
         }
 
         /// Call after the process has ended. nil when it succeeded.
         var failure: ProcessorError? {
             guard process.terminationStatus != 0 || process.terminationReason != .exit else { return nil }
-            _ = saidEverything.wait(timeout: .now() + 2)
-            return .processFailed(command: name, code: process.terminationStatus, output: String(decoding: lock.withLock { text }, as: UTF8.self))
+            _ = saidEverything.wait(timeout: .now() + 0.2)
+            return .processFailed(command: name, code: process.terminationStatus, output: text.value)
         }
     }
 
@@ -469,29 +472,50 @@ private final class DirectPipePair: @unchecked Sendable {
     private let encoder: Child
     private let pictures = Pipe()
     private let results = Pipe()
-    private let isCancelled: @Sendable () -> Bool
+    private let processor: MediaProcessor
     private let readQueue = DispatchQueue(label: "com.jiguang.vision.direct.read", qos: .userInitiated)
     private let writeQueue = DispatchQueue(label: "com.jiguang.vision.direct.write", qos: .userInitiated)
     private let lock = NSLock()
     private var stopped = false
 
-    init(ffmpeg: URL, decoderArguments: [String], encoderArguments: [String], isCancelled: @escaping @Sendable () -> Bool) {
+    init(ffmpeg: URL, decoderArguments: [String], encoderArguments: [String], processor: MediaProcessor) {
         decoder = Child(name: "FFmpeg（解码）", executable: ffmpeg, arguments: decoderArguments)
         encoder = Child(name: "FFmpeg（编码）", executable: ffmpeg, arguments: encoderArguments)
-        self.isCancelled = isCancelled
+        self.processor = processor
         decoder.process.standardInput = FileHandle.nullDevice
         decoder.process.standardOutput = pictures
         encoder.process.standardInput = results
         encoder.process.standardOutput = FileHandle.nullDevice
     }
 
-    func start() throws {
+    /// Both children belong to this attempt. Don't let a retry, clean-up or
+    /// publication start until they and any in-flight I/O have finished.
+    func run<T>(_ operation: () async throws -> T) async throws -> T {
+        do {
+            try processor.checkCancellation()
+            try start()
+            let result = try await withTaskCancellationHandler(operation: operation, onCancel: { self.stop() })
+            try processor.checkCancellation()
+            await close()
+            return result
+        } catch {
+            stop()
+            await close()
+            if processor.isCancellationRequested || Task.isCancelled { throw ProcessorError.cancelled }
+            throw error
+        }
+    }
+
+    private func start() throws {
         // A dead encoder must show up as an error, not as a signal.
         let descriptor = results.fileHandleForWriting.fileDescriptor
-        _ = fcntl(descriptor, F_SETNOSIGPIPE, 1)
+        guard fcntl(descriptor, F_SETNOSIGPIPE, 1) == 0,
+              fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL, 0) | O_NONBLOCK) == 0 else {
+            throw ProcessorError.outputValidationFailed("无法建立视频编码管道")
+        }
         try encoder.start()
         try? results.fileHandleForReading.close()
-        _ = fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL, 0) | O_NONBLOCK)
+        try processor.checkCancellation()
         try decoder.start()
         try? pictures.fileHandleForWriting.close()
     }
@@ -499,13 +523,17 @@ private final class DirectPipePair: @unchecked Sendable {
     /// Safe from any thread. The pipes stay open until `close`, so no thread
     /// can meet a descriptor that already belongs to something else.
     func stop() {
-        lock.withLock { stopped = true }
+        let first = lock.withLock {
+            defer { stopped = true }
+            return !stopped
+        }
+        guard first else { return }
         decoder.stop()
         encoder.stop()
     }
 
     /// Returns after both processes have ended.
-    func close() async {
+    private func close() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             writeQueue.async { [self] in
                 try? results.fileHandleForWriting.close()
@@ -516,8 +544,14 @@ private final class DirectPipePair: @unchecked Sendable {
         }
     }
 
-    private func check() throws {
-        if lock.withLock({ stopped }) || isCancelled() { throw ProcessorError.cancelled }
+    /// Unstructured read-ahead and I/O queues do not inherit Task cancellation.
+    /// Stop at a tile or pipe boundary. Backpressure then pauses both tools.
+    func check() throws {
+        while true {
+            if lock.withLock({ stopped }) || processor.isCancellationRequested || Task.isCancelled { throw ProcessorError.cancelled }
+            if !processor.isPaused { return }
+            Thread.sleep(forTimeInterval: 0.025)
+        }
     }
 
     private func perform<T: Sendable>(on queue: DispatchQueue, _ body: @escaping @Sendable () throws -> T) async throws -> T {
@@ -531,46 +565,61 @@ private final class DirectPipePair: @unchecked Sendable {
         while true {
             try check()
             var entry = pollfd(fd: descriptor, events: Int16(events), revents: 0)
-            let ready = poll(&entry, 1, 100)
+            let ready = poll(&entry, 1, 50)
             if ready > 0 { return }
             if ready < 0, errno != EINTR { throw ProcessorError.outputValidationFailed("画面管道出错：\(String(cString: strerror(errno)))") }
+            if events == POLLIN, encoder.waitForExit(milliseconds: 0) {
+                throw encoder.failure ?? ProcessorError.outputValidationFailed("编码器提前结束")
+            }
+            if events == POLLOUT, decoder.waitForExit(milliseconds: 0), let failure = decoder.failure { throw failure }
         }
     }
 
     /// The next picture, or nil at the end.
-    func read<T: Sendable>(byteCount: Int, _ use: @escaping @Sendable (PipePicture) throws -> T) async throws -> T? {
+    func read(byteCount: Int) async throws -> Data? {
         try await perform(on: readQueue) { [self] in
-            let picture = PipePicture(byteCount: byteCount), descriptor = pictures.fileHandleForReading.fileDescriptor
-            var filled = 0
-            while filled < byteCount {
-                try wait(for: descriptor, events: POLLIN)
-                let count = Darwin.read(descriptor, picture.bytes.baseAddress! + filled, byteCount - filled)
-                if count > 0 { filled += count }
-                else if count == 0 { break }
-                else if errno != EINTR, errno != EAGAIN { throw ProcessorError.outputValidationFailed("画面管道出错：\(String(cString: strerror(errno)))") }
+            var picture = Data(count: byteCount)
+            let descriptor = pictures.fileHandleForReading.fileDescriptor
+            let filled = try picture.withUnsafeMutableBytes { bytes in
+                var offset = 0
+                while offset < byteCount {
+                    try wait(for: descriptor, events: POLLIN)
+                    let count = Darwin.read(descriptor, bytes.baseAddress! + offset, byteCount - offset)
+                    if count > 0 { offset += count }
+                    else if count == 0 { break }
+                    else if errno != EINTR, errno != EAGAIN { throw ProcessorError.outputValidationFailed("画面管道出错：\(String(cString: strerror(errno)))") }
+                }
+                return offset
             }
             guard filled > 0 else { return nil }
             guard filled == byteCount else {
                 if let failure = try waitForDecoder() { throw failure }
                 throw ProcessorError.outputValidationFailed("解码器给出的最后一张画面不完整")
             }
-            return try use(picture)
+            return picture
         }
     }
 
-    func write(_ make: @escaping @Sendable () throws -> [PipePicture]) async throws {
+    func write(count: Int = 1, _ make: @escaping @Sendable (Int) throws -> Data) async throws {
         try await perform(on: writeQueue) { [self] in
             let descriptor = results.fileHandleForWriting.fileDescriptor
-            for picture in try make() {
-                var written = 0
-                while written < picture.bytes.count {
-                    try wait(for: descriptor, events: POLLOUT)
-                    let count = Darwin.write(descriptor, picture.bytes.baseAddress! + written, picture.bytes.count - written)
-                    if count > 0 { written += count; continue }
-                    if errno == EINTR || errno == EAGAIN { continue }
-                    // It closed its end: what it said about that comes first.
-                    if encoder.waitForExit(milliseconds: 5_000), let failure = encoder.failure { throw failure }
-                    throw ProcessorError.outputValidationFailed("编码器提前结束")
+            for index in 0..<count {
+                try check()
+                try make(index).withUnsafeBytes { bytes in
+                    var written = 0
+                    while written < bytes.count {
+                        try wait(for: descriptor, events: POLLOUT)
+                        let size = Darwin.write(descriptor, bytes.baseAddress! + written, bytes.count - written)
+                        if size > 0 { written += size; continue }
+                        if size < 0, errno == EINTR || errno == EAGAIN { continue }
+                        // A broken pipe may precede the termination handler.
+                        for _ in 0..<10 {
+                            if encoder.waitForExit(milliseconds: 50) { break }
+                            try check()
+                        }
+                        if encoder.waitForExit(milliseconds: 0), let failure = encoder.failure { throw failure }
+                        throw ProcessorError.outputValidationFailed("编码器提前结束")
+                    }
                 }
             }
         }
