@@ -315,12 +315,25 @@ public enum PhotoFidelityProcessor {
         let bits = sixteenBit ? 16 : 8
         let order: CGBitmapInfo = sixteenBit ? .byteOrder16Little : .byteOrder32Big
         let format = order.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        let rowBytes = width * (bits / 2)
+        let byteCount = rowBytes * height // Bounded by validateSize (96 MP × 8).
+        // A different-sized malloc block from each previous photo can stay
+        // resident in the allocator cache. An anonymous, zero-filled mapping
+        // is private to this image and unmapped on its final release.
         guard let space = colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
-              let baseline = CGContext(data: nil, width: width, height: height, bitsPerComponent: bits,
-                                       bytesPerRow: width * (bits / 2), space: space, bitmapInfo: format),
-              let base = baseline.data else { throw ProcessorError.invalidMedia("无法分配保真融合画布") }
-        baseline.interpolationQuality = .high
-        autoreleasepool {
+              let base = mmap(nil, byteCount, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0),
+              base != MAP_FAILED else { throw ProcessorError.invalidMedia("无法分配保真融合画布") }
+        // Accessing bitmapContext.data before makeImage can force Quartz to
+        // snapshot the entire bitmap. Instead hand the exact storage to the
+        // returned image, with one owner on every success/error/cancel path.
+        var transferred = false
+        defer { if !transferred { munmap(base, byteCount) } }
+        try autoreleasepool {
+            guard let baseline = CGContext(data: base, width: width, height: height, bitsPerComponent: bits,
+                                           bytesPerRow: rowBytes, space: space, bitmapInfo: format) else {
+                throw ProcessorError.invalidMedia("无法创建保真融合画布")
+            }
+            baseline.interpolationQuality = .high
             baseline.draw(ImageMetadata.retaggedImage(source, as: space), in: CGRect(x: 0, y: 0, width: width, height: height))
         }
         try checkCancellation()
@@ -328,19 +341,21 @@ public enum PhotoFidelityProcessor {
         if weight > 0 {
             let boxes = rectangles.map { PixelBox($0, width: width, height: height) }
             let drawable = ImageMetadata.retaggedImage(ai, as: space)
-            // CGImage crops share the backing store. Convert at most one
-            // megapixel of AI samples at once, with one mask row per worker.
-            let rows = min(256, max(1, 1_048_576 / width))
+            // Reuse one conversion strip. Clip a native-sized draw to avoid
+            // creating a new provider/decoder for every CGImage crop. The
+            // first memory row is at the top of this bottom-up drawing space.
+            let rows = min(height, 256, max(1, 1_048_576 / width))
+            guard let band = CGContext(data: nil, width: width, height: rows, bitsPerComponent: bits,
+                                       bytesPerRow: rowBytes, space: space, bitmapInfo: format),
+                  let detail = band.data else { throw ProcessorError.invalidMedia("无法读取保真融合像素") }
+            band.setBlendMode(.copy)
+            band.interpolationQuality = .none
             for first in stride(from: 0, to: height, by: rows) {
                 try checkCancellation()
-                try autoreleasepool {
+                autoreleasepool {
                     let count = min(rows, height - first)
-                    guard let crop = drawable.cropping(to: CGRect(x: 0, y: first, width: width, height: count)),
-                          let band = CGContext(data: nil, width: width, height: count, bitsPerComponent: bits,
-                                               bytesPerRow: width * (bits / 2), space: space, bitmapInfo: format),
-                          let detail = band.data else { throw ProcessorError.invalidMedia("无法读取保真融合像素") }
-                    band.draw(crop, in: CGRect(x: 0, y: 0, width: width, height: count))
-                    let target = base.advanced(by: first * baseline.bytesPerRow)
+                    band.draw(drawable, in: CGRect(x: 0, y: first + rows - height, width: width, height: height))
+                    let target = base.advanced(by: first * rowBytes)
                     withExtendedLifetime(band) {
                         if sixteenBit {
                             blend(base: target.assumingMemoryBound(to: UInt16.self), detail: detail.assumingMemoryBound(to: UInt16.self),
@@ -354,7 +369,15 @@ public enum PhotoFidelityProcessor {
             }
         }
         try checkCancellation()
-        guard let result = baseline.makeImage() else { throw ProcessorError.invalidMedia("无法生成保真结果") }
+        guard let provider = CGDataProvider(dataInfo: nil, data: base, size: byteCount, releaseData: { _, pixels, length in
+            munmap(UnsafeMutableRawPointer(mutating: pixels), length)
+        }) else { throw ProcessorError.invalidMedia("无法交付保真融合像素") }
+        transferred = true
+        guard let result = CGImage(width: width, height: height, bitsPerComponent: bits, bitsPerPixel: bits * 4,
+                                   bytesPerRow: rowBytes, space: space, bitmapInfo: CGBitmapInfo(rawValue: format),
+                                   provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else {
+            throw ProcessorError.invalidMedia("无法生成保真结果")
+        }
         return result
     }
 

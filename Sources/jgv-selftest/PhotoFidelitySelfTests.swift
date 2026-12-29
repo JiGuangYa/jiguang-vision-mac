@@ -77,6 +77,26 @@ extension SelfTest {
             check(draft.regions == [second] && draft.radius == 4 && draft.canRedo, "重做删除，撤销半径调整", into: &failures)
             draft.clear()
             check(draft.regions.isEmpty && !draft.canRedo, "新操作舍弃过期的重做记录", into: &failures)
+            // Include a short final strip. Each AI row carries its own
+            // value so a flipped or re-used conversion buffer cannot pass.
+            let bandWidth = 17, bandHeight = 531
+            var raw = [UInt8](repeating: 255, count: bandWidth * bandHeight * 4)
+            for y in 0..<bandHeight {
+                for x in 0..<bandWidth {
+                    let i = (y * bandWidth + x) * 4
+                    raw[i] = UInt8(y % 251)
+                    raw[i + 1] = UInt8((y + x) % 253)
+                    raw[i + 2] = UInt8(x)
+                }
+            }
+            let bands = CGImage(width: bandWidth, height: bandHeight, bitsPerComponent: 8, bitsPerPixel: 32,
+                bytesPerRow: bandWidth * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: CGDataProvider(data: Data(raw) as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+            let bandResult = try PhotoFidelityProcessor.compose(source: source, ai: bands, strength: 1, rectangles: [])
+            let band16Result = try PhotoFidelityProcessor.compose16Bit(source: source, ai: bands, strength: 1, rectangles: [])
+            check(pixels(bandResult) == raw && pixels(band16Result) == raw,
+                  "分带复用保持全图逐行像素、垂直方向、奇数宽和末段不足整带的 8/16 位值", into: &failures)
             let transparent = try fixture(128)
             let mixed16 = try PhotoFidelityProcessor.compose16Bit(
                 source: transparent, ai: ai, strength: 0.25, rectangles: [box]

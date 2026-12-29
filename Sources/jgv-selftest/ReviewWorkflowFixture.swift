@@ -164,11 +164,24 @@ extension SelfTest {
             getrusage(RUSAGE_SELF, &stats)
             return Int64(stats.ru_maxrss)
         }
+        func resident() throws -> UInt64 {
+            var info = mach_task_basic_info()
+            var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
+            let status = withUnsafeMutablePointer(to: &info) { ptr in
+                ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { pointer in
+                    task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), pointer, &count)
+                }
+            }
+            try verifyReview(status == KERN_SUCCESS, "无法读取当前常驻内存")
+            return info.resident_size
+        }
         let initial = peak()
+        let idle = try resident()
         for (width, height, bits) in [(6000, 4000, 8), (6000, 4000, 16), (9504, 6336, 16)] {
             let outputBytes = Int64(width * height * (bits / 2))
             let budget = initial + outputBytes * 5 / 2 + 112 * 1024 * 1024
             var peaks: [Int64] = []
+            var released: [UInt64] = []
             for _ in 0..<3 {
                 try autoreleasepool {
                     func solid(_ w: Int, _ h: Int, red: Bool) throws -> CGImage {
@@ -193,7 +206,10 @@ extension SelfTest {
                                      "大图尺寸或位深不符")
                     withExtendedLifetime((result, source, ai)) { peaks.append(peak()) }
                 }
+                released.append(try resident())
             }
+            print("释放后常驻字节 \(released)，初始 \(idle)")
+            try verifyReview(released.allSatisfy { $0 < idle + 80 * 1024 * 1024 }, "融合释放后仍保留整幅画布")
             print("保真融合 \(width)×\(height) \(bits) 位 三轮峰值字节 \(peaks) 上限 \(budget)")
             try verifyReview(peaks[0] > 0 && peaks[2] < budget && peaks[2] - peaks[0] < 80 * 1024 * 1024,
                              "大图峰值超预算或每轮增长")
