@@ -193,6 +193,12 @@ private enum VideoSampleComposition {
 
     private static func clip(_ url: URL, plan: VideoSamplePlan?, ffmpeg: URL?, temporary: URL) async throws -> Clip {
         try Task.checkCancellation()
+        if let plan, plan.geometry != nil, let ffmpeg {
+            try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+            let proxy = temporary.appendingPathComponent("\(UUID()).mp4")
+            try await MediaProcessor().makeGeometrySample(input: url, plan: plan, ffmpeg: ffmpeg, output: proxy)
+            return try await clip(proxy, plan: nil, ffmpeg: nil, temporary: temporary)
+        }
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         if (try? await asset.load(.isPlayable)) == true,
            let track = try? await asset.loadTracks(withMediaType: .video).first,

@@ -102,7 +102,9 @@ final class AppModel: ObservableObject {
                     || (oldValue.imageAIStrength > 0) != (options.imageAIStrength > 0) {
                     refreshImageUpscaleEstimate()
                 }
-            } else if costChanged || oldValue.videoRangeSelections != options.videoRangeSelections {
+            } else if costChanged || oldValue.videoRangeSelections != options.videoRangeSelections
+                        || oldValue.videoInputHandling.geometry != options.videoInputHandling.geometry {
+                if oldValue.videoInputHandling.geometry != options.videoInputHandling.geometry { closePreview() }
                 refreshVideoUpscaleEstimate()
             }
             saveSettings()

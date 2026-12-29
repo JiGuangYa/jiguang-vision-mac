@@ -73,8 +73,16 @@ struct InspectorVideo: InspectorSection {
     let handling: VideoInputHandling
     let interpolation: InterpolationSettings
     let chunkLimit: Double
+    let input: URL?
+    let revision: WorkspaceSourceRevision?
+    let geometry: VideoGeometryPlan?
+    let scale: Int
 
     var body: some View {
+        Section("画面裁切与方向") {
+            VideoGeometryControls(actions: actions, input: input, revision: revision,
+                                  handling: handling, plan: geometry, scale: scale)
+        }
         Section("视频") {
             Picker("输出容器", selection: actions.options.videoContainerSettings.container) {
                 ForEach(VideoOutputContainer.allCases) { Text($0.title).tag($0) }

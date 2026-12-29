@@ -44,8 +44,15 @@ extension AppModel {
             do {
                 let source = try await processor.probeForVideoSample(input)
                 try Task.checkCancellation()
-                let plan = try VideoSamplePlan(probe: source, cursor: cursor, seconds: seconds, mode: recipe.mode, options: recipe.options)
                 var sampleOptions = recipe.options.scopedToQueueInputs([input])
+                guard let ffmpeg = toolStatus.ffmpeg else { throw ProcessorError.missingTools("缺少 FFmpeg") }
+                let geometry = try await processor.resolveVideoGeometry(input, probe: source,
+                    settings: sampleOptions.videoInputHandling.geometry, ffmpeg: ffmpeg)
+                let plan = try VideoSamplePlan(probe: source, cursor: cursor, seconds: seconds, mode: recipe.mode,
+                                               options: sampleOptions, geometry: geometry)
+                // Pin this scan in the temporary trial recipe only. The
+                // comparison player uses exactly the same oriented rectangle.
+                if let geometry { sampleOptions.videoInputHandling.geometry.crop = .margins(geometry.margins) }
                 sampleOptions.setVideoRange(plan.range, for: input)
                 sampleOptions.outputNaming.suffix = "-试做\(seconds)秒"
                 sampleOptions.resumeVideoSegments = false
