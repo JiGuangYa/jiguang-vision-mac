@@ -1,3 +1,4 @@
+import CoreGraphics
 import CoreML
 import Foundation
 import os
@@ -8,17 +9,77 @@ import os
 package actor CoreMLUpscaleRunner {
     private static let shared = CoreMLUpscaleRunner()
     private var cache: [Network] = []
+    private var preparingModel = false
+    private static let pressureEpoch = OSAllocatedUnfairLock(initialState: UInt64(0))
     private let preparation = DispatchQueue(label: "JiGuangVision.CoreML.prepare", qos: .userInitiated)
     private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical])
 
     private init() {
         pressure.setEventHandler {
+            // Invalidate a debounce or a load immediately, even while the
+            // actor is finishing a synchronous prediction.
+            Self.pressureEpoch.withLock { $0 &+= 1 }
             Task { await Self.shared.purge() }
         }
         pressure.resume()
     }
 
     private func purge() { cache.removeAll() }
+
+    package static func releaseModels() async {
+        pressureEpoch.withLock { $0 &+= 1 }
+        await shared.purge()
+    }
+
+    private var loadedURLs: [URL] { cache.map(\.url) }
+
+    package static func cachedModels() async -> [URL] { await shared.loadedURLs }
+
+    /// Called by a background-priority view task. A cancelled selection or
+    /// memory warning can never repopulate the LRU after the synchronous load.
+    package static func prewarm(_ url: URL, delay: Duration = .seconds(2)) async throws {
+        let epoch = pressureEpoch.withLock { $0 }
+        try await Task.sleep(for: delay)
+        try await shared.prime(url, epoch: epoch)
+    }
+
+    // Transfer a freshly created network exactly once to the prediction
+    // actor. Loading another model must not block a foreground render.
+    private nonisolated static func loadForWarmup(_ url: URL) async throws -> sending Network {
+        try Task.checkCancellation()
+        return try autoreleasepool { try Network(url: url) }
+    }
+
+    private func prime(_ url: URL, epoch: UInt64) async throws {
+        @Sendable func check() throws {
+            try Task.checkCancellation()
+            guard Self.pressureEpoch.withLock({ $0 }) == epoch else { throw CancellationError() }
+        }
+        try check()
+        if cache.contains(where: { $0.url == url }) {
+            _ = try network(at: url)
+            return
+        }
+        guard !preparingModel else { return }
+        preparingModel = true
+        defer { preparingModel = false }
+        if cache.count == 2 { cache.removeFirst() }
+        let loaded = try await Self.loadForWarmup(url)
+        try check()
+        guard !cache.contains(where: { $0.url == url }) else { return }
+        cache.append(loaded)
+        do {
+            // Force deferred compilation and the first prediction as well.
+            let tile = CoreMLUpscaleImage(width: 16, height: 16, space: CGColorSpaceCreateDeviceRGB(),
+                                          hasAlpha: false, rgba: Data(repeating: 128, count: 16 * 16 * 4))
+            _ = try infer(tile, modelURL: url, expectedScale: loaded.scale, useTTA: false,
+                          checkCancellation: check, progress: { _ in })
+            try check()
+        } catch {
+            cache.removeAll { $0.url == url }
+            throw error
+        }
+    }
 
     private struct Network {
         let url: URL
@@ -66,7 +127,8 @@ package actor CoreMLUpscaleRunner {
             cache.append(network)
             return network
         }
-        if cache.count == 2 { cache.removeFirst() }
+        // Count an in-flight background load against the same two slots.
+        if cache.count >= (preparingModel ? 1 : 2) { cache.removeFirst() }
         let network: Network
         do { network = try Network(url: url) }
         catch { throw ProcessorError.missingTools("无法加载 Core ML 超分模型 \(url.lastPathComponent)：\(error.localizedDescription)") }
