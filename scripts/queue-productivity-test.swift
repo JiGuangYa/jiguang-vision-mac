@@ -176,7 +176,18 @@ enum QueueFixture {
         let restored = try await ProcessingHistoryStore(fileURL: model.historyStore.fileURL).load()
         try require(restored.first?.input == video && restored.first?.inputSize?.description == "96×64"
                     && restored.first?.outputSize?.description == "192×128", "视频输入输出尺寸或历史错误")
-        guard let old = restored.first(where: { $0.input == photos[0] }) else { throw QueueFixtureError("历史丢失") }
+        // The same source was later rerun using the global 2× recipe.
+        // Reopen the exact earlier result, not the newest job for that URL.
+        let sourceHistory = restored.filter { $0.input == photos[0] }
+        try require(sourceHistory.count == 2 && sourceHistory.first?.options.scale == 2
+                    && sourceHistory.first?.output.pathExtension == "png", "同源重跑未保留各自的历史")
+        guard let originalID = images[photos[0]]?.id,
+              let old = sourceHistory.first(where: { $0.id == originalID }) else {
+            throw QueueFixtureError("首次处理的历史标识丢失")
+        }
+        model.reuseHistory(sourceHistory[0])
+        try require(model.options.scale == 2 && model.options.imageOutputFormat == .png
+                    && model.options.model == .photoFast, "历史未恢复后一次处理的参数")
         model.reuseHistory(old)
         try require(model.mode == .imageUpscale && model.options.scale == 3 && model.options.imageOutputFormat == .jpeg
                     && model.options.model == .anime && model.options.outputDirectory == base.outputDirectory,
