@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import JiGuangVisionCore
+import UniformTypeIdentifiers
 
 /// Only the file panel and modal choices need scripted responses. The
 /// application, menus, key events, status item and processors are real.
@@ -9,11 +10,23 @@ final class QueueFixtureDialogs: AppDialogPresenting {
     static let shared = QueueFixtureDialogs()
     var picked: [URL] = []
     var conflicts = 0
+    var pickCount = 0
+    var onConflict: (() -> Void)?
+    var conflictChoice = 1
+    var presetTypes: [String] = []
     func choose(_ dialog: AppDialog) -> Int {
-        if dialog.buttons.contains("保留两份") { conflicts += 1; return 1 }
+        if dialog.buttons.contains("保留两份") {
+            conflicts += 1
+            onConflict?()
+            return conflictChoice
+        }
         return 0
     }
-    func chooseItems(_ panel: AppOpenPanel) -> [URL] { picked }
+    func chooseItems(_ panel: AppOpenPanel) -> [URL] {
+        pickCount += 1
+        if panel.title == "导入预设" { presetTypes = panel.allowedContentTypes.compactMap(\.preferredFilenameExtension) }
+        return picked
+    }
     func chooseText(_ dialog: AppDialog, initialValue: String) -> String? { nil }
     func chooseSaveLocation(_ panel: AppSavePanel) -> URL? { nil }
 }
@@ -32,21 +45,26 @@ private final class QueueObservation: @unchecked Sendable {
     private var maximum = 0
     private var policyObserved = false
     private var priorityObserved = false
+    private var utilityQoS = false
     private var terminal: [URL] = []
 
     func record(_ update: ProgressUpdate, queue: RunningQueue, policy: QueueExecutionPolicy) {
         lock.withLock {
             maximum = max(maximum, queue.activeInputs.count)
             if QueueExecutionPolicy.current == policy { policyObserved = true }
-            if Task.currentPriority == policy.priority { priorityObserved = true }
-            if update.kind == .completedFile, let input = update.input { terminal.append(input) }
+            if update.kind == .completedFile, let input = update.input {
+                if Task.currentPriority == policy.priority { priorityObserved = true }
+                if qos_class_self() == QOS_CLASS_UTILITY { utilityQoS = true }
+                terminal.append(input)
+            }
         }
     }
 
     func check(limit: Int, files: [URL]) throws {
         try lock.withLock {
-            try require(maximum == limit && policyObserved && priorityObserved && terminal == files,
-                        "调度错误，并发 \(maximum)，策略 \(policyObserved)，优先级 \(priorityObserved)，终态 \(terminal.count)")
+            try require(maximum == limit && policyObserved && priorityObserved && terminal == files
+                        && (limit > 1 || utilityQoS),
+                        "调度错误，并发 \(maximum)，策略 \(policyObserved)，优先级 \(priorityObserved)，低优先级线程 \(utilityQoS)，终态 \(terminal.count)")
         }
     }
 }
@@ -65,6 +83,11 @@ enum QueueFixture {
                     throw QueueFixtureError("未隔离用户配置")
                 }
                 let root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+                if let scenario = ProcessInfo.processInfo.environment["JGV_QUEUE_CASE"] {
+                    try await testRelaunch(model, root: root, scenario: scenario)
+                    print("QUEUE_RECOVERY_OK")
+                    exit(0)
+                }
                 try await run(model, root: root)
                 print("QUEUE_PRODUCTIVITY_OK")
                 exit(0)
@@ -76,6 +99,53 @@ enum QueueFixture {
                 exit(1)
             }
         }
+    }
+
+    private static func testRelaunch(_ model: AppModel, root: URL, scenario: String) async throws {
+        let files = ["a", "b", "c", "d"].map { root.deletingLastPathComponent().appendingPathComponent("mixed/\($0).png") }
+        let store = model.processingSessionStore
+        if scenario == "crash" {
+            let options = ProcessingOptions(model: .photoFast, outputDirectory: root.appendingPathComponent("out"))
+            let preset = ProcessingPreset(name: "重启保留", mode: .imageUpscale,
+                options: .init(imageOutputFormat: .jpeg, scale: 3, model: .anime))
+            var locks = QueuePresetLocks()
+            locks.assign(preset, to: [files[0], files[2], files[3]])
+            let plan = FailedRetryPlan(queue: .init(files: files, browsingURL: files[3], locks: locks),
+                failures: files.prefix(3).map { .init(input: $0, message: "重试") }, mode: .imageUpscale)
+            let session = PendingProcessingSession(mode: .imageUpscale, options: options,
+                remainingInputs: Array(files.prefix(3)), presetLocks: locks, retryPlan: plan)
+            try store.save(session)
+            let queue = RunningQueue(session: session, store: store, onCommit: { _ in _exit(83) })
+            _ = try await MediaProcessor().processQueue(queue, mode: session.mode, options: options) { _ in }
+            throw QueueFixtureError("首次提交没有中断")
+        }
+        try require(scenario == "resume" && model.interruptedSession != nil, "重启未发现恢复记录")
+        model.restoreInterruptedSession()
+        await model.historyRecoveryTask?.value
+        let before = try await model.historyStore.load()
+        try require(before.count == 1 && before[0].input == files[0] && before[0].outputSize?.description == "384×288"
+                    && before[0].presetName == "重启保留" && model.isTaskConfigurationLocked
+                    && model.selectedFiles == [files[1], files[2]] && model.queuePresetLocks[files[0]] == nil,
+                    "重启漏补历史或复活已完成的锁")
+        let frozen = model.options
+        model.options.scale = 4
+        model.mode = .videoInterpolate
+        model.selectQueueItems([files[2]])
+        model.lockQueueSelection(to: nil)
+        model.remove(files[2])
+        model.addURLs([files[3]])
+        try require(model.options == frozen && model.mode == .imageUpscale && model.isTaskConfigurationLocked
+                    && model.queuePresetLocks[files[2]]?.options.scale == 3 && model.alertMessage != nil,
+                    "恢复后可越过冻结状态修改配方或队列")
+        while model.alertMessage != nil { model.alertMessage = nil }
+        try require(await model.beginProcessing(preservingCompletedOutputs: true), "重启后无法开始")
+        await model.processingTask?.value
+        let after = try await model.historyStore.load()
+        try require(after.map(\.input) == [files[2], files[1], files[0]] && after.map(\.options.scale) == [3, 2, 3]
+                    && model.completedOutputs.count == 3 && model.selectedFiles == [files[3]]
+                    && model.queuePresetLocks[files[3]]?.name == "重启保留" && model.browsingURL == files[3]
+                    && (try? store.load()) == nil, "重试接管后延后项、锁或顺序错误")
+        print("通过 进程提交后立即退出，重启补写历史 1 条，冻结、续做 2 项、保留延后锁 1 项")
     }
 
     private static func wait(_ message: String, timeout: Double = 15, _ predicate: () -> Bool) async throws {
@@ -193,6 +263,136 @@ enum QueueFixture {
                     && model.options.model == .anime && model.options.outputDirectory == base.outputDirectory,
                     "历史未恢复当时的处理配方")
         print("通过 视频真实尺寸与跨任务历史复用")
+        try await testDynamicRecipes(root, photos: photos, preset: alternate)
+        try await testCheckpointFailure(root, photos: photos, preset: alternate)
+        try await testVideoModes(model, root: root)
+    }
+
+    private static func testDynamicRecipes(_ root: URL, photos: [URL], preset: ProcessingPreset) async throws {
+        let model = AppModel(dialogs: QueueFixtureDialogs.shared)
+        let destination = root.appendingPathComponent("live")
+        model.options = .init(model: .photoFast, outputDirectory: destination)
+        model.addURLs(Array(photos.prefix(3)))
+        let initial = model.selectedFiles
+        model.moveQueueItems(from: [12], to: 0)
+        model.moveQueueItems(from: [0], to: 9)
+        try require(model.selectedFiles == initial, "过期拖拽位置改变队列")
+        model.energySaving = true
+        try require(await model.beginProcessing(preservingCompletedOutputs: false), "无法开始运行时改配方测试")
+        model.togglePause()
+        model.energySaving = false
+        try await Task.sleep(for: .milliseconds(400))
+        try require(model.runningQueue?.unstartedInputs == initial && model.activeQueuePolicy == .energySaving,
+                    "暂停时提前认领素材，或设置变动影响了本批")
+        let square = ProcessingPreset(name: "居中正方形", mode: .imageUpscale,
+            options: .init(imageOutputSizing: .display(.init(width: 192, height: 192, name: "方形"), .fill), model: .anime))
+        let wide = ProcessingPreset(name: "指定宽度", mode: .imageUpscale,
+            options: .init(imageOutputSizing: .width(160), model: .photoFast))
+        model.selectQueueItems([photos[2]])
+        model.lockQueueSelection(to: square)
+        model.moveQueueItem(photos[2], .first)
+        model.remove(photos[1])
+        model.addURLs([photos[3]])
+        model.selectQueueItems([photos[3]])
+        model.lockQueueSelection(to: wide)
+        model.selectQueueItems([photos[0]])
+        model.lockQueueSelection(to: preset)
+        let expected = [photos[2], photos[0], photos[3]]
+        try require(model.selectedFiles == expected && model.runningQueue?.unstartedInputs == expected
+                    && (try? model.processingSessionStore.load())?.remainingInputs == expected, "三份运行时队列顺序不一致")
+        model.togglePause()
+        await model.processingTask?.value
+        let results = model.imageResults
+        let records = try await model.historyStore.load()
+        try require(results.map(\.input) == expected && results.map(\.dimensions) == ["192×192", "384×288", "160×120"]
+                    && results[0].sourceRegion == CGRect(x: 0.125, y: 0, width: 0.75, height: 1)
+                    && results[1].sourceRegion == CGRect(x: 0, y: 0, width: 1, height: 1)
+                    && results[2].sizing == .width(160) && model.selectedImageResult?.id == results[0].id
+                    && records.prefix(3).map(\.input) == expected.reversed()
+                    && records.prefix(3).map(\.presetName) == [wide.name, preset.name, square.name],
+                    "运行时预设混排、首条尺寸或裁切映射错误，\(results.map(\.dimensions))")
+        print("通过 运行中换配方并重排、增删，实际 c 192×192 裁切 x=0.125、a 384×288、d 160×120")
+    }
+
+    private static func testCheckpointFailure(_ root: URL, photos: [URL], preset: ProcessingPreset) async throws {
+        let model = AppModel(dialogs: QueueFixtureDialogs.shared)
+        let output = root.appendingPathComponent("repair")
+        let store = model.processingSessionStore
+        model.options = .init(customModelName: "不存在的自定义模型", outputDirectory: output)
+        model.addURLs(Array(photos.prefix(2)))
+        model.selectQueueItems(Set(model.selectedFiles))
+        model.lockQueueSelection(to: preset)
+        model.energySaving = true
+        let observer = DurableFileSystem.Observer { event in
+            let outputs = try? FileManager.default.contentsOfDirectory(atPath: output.path)
+            guard outputs?.contains(where: { $0.hasSuffix(".jpg") }) == true else { return nil }
+            switch event {
+            case .synchronize(let path, _) where path == store.journalFileURL.path: return EIO
+            case .rename(_, let path, _) where path == store.fileURL.path: return EIO
+            default: return nil
+            }
+        }
+        let started = await DurableFileSystem.$observer.withValue(observer) {
+            await model.beginProcessing(preservingCompletedOutputs: false)
+        }
+        try require(started, "全锁定配方被无关的缺失全局模型阻塞")
+        model.togglePause()
+        model.addURLs([photos[3]])
+        model.selectQueueItems([photos[1]])
+        model.lockQueueSelection(to: nil)
+        try require(model.selectedFiles == Array(photos.prefix(2)) && model.queuePresetLocks[photos[1]] != nil
+                    && model.alertMessage != nil && (try? store.load())?.queueRevision == 0, "运行中追加或解锁没有重新预检")
+        while model.alertMessage != nil { model.alertMessage = nil }
+        model.togglePause()
+        await model.processingTask?.value
+        let canQuit = await model.prepareForRecoveryTermination()
+        try require(!canQuit && model.canRetryContinuationSave && model.completedOutputs.count == 1
+                    && model.activeProcessingSession?.remainingInputs == [photos[1]] && !model.canStart,
+                    "写入失败时允许退出、重跑或继续处理，\(model.live.stage)，\(model.alertMessage ?? "")")
+        model.retryContinuationSave()
+        try await wait("重新保存续跑点") { !model.isCleaningRecoveryArtifacts }
+        let saved = try store.load()
+        try require(model.isTaskConfigurationLocked && model.canStart && saved?.remainingInputs == [photos[1]]
+                    && saved?.presetLocks[photos[1]]?.name == preset.name && saved?.presetLocks[photos[0]] == nil,
+                    "修复续跑点后已提交项重现或剩余锁丢失")
+        await model.dismissInterruptedSession()
+        try require((try? store.load()) == nil && model.completedOutputs.count == 1
+                    && FileManager.default.fileExists(atPath: model.completedOutputs[0].path), "放弃续做错误清理成品")
+        print("通过 运行时追加或解锁复检，提交后日志与快照写失败阻止退出，重试保存跳过已提交项")
+    }
+
+    private static func testVideoModes(_ model: AppModel, root: URL) async throws {
+        model.mode = .videoUpscale
+        model.options = .init(model: .anime, outputDirectory: root.appendingPathComponent("modes"), videoCodec: .h264)
+        let files = (0..<3).map { root.appendingPathComponent("extra/part\($0).mp4") }
+        let modes: [TaskMode] = [.videoInterpolate, .videoUpscale, .videoEnhance]
+        model.addURLs(files)
+        for index in [0, 2] {
+            var options = model.options
+            options.interpolationSettings.engine = SystemInterpolationEngineAvailability.isSupported ? .system : .rife
+            model.selectQueueItems([files[index]])
+            model.lockQueueSelection(to: .init(name: modes[index].title, mode: modes[index], options: options))
+        }
+        model.showsMenuBarProgress = true
+        try require(await model.beginProcessing(preservingCompletedOutputs: false), "视频混合模式启动失败")
+        try await wait("视频菜单栏显示具体剩余时间", timeout: 100) {
+            model.queueStatusItem.item?.menu?.items.contains { $0.title.hasPrefix("预计剩余 ") } == true || !model.isProcessing
+        }
+        guard let before = model.queueStatusItem.item?.menu?.items.first(where: { $0.title.hasPrefix("预计剩余 ") })?.title else {
+            throw QueueFixtureError("视频进行时没有可读 ETA，\(model.live.stage)，\(model.failedItems)")
+        }
+        try pressStatus("pause", model: model)
+        let paused = model.live.timing?.elapsed
+        try await Task.sleep(for: .milliseconds(1200))
+        try require(model.isPaused && model.processor.isPaused && paused == model.live.timing?.elapsed
+                    && model.live.stage == "已暂停", "菜单栏暂停后计时继续前进")
+        try pressStatus("pause", model: model)
+        await model.processingTask?.value
+        let records = Array(try await model.historyStore.load().prefix(3).reversed())
+        try require(model.failedItems.isEmpty && records.map(\.input) == files && records.map(\.mode) == modes
+                    && records.map { $0.outputSize?.description } == ["96×64", "192×128", "192×128"]
+                    && model.queueStatusItem.item == nil, "同队列不同任务模式混用，\(model.failedItems)")
+        print("通过 视频混排 补帧/超分/超分并补帧，菜单栏 \(before)，暂停 1.2 秒计时冻结")
     }
 
     private static func testIntakeAndPresets(_ root: URL, mixed: URL, photos: [URL], video: URL,
@@ -218,10 +418,20 @@ enum QueueFixture {
         let raw = try String(contentsOf: url, encoding: .utf8)
         try require(!raw.contains("video.mp4") && !raw.contains("outputNaming") && !raw.contains(root.lastPathComponent),
                     "独立预设泄露私人路径")
+        let dialogs = QueueFixtureDialogs.shared
+        dialogs.picked = [url]
+        model.importPreset()
+        try require(Set(dialogs.presetTypes).isSuperset(of: ["jgvpreset", "json"]), "预设文件面板无法同时选取两种扩展名")
+        let original = try Data(contentsOf: model.presetStore.fileURL)
+        dialogs.conflictChoice = 0
         model.openExternalURLs([url])
+        try require((try? Data(contentsOf: model.presetStore.fileURL)) == original, "取消同名导入改写了库")
+        dialogs.conflictChoice = 1
+        dialogs.onConflict = { try? Data("替换后的无效文件".utf8).write(to: url) }
         model.openExternalURLs([url])
-        try require(QueueFixtureDialogs.shared.conflicts == 1 && model.presetStore.preset(named: "三倍照片（2）") != nil
-                    && model.presetStore.preset(named: preset.name)?.id != preset.id, "同名冲突没有安全保留两份")
+        dialogs.onConflict = nil
+        try require(dialogs.conflicts == 2 && model.presetStore.preset(named: "三倍照片（2）")?.options.scale == 3
+                    && model.presetStore.preset(named: preset.name)?.id != preset.id, "同名冲突没有保留最初确认的快照")
         let before = try Data(contentsOf: model.presetStore.fileURL)
         for invalid in [raw.replacingOccurrences(of: "\"schemaVersion\":1", with: "\"schemaVersion\":-1"),
                         raw.replacingOccurrences(of: "\"scale\":3", with: "\"scale\":3,\"scale\":3"),
@@ -248,23 +458,19 @@ enum QueueFixture {
             try store.save(session)
             let queue = RunningQueue(session: session, store: store)
             let observed = QueueObservation()
-            // Avoid boosting the utility task's priority by awaiting its value.
-            let report: BatchProcessingReport = try await withCheckedThrowingContinuation { continuation in
-                Task.detached(priority: policy.priority) {
-                    do {
-                        let report = try await MediaProcessor().processQueue(queue, mode: .imageUpscale, options: options,
-                            policy: policy, recoveryCheckpointHandler: { try queue.record($0) }) {
-                            observed.record($0, queue: queue, policy: policy)
-                        }
-                        continuation.resume(returning: report)
-                    } catch { continuation.resume(throwing: error) }
+            // Both modes are called from the same high-priority task. Only
+            // the production queue is responsible for lowering its priority.
+            let report = try await Task.detached(priority: .userInitiated) {
+                try await MediaProcessor().processQueue(queue, mode: .imageUpscale, options: options,
+                    policy: policy, recoveryCheckpointHandler: { try queue.record($0) }) {
+                    observed.record($0, queue: queue, policy: policy)
                 }
-            }
+            }.value
             try require(report.succeededCount == 3 && queue.session.remainingInputs.isEmpty && queue.activeInputs.isEmpty,
                         "调度队列失败，\(report.failures)")
             try observed.check(limit: normal ? 2 : 1, files: inputs)
             try require(try store.load()?.remainingInputs.isEmpty == true, "已完成任务未清理恢复状态")
-            print("通过 \(normal ? "标准" : "节能") 调度，最大同时认领 \(normal ? 2 : 1)，实际任务优先级 \(policy.priority)")
+            print("通过 \(normal ? "标准" : "节能") 调度，最大同时认领 \(normal ? 2 : 1)，完成任务优先级 \(policy.priority)\(normal ? "" : "，实测线程 QoS utility")")
         }
     }
 
@@ -276,9 +482,12 @@ enum QueueFixture {
         window.makeFirstResponder(field)
         let space = event(" ", 49, in: window)
         NSApp.sendEvent(space)
+        let picks = QueueFixtureDialogs.shared.pickCount
+        NSApp.sendEvent(event("o", 31, in: window, flags: .command))
         try await Task.sleep(for: .milliseconds(90))
         try require(!model.showsImageResults && (field.currentEditor()?.string ?? field.stringValue) == " ",
                     "空格被从文本编辑器截走")
+        try require(picks == QueueFixtureDialogs.shared.pickCount, "编辑文本时误开文件面板")
         field.removeFromSuperview()
         let other = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 260, height: 160),
                              styleMask: [.titled], backing: .buffered, defer: false)
@@ -326,7 +535,10 @@ enum QueueFixture {
                     && stored?.presetLocks[photos[4]]?.options == preset.options, "运行中编辑未进入恢复记录")
         window.orderOut(nil)
         try pressStatus("open", model: model)
-        try await wait("菜单栏打开主窗口") { window.isVisible }
+        try await wait("菜单栏打开主窗口") { window.isVisible && window.isKeyWindow }
+        try await Task.sleep(for: .milliseconds(300))
+        try require(model.processor.isPaused && model.runningQueue?.unstartedInputs == expected
+                    && model.completedOutputs.isEmpty, "打开窗口时暂停失效")
         try pressStatus("hide", model: model)
         try require(model.queueStatusItem.item == nil && !model.showsMenuBarProgress, "状态项未关闭")
         model.showsMenuBarProgress = true

@@ -28,7 +28,7 @@ def require(ok, message):
         raise RuntimeError(message)
 
 
-def run(args, root, env, name, timeout=60):
+def run(args, root, env, name, timeout=60, expected=0):
     log = root / (name + ".log")
     with log.open("wb") as output:
         process = subprocess.Popen(args, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
@@ -43,7 +43,7 @@ def run(args, root, env, name, timeout=60):
             process.wait()
             raise
     text = log.read_text(errors="replace")
-    require(code == 0, f"{name} 退出码 {code}\n{text[-7000:]}")
+    require(code == expected, f"{name} 退出码 {code}，预期 {expected}\n{text[-7000:]}")
     return text
 
 
@@ -125,14 +125,37 @@ def exercise(build, root):
     (ignored / "loop.mp4").write_bytes((mixed / "video.mp4").read_bytes())
     for name in ("broken", "reset"):
         (root / (name + ".png")).write_bytes(b"intentionally corrupt PNG")
+    # Terminate the first process at the exact durable commit. The normal
+    # history writer and queue cleanup never run in that process.
+    crash = root / "crash"
+    crash.mkdir()
+    crash_env = dict(env, JGV_UI_SMOKE_TEST_ROOT=str(crash), JGV_QUEUE_CASE="crash",
+                     HOME=str(crash), CFFIXED_USER_HOME=str(crash), TMPDIR=str(crash))
+    run([binary], crash, crash_env, "crash", 120, expected=83)
+    support = crash / "Library/Application Support/JiGuang Vision Mac"
+    journal = support / "recovery/pending-session.json.journal"
+    require(journal.is_file() and not (support / "history.json").exists(), "未在历史写入前退出")
+    commits = [item for item in map(json.loads, journal.read_text().splitlines()) if item["kind"] == "completed"]
+    require(len(commits) == 1 and commits[0]["history"]["options"]["scale"] == 3, "崩溃点没有保留实际配方")
+    result = run([binary], crash, dict(crash_env, JGV_QUEUE_CASE="resume"), "resume", 120)
+    require("QUEUE_RECOVERY_OK" in result and not journal.exists(), "重启没有接管未完成记录")
+    print(result.strip(), flush=True)
+    recovered = json.loads((support / "history.json").read_bytes())
+    require(len(recovered) == 3 and recovered[-1]["id"] == commits[0]["history"]["id"]
+            and len(list((crash / "out").glob("*.jpg"))) == 2
+            and len(list((crash / "out").glob("*.png"))) == 1, "重启后历史和成品重复或缺失")
+    extra = root / "extra"
+    extra.mkdir()
+    for index in range(3):
+        (extra / f"part{index}.mp4").write_bytes((mixed / "video.mp4").read_bytes())
     result = run([binary], root, env, "gui", 300)
     print(result.strip(), flush=True)
     require("QUEUE_PRODUCTIVITY_OK" in result, "原生验收未完成")
     history = root / "Library/Application Support/JiGuang Vision Mac/history.json"
     records = json.loads(history.read_bytes())
-    require(6 <= len(records) <= 50 and history.stat().st_mode & 0o777 == 0o600, "历史数量或权限错误")
+    require(len(records) == 15 and history.stat().st_mode & 0o777 == 0o600, "历史数量或权限错误")
     paths = set()
-    for index, entry in enumerate(records):
+    for index, entry in enumerate(records + recovered):
         path = Path(unquote(urlparse(entry["output"]).path))
         require(path.is_relative_to(root) and path.is_file() and path not in paths, f"成品缺失或重复 {path}")
         paths.add(path)
@@ -141,6 +164,12 @@ def exercise(build, root):
         dims = entry["outputSize"]
         require(size == f"{dims['width']}x{dims['height']}" and entry["elapsedSeconds"] > 0,
                 f"真实成品尺寸或耗时与历史不符 {path.name}")
+        if path.suffix == ".mp4":
+            rate = run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                        "stream=avg_frame_rate", "-of", "csv=p=0", path], root, env, f"rate-{index}").strip()
+            expected = "24/1" if entry["mode"] in ("videoInterpolate", "videoEnhance") else "12/1"
+            require(rate == expected, f"混合视频模式实际帧率 {rate}，预期 {expected}")
+            print(f"模式 {entry['mode']} {rate} fps")
         print(f"实测 {path.name} {size} {entry['elapsedSeconds']:.3f}s")
     cli_output = root / "cli-output"
     run([cli, "image", mixed / "a.png", "--preset", root / "portable.jgvpreset",
@@ -152,7 +181,7 @@ def exercise(build, root):
     require(size == "384x288", f"命令行预设尺寸错误 {size}")
     print("通过 CLI 复用 .jgvpreset，384x288 JPEG")
     require(not list(root.rglob(".jgv-*")), "验收留下了未清理的暂存文件")
-    print(f"队列生产力端到端验收通过，共核实 {len(records)} 个成品")
+    print(f"队列生产力端到端验收通过，共核实 {len(paths)} 个成品")
 
 
 def main():
