@@ -7,7 +7,7 @@
 - 视频补帧与慢动作（RIFE 或 macOS 系统引擎）
 - 先超分、再补帧
 
-应用使用原生 SwiftUI 界面，推理由 Real-ESRGAN ncnn Vulkan 和 RIFE ncnn Vulkan 完成本地执行，Apple Silicon 通过 Vulkan / MoltenVK 使用 Apple GPU；视频解码、硬件编码和音轨处理由 FFmpeg 完成。图片任务还提供独立的实验性 VOSR 0.5B 生成式重绘引擎，使用原生 Core ML/Metal 离线执行，不依赖 Python。应用从自托管更新源下载更新，通过 Ed25519 与 macOS 代码签名双重验证。
+应用使用原生 SwiftUI 界面：内置全部 9 个忠实超分模型采用原生 Core ML（FP16 `MLProgram`）进程内直跑 Apple Neural Engine 与 Metal GPU，不依赖 Python；用户自行导入的第三方 ncnn 模型和 RIFE 4.6 补帧通过 ncnn Vulkan / MoltenVK 执行，系统补帧调用 Apple VideoToolbox；视频解码、硬件编码和音轨处理由 FFmpeg 完成。图片任务还提供独立的实验性 VOSR 0.5B 生成式重绘引擎，使用原生 Core ML/Metal 离线执行。应用从自托管更新源下载更新，通过 Ed25519 与 macOS 代码签名双重验证。
 
 产品代码、界面与处理工作流独立维护；Real-ESRGAN、RIFE、VOSR、FFmpeg 等第三方组件按各自许可证使用，详见版权声明。
 
