@@ -107,7 +107,7 @@ class Feed(BaseHTTPRequestHandler):
             self.send_headers(416, 0)
             return
         first = root / ("dropped-" + mode)
-        drop = mode in ("lost", "reject", "ignored", "cancel-retry", "no-range") and not first.exists()
+        drop = mode in ("lost", "reject", "ignored", "cancel-retry", "no-range", "keyboard") and not first.exists()
         if drop:
             first.touch()
         self.send_headers(206 if offset else 200, LENGTH - offset, mode != "no-range", offset)
@@ -117,6 +117,10 @@ class Feed(BaseHTTPRequestHandler):
                 self.wfile.write(CHUNK[:LENGTH - position])
                 self.wfile.flush()
                 if drop and position + len(CHUNK) == LENGTH // 4:
+                    if mode == "keyboard":
+                        deadline = time.monotonic() + 12
+                        while not (root / "keyboard-drop").exists() and time.monotonic() < deadline:
+                            time.sleep(0.05)
                     self.connection.shutdown(socket.SHUT_RDWR)
                     return
                 if mode == "slow" and position + len(CHUNK) == LENGTH // 4:

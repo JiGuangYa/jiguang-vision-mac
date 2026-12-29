@@ -95,9 +95,25 @@ private func run() throws {
         guard result == .success || result == .cannotComplete else { throw Failure("点击 \(id) 失败：\(result)") }
     }
     func tap(_ id: String) throws { try press(control("update." + id), id) }
+    func focusTestApp() throws {
+        guard let app = NSRunningApplication(processIdentifier: pid), app.bundleIdentifier == args[2] else {
+            throw Failure("无法确认测试应用身份")
+        }
+        _ = app.activate(options: [])
+        _ = AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        try wait("测试应用前台可接收快捷键") {
+            attribute(root, kAXFrontmostAttribute) as? Bool == true
+        }
+    }
     func shortcut(_ key: CGKeyCode, flags: CGEventFlags = []) throws {
+        guard let window = panel() else { throw Failure("快捷键缺少测试更新窗口") }
+        _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        try wait("更新面板持有键盘焦点", timeout: 3) {
+            guard let focused = attribute(root, kAXFocusedWindowAttribute) else { return false }
+            return CFEqual(window, focused)
+        }
         guard let app = NSRunningApplication(processIdentifier: pid), app.bundleIdentifier == args[2],
-              let window = panel(), let focused = attribute(root, kAXFocusedWindowAttribute),
+              let focused = attribute(root, kAXFocusedWindowAttribute),
               CFEqual(window, focused),
               let down = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true),
               let up = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false) else {
@@ -229,12 +245,6 @@ private func run() throws {
     try wait("后台下载按钮保留横幅") { panel() == nil && control("update.viewProgress") != nil }
     try tap("viewProgress")
     try wait("从进度横幅再次打开") { control("update.cancel") != nil }
-    try shortcut(13, flags: .maskCommand)
-    try wait("⌘W 关闭仅转入后台") { panel() == nil && control("update.viewProgress") != nil }
-    try tap("viewProgress")
-    try wait("⌘W 后重开仍只有一次下载") {
-        control("update.cancel") != nil && events().filter { $0.contains("fixture.zip") }.count == 1
-    }
     try wait("停流后撤销陈旧读数") {
         guard let speed = control("update.speed") else { return false }
         return strings(speed).joined().contains("正在估算")
@@ -250,8 +260,8 @@ private func run() throws {
     try mode("cancel-retry")
     try tap("start")
     try wait("断网后显示自动重试倒计时") { control("update.retryStatus") != nil }
-    try shortcut(53)
-    try wait("Escape 取消倒计时也可重开") { panel() == nil && control("update.view") != nil }
+    try tap("cancel")
+    try wait("取消倒计时也可重开") { panel() == nil && control("update.view") != nil }
     try tap("view")
     try wait("第二次取消后重新下载入口") { control("update.start") != nil }
     try mode("lost")
@@ -301,6 +311,26 @@ private func run() throws {
     }
     try tap("close")
     try wait("关闭错误窗口后不遗留下载或重启横幅") { panel() == nil && control("update.banner") == nil }
+    // Opening a panel while the app is inactive intentionally only orders it
+    // front. Simulate a user returning to this app before testing its keys.
+    try focusTestApp()
+    try mode("keyboard")
+    try tap("check")
+    try wait("故障后手动重新打开") { control("update.start") != nil }
+    try tap("start")
+    try wait("键盘验收下载已进入在途状态") {
+        events().last == "keyboard /fixture.zip full" && control("update.cancel") != nil
+    }
+    try shortcut(13, flags: .maskCommand)
+    try wait("⌘W 关闭仅转入后台") { panel() == nil && control("update.viewProgress") != nil }
+    try tap("viewProgress")
+    try wait("⌘W 后重开仍只有一次下载") {
+        control("update.cancel") != nil && events().filter { $0 == "keyboard /fixture.zip full" }.count == 1
+    }
+    try Data().write(to: home.appendingPathComponent("keyboard-drop"))
+    try wait("键盘验收断流倒计时") { control("update.retryStatus") != nil }
+    try shortcut(53)
+    try wait("Escape 取消倒计时也可重开") { panel() == nil && control("update.view") != nil }
     guard let app = NSRunningApplication(processIdentifier: pid), app.bundleIdentifier == args[2],
           app.terminate() else { throw Failure("无法退出隔离测试应用") }
 }
