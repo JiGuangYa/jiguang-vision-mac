@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import JiGuangVisionCore
+import os
 
 extension SelfTest {
     static func runUpdateTests(into failures: inout [String]) {
@@ -10,6 +11,7 @@ extension SelfTest {
         runUpdateDownloadPolicyTests(into: &failures)
         runUpdateMeterTests(into: &failures)
         runUpdateRetryTests(into: &failures)
+        runUpdateResponseTests(into: &failures)
         do {
             let json = """
             {"version":"1.6.0","build":113,"minimumSystemVersion":"13.0",
@@ -66,6 +68,7 @@ extension SelfTest {
             let (newArchive, newManifest) = try fixture.makeUpdate(build: 114)
             let replacement = try fixture.stage(newArchive, newManifest)
             runUpdateGenerationTests(ready: staged, replacement: replacement, into: &failures)
+            try checkUnpackCancellation(fixture, ready: staged, into: &failures)
             check(staged.manifest == manifest && staged.bundleURL.lastPathComponent == "JiGuang Vision.app",
                   "更新暂存接受签名有效的新应用", into: &failures)
 
@@ -139,6 +142,48 @@ extension SelfTest {
         } catch {
             check(false, "自动更新自检夹具失败：\(error.localizedDescription)", into: &failures)
         }
+    }
+
+    private static func checkUnpackCancellation(
+        _ fixture: UpdateFixture, ready: StagedUpdate, into failures: inout [String]
+    ) throws {
+        let manager = FileManager.default
+        let source = fixture.root.appendingPathComponent("extract-source")
+        let target = fixture.root.appendingPathComponent("extract-staging")
+        let archive = fixture.root.appendingPathComponent("extract.zip")
+        try manager.createDirectory(at: source, withIntermediateDirectories: true)
+        // Multiple entries make the start of actual ditto extraction observable
+        // without a test-only delay or a substitute executable in the installer.
+        for index in 0..<1024 {
+            try Data([1]).write(to: source.appendingPathComponent("\(index)"))
+        }
+        try UpdateFixture.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", source.path, archive.path])
+        let manifest = try fixture.metadata(for: archive, build: 114)
+        let publicKey = fixture.key.publicKey.rawRepresentation.base64EncodedString()
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let done = DispatchSemaphore(value: 0)
+        let task = Task.detached {
+            defer { done.signal() }
+            do {
+                _ = try UpdateInstaller.stage(
+                    archive: archive, manifest: manifest, publicKey: publicKey, into: target,
+                    bundleIdentifier: UpdateFixture.bundleIdentifier, currentBuild: 112, requiredTeamIdentifier: nil
+                )
+            } catch is CancellationError {
+                cancelled.withLock { $0 = true }
+            } catch {}
+        }
+        let unpacked = target.appendingPathComponent(source.lastPathComponent)
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !manager.fileExists(atPath: unpacked.path), ContinuousClock.now < deadline {
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        let started = manager.fileExists(atPath: unpacked.path)
+        task.cancel()
+        let finished = done.wait(timeout: .now() + .seconds(3)) == .success
+        check(started && finished && cancelled.withLock { $0 } && !manager.fileExists(atPath: target.path)
+              && manager.fileExists(atPath: ready.bundleURL.path),
+              "签名通过后实际解压中取消，回收当前暂存目录且保留旧包", into: &failures)
     }
 
     private static func checkInstallTargets(

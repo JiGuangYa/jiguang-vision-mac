@@ -106,11 +106,8 @@ final class UpdateController: ObservableObject {
             defer { if !Task.isCancelled { manifestTask = nil } }
             do {
                 try Task.checkCancellation()
-                let request = URLRequest(url: feedURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
-                let (data, response) = try await session.data(for: request)
+                let manifest = try await Self.fetchManifest(at: feedURL, session: session)
                 try Task.checkCancellation()
-                try UpdateDownloadDelegate.checkStatus(of: response)
-                let manifest = try JSONDecoder().decode(UpdateManifest.self, from: data)
                 let decision = UpdatePromptDecision.decide(
                     manifest: manifest, currentBuild: currentBuild, readyBuild: readyUpdate?.manifest.build,
                     skippedBuild: skippedBuild, deferredBuild: state.deferredBuild, userInitiated: phase == .checking
@@ -130,6 +127,22 @@ final class UpdateController: ObservableObject {
                 phase = .failed(manifest: nil, message: Self.failureMessage(error))
             }
         }
+    }
+
+    nonisolated private static func fetchManifest(at url: URL, session: URLSession) async throws -> UpdateManifest {
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        let (bytes, response) = try await session.bytes(for: request)
+        defer { bytes.task.cancel() }
+        try UpdateDownloadDelegate.checkStatus(of: response)
+        let limit = UpdateManifest.maximumFeedBytes
+        guard response.expectedContentLength <= limit else { throw URLError(.badServerResponse) }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < limit else { throw URLError(.badServerResponse) }
+            if data.count.isMultiple(of: 4096) { try Task.checkCancellation() }
+            data.append(byte)
+        }
+        return try UpdateManifest.decodeFeed(data, relativeTo: url)
     }
 
     private func showWindow() {

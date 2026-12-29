@@ -8,6 +8,8 @@ final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate {
         var meter = UpdateDownloadMeter()
         var lastReport: ContinuousClock.Instant?
         var lastFraction: Double?
+        var byteAdjustment: Int64?
+        var rejection: URLError?
         var saved: Result<Void, Error>?
     }
 
@@ -34,16 +36,43 @@ final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate {
         didResumeAtOffset fileOffset: Int64, expectedTotalBytes: Int64
     ) {
         state.withLock { $0 = State() }
-        report(bytes: fileOffset, expected: expectedTotalBytes)
+        guard fileOffset >= 0, fileOffset <= manifestLength else { return }
+        report(bytes: fileOffset, expected: manifestLength)
     }
 
     func urlSession(
         _ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
         totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64
     ) {
-        // A 206 Content-Length can describe only the remaining range.
-        let partial = resuming && (downloadTask.response as? HTTPURLResponse)?.statusCode == 206
-        report(bytes: totalBytesWritten, expected: partial && manifestLength > 0 ? manifestLength : totalBytesExpectedToWrite)
+        do {
+            let adjustment: Int64
+            if let saved = state.withLock({ $0.byteAdjustment }) {
+                adjustment = saved
+            } else {
+                let offset = try archiveOffset(downloadTask)
+                // Some URLSession versions report only the new bytes for a
+                // partial response. Others already include the saved prefix.
+                adjustment = totalBytesWritten == bytesWritten ? offset : 0
+                state.withLock { $0.byteAdjustment = adjustment }
+            }
+            guard totalBytesWritten >= 0, totalBytesWritten <= manifestLength - adjustment else {
+                throw URLError(.badServerResponse)
+            }
+            report(bytes: totalBytesWritten + adjustment, expected: manifestLength)
+        } catch {
+            // Reject an error body or an unbounded stream before it can fill
+            // the cache. Preserve the response failure across task.cancel().
+            state.withLock { $0.rejection = URLError(.badServerResponse) }
+            downloadTask.cancel()
+        }
+    }
+
+    private func archiveOffset(_ task: URLSessionDownloadTask) throws -> Int64 {
+        guard let response = task.response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        return try UpdateDownloadPolicy.archiveOffset(
+            response: response, resuming: resuming, manifestLength: manifestLength,
+            requestedRange: task.currentRequest?.value(forHTTPHeaderField: "Range")
+        )
     }
 
     private func report(bytes: Int64, expected: Int64) {
@@ -66,14 +95,16 @@ final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate {
         // The session deletes this file when the delegate returns. Save it before
         // resuming the caller, which owns cleanup even for a late cancellation.
         let result = Result {
-            try Self.checkStatus(of: downloadTask.response, resuming: resuming)
+            _ = try archiveOffset(downloadTask)
             try FileManager.default.moveItem(at: location, to: destination)
         }
         state.withLock { $0.saved = result }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error {
+        if let rejection = state.withLock({ $0.rejection }) {
+            completion.resume(throwing: rejection)
+        } else if let error {
             completion.resume(throwing: error)
         } else {
             completion.resume(with: state.withLock { $0.saved } ?? .failure(URLError(.badServerResponse)))

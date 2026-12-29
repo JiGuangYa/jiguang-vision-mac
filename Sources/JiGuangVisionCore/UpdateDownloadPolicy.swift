@@ -7,9 +7,10 @@ public enum UpdateDownloadPolicy {
         after error: any Error, attempt: Int, resuming: Bool, status: Int?
     ) -> (delay: Duration, resumeData: Data?)? {
         guard let delay = retryDelay(afterAttempt: attempt) else { return nil }
-        if resuming, status == 416, (error as? URLError)?.code == .badServerResponse {
+        if resuming, status == 416, (error as? URLError)?.code == .badServerResponse || isRetryable(error) {
             return (delay, nil)
         }
+        if let status, !acceptsStatusCode(status, resuming: resuming) { return nil }
         guard isRetryable(error) else { return nil }
         let data = (error as? URLError)?.downloadTaskResumeData
         return (delay, data?.isEmpty == false ? data : nil)

@@ -222,10 +222,27 @@ public enum UpdateInstaller {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
+        let ended = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in ended.signal() }
+        try Task.checkCancellation()
         try process.run()
+        // A cancelled staging task must stop its own ditto before its
+        // directory can be cleaned up, even if the user already retried.
+        while ended.wait(timeout: .now() + .milliseconds(50)) == .timedOut {
+            guard Task.isCancelled else { continue }
+            if process.isRunning {
+                process.terminate()
+                if ended.wait(timeout: .now() + .milliseconds(400)) == .timedOut, process.isRunning {
+                    _ = Darwin.kill(process.processIdentifier, SIGKILL)
+                }
+            }
+            break
+        }
         process.waitUntilExit()
+        try Task.checkCancellation()
         guard process.terminationStatus == 0 else { throw UpdateError.invalidArchive }
     }
 

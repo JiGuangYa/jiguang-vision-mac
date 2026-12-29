@@ -4,7 +4,7 @@ import Foundation
 /// neither connection setup nor previously saved bytes inflate the estimate.
 package struct UpdateDownloadMeter: Sendable {
     private var baseline: (bytes: Int64, time: ContinuousClock.Instant)?
-    private var lastSample: ContinuousClock.Instant?
+    private var lastSample: (bytes: Int64, time: ContinuousClock.Instant)?
     private var rate: Double?
     static let staleInterval: Duration = .seconds(4)
 
@@ -14,9 +14,9 @@ package struct UpdateDownloadMeter: Sendable {
         bytes: Int64, expected: Int64, manifestLength: Int64, now: ContinuousClock.Instant
     ) -> UpdateDownloadProgress {
         let count = max(0, bytes)
-        defer { lastSample = now }
-        if let baseline, let lastSample, count >= baseline.bytes,
-           now >= lastSample, lastSample.duration(to: now) < Self.staleInterval {
+        defer { lastSample = (count, now) }
+        if let baseline, let lastSample, count >= lastSample.bytes,
+           now >= lastSample.time, lastSample.time.duration(to: now) < Self.staleInterval {
             let elapsed = baseline.time.duration(to: now)
             if elapsed >= .milliseconds(500) {
                 let instantaneous = Double(count - baseline.bytes) / (elapsed / .seconds(1))

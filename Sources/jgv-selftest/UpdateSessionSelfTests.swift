@@ -123,6 +123,16 @@ extension SelfTest {
         let tiny = slow.sample(bytes: 1, expected: 100, manifestLength: 0, now: start + .seconds(1))
         check(tiny.transferText(at: start + .seconds(1)) == "低于 0.01 MB/s · 预计还需 2 分钟",
               "慢速下载不显示零速", into: &failures)
+        _ = sample(1_000_000, 3605)
+        _ = sample(2_000_000, 3606)
+        _ = sample(2_400_000, 3606.2)
+        check(sample(2_100_000, 3606.3).remainingSeconds == nil
+              && sample(2_600_000, 3607.3).transferText(at: start + .seconds(3607.3)) == "0.50 MB/s · 预计还需 19 秒",
+              "两个采样周期之间的字节回退也使旧速度失效", into: &failures)
+        _ = sample(-1, 3607.4, total: .max)
+        let huge = sample(1, 3609.4, total: .max)
+        check(huge.remainingSeconds == nil && huge.transferText(at: start + .seconds(3609.4)) == "低于 0.01 MB/s",
+              "异常长度或极慢下载的预计时长溢出时只显示速度", into: &failures)
     }
 
     static func runUpdateRetryTests(into failures: inout [String]) {
@@ -139,6 +149,12 @@ extension SelfTest {
                   "网络中断只采用非空的系统续传数据", into: &failures)
         }
         let bad = URLError(.badServerResponse)
+        let partialError = URLError(.networkConnectionLost, userInfo: [NSURLSessionDownloadTaskResumeData: data])
+        let rejected = UpdateDownloadPolicy.retry(after: partialError, attempt: 2, resuming: true, status: 416)
+        check(rejected?.delay == .seconds(15) && rejected?.resumeData == nil
+              && UpdateDownloadPolicy.retry(after: partialError, attempt: 2, resuming: false, status: 206) == nil
+              && UpdateDownloadPolicy.retry(after: partialError, attempt: 2, resuming: true, status: 404) == nil,
+              "异常响应体断流也不使用错误页续传数据", into: &failures)
         let reset = UpdateDownloadPolicy.retry(after: bad, attempt: 2, resuming: true, status: 416)
         check(reset?.delay == .seconds(15) && reset?.resumeData == nil
               && UpdateDownloadPolicy.retry(after: bad, attempt: 2, resuming: false, status: 416) == nil
@@ -146,6 +162,41 @@ extension SelfTest {
               && UpdateDownloadPolicy.retry(after: bad, attempt: 4, resuming: true, status: 416) == nil
               && UpdateDownloadPolicy.retry(after: URLError(.cancelled), attempt: 2, resuming: true, status: 416) == nil,
               "续传区间失效仅在重试预算内从头下载，不接受错误响应或重试用户取消", into: &failures)
+    }
+
+    static func runUpdateResponseTests(into failures: inout [String]) {
+        let feed = UpdateConfiguration.feedURL
+        func validFeed(version: String = "1.12.1", length: Int64 = 100, archive: String = "app.zip",
+                       system: String = "13.0", notes: String? = nil) -> Bool {
+            let manifest = UpdateManifest(version: version, build: 251, minimumSystemVersion: system,
+                                          archive: archive, length: length, signature: "", notes: notes)
+            guard let data = try? JSONEncoder().encode(manifest) else { return false }
+            return (try? UpdateManifest.decodeFeed(data, relativeTo: feed)) == manifest
+        }
+        check(validFeed() && validFeed(system: "99.0") && !validFeed(version: " ")
+              && !validFeed(version: "1.13\n伪造行") && !validFeed(system: "13..0")
+              && !validFeed(length: 0) && !validFeed(length: .min)
+              && !validFeed(archive: "../app.zip") && !validFeed(archive: "sub\\app.zip")
+              && !validFeed(notes: String(repeating: "x", count: UpdateManifest.maximumFeedBytes)),
+              "清单拒绝越界、异常字段和跨目录归档，保留合法的不兼容系统提示判定", into: &failures)
+        func offset(_ status: Int, _ range: String?, _ requested: String? = nil, resuming: Bool = true) -> Int64? {
+            guard let response = HTTPURLResponse(
+                url: feed, statusCode: status, httpVersion: "HTTP/1.1",
+                headerFields: range.map { ["Content-Range": $0] }
+            ) else { return nil }
+            return try? UpdateDownloadPolicy.archiveOffset(
+                response: response, resuming: resuming, manifestLength: 100, requestedRange: requested
+            )
+        }
+        check(offset(200, nil) == 0 && offset(200, nil, "bytes=25-") == 0
+              && offset(206, "bytes 25-99/100", "bytes=25-") == 25
+              && offset(206, "bytes 25-99/*") == 25
+              && offset(200, "bytes 25-99/100") == nil && offset(206, "bytes 25-99/100", resuming: false) == nil,
+              "只有真实后缀响应可计入断点，忽略 Range 的完整 200 从零计速", into: &failures)
+        for range in [nil, "bytes 0-99/100", "bytes 25-98/100", "bytes 25-99/101", "bytes 26-99/100",
+                      "bytes 18446744073709551615-99/100", "bytes -1-99/100", "items 25-99/100"] {
+            check(offset(206, range, "bytes=25-") == nil, "拒绝异常续传区间 \(range ?? "缺失")", into: &failures)
+        }
     }
 
     static func runGUISmokeRoutingTests(in root: URL, into failures: inout [String]) {
