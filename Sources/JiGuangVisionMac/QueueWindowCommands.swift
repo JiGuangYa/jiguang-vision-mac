@@ -6,11 +6,11 @@ extension AppModel {
     // bypassing the local monitor. Do not commit a half-edited value or
     // start work behind another window or a sheet.
     func performQueueMenuCommand(_ action: () -> Void) {
-        if NSApp.currentEvent?.type == .keyDown {
-            guard let window = queueStatusItem.mainWindow, window.isKeyWindow,
-                  window.attachedSheet == nil, NSApp.modalWindow == nil,
-                  !QueueWindowCommands.Bridge.isEditingText(in: window) else { return }
-        }
+        // SwiftUI can dispatch the menu action on the next run-loop turn,
+        // when NSApp.currentEvent is already nil or unrelated to the key.
+        guard let window = queueStatusItem.mainWindow, window.isKeyWindow,
+              window.attachedSheet == nil, NSApp.modalWindow == nil,
+              !QueueWindowCommands.Bridge.isEditingText(in: window) else { return }
         action()
     }
 
