@@ -164,6 +164,12 @@ enum VideoWorkflow {
                         && model.completedOutputs.count == 3 && model.completionCounts.completed == 2
                         && model.failedItems.isEmpty && model.selectedFiles.isEmpty && model.processingSessionStore.load() == nil,
                         "运行中调整队列导致区间输出、历史或计数不一致")
+            await model.reviewTask?.value
+            guard let review = model.batchReview else { throw TestFailure("未生成多区间质检清单") }
+            let rows = review.rows.filter { $0.input == sample.standardizedFileURL.path }
+            try require(review.succeeded == 3 && rows.count == 2 && rows.compactMap { $0.videoRange?.range } == shortRanges
+                        && Set(review.rows.compactMap(\.output)) == Set(model.completedOutputs.map { $0.standardizedFileURL.path }),
+                        "多区间成品在质检清单里丢失或重复")
             print("实测主窗口 ⌥⌘N 新增标记、运行中追加/排序/移除/锁配方 · 2 个来源、3 个成品、3 条独立历史")
         case "samples":
             try await configure(model, input: sample, output: output, ranges: shortRanges)

@@ -65,17 +65,20 @@ extension AppModel {
         await historyRecoveryTask?.value
         let inputs = retry?.inputs ?? selectedFiles
         guard isReadyForProcessing, !inputs.isEmpty else { return false }
-        if !mode.expectsImages, let edit = pendingVideoRangeEdit, inputs.contains(edit.input),
+        let watched = currentWatchClaim
+        let selectedMode = watched?.configuration.preset.mode ?? mode
+        if watched == nil, !selectedMode.expectsImages, let edit = pendingVideoRangeEdit, inputs.contains(edit.input),
            edit.original == options.videoRanges(for: edit.input), !isTaskConfigurationFrozen {
             commitVideoRanges(edit.updated, for: edit.input)
         }
-        if !mode.expectsImages, let invalidVideoRangeInput, inputs.contains(invalidVideoRangeInput) {
+        if watched == nil, !selectedMode.expectsImages, let invalidVideoRangeInput, inputs.contains(invalidVideoRangeInput) {
             alertMessage = "请先修正处理范围，或清除无效的区间标记。"
             return false
         }
-        let selectedMode = mode
-        var taskOptions = queueOptionsWithRoots
-        for (input, ranges) in reviewRanges { taskOptions.setVideoRanges(ranges, for: input) }
+        var taskOptions = watched?.configuration.options ?? queueOptionsWithRoots
+        if watched == nil {
+            for (input, ranges) in reviewRanges { taskOptions.setVideoRanges(ranges, for: input) }
+        }
         let recipe = taskOptions
         let locks = queuePresetLocks.keeping(inputs)
         var executionOptions = recipe
@@ -86,6 +89,10 @@ extension AppModel {
                                                        options: executionOptions,
                                                        revision: restoredSessionPendingTakeover?.queueRevision ?? 0)
         } catch {
+            if watchFolder.run != nil {
+                finishWatchFolderRun(startIssue: error.localizedDescription)
+                return false
+            }
             alertMessage = "无法开始处理，\(error.localizedDescription)"
             return false
         }
@@ -121,7 +128,8 @@ extension AppModel {
                 defer { isCleaningRecoveryArtifacts = false }
                 await stopVideoRecoveryCheck()
                 let cleanupFailures = try await recoveryStoreWork {
-                    try $0.prepareSessionForResume(resumedSession, preserveVideoCheckpoints: !selectedMode.expectsImages)
+                    try watched?.verifyForProcessing()
+                    return try $0.prepareSessionForResume(resumedSession, preserveVideoCheckpoints: !selectedMode.expectsImages)
                 }
                 guard cleanupFailures.isEmpty else {
                     reportRecoveryWorkDirectoryCleanupFailure(
@@ -144,7 +152,7 @@ extension AppModel {
             : completedOutputs
         let retryContext = resumedSession?.retryPlan ?? retry
         activeProcessingSession = PendingProcessingSession(
-            identifier: resumedSession?.identifier ?? UUID(),
+            identifier: resumedSession?.identifier ?? watched?.identifier ?? UUID(),
             startedAt: resumedSession?.startedAt ?? Date(),
             mode: selectedMode,
             options: recipe,
@@ -187,7 +195,7 @@ extension AppModel {
         recoveryRecordCleanupWarning = nil
         let history = QueueHistoryWriter(store: historyStore, ffprobe: toolStatus.ffprobe)
         let queue = RunningQueue(session: activeProcessingSession!, store: processingSessionStore,
-                                 onCommit: { history.submit($0) })
+                                 onCommit: watchFolder.commitHandler(history, session: activeProcessingSession!))
         activeQueuePolicy = energySaving ? .energySaving : .standard
         runningQueue = queue
         startedInputs = []
@@ -229,6 +237,7 @@ extension AppModel {
                 }
             }
             do {
+                if let watched { try await Task.detached(priority: .utility) { try watched.verifyForProcessing() }.value }
                 let sourceSizes = selectedMode.expectsImages
                     ? try await WorkspaceImageMetadata.shared.sourceSizes(for: inputs) : [:]
                 let report = try await processor.processQueue(
@@ -238,6 +247,7 @@ extension AppModel {
                     policy: activeQueuePolicy,
                     preflight: preflight,
                     encoderFallbackHandler: { [weak self] request in
+                        guard watched == nil || resumedSession != nil else { return false }
                         guard let self else { return false }
                         return await self.confirmSoftwareEncoderFallback(request)
                     },
@@ -295,7 +305,7 @@ extension AppModel {
                         }
                     }.value
                     self.imageResults.append(contentsOf: results)
-                    if report.failures.isEmpty, !results.isEmpty, !hasDeferredInputs {
+                    if report.failures.isEmpty, !results.isEmpty, !hasDeferredInputs, watched == nil {
                         self.selectedImageResultID = results.first?.id
                         self.showsImageResults = true
                     } else if self.selectedImageResultID == nil {
@@ -422,6 +432,7 @@ extension AppModel {
             self.startedInputs = []
             self.activeVideoSegmentSummary = nil
             self.endProcessingActivity()
+            self.finishWatchFolderRun()
             // The choice belongs to this batch, however it ended.
             let completionAction = self.completionAction
             self.completionAction = .none

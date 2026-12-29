@@ -10,7 +10,9 @@ extension AppModel {
 
     func queuePreflightIssue(inputs: [URL], locks: QueuePresetLocks? = nil) -> String? {
         do {
-            let recipes = try (locks ?? queuePresetLocks).recipes(for: inputs, mode: mode, options: options)
+            let watched = currentWatchClaim?.configuration
+            let recipes = try (locks ?? queuePresetLocks).recipes(for: inputs, mode: watched?.preset.mode ?? mode,
+                                                                 options: watched?.options ?? options)
             for recipe in recipes where !toolStatus.isReady(for: recipe.mode, options: recipe.options) {
                 return toolStatus.missingSummary(for: recipe.mode, options: recipe.options)
             }
@@ -92,7 +94,7 @@ extension AppModel {
 
     func removeQueueItems(_ items: [URL]) {
         let chosen = Set(items).intersection(selectedFiles)
-        guard !chosen.isEmpty, !isWaitingForTermination, !isGeneratingPreview, !isEditingImageProtection,
+        guard !chosen.isEmpty, allowManualQueueChanges(), !isWaitingForTermination, !isGeneratingPreview, !isEditingImageProtection,
               !isCleaningRecoveryArtifacts, processingTask?.isCancelled != true else { return }
         if isProcessing {
             guard let runningQueue else { return }

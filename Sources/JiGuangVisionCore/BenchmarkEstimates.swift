@@ -36,7 +36,7 @@ extension VideoUpscaleEstimate {
 extension EngineBenchmarkReport {
     /// Re-evaluate examples from the loaded table using the same lookup and
     /// estimates as the inspector. These examples are never persisted.
-    package func displayJSON() throws -> Data {
+    package func exampleEstimates() -> [String: Double] {
         let calibration = AIUpscaleCalibrationStore(defaults: nil)
         calibration.apply(self)
         let options = ProcessingOptions(scale: 2, model: .photoFast)
@@ -58,8 +58,12 @@ extension EngineBenchmarkReport {
                 for: video, mode: .videoInterpolate, options: recipe, report: calibration.benchmarkReport
             )
         }
+        return examples
+    }
+
+    package func displayJSON() throws -> Data {
         var object = try JSONSerialization.jsonObject(with: json()) as? [String: Any] ?? [:]
-        object["estimatesSeconds"] = examples
+        object["estimatesSeconds"] = exampleEstimates()
         object["calibrationSaved"] = canSave
         return try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
     }

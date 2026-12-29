@@ -100,6 +100,7 @@ final class JiGuangApplicationDelegate: NSResponder, NSApplicationDelegate, NSUs
             updateController?.readyUpdate == nil && updateController?.isActivelyUpdating == false
         }
         updateController.start(model: model)
+        model.watchFolder.connect(to: model)
         guard !pendingURLs.isEmpty else { return }
         let urls = pendingURLs
         pendingURLs.removeAll()
@@ -250,6 +251,7 @@ final class JiGuangApplicationDelegate: NSResponder, NSApplicationDelegate, NSUs
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        model?.watchFolder.stop()
         model?.flushPendingSettingsSave()
         updateController?.installReadyUpdateOnQuit()
         instanceLease.release()

@@ -6,10 +6,16 @@ struct JiGuangVisionCLI {
     private static let imageMetadataError = CLIError("对比和检查命令不支持 --strip-metadata，该选项用于图片和视频任务")
 
     static func main() async {
-        let work = Task { try await run() }
-        let interruption = CLIInterruption(cancelling: work)
+        let parsed = NDJSONArguments(Array(CommandLine.arguments.dropFirst()))
+        let json = parsed.enabled ? NDJSONStream(command: parsed.arguments.first ?? "help") : nil
+        let work = Task { try await run(parsed.arguments, json: json) }
+        let interruption = CLIInterruption(cancelling: work, json: json)
+        json?.cancelOnWriteFailure { work.cancel() }
+        defer { withExtendedLifetime(interruption) {} }
         do {
             try await work.value
+            json?.finish()
+            if json?.writeFailed == true { exit(1) }
         } catch where interruption.wasRequested && !(error is GenerativeModelInstallError) {
             // Cancellation stops the external tool; the pipeline's own cleanup
             // removes its staging directories while the error unwinds. A tool
@@ -18,31 +24,44 @@ struct JiGuangVisionCLI {
             // installer ignores cancellation once its commit has begun; its
             // own errors then describe the real model state (for example a
             // rollback that did not finish) and are printed as they are.
-            let keepsSegments = ProcessInfo.processInfo.arguments.contains("--resume")
-            let message = keepsSegments
+            let message = parsed.keepsSegments
                 ? "已取消：外部工具已停止，已完成的视频分段已保留，下次带 --resume 可接着做。\n"
                 : "已取消：外部工具已停止，未完成的临时文件已清理。\n"
-            FileHandle.standardError.write(Data(message.utf8))
+            if let json { json.finish(exitCode: 130, code: "cancelled", message: String(message.dropLast())) }
+            else { FileHandle.standardError.write(Data(message.utf8)) }
             exit(130)
         } catch let error as CLIError {
-            FileHandle.standardError.write(Data(("错误：\(error.localizedDescription)\n").utf8))
+            if let json { json.finish(exitCode: error.exitCode, code: error.code, message: error.localizedDescription) }
+            else { FileHandle.standardError.write(Data(("错误：\(error.localizedDescription)\n").utf8)) }
             exit(error.exitCode)
         } catch {
-            FileHandle.standardError.write(Data(("错误：\(error.localizedDescription)\n").utf8))
+            if let json { json.finish(exitCode: 1, code: "command_failed", message: error.localizedDescription) }
+            else { FileHandle.standardError.write(Data(("错误：\(error.localizedDescription)\n").utf8)) }
             exit(1)
         }
     }
 
-    private static func run() async throws {
-        var arguments = Array(ProcessInfo.processInfo.arguments.dropFirst())
+    private static func run(_ tokens: [String], json: NDJSONStream?) async throws {
+        var arguments = tokens
         guard let command = arguments.first else {
-            printUsage()
+            printUsage(json)
             return
         }
         arguments.removeFirst()
 
+        if json != nil {
+            switch command {
+            case "check", "version", "--version", "-V", "presets", "help", "--help", "-h":
+                guard arguments.isEmpty else { throw CLIError("\(command) 不接受其他参数") }
+            case "probe":
+                guard arguments.count == 1 else { throw CLIError("probe 需要一个输入文件") }
+            default: break
+            }
+        }
+
         switch command {
         case "version", "--version", "-V":
+            if let json { return json.result(["version": versionString()]) }
             print("JiGuang Vision \(versionString())")
 
         case "install-generative-models":
@@ -52,7 +71,14 @@ struct JiGuangVisionCLI {
             let result = try await GenerativeModelInstaller().install(
                 from: URL(fileURLWithPath: arguments[0])
             ) { update in
+                if let json { return json.progress(.init(fraction: update.fraction, stage: update.stage, detail: update.detail)) }
                 print("[\(Int((update.fraction * 100).rounded()))%] \(update.stage) \(update.detail)")
+            }
+            if let json {
+                json.result(["alreadyInstalled": result.wasAlreadyInstalled, "backup": result.backupURL?.path],
+                            input: URL(fileURLWithPath: arguments[0]), output: result.installedURL)
+                if let warning = result.warning { json.warning(warning) }
+                return
             }
             if result.wasAlreadyInstalled {
                 print("模型已完整安装：\(result.installedURL.path)")
@@ -71,7 +97,9 @@ struct JiGuangVisionCLI {
             switch subcommand {
             case "list":
                 guard arguments.isEmpty else { throw CLIError("models list 不接受参数") }
-                for record in try store.list() {
+                let records = try store.list()
+                if let json { return json.result(["models": records]) }
+                for record in records {
                     print("\(record.name)\t\(record.nativeScale)x\t\(record.totalBytes) bytes\t\(record.importedAt.ISO8601Format())\tSHA-256 param=\(record.paramSHA256) bin=\(record.binSHA256)")
                 }
             case "import":
@@ -82,12 +110,15 @@ struct JiGuangVisionCLI {
                 }
                 guard !paths.isEmpty else { throw CLIError("models import 需要 .param、.bin 或模型文件夹") }
                 let records = try await store.importModels(from: paths, replace: replace) { update in
+                    if let json { return json.progress(.init(fraction: update.fraction, stage: "导入模型", detail: update.detail)) }
                     print("[\(Int((update.fraction * 100).rounded()))%] \(update.detail)")
                 }
+                if let json { return json.result(["imported": records]) }
                 for record in records { print("已导入：\(record.name)（\(record.nativeScale)×）") }
             case "remove":
                 guard arguments.count == 1 else { throw CLIError("models remove 需要一个模型名称") }
                 try store.remove(named: arguments[0])
+                if let json { return json.result(["removed": arguments[0]]) }
                 print("已删除：\(arguments[0])")
             default:
                 throw CLIError("未知 models 子命令：\(subcommand)")
@@ -96,6 +127,13 @@ struct JiGuangVisionCLI {
         case "presets":
             let store = ProcessingPresetStore()
             let report = store.loadReport()
+            if let json {
+                if let issue = report.issue { json.warning(issue) }
+                struct Entry: Encodable { let name: String, mode: String, builtIn: Bool }
+                return json.result(["presets": report.presets.map {
+                    Entry(name: $0.name, mode: $0.mode.rawValue, builtIn: store.isBuiltIn($0))
+                }])
+            }
             if let issue = report.issue {
                 FileHandle.standardError.write(Data(("警告：\(issue)\n").utf8))
             }
@@ -106,7 +144,8 @@ struct JiGuangVisionCLI {
 
         case "benchmark":
             if arguments == ["--help"] || arguments == ["-h"] {
-                print("jgv-cli benchmark [--json] [--show]  实测 Core ML、RIFE 与系统补帧并刷新本机校准；--show 仅读取上次报告和样例估时。")
+                let usage = "jgv-cli benchmark [--json] [--show]  实测 Core ML、RIFE 与系统补帧并刷新本机校准。--show 仅读取上次报告和样例估时。"
+                if let json { json.result(["help": usage]) } else { print(usage) }
                 return
             }
             guard arguments.allSatisfy({ ["--show", "--json"].contains($0) }),
@@ -119,14 +158,32 @@ struct JiGuangVisionCLI {
                 report = stored
             } else {
                 report = try await EngineBenchmark.run(tools: ToolLocator.discover()) { stage in
+                    if let json { return json.progress(.init(fraction: 0, stage: "正在测速", detail: stage)) }
                     FileHandle.standardError.write(Data("正在测速：\(stage)\n".utf8))
                 }
             }
-            FileHandle.standardOutput.write(try report.displayJSON() + Data([10]))
+            if let json {
+                json.result(["report": report, "estimatesSeconds": report.exampleEstimates(), "calibrationSaved": report.canSave])
+            } else {
+                FileHandle.standardOutput.write(try report.displayJSON() + Data([10]))
+            }
             guard report.canSave else { throw CLIError("基准未全部通过，请检查本机引擎。原有校准未被覆盖。") }
 
         case "check":
             let status = ToolLocator.discover()
+            if let json {
+                json.result([
+                    "ffmpeg": status.ffmpeg?.path, "ffprobe": status.ffprobe?.path,
+                    "coreMLReady": status.coreMLUpscaleReady, "coreMLModels": status.coreMLUpscaleModels?.path,
+                    "realESRGAN": status.realESRGAN?.path, "realESRGANModels": status.realESRGANModels?.path,
+                    "rife": status.rife?.path, "rifeModel": status.rifeModel?.path,
+                    "systemInterpolation": SystemInterpolationEngineAvailability.isSupported,
+                    "generativeModels": status.generativeModels?.path, "imageReady": status.imageReady,
+                    "interpolationReady": status.interpolationReady
+                ])
+                if !status.imageReady || !status.interpolationReady { throw ProcessorError.missingTools(status.missingSummary) }
+                return
+            }
             print("FFmpeg: \(status.ffmpeg?.path ?? "缺少")")
             print("FFprobe: \(status.ffprobe?.path ?? "缺少")")
             print("Core ML 超分: \(status.coreMLUpscaleReady ? status.coreMLUpscaleModels?.path ?? "已就绪" : "未启用或缺少模型")")
@@ -142,6 +199,14 @@ struct JiGuangVisionCLI {
             guard let path = arguments.first else { throw CLIError("probe 需要输入文件") }
             let input = URL(fileURLWithPath: path)
             let probe = try await MediaProcessor().probe(input)
+            if let json {
+                let conversions = try await MediaProcessor().videoInputConversions(for: input, handling: VideoInputHandling())
+                return json.result([
+                    "width": probe.width, "height": probe.height, "fps": probe.fps, "duration": probe.duration,
+                    "frameCount": probe.frameCount, "frameCountIsReported": probe.frameCountIsReported,
+                    "audioStreamCount": probe.audioStreamCount, "conversions": conversions
+                ], input: input)
+            }
             print(String(format: "%dx%d | %.6f fps | %.3f s | %d 帧 | %d 条音轨",
                          probe.width, probe.height, probe.fps, probe.duration, probe.frameCount, probe.audioStreamCount))
             for conversion in try await MediaProcessor().videoInputConversions(for: input, handling: VideoInputHandling()) {
@@ -169,12 +234,20 @@ struct JiGuangVisionCLI {
             ) else {
                 throw CLIError("无法分析输入素材")
             }
+            try Task.checkCancellation()
+            if let json {
+                return json.result([
+                    "family": recommendation.family.rawValue, "confidence": recommendation.confidence,
+                    "model": recommendation.recommendedModel.rawValue, "reason": recommendation.reason,
+                    "inputs": urls.map(\.path), "analyzedCount": recommendation.analyzedCount
+                ])
+            }
             print("素材类型：\(recommendation.family.title)（\(recommendation.confidenceTitle)）")
             print("推荐模型：\(recommendation.recommendedModel.rawValue) · \(recommendation.recommendedModel.title)")
             print("判断依据：\(recommendation.reason)")
 
         case "compare":
-            try await compare(arguments)
+            try await compare(arguments, json: json)
 
         case "compare-engines":
             guard let path = arguments.first else { throw CLIError("compare-engines 需要一个输入图片") }
@@ -214,7 +287,15 @@ struct JiGuangVisionCLI {
                 processor: MediaProcessor(),
                 parentDirectory: outputParent
             ) { detail in
+                if let json { return json.progress(.init(fraction: 0, stage: "双引擎对比", detail: detail, input: input)) }
                 print("[双引擎对比] \(detail)")
+            }
+            if let json {
+                return json.result([
+                    "crop": comparison.cropKind, "original": comparison.originalURL.path,
+                    "faithful": comparison.faithfulURL.path, "generative": comparison.generativeURL.path,
+                    "faithfulModel": comparison.faithfulModel.rawValue, "seed": comparison.seed
+                ], input: input, output: comparison.workingDirectory)
             }
             print("裁切区域：\(comparison.cropKind)")
             print("原始局部：\(comparison.originalURL.path)")
@@ -249,6 +330,10 @@ struct JiGuangVisionCLI {
                 expectedFPS: expectedFPS,
                 expectedFrameCount: expectedFrames
             )
+            if let json {
+                return json.result(["passed": true, "scale": expectedScale, "expectedFPS": expectedFPS,
+                                    "expectedFrames": expectedFrames], input: input, output: output)
+            }
             print("视频审计通过：尺寸、帧率、帧数、时长、音轨、音画同步、黑帧与冻结均正常")
 
         case "audit-image":
@@ -282,6 +367,15 @@ struct JiGuangVisionCLI {
                 )
             }
             let metrics = try ImageQualityAuditor.audit(input: input, output: output, profile: profile)
+            if let json {
+                return json.result([
+                    "passed": true, "width": outputSize.width, "height": outputSize.height, "profile": profile.rawValue,
+                    "lumaCorrelation": metrics.lumaCorrelation, "gradientCorrelation": metrics.gradientCorrelation,
+                    "rgbMeanAbsoluteError": metrics.rgbMeanAbsoluteError,
+                    "inputHalfPeriodicity": metrics.inputHalfPeriodicity, "outputHalfPeriodicity": metrics.outputHalfPeriodicity,
+                    "inputVisibleFraction": metrics.inputVisibleFraction, "outputVisibleFraction": metrics.outputVisibleFraction
+                ], input: input, output: output)
+            }
             print("图片质量审计通过：\(outputSize.width)x\(outputSize.height) · \(profile.rawValue)")
             print(metrics.summary)
 
@@ -313,11 +407,14 @@ struct JiGuangVisionCLI {
             }
             if !roots.isEmpty { batchOptions.outputNaming.folderRoots = roots }
             guard !inputs.isEmpty else { throw CLIError("batch-image 没有找到支持的图片") }
+            json?.beginProcessing(inputs)
+            if json?.writeFailed == true { throw CancellationError() }
             let report = try await MediaProcessor().processBatch(
                 inputs: inputs,
                 mode: .imageUpscale,
                 options: batchOptions
             ) { update in
+                if let json { return json.progress(update) }
                 let percent = Int((update.fraction * 100).rounded())
                 switch update.kind {
                 case .failedFile:
@@ -326,13 +423,15 @@ struct JiGuangVisionCLI {
                     print("[\(percent)%] \(update.stage) \(update.detail)")
                 }
             }
-            report.outputs.forEach { print("输出：\($0.path)") }
-            report.failures.forEach { print("失败：\($0.input.path)\n  \($0.message)") }
-            print("批量汇总：尝试 \(report.attemptedCount)，成功 \(report.succeededCount)，失败 \(report.failedCount)")
+            if json == nil {
+                report.outputs.forEach { print("输出：\($0.path)") }
+                report.failures.forEach { print("失败：\($0.input.path)\n  \($0.message)") }
+                print("批量汇总：尝试 \(report.attemptedCount)，成功 \(report.succeededCount)，失败 \(report.failedCount)")
+            }
             if !report.failures.isEmpty {
                 throw CLIError(
                     "批量任务含 \(report.failedCount) 个失败项；其他 \(report.succeededCount) 个已继续处理",
-                    exitCode: report.outputs.isEmpty ? 1 : 2
+                    exitCode: report.outputs.isEmpty ? 1 : 2, code: "batch_failed"
                 )
             }
 
@@ -347,18 +446,22 @@ struct JiGuangVisionCLI {
             default: mode = .videoEnhance
             }
             let options = try parseOptions(arguments, mode: mode, input: URL(fileURLWithPath: path))
+            let input = URL(fileURLWithPath: path)
+            json?.beginProcessing([input], ranges: mode.expectsImages ? [] : options.videoRanges(for: input))
+            if json?.writeFailed == true { throw CancellationError() }
             let outputs = try await MediaProcessor().process(
-                inputs: [URL(fileURLWithPath: path)],
+                inputs: [input],
                 mode: mode,
                 options: options
             ) { update in
+                if let json { return json.progress(update) }
                 let percent = Int((update.fraction * 100).rounded())
                 print("[\(percent)%] \(update.stage) \(update.detail)")
             }
-            outputs.forEach { print("输出：\($0.path)") }
+            if json == nil { outputs.forEach { print("输出：\($0.path)") } }
 
         case "help", "--help", "-h":
-            printUsage()
+            printUsage(json)
         default:
             throw CLIError("未知命令：\(command)")
         }
@@ -378,7 +481,7 @@ struct JiGuangVisionCLI {
         return value
     }
 
-    private static func compare(_ arguments: [String]) async throws {
+    private static func compare(_ arguments: [String], json: NDJSONStream?) async throws {
         guard let path = arguments.first, !path.hasPrefix("--") else { throw CLIError("compare 需要一张图片或一段视频") }
         let input = URL(fileURLWithPath: path)
         let video = SupportedMedia.accepts(input, for: .videoUpscale)
@@ -422,14 +525,28 @@ struct JiGuangVisionCLI {
             default: throw CLIError("compare 未知选项：\(flag)")
             }
         }
+        let stage = video ? "视频局部对比" : "局部对比"
+        let notify: @Sendable (String) -> Void = { detail in
+            if let json { json.progress(.init(fraction: 0, stage: stage, detail: detail, input: input)) }
+            else { print("[\(stage)] \(detail)") }
+        }
         let comparison: PreviewComparison
         if video {
             comparison = try await PreviewComparisonGenerator.generateVideo(input: input, request: request,
-                processor: MediaProcessor(), parentDirectory: parent) { print("[视频局部对比] \($0)") }
+                processor: MediaProcessor(), parentDirectory: parent, progress: notify)
         } else {
             let recommendation = await VisualContentAnalyzer.analyze(urls: [input], expectsImages: true, sampleLimit: 1)
             comparison = try await PreviewComparisonGenerator.generate(input: input, family: recommendation?.family ?? .photo,
-                processor: MediaProcessor(), parentDirectory: parent) { print("[局部对比] \($0)") }
+                processor: MediaProcessor(), parentDirectory: parent, progress: notify)
+        }
+        if let json {
+            var fields: [String: any Encodable] = [
+                "crop": comparison.cropKind, "original": comparison.originalURL.path,
+                "left": comparison.leftURL.path, "right": comparison.rightURL.path,
+                "leftModel": comparison.leftModel.rawValue, "rightModel": comparison.rightModel.rawValue
+            ]
+            if let video = comparison.video { fields["at"] = video.seconds }
+            return json.result(fields, input: input, output: comparison.workingDirectory)
         }
         print("裁切区域：\(comparison.cropKind)")
         print("原始局部：\(comparison.originalURL.path)")
@@ -440,7 +557,7 @@ struct JiGuangVisionCLI {
     private static func parseOptions(_ arguments: [String], mode: TaskMode, input: URL?) throws -> ProcessingOptions {
         var optionArguments = arguments
         var options = ProcessingOptions()
-        if let presetIndex = optionArguments.firstIndex(of: "--preset") {
+        if let presetIndex = NDJSONArguments.optionIndex("--preset", in: optionArguments) {
             guard presetIndex + 1 < optionArguments.count else { throw CLIError("--preset 缺少名称或文件") }
             let reference = optionArguments[presetIndex + 1]
             let preset: ProcessingPreset
@@ -451,7 +568,7 @@ struct JiGuangVisionCLI {
             optionArguments.removeSubrange(presetIndex...presetIndex + 1)
         }
         // Resolve custom model before --scale so 1× remains order-independent.
-        if let modelIndex = optionArguments.firstIndex(of: "--model"), modelIndex + 1 < optionArguments.count {
+        if let modelIndex = NDJSONArguments.optionIndex("--model", in: optionArguments), modelIndex + 1 < optionArguments.count {
             let modelValue = optionArguments[modelIndex + 1]
             if modelValue.hasPrefix("custom:") {
                 let name = String(modelValue.dropFirst("custom:".count))
@@ -504,8 +621,8 @@ struct JiGuangVisionCLI {
                 continue
             }
             if flag == "--name-template" {
-                guard index + 1 < arguments.count else { throw CLIError("--name-template 缺少值") }
-                options.outputNaming.nameTemplate = arguments[index + 1]
+                guard index + 1 < optionArguments.count else { throw CLIError("--name-template 缺少值") }
+                options.outputNaming.nameTemplate = optionArguments[index + 1]
                 index += 2
                 continue
             }
@@ -770,9 +887,17 @@ struct JiGuangVisionCLI {
         return options
     }
 
-    private static func printUsage() {
-        print("""
+    private static func printUsage(_ json: NDJSONStream?) {
+        let usage = """
         JiGuang Vision 命令行工具
+
+          jgv-cli [--json] 命令 …（也可将 --json 放在命令选项中）
+          --json 以 NDJSON 逐行输出，包含 schema、sequence、command 和 event。
+          处理事件包括 start、progress、result（input、output 或失败信息）和 summary。
+          警告、错误和取消（cancelling、cancelled）也写入标准输出。退出码：成功 0，失败 1，部分失败 2，取消 130。
+          示例：jgv-cli batch-image 照片 -- --json --scale 2
+          如果输入名为 --json，请写作 ./--json，或将输出标记放在命令前。
+          --output、--name-template、--preset 后的 --json 会保留为参数值。
 
           jgv-cli version
           jgv-cli benchmark [--json] [--show]（实测超分与补帧，输出 JSON 并刷新本机耗时校准。--show 仅读取上次报告和样例估时）
@@ -835,7 +960,8 @@ struct JiGuangVisionCLI {
           --strip-metadata（图片或视频：不保留拍摄/媒体元数据）
           --keep-location（图片：在保留拍摄信息时包含 GPS 与城市国家字段）
           --color-space source|srgb（图片：跟随原图或兼容 sRGB）
-        """)
+        """
+        if let json { json.result(["usage": usage]) } else { print(usage) }
     }
 
     private static func versionString() -> String {
@@ -863,9 +989,11 @@ struct JiGuangVisionCLI {
 private struct CLIError: LocalizedError {
     let message: String
     let exitCode: Int32
-    init(_ message: String, exitCode: Int32 = 1) {
+    let code: String
+    init(_ message: String, exitCode: Int32 = 1, code: String = "invalid_arguments") {
         self.message = message
         self.exitCode = exitCode
+        self.code = code
     }
     var errorDescription: String? { message }
 }
@@ -878,14 +1006,18 @@ private final class CLIInterruption: @unchecked Sendable {
     private var requested = false
     private var sources: [DispatchSourceSignal] = []
 
-    init(cancelling work: Task<Void, Error>) {
+    init(cancelling work: Task<Void, Error>, json: NDJSONStream?) {
         for signalNumber in [SIGINT, SIGTERM] {
             signal(signalNumber, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: .global(qos: .userInitiated))
             source.setEventHandler { [weak self] in
                 guard let self else { return }
                 if self.markRequested() {
-                    FileHandle.standardError.write(Data("\n正在取消并清理临时文件…（再按一次 Ctrl-C 立即退出）\n".utf8))
+                    if let json {
+                        json.cancelling()
+                    } else {
+                        FileHandle.standardError.write(Data("\n正在取消并清理临时文件…（再按一次 Ctrl-C 立即退出）\n".utf8))
+                    }
                     work.cancel()
                 } else {
                     exit(130)

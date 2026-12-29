@@ -103,10 +103,20 @@ def test(root, cli):
             "图片和视频估时未使用实际吞吐")
     saved, = root.rglob("benchmark-v1.json")
     data = saved.read_bytes()
-    require(json.loads(run(["benchmark", "--show", "--json"])[0]) == report, "新进程无法读取相同校准")
+    require(json.loads(run(["benchmark", "--show"])[0]) == report, "新进程无法读取相同校准")
+    shown, errors = run(["benchmark", "--show", "--json"])
+    events = [json.loads(line) for line in shown.splitlines()]
+    require(not errors and [e["event"] for e in events] == ["result", "summary"]
+            and events[-1]["exitCode"] == 0, "读取校准未按行输出结构化结果")
+    displayed = events[0]["data"].copy()
+    displayed.update(displayed.pop("report"))
+    require(displayed == report, "逐行报告和完整校准内容不一致")
     for engine in ("Core ML", "RIFE"):
-        _, cancelled = run(["benchmark", "--json"], 130, cancel=engine)
-        require("已取消" in cancelled and saved.read_bytes() == data, "取消后覆盖了上次校准")
+        cancelled, _ = run(["benchmark", "--json"], 130, cancel=engine)
+        events = [json.loads(line) for line in cancelled.splitlines()]
+        require(events[-2]["event"] == "cancelled" and "已取消" in events[-2]["message"]
+                and events[-1]["event"] == "summary" and events[-1]["exitCode"] == 130
+                and saved.read_bytes() == data, "取消事件不完整或覆盖了上次校准")
     for defect in ("fps", "throughput", "duplicate", "date", "foreign"):
         invalid = json.loads(data)
         if defect == "fps":

@@ -33,7 +33,8 @@ extension AppModel {
 
     func continueInterruptedVideo() {
         guard !isProcessing, !isCleaningRecoveryArtifacts, !takeoverPreflightFailed,
-              let session = interruptedSession, !session.mode.expectsImages, !session.remainingInputs.isEmpty else { return }
+              let session = interruptedSession, !session.mode.expectsImages, !session.remainingInputs.isEmpty,
+              allowWatchRecovery(session) else { return }
         if !isTaskConfigurationLocked {
             guard prepareInterruptedSession(session, action: .restore) else { return }
         }
@@ -42,7 +43,8 @@ extension AppModel {
     }
 
     func requestClearVideoCaches() {
-        guard let session = interruptedSession, !session.mode.expectsImages, !isProcessing, !isCleaningRecoveryArtifacts else { return }
+        guard let session = interruptedSession, !session.mode.expectsImages, !isProcessing, !isCleaningRecoveryArtifacts,
+              allowWatchRecovery(session) else { return }
         guard dialogs.choose(AppDialog(style: .warning, message: "清理本任务未完成的视频缓存？",
             detail: "只移除本任务的临时帧和已编码分段。队列、原片和已发布的成品都会保留，未完成区间将从第一段重新计算。",
             buttons: ["保留缓存", "清理未完成缓存"])) == 1 else { return }
@@ -100,6 +102,7 @@ extension AppModel {
 
     @discardableResult
     private func prepareInterruptedSession(_ session: PendingProcessingSession, action: RecoveryCardAction) -> Bool {
+        guard allowWatchRecovery(session) else { return false }
         let mountedVolumes = FileManager.default.mountedVolumeURLs(
             includingResourceValuesForKeys: nil,
             options: []
@@ -181,7 +184,7 @@ extension AppModel {
         closePreview()
         // Reload keeps the prepared configuration locked. Reassigning even
         // identical options would trigger the settings-store observers.
-        if action == .restore {
+        if action == .restore, watchFolder.owner(of: session) == nil {
             restoredSessionPendingTakeover = nil
             mode = session.mode
             var restored = session.options
@@ -190,7 +193,7 @@ extension AppModel {
             options = restored
             folderDiscoveredInputPaths.removeAll(keepingCapacity: true)
         }
-        selectedFiles = remaining
+        setRecoveryInputs(remaining, session: session)
         queuePresetLocks = preparedSession.presetLocks
         activeRetryPlan = preparedSession.retryPlan
         retainFolderDiscoveryMarkersForCurrentQueue()
@@ -412,7 +415,7 @@ extension AppModel {
         activeRetryPlan = session.retryPlan
         refreshVideoRecoverySummary(for: session)
         restoredSessionPendingTakeover = session
-        selectedFiles = remaining
+        setRecoveryInputs(remaining, session: session)
         queuePresetLocks = session.presetLocks
         if session.options.outputNaming.preserveFolderStructure {
             folderRoots = session.options.outputNaming.folderRoots

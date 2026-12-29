@@ -2,10 +2,14 @@ import SwiftUI
 
 struct GeneralSettingsView: View {
     @ObservedObject var model: AppModel
+    @State private var showsWatchFolder = false
     @AppStorage(CompletionNotificationPreference.key) private var notifiesOnCompletion = CompletionNotificationPreference.defaultValue
 
     var body: some View {
         Form {
+            Section("自动化") {
+                WatchFolderEntry(service: model.watchFolder) { showsWatchFolder = true }
+            }
             Section("后台处理") {
                 Toggle("处理时在菜单栏显示进度", isOn: $model.showsMenuBarProgress)
                     .accessibilityIdentifier("settings.menuBarProgress")
@@ -22,7 +26,10 @@ struct GeneralSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520, height: 305)
+        .frame(width: 520, height: 398)
+        .sheet(isPresented: $showsWatchFolder) {
+            WatchFolderSettingsView(model: model, service: model.watchFolder)
+        }
         .padding()
     }
 }

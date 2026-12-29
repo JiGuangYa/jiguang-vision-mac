@@ -254,6 +254,7 @@ final class AppModel: ObservableObject {
     @Published var energySaving = false {
         didSet { if energySaving != oldValue { saveSettings() } }
     }
+    let watchFolder: WatchFolderService
     let queueStatusItem = QueueStatusItem()
     var activeQueuePolicy: QueueExecutionPolicy = .standard
     @Published var queueSelection = Set<URL>()
@@ -351,6 +352,7 @@ final class AppModel: ObservableObject {
             ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
         self.historyStore = ProcessingHistoryStore(fileURL: support.appendingPathComponent("JiGuang Vision Mac/history.json"))
+        self.watchFolder = WatchFolderService(directory: support.appendingPathComponent("JiGuang Vision Mac", isDirectory: true))
         let presetLoadReport = presetStore.loadReport()
         self.availablePresets = presetLoadReport.presets
         self.presetLoadIssue = presetLoadReport.issue
@@ -460,9 +462,10 @@ final class AppModel: ObservableObject {
 
     var isTaskConfigurationLocked: Bool {
         guard hasPreparedSessionIdentity, let interruptedSession else { return false }
+        let watched = currentWatchClaim?.configuration
         return interruptedSession.matchesPreparedResume(
-            mode: mode,
-            options: queueOptionsWithRoots,
+            mode: watched?.preset.mode ?? mode,
+            options: watched?.options ?? queueOptionsWithRoots,
             remainingInputs: selectedFiles,
             presetLocks: queuePresetLocks
         )
