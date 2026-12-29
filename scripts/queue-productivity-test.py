@@ -144,6 +144,8 @@ def exercise(build, root):
     require(len(recovered) == 3 and recovered[-1]["id"] == commits[0]["history"]["id"]
             and len(list((crash / "out").glob("*.jpg"))) == 2
             and len(list((crash / "out").glob("*.png"))) == 1, "重启后历史和成品重复或缺失")
+    require([entry["inputSize"] for entry in recovered] == [{"width": 128, "height": 96}] * 3,
+            "重启恢复的输入尺寸错误")
     extra = root / "extra"
     extra.mkdir()
     for index in range(3):
@@ -154,6 +156,17 @@ def exercise(build, root):
     history = root / "Library/Application Support/JiGuang Vision Mac/history.json"
     records = json.loads(history.read_bytes())
     require(len(records) == 15 and history.stat().st_mode & 0o777 == 0o600, "历史数量或权限错误")
+    def thumbnail(path, name, crop=False):
+        raw = root / f"{name}.rgb"
+        filters = ("crop=96:96:16:0," if crop else "") + "scale=16:12:flags=area,format=rgb24"
+        run([ffmpeg, "-nostdin", "-loglevel", "error", "-i", path, "-vf", filters,
+             "-frames:v", "1", "-f", "rawvideo", raw], root, env, name)
+        pixels = raw.read_bytes()
+        require(len(pixels) == 16 * 12 * 3, f"缩略图尺寸不正确 {name}")
+        return pixels
+
+    originals = {crop: {name: thumbnail(mixed / f"{name}.png", f"ref-{crop}-{name}", crop)
+                        for name in "abcde"} for crop in [True, False]}
     paths = set()
     for index, entry in enumerate(records + recovered):
         path = Path(unquote(urlparse(entry["output"]).path))
@@ -164,12 +177,23 @@ def exercise(build, root):
         dims = entry["outputSize"]
         require(size == f"{dims['width']}x{dims['height']}" and entry["elapsedSeconds"] > 0,
                 f"真实成品尺寸或耗时与历史不符 {path.name}")
-        if path.suffix == ".mp4":
+        if entry["mode"] != "imageUpscale":
             rate = run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
                         "stream=avg_frame_rate", "-of", "csv=p=0", path], root, env, f"rate-{index}").strip()
             expected = "24/1" if entry["mode"] in ("videoInterpolate", "videoEnhance") else "12/1"
             require(rate == expected, f"混合视频模式实际帧率 {rate}，预期 {expected}")
             print(f"模式 {entry['mode']} {rate} fps")
+        else:
+            # Compare the five deliberately different hues. A swapped source
+            # with the correct filename, dimensions and recipe must still fail.
+            source = Path(unquote(urlparse(entry["input"]).path)).stem
+            square = entry["options"]["imageOutputSizing"]["kind"] == "display"
+            actual = thumbnail(path, f"output-{index}")
+            distances = {name: sum(abs(a - b) for a, b in zip(actual, reference))
+                         for name, reference in originals[square].items()}
+            expected = "c" if source == "broken" else source
+            require(all(distances[expected] < value for name, value in distances.items() if name != expected),
+                    f"图像内容与源素材不符 {path.name}，距离 {distances}")
         print(f"实测 {path.name} {size} {entry['elapsedSeconds']:.3f}s")
     cli_output = root / "cli-output"
     run([cli, "image", mixed / "a.png", "--preset", root / "portable.jgvpreset",
