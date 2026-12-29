@@ -1081,7 +1081,7 @@ struct JiGuangVisionCLI {
           --crop-focus center|X,Y（默认居中，定向原图左上角为 0,0，右下角为 1,1，靠边时自动限位）
           --crop-size W,H（仅自由裁切，宽高占比均大于 0 且不超过 1，默认 0.8,0.8）
           例：jgv-cli image 照片.tif --crop 3:2 --crop-focus 0.8,0.5 --pre-denoise light --grain 20 --format tiff
-          照片调整使用高精度原图，超分网络输入和输出为 8 位 RGB。保留原图低位请用 TIFF 和原图插值或混合。
+          相机 RAW 显影后可直接送入半精度模型。模型结果为 8 位 RGB，高精度原图分量可通过 TIFF 插值或混合保留。
           --protect-text（忠实图片：自动检测文字区域，仅保留原图插值）
           --protect-faces（忠实图片：在本机检测人脸并保留原图插值）
           --protection-feather 0...64（保护框外侧的输出像素数，默认 4，0 为硬边）

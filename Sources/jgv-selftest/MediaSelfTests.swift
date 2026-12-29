@@ -855,6 +855,16 @@ extension SelfTest {
             logLineCount: 42
         )
         let redactedReport = DiagnosticPrivacy.redactedReport(from: redactedSnapshot)
+        let home = "/Users/本机 用户"
+        let paths = DiagnosticPrivacy.abbreviatingHome("\(home)/照片 \(URL(fileURLWithPath: home).absoluteString)", home: home)
+        check(paths.hasPrefix("~/照片") && !paths.contains("Users") && !paths.contains("%E6"),
+              "诊断同时简写主目录及文件网址", into: &failures)
+        let inventory = DiagnosticPrivacy.engineSummary(nil, calibration: nil)
+        check(inventory.contains("0/9") && inventory.contains("span-photo-x2") && inventory.contains("暂无有效记录"),
+              "内置模型缺失与无校准记录有独立摘要", into: &failures)
+        check(!DiagnosticPrivacy.safeFailureSummary("Core ML 推理失败").contains("VOSR") &&
+              DiagnosticPrivacy.safeFailureSummary("Permission denied").contains("读写权限"),
+              "本机超分与权限错误能正确引导恢复", into: &failures)
         let privacySentinels = [
             "alice", "客户NDA", "病历", "身份证", "/Users/", "/Volumes/", "file://",
             "%E7", "secret-tag", "title-GPS-secret", "private-tools", "secret-models",

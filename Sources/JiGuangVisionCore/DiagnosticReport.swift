@@ -99,7 +99,7 @@ public struct DiagnosticProcessingSummary: Sendable, Equatable {
         slowMotionFactor = options.interpolationSettings.slowMotionFactor
         deduplicateAnimationFrames = options.interpolationSettings.deduplicateAnimationFrames
         model = options.model
-        customModelName = options.customModelName
+        customModelName = options.customModelName.map { _ in "自定义模型" }
         tileSize = options.tileSize
         usesCustomOutputDirectory = options.outputDirectory != nil
         chunkStorageLimitGB = options.chunkStorageLimitGB
@@ -184,6 +184,54 @@ public struct RedactedDiagnosticSnapshot: Sendable, Equatable {
 }
 
 public enum DiagnosticPrivacy {
+    /// Inspect the same two required files as the packaging check without
+    /// loading any model or exposing the resource directory in the report.
+    package static func engineSummary(_ root: URL?, calibration: EngineBenchmarkReport?) -> String {
+        let names = Set(UpscaleModel.allCases.flatMap(\.coreMLModelFilenames))
+        let present = names.filter { name in
+            guard let directory = root?.appendingPathComponent(name) else { return false }
+            return ["coremldata.bin", "weights/weight.bin"].allSatisfy { file in
+                let url = directory.appendingPathComponent(file)
+                guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else { return false }
+                return values.isRegularFile == true && (values.fileSize ?? 0) > 0
+            }
+        }
+        var lines = [
+            "芯片：\(EngineBenchmarkReport.chipName) · 内存：\(ProcessInfo.processInfo.physicalMemory / 1_073_741_824) GiB",
+            "Core ML 内置模型：\(present.count)/\(names.count) 个核心文件与权重齐全"
+        ]
+        let missing = names.subtracting(present).sorted()
+        if !missing.isEmpty {
+            lines.append("未启用或文件缺失：" + missing.map { String($0.dropLast(".mlmodelc".count)) }.joined(separator: "、"))
+        }
+        if let calibration, calibration.canSave {
+            lines.append("最近校准：\(minuteTimestamp(calibration.measuredAt))")
+            for model in calibration.models {
+                if let rate = model.megapixelsPerSecond {
+                    lines.append("\(model.id)：\(String(format: "%.2f", rate)) MP/s")
+                }
+            }
+            for item in calibration.interpolation {
+                if let fps = item.framesPerSecond {
+                    let engine = item.id == InterpolationEngine.system.rawValue ? "系统补帧" : "RIFE"
+                    lines.append("\(engine)：\(String(format: "%.2f", fps)) 帧/秒")
+                }
+            }
+        } else { lines.append("最近校准：暂无有效记录") }
+        return lines.joined(separator: "\n")
+    }
+
+    /// A full export can contain a home path inside JSON, a file URL or a tool log.
+    package static func abbreviatingHome(_ text: String, home: String = NSHomeDirectory()) -> String {
+        guard home.hasPrefix("/"), home.count > 1 else { return text }
+        var result = text
+        for path in Set([home, home.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? home,
+                         home.replacingOccurrences(of: "/", with: "\\/")]) {
+            result = result.replacingOccurrences(of: path, with: "~")
+        }
+        return result
+    }
+
     private static let maximumFailureClassificationCharacters = 2_048
     private static let maximumClassifiedFailures = 1_000
 
@@ -377,16 +425,25 @@ public enum DiagnosticPrivacy {
         if boundedMessage.contains("超分工具没有生成输出文件") {
             return "AI 超分工具没有生成结果。请重新检查工具与模型。"
         }
-        if boundedMessage.contains("Core ML") || boundedMessage.contains("生成式工作画布") {
+        if boundedMessage.contains("相机 RAW") {
+            return "无法显影相机原片。请确认文件完整、系统支持此机型，或先导出 16 位 TIFF。"
+        }
+        if boundedMessage.contains("VOSR") || boundedMessage.contains("生成式工作画布") {
             return "生成式处理引擎未能完成。请重新检查 VOSR 模型包后重试。"
+        }
+        if boundedMessage.contains("Core ML") {
+            return "本机超分未能完成。请在“本机环境”检查内置模型，或换一张完整原图重试。"
+        }
+        if boundedMessage.contains("权限") || boundedMessage.localizedCaseInsensitiveContains("permission denied") {
+            return "无法访问素材或输出目录。请在访达确认读写权限，再重新选择目录。"
+        }
+        if boundedMessage.contains("空间不足") || boundedMessage.localizedCaseInsensitiveContains("no space left") {
+            return "磁盘空间不足。请清理空间或改用可用空间更大的输出磁盘。"
         }
         if boundedMessage.contains("无法读取媒体信息")
             || boundedMessage.contains("无法读取图片尺寸")
             || boundedMessage.contains("无法解码") {
             return "无法读取媒体信息。请确认文件完整且能正常打开。"
-        }
-        if boundedMessage.contains("临时空间不足") {
-            return "临时空间不足。请选择空间更充足的输出磁盘。"
         }
         if boundedMessage.contains("处理参数无效") {
             return "处理参数无效。请恢复默认设置后重试。"
@@ -441,8 +498,9 @@ public enum DiagnosticPrivacy {
                 options.currentModel.isCustom || options.model.isAvailable(in: directory)
             } ?? false
         let engine = coreML == nil ? "Real-ESRGAN" : "Core ML 超分"
+        let name = options.customModelName == nil ? options.model.title : "自定义模型"
         let upscaleModelName = validatesSelectedUpscaleModel
-            ? "\(engine) 模型（当前选择：\(options.currentModel.title)）"
+            ? "\(engine) 模型（当前选择：\(name)）"
             : "\(engine) 模型"
         let tools: [(name: String, url: URL?, isAvailable: Bool)] = [
             ("FFmpeg", status.ffmpeg, status.ffmpeg != nil),

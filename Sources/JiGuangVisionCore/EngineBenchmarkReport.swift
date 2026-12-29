@@ -73,7 +73,7 @@ package struct EngineBenchmarkReport: Codable, Sendable, Equatable {
         self.elapsedSeconds = elapsedSeconds
     }
 
-    private static var chipName: String {
+    static var chipName: String {
         var length = 0
         let key = "machdep.cpu.brand_string"
         guard sysctlbyname(key, nil, &length, nil, 0) == 0, length > 0, length < 512 else { return "Mac" }

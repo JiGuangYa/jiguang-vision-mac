@@ -145,6 +145,8 @@ struct ContentView: View {
                     Button("检查环境", action: model.refreshTools)
                         .accessibilityIdentifier("toolbar.refreshEnvironment")
                     Button("导出诊断…", action: model.exportDiagnostics)
+                        .accessibilityIdentifier("toolbar.exportDiagnostics")
+                        .accessibilityHint("选择脱敏摘要或完整报告，保存为文本文件")
                     Button("检查更新…", action: updateController.checkForUpdates)
                         .disabled(!updateController.isEnabled)
                         .accessibilityIdentifier("toolbar.checkForUpdates")

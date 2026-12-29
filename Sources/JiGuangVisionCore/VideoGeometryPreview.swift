@@ -43,7 +43,7 @@ extension MediaProcessor {
             "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:out_color_matrix=bt709"]
         let args = ["-v", "error", "-nostdin", "-display_rotation:v:\(probe.source.streamOrdinal)", "0"]
             + source.input + ["-an", "-vf", filters.joined(separator: ","), "-frames:v", String(count)]
-            + ["-map_metadata", "-1", "-r", rate, "-fps_mode", "passthrough", "-c:v", "libx264", "-bf", "0", "-threads", "2",
+            + ["-map_metadata", "-1", "-r", rate, "-fps_mode", "cfr", "-c:v", "libx264", "-bf", "0", "-threads", "2",
                "-preset", "veryfast", "-crf", "13", "-pix_fmt", "yuv420p", "-colorspace", "bt709", output.path]
         try await runner.run(executable: ffmpeg, arguments: args, maximumCapturedOutputBytes: 65536)
         try checkCancellation()

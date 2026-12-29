@@ -131,7 +131,7 @@ private final class ProcessRunToken: @unchecked Sendable {
 
 public final class ProcessRunner: @unchecked Sendable {
     public static let maximumDiagnosticOutputBytes = 1_048_576
-    public static let defaultCancellationEscalationDelay: TimeInterval = 2
+    public static let defaultCancellationEscalationDelay: TimeInterval = 0.35
 
     /// Bounded captures begin with an omission notice when earlier bytes were
     /// discarded. Streaming callbacks still receive every chunk.
