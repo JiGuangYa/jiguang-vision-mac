@@ -182,7 +182,7 @@ rg -q "batch-broken.png" "$test_dir/batch-partial.log" || fail "批量失败明�
 batch_engine_initializations="$(rg -c '\[[0-9]+ .+\].*queueC=' "$test_dir/batch-partial.log" || true)"
 assert_equal "$batch_engine_initializations" "1" "批量图片共享一次模型与设备初始化"
 rg -q "批量生成目标倍率.*合并处理 2 张" "$test_dir/batch-partial.log" || fail "批量图片没有合并目标倍率缩放"
-rg -q "批量解码验收.*一次完整解码 2 张" "$test_dir/batch-partial.log" || fail "批量图片没有合并完整解码验收"
+rg -q "批量解码验收.*逐文件检查 2 张" "$test_dir/batch-partial.log" || fail "批量图片没有逐文件检查完整性"
 assert_equal "$(find "$test_dir/batch-output" -maxdepth 1 -type d -name '.jgv-image-batch-*' | wc -l | tr -d ' ')" "0" "批量部分成功后清理暂存目录"
 
 # 未指定统一输出目录时，相邻同源目录图片仍应按目录复用模型；
@@ -225,7 +225,7 @@ assert_equal \
   "0" \
   "跨文件夹批量完成后清理全部暂存目录"
 
-# 合并的缩放或解码进程失败时，必须回退逐文件检查并保住全部正常输出。
+# 合并缩放失败时逐文件重试，普通 PNG 解码验收无需再次启动 FFmpeg。
 tool_check="$($cli check)"
 actual_ffmpeg="$(awk -F ': ' '$1 == "FFmpeg" { print $2 }' <<<"$tool_check")"
 actual_realesrgan="$(awk -F ': ' '$1 == "Real-ESRGAN" { print $2 }' <<<"$tool_check")"
@@ -242,6 +242,7 @@ printf '%s\n' \
   'for argument in "$@"; do' \
   '  if [[ "$argument" == "-i" ]]; then input_count=$((input_count + 1)); fi' \
   'done' \
+  'if [[ "$*" == *"-f null"* ]]; then touch "$(dirname "$0")/external-decode"; exit 70; fi' \
   'if [[ "$input_count" -gt 1 ]]; then' \
   '  echo "forced multi-input failure" >&2' \
   '  exit 69' \
@@ -255,9 +256,9 @@ JGV_RESOURCES_DIR="$fallback_resources" "$cli" batch-image \
   >"$test_dir/batch-fallback.log" 2>&1
 assert_equal "$(find "$test_dir/batch-fallback-output" -type f -name '*-AI-2x.png' | wc -l | tr -d ' ')" "2" "合并子进程失败后逐文件回退输出数"
 rg -q "合并处理失败，正在逐文件定位并隔离问题" "$test_dir/batch-fallback.log" || fail "批量缩放失败没有回退逐文件处理"
-rg -q "合并验收失败，正在逐文件定位并隔离损坏输出" "$test_dir/batch-fallback.log" || fail "批量解码失败没有回退逐文件验收"
+[[ ! -e "$fallback_resources/tools/external-decode" ]] || fail "普通 PNG 额外调用了 FFmpeg 完整解码"
 
-# 批量缩放成功但其中一个暂存输出损坏时，解码回退只淘汰坏文件。
+# 批量缩放成功但其中一个暂存输出损坏时，逐文件验收只淘汰坏文件。
 decode_resources="$test_dir/decode-fallback-resources"
 mkdir -p "$decode_resources/tools" "$decode_resources/models" "$test_dir/batch-decode-fallback-output"
 ln -s "$actual_realesrgan" "$decode_resources/tools/realesrgan-ncnn-vulkan"
@@ -296,8 +297,8 @@ set -e
 assert_equal "$batch_decode_fallback_status" "2" "损坏暂存输出的部分成功退出码"
 assert_equal "$(find "$test_dir/batch-decode-fallback-output" -type f -name '*-AI-2x.png' | wc -l | tr -d ' ')" "1" "损坏暂存输出只淘汰对应文件"
 [[ ! -e "$test_dir/batch-decode-fallback-output/batch-a-AI-2x.png" ]] || fail "损坏暂存输出被错误交付"
-[[ -f "$test_dir/batch-decode-fallback-output/batch-c-AI-2x.png" ]] || fail "正常暂存输出没有在解码回退后交付"
-rg -q "合并验收失败，正在逐文件定位并隔离损坏输出" "$test_dir/batch-decode-fallback.log" || fail "损坏暂存输出没有触发逐文件解码隔离"
+[[ -f "$test_dir/batch-decode-fallback-output/batch-c-AI-2x.png" ]] || fail "正常暂存输出没有通过独立验收"
+rg -q "PNG 数据不完整或已损坏" "$test_dir/batch-decode-fallback.log" || fail "损坏的暂存 PNG 没有被完整性检查拦截"
 
 # 超过单组上限时必须稳定分组，进度不能因进入下一组而倒退。推理本身按
 # “最多 32 张且不超过 96 MP”分组（32 + 1），因此组内缩放与解码各只需一批。
@@ -313,7 +314,7 @@ assert_equal "$(rg -c '批量图片分组 [12]/2 同一输出目录复用一次�
 rg -q '批量图片分组 1/2 同一输出目录复用一次模型 · 32 张' "$test_dir/batch-chunk.log" \
   || fail "第一个推理组应包含 32 张"
 assert_equal "$(rg -c '批量生成目标倍率 第 .*合并处理' "$test_dir/batch-chunk.log")" "1" "32 张推理组内目标倍率缩放一批完成"
-assert_equal "$(rg -c '批量解码验收 第 .*一次完整解码' "$test_dir/batch-chunk.log")" "1" "32 张推理组内完整解码一批完成"
+assert_equal "$(rg -c '批量解码验收 逐文件检查' "$test_dir/batch-chunk.log")" "1" "32 张推理组内完整解码一批完成"
 rg -o '^\[[0-9]+%' "$test_dir/batch-chunk.log" | tr -d '[%' \
   | awk 'NR > 1 && $1 < previous { exit 1 } { previous = $1 }' \
   || fail "批量图片跨组进度发生倒退"
@@ -365,7 +366,7 @@ assert_equal "$(find "$test_dir/pixel-budget-output" -type f -name '*-AI-4x.png'
 rg -q '批量图片分组 1/2 同一输出目录复用一次模型 · 6 张' "$test_dir/pixel-budget.log" \
   && rg -q '批量图片分组 2/2 同一输出目录复用一次模型 · 1 张' "$test_dir/pixel-budget.log" \
   || fail "96 MP 推理预算没有把 7 张 16 MP 图片拆为 6 + 1"
-assert_equal "$(rg -c '批量解码验收 第 .*一次完整解码' "$test_dir/pixel-budget.log")" "1" "96 MP 推理组内完整解码一批完成"
+assert_equal "$(rg -c '批量解码验收 逐文件检查' "$test_dir/pixel-budget.log")" "1" "96 MP 推理组内完整解码一批完成"
 rg -q "并行结构质量闸门.*最多 4 路 / 96 MP · 2 波 · 共 6 张 · 保持原顺序提交" "$test_dir/pixel-budget.log" \
   || fail "批量图片没有启用有界并行结构审计"
 

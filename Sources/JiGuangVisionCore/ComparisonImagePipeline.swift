@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 
@@ -59,7 +60,11 @@ public actor ComparisonImagePipeline {
 
     private var generation: UInt64 = 0
     private let cache = NSCache<NSString, ComparisonRaster>()
-    private let dimensions = NSCache<NSString, NSNumber>()
+    private final class Dimensions {
+        let size: ComparisonPixelSize
+        init(_ size: ComparisonPixelSize) { self.size = size }
+    }
+    private let dimensions = NSCache<NSString, Dimensions>()
     private var liveRasters: [String: WeakComparisonRaster] = [:]
     private var decodesSinceSweep = 0
     private let concurrencyLimit: Int
@@ -103,7 +108,8 @@ public actor ComparisonImagePipeline {
         let requested = min(max(maximumPixelDimension, 1), ComparisonResolution.maximumPixelDimension)
         // ImageIO does not enlarge a source past its native dimensions. Use one
         // key for all requests that resolve to the same full-resolution image.
-        let dimension = min(requested, sourceDimension(at: url, fileKey: fileKey) ?? requested)
+        let size = sourceSize(at: url, fileKey: fileKey)
+        let dimension = min(requested, size.map { max($0.width, $0.height) } ?? requested)
         let key = "\(fileKey)|\(dimension)"
         if let cached = cache.object(forKey: key as NSString) ?? liveRasters[key]?.raster {
             return cached
@@ -187,28 +193,26 @@ public actor ComparisonImagePipeline {
     }
 
     private func fileIdentity(for url: URL) -> String {
-        // URL caches resource values. Use a fresh URL when checking for file
-        // replacement or reconnection at an unchanged queue path.
-        var freshURL = URL(fileURLWithPath: url.path)
-        freshURL.removeAllCachedResourceValues()
-        let values = try? freshURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-        let fileSize = values?.fileSize ?? -1
-        let modifiedAt = values?.contentModificationDate?.timeIntervalSinceReferenceDate ?? -1
-        return "\(url.standardizedFileURL.path)|\(fileSize)|\(modifiedAt)"
+        // A same-size replacement can preserve the old modification time.
+        let path = url.standardizedFileURL.path
+        var info = stat()
+        guard stat(path, &info) == 0 else { return "\(path)|missing" }
+        return "\(path)|\(info.st_dev)|\(info.st_ino)|\(info.st_size)"
+            + "|\(info.st_mtimespec.tv_sec)|\(info.st_mtimespec.tv_nsec)|\(info.st_ctimespec.tv_sec)|\(info.st_ctimespec.tv_nsec)"
     }
 
-    private func sourceDimension(at url: URL, fileKey: String) -> Int? {
-        if let cached = dimensions.object(forKey: fileKey as NSString) { return cached.intValue }
+    /// Shares the header cache between size-only work and raster requests.
+    public func cachedPixelSize(at url: URL) -> ComparisonPixelSize? {
+        sourceSize(at: url, fileKey: fileIdentity(for: url))
+    }
+
+    private func sourceSize(at url: URL, fileKey: String) -> ComparisonPixelSize? {
+        if let cached = dimensions.object(forKey: fileKey as NSString) { return cached.size }
         // Read only the header, on this actor rather than the UI actor. Do not
         // retain an ImageIO source or decoded pixels in the metadata cache.
-        let dimension: Int? = autoreleasepool {
-            let options = [kCGImageSourceShouldCache: false] as CFDictionary
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, options),
-                  let size = ComparisonPixelSize.read(from: source) else { return nil }
-            return max(size.width, size.height)
-        }
-        if let dimension { dimensions.setObject(NSNumber(value: dimension), forKey: fileKey as NSString) }
-        return dimension
+        let size = autoreleasepool { Self.pixelSize(at: url) }
+        if let size { dimensions.setObject(Dimensions(size), forKey: fileKey as NSString) }
+        return size
     }
 
     public nonisolated static func decode(

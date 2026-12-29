@@ -95,7 +95,9 @@ final class JiGuangApplicationDelegate: NSResponder, NSApplicationDelegate, NSUs
         guard instanceLease.isHeld else { return }
         self.model = model
         self.updateController = updateController
-        model.completionActionEnvironmentIsIdle = { [weak updateController] in updateController?.readyUpdate == nil }
+        model.completionActionEnvironmentIsIdle = { [weak updateController] in
+            updateController?.readyUpdate == nil && updateController?.isActivelyUpdating == false
+        }
         updateController.start(model: model)
         guard !pendingURLs.isEmpty else { return }
         let urls = pendingURLs
@@ -247,6 +249,7 @@ final class JiGuangApplicationDelegate: NSResponder, NSApplicationDelegate, NSUs
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        model?.flushPendingSettingsSave()
         updateController?.installReadyUpdateOnQuit()
         instanceLease.release()
     }
@@ -284,7 +287,7 @@ struct JiGuangVisionMacApp: App {
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("检查更新…") { updateController.checkForUpdates() }
-                    .disabled(!updateController.isEnabled || updateController.isChecking)
+                    .disabled(!updateController.isEnabled)
             }
             CommandGroup(after: .newItem) {
                 Button("选择文件…") { model.chooseFiles() }

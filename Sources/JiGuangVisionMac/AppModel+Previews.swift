@@ -161,8 +161,8 @@ extension AppModel {
         if let directory = enginePreviewComparison?.workingDirectory {
             try? FileManager.default.removeItem(at: directory)
         }
-        previewComparison = nil
-        enginePreviewComparison = nil
+        if previewComparison != nil { previewComparison = nil }
+        if enginePreviewComparison != nil { enginePreviewComparison = nil }
     }
 
 }

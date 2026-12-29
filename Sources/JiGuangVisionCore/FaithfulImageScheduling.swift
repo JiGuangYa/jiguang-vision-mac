@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// Resolves every existing ancestor before reattaching a not-yet-created
@@ -87,8 +88,9 @@ struct FaithfulImageBatchItem: Sendable {
     /// directory run.
     let isolated: Bool
     let preparedInput: URL
-    let inputWidth: Int
-    let inputHeight: Int
+    let features: ImageMetadata.Input
+    var inputWidth: Int { features.orientedSize.width }
+    var inputHeight: Int { features.orientedSize.height }
     let preferredOutput: URL
     let inferenceOutput: URL
     let stagedOutput: URL
@@ -98,6 +100,7 @@ struct FaithfulImageAuditOutcome: Sendable {
     let position: Int
     let metrics: ImageQualityMetrics?
     let failure: String?
+    var needsDecoderFallback = false
 }
 
 final class OrderedFaithfulProgressSink: @unchecked Sendable {
@@ -578,7 +581,7 @@ extension MediaProcessor {
     /// Work files and committed outputs share the output volume. Check it
     /// before registering or creating a work directory, even for a single file.
     func preflightFaithfulImageSpace(
-        inputs: [URL], options: ProcessingOptions, outputDirectory: URL
+        inputs: [ImageMetadata.Input], options: ProcessingOptions, outputDirectory: URL
     ) throws {
         let requiredBytes = Self.faithfulImageGroupRequiredBytes(inputs: inputs, options: options)
         if requiredBytes == Int64.max {
@@ -597,7 +600,7 @@ extension MediaProcessor {
     /// per pixel, with headroom once per group. Use the same crop, model
     /// tier and final dimensions as the single-image pipeline.
     private static func faithfulImageGroupRequiredBytes(
-        inputs: [URL], options: ProcessingOptions
+        inputs: [ImageMetadata.Input], options: ProcessingOptions
     ) -> Int64 {
         var total = faithfulImageSpaceHeadroomBytes
         func addBytes(_ bytes: Int64) {
@@ -609,10 +612,11 @@ extension MediaProcessor {
             let (bytes, overflow) = pixels.multipliedReportingOverflow(by: 4)
             return overflow ? Int64.max : bytes
         }
-        for input in inputs {
+        for features in inputs {
+            let input = features.url
+            let size = features.orientedSize
             // Preparation reports unreadable metadata per file, as before.
-            guard let size = try? ImageQualityAuditor.orientedPixelSize(at: input),
-                  size.width > 0, size.height > 0 else { continue }
+            guard size.width > 0, size.height > 0 else { continue }
             // Both the requested and native scales are at most 4×.
             guard size.width <= Int.max / 4, size.height <= Int.max / 4 else { return Int64.max }
             let plan = ImageTargetPlan.plan(sourceWidth: size.width, sourceHeight: size.height,
@@ -622,7 +626,7 @@ extension MediaProcessor {
             let height = plan.sourceCrop?.height ?? size.height
             let fidelity = options.requiresPhotoFidelityProcessing(for: input)
             let normalizes = (fidelity || plan.sourceCrop != nil)
-                && requiresNormalizedImageInput(input, orientation: ImageQualityAuditor.orientation(at: input), colorSpace: options.imageColorSpace)
+                && features.requiresNormalization
             if fidelity {
                 // Fidelity always freezes the source, then either normalizes
                 // it to PNG or prepares a second byte-for-byte copy.
@@ -679,8 +683,7 @@ extension MediaProcessor {
         items: [FaithfulImageBatchItem],
         inferenceScale: Int,
         requestedScale: Int,
-        colorSpacePreference: ImageColorSpace,
-        bitsPerComponent: Int = 8,
+        options: ProcessingOptions,
         ffmpeg: URL,
         progress: @escaping ProgressHandler
     ) async throws -> [Int: String] {
@@ -699,50 +702,43 @@ extension MediaProcessor {
                 stage: "批量生成目标倍率",
                 detail: "第 \(batchIndex)/\(batchCount) 组 · 合并处理 \(chunk.count) 张 · 原生 \(inferenceScale)x → \(requestedScale)x"
             ))
-            let useLegacyScaler = bitsPerComponent == 8 && chunk.allSatisfy {
-                let source = ImageMetadata.workingColorSpace(at: $0.input, preference: colorSpacePreference).name
-                let srgb = ImageMetadata.workingColorSpace(at: $0.input, preference: .sRGB).name
-                return source == srgb
+            let lanczos = options.imageOutputFormat != .tiff && chunk.allSatisfy {
+                $0.features.workingColorSpace.name == CGColorSpace.sRGB
             }
-            if useLegacyScaler {
+            let jobs = chunk.map { item in
+                FaithfulImageResize(
+                    source: item.inferenceOutput, output: item.stagedOutput,
+                    width: item.inputWidth * requestedScale, height: item.inputHeight * requestedScale,
+                    features: item.features, options: options, useLanczos: lanczos,
+                    finalizePNG: item.features.finalizeDuringResize(options: options)
+                )
+            }
+            var retryIndividually = false
+            if lanczos {
                 do {
                     _ = try await runner.run(
                         executable: ffmpeg,
-                        arguments: batchImageResizeArguments(items: chunk, inferenceScale: inferenceScale, requestedScale: requestedScale),
+                        arguments: FaithfulImageResize.arguments(for: jobs),
                         maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                         onOutput: logForwarder(stage: "批量生成目标倍率", progress: progress)
                     )
-                    continue
                 } catch {
                     try rethrowIfCancelled(error)
+                    retryIndividually = true
                     progress(ProgressUpdate(fraction: groupStart, stage: "批量生成目标倍率", detail: "合并处理失败，正在逐文件定位并隔离问题", kind: .log))
                 }
             }
-            for item in chunk {
+            for (item, job) in zip(chunk, jobs) {
                 try checkCancellation()
                 do {
-                    if useLegacyScaler {
+                    if retryIndividually {
                         _ = try await runner.run(
-                            executable: ffmpeg,
-                            arguments: ["-hide_banner", "-loglevel", "warning", "-y", "-i", item.inferenceOutput.path,
-                                        "-frames:v", "1", "-update", "1", "-vf",
-                                        resizeFilter(from: inferenceScale, to: requestedScale), item.stagedOutput.path],
+                            executable: ffmpeg, arguments: FaithfulImageResize.arguments(for: [job]),
                             maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                             onOutput: logForwarder(stage: "生成目标倍率", progress: progress)
                         )
-                        continue
                     }
-                    let colorSpace = ImageMetadata.workingColorSpace(
-                        at: item.input, preference: colorSpacePreference
-                    )
-                    try await Task.detached(priority: .userInitiated) {
-                        try ImageMetadata.resizePNG(
-                            from: item.inferenceOutput, to: item.stagedOutput,
-                            width: item.inputWidth * requestedScale,
-                            height: item.inputHeight * requestedScale,
-                            colorSpace: colorSpace, bitsPerComponent: bitsPerComponent
-                        )
-                    }.value
+                    try await job.finish()
                 } catch {
                     try rethrowIfCancelled(error)
                     try? FileManager.default.removeItem(at: item.stagedOutput)
@@ -753,88 +749,8 @@ extension MediaProcessor {
         return failures
     }
 
-    private func batchImageResizeArguments(items: [FaithfulImageBatchItem], inferenceScale: Int, requestedScale: Int) -> [String] {
-        var arguments = ["-hide_banner", "-loglevel", "warning", "-y"]
-        for item in items { arguments.append(contentsOf: ["-i", item.inferenceOutput.path]) }
-        for (offset, item) in items.enumerated() {
-            arguments.append(contentsOf: ["-map", "\(offset):v:0", "-frames:v", "1", "-update", "1",
-                                          "-vf", resizeFilter(from: inferenceScale, to: requestedScale), item.stagedOutput.path])
-        }
-        return arguments
-    }
-
-    func batchImageDecodeFailures(
-        items: [FaithfulImageBatchItem],
-        requestedScale: Int,
-        ffmpeg: URL,
-        progress: @escaping ProgressHandler
-    ) async throws -> [Int: String] {
-        var failures: [Int: String] = [:]
-        let groups = Self.imageSubprocessBatchRanges(pixelCounts: items.map {
-            Self.scaledPixelCount(for: $0, scale: requestedScale)
-        })
-        let batchCount = groups.count
-        for (groupOffset, range) in groups.enumerated() {
-            try checkCancellation()
-            let chunk = Array(items[range])
-            let batchIndex = groupOffset + 1
-            let groupStart = 0.9 + 0.02 * Double(batchIndex - 1) / Double(max(1, batchCount))
-            let groupEnd = 0.9 + 0.02 * Double(batchIndex) / Double(max(1, batchCount))
-            progress(ProgressUpdate(
-                fraction: groupStart,
-                stage: "批量解码验收",
-                detail: "第 \(batchIndex)/\(batchCount) 组 · 一次完整解码 \(chunk.count) 张输出"
-            ))
-            do {
-                _ = try await runner.run(
-                    executable: ffmpeg,
-                    arguments: batchImageDecodeArguments(items: chunk),
-                    maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                    onOutput: logForwarder(stage: "批量解码验收", progress: progress)
-                )
-            } catch {
-                try rethrowIfCancelled(error)
-                if chunk.count == 1, let item = chunk.first {
-                    failures[item.index] = error.localizedDescription
-                    continue
-                }
-                progress(ProgressUpdate(
-                    fraction: max(groupStart, groupEnd - 0.001),
-                    stage: "批量解码验收",
-                    detail: "合并验收失败，正在逐文件定位并隔离损坏输出",
-                    kind: .log
-                ))
-                for item in chunk {
-                    try checkCancellation()
-                    do {
-                        try await validateImageDecodability(item.stagedOutput, ffmpeg: ffmpeg)
-                    } catch {
-                        try rethrowIfCancelled(error)
-                        failures[item.index] = error.localizedDescription
-                    }
-                }
-            }
-        }
-        return failures
-    }
-
     private static func scaledPixelCount(for item: FaithfulImageBatchItem, scale: Int) -> Int64 {
         scaledPixelCount(width: item.inputWidth, height: item.inputHeight, scale: scale)
-    }
-
-    private func batchImageDecodeArguments(items: [FaithfulImageBatchItem]) -> [String] {
-        var arguments = ["-hide_banner", "-loglevel", "error"]
-        for item in items {
-            arguments.append(contentsOf: ["-i", item.stagedOutput.path])
-        }
-        for offset in items.indices {
-            arguments.append(contentsOf: [
-                "-map", "\(offset):v:0",
-                "-frames:v:\(offset)", "1",
-            ])
-        }
-        arguments.append(contentsOf: ["-f", "null", "-"])
-        return arguments
     }
 
     func validateImageOutputMetadata(
@@ -853,7 +769,12 @@ extension MediaProcessor {
         }
     }
 
-    func validateImageDecodability(_ output: URL, ffmpeg: URL) async throws {
+    package func validateImageDecodability(_ output: URL, ffmpeg: URL) async throws {
+        if try StagedPNG.validate(output, checkCancellation: checkCancellation) { return }
+        try await validateWithFFmpeg(output, ffmpeg: ffmpeg)
+    }
+
+    func validateWithFFmpeg(_ output: URL, ffmpeg: URL) async throws {
         _ = try await runner.run(
             executable: ffmpeg,
             arguments: [

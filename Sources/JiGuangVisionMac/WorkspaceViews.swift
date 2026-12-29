@@ -91,7 +91,7 @@ struct WorkspaceInspectorModifier<Panel: View>: ViewModifier {
                 panel()
             }
             .frame(width: 380, height: 500)
-            // Settings are saved immediately; this sheet owns no pending edit.
+            // Edits apply to the model immediately; it flushes pending saves on quit.
             .visionAllowsAppTermination()
         }
         .onChange(of: wide) { value in
@@ -241,16 +241,27 @@ struct WorkspaceCanvas: View, Equatable {
             }
         }
         .task(id: revision) {
-            onLoadStarted()
-            media = nil; failure = nil; frameCount = nil
+            failure = nil
+            frameCount = nil
             still = nil; time = 0; onTimeChanged(0)
             do {
-                let result = try await WorkspaceMediaLoader.shared.load(url, retry: revision > 0)
-                let frames = await Task.detached(priority: .utility) { [url] in ((try? AnimatedImage.read(url)) ?? nil)?.frameCount }.value
+                let loader = WorkspaceMediaLoader.shared
+                let result: WorkspaceMedia
+                if revision == 0, let cached = loader.cachedMedia(for: url) {
+                    result = cached
+                } else {
+                    onLoadStarted()
+                    media = nil
+                    result = try await loader.load(url, retry: revision > 0)
+                }
                 try Task.checkCancellation()
                 media = result
-                frameCount = frames
                 onLoadCompleted(result)
+                if !result.isVideo, AnimatedImage.fileExtensions.contains(url.pathExtension.lowercased()) {
+                    let animation = await WorkspaceImageMetadata.shared.animation(for: url, revision: result.sourceRevision)
+                    try Task.checkCancellation()
+                    frameCount = animation?.frameCount
+                }
             } catch is CancellationError { }
             catch {
                 if !Task.isCancelled { failure = error.localizedDescription; onLoadCompleted(nil) }
@@ -294,9 +305,12 @@ struct WorkspaceCanvas: View, Equatable {
     }
 }
 
-struct WorkspaceThumbnail: View {
+struct WorkspaceThumbnail: View, Equatable {
     let url: URL
     let revision: UInt64
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.url == rhs.url && lhs.revision == rhs.revision
+    }
     private struct Request: Hashable { let url: URL; let revision: UInt64 }
     @State private var media: WorkspaceMedia?
     var body: some View {
@@ -312,8 +326,13 @@ struct WorkspaceThumbnail: View {
         .clipShape(RoundedRectangle(cornerRadius: 4))
         .accessibilityHidden(true)
         .task(id: Request(url: url, revision: revision)) {
-            media = nil
-            if let result = try? await WorkspaceMediaLoader.shared.load(url, maximumPixel: 256), !Task.isCancelled { media = result }
+            let loader = WorkspaceMediaLoader.shared
+            if let cached = loader.cachedMedia(for: url, maximumPixel: 256) {
+                media = cached
+            } else {
+                media = nil
+                if let result = try? await loader.load(url, maximumPixel: 256), !Task.isCancelled { media = result }
+            }
         }
         .onDisappear { media = nil }
     }
@@ -387,21 +406,9 @@ struct WorkspaceQueue: View {
                 }.font(.caption).padding(.horizontal, 16).padding(.vertical, 8)
                 List(selection: Binding<UUID?>(get: { model.selectedImageResultID }, set: model.selectImageResult)) {
                     ForEach(model.imageResults) { result in
-                        HStack {
-                            Text(result.input.lastPathComponent).lineLimit(1).truncationMode(.middle)
-                            Spacer()
-                            Text("\(result.dimensions) · \(result.output.pathExtension.uppercased())")
-                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        }
-                        .tag(result.id)
-                        .accessibilityIdentifier("result.item.\(result.input.lastPathComponent)")
-                        .contextMenu {
-                            Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([result.output]) }
-                            Button("拷贝") { model.copyFiles([result.output]) }
-                            ResultWallpaperMenu(result: result, model: model, fullscreen: fullscreen)
-                            Button("从列表移除") { model.removeImageResult(result.id) }
-                        }
-                        .onDrag { model.itemProvider(for: result.output) }
+                        WorkspaceResultRow(result: result, model: model, fullscreen: fullscreen)
+                            .equatable()
+                            .tag(result.id)
                     }
                 }.listStyle(.inset).frame(height: max(60, height - 72))
                     .accessibilityIdentifier("result.list")
@@ -429,17 +436,18 @@ struct WorkspaceQueue: View {
                         set: { if let url = $0 { model.selectBrowsingFile(url) } }
                     )) {
                         ForEach(model.selectedFiles, id: \.self) { url in
+                            let canEdit = model.canEditQueueItem(url)
                             WorkspaceQueueRow(
                                 url: url,
                                 previewRevision: url == model.browsingURL ? previewRevision : 0,
-                                canEdit: model.canEditQueueItem(url),
+                                canEdit: canEdit,
                                 isStarted: model.startedInputs.contains(url.standardizedFileURL),
                                 range: model.options.videoRange(for: url),
                                 owner: model
                             )
                             .equatable()
                             .tag(url)
-                            .moveDisabled(!model.canEditQueueItem(url))
+                            .moveDisabled(!canEdit)
                         }
                         .onMove(perform: model.moveQueueItems)
                     }
@@ -451,6 +459,34 @@ struct WorkspaceQueue: View {
                 }
             }
         }
+    }
+}
+
+/// A result is immutable for the lifetime of its identifier.
+private struct WorkspaceResultRow: View, Equatable {
+    let result: ImageResult
+    let model: AppModel
+    let fullscreen: ComparisonFullscreenController
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.result.id == rhs.result.id && lhs.model === rhs.model && lhs.fullscreen === rhs.fullscreen
+    }
+
+    var body: some View {
+        HStack {
+            Text(result.input.lastPathComponent).lineLimit(1).truncationMode(.middle)
+            Spacer()
+            Text("\(result.dimensions) · \(result.output.pathExtension.uppercased())")
+                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        }
+        .accessibilityIdentifier("result.item.\(result.input.lastPathComponent)")
+        .contextMenu {
+            Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([result.output]) }
+            Button("拷贝") { model.copyFiles([result.output]) }
+            ResultWallpaperMenu(result: result, model: model, fullscreen: fullscreen)
+            Button("从列表移除") { model.removeImageResult(result.id) }
+        }
+        .onDrag { model.itemProvider(for: result.output) }
     }
 }
 
@@ -472,7 +508,7 @@ private struct WorkspaceQueueRow: View, Equatable {
 
     var body: some View {
         HStack(spacing: 10) {
-            WorkspaceThumbnail(url: url, revision: previewRevision)
+            WorkspaceThumbnail(url: url, revision: previewRevision).equatable()
             VStack(alignment: .leading, spacing: 3) {
                 Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle)
                 Text(url.deletingLastPathComponent().path)

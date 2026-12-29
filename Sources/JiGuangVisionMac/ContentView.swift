@@ -133,6 +133,9 @@ struct ContentView: View {
                     Button("检查环境", action: model.refreshTools)
                         .accessibilityIdentifier("toolbar.refreshEnvironment")
                     Button("导出诊断…", action: model.exportDiagnostics)
+                    Button("检查更新…", action: updateController.checkForUpdates)
+                        .disabled(!updateController.isEnabled)
+                        .accessibilityIdentifier("toolbar.checkForUpdates")
                     Button("打开 Release 下载页", action: model.openReleaseDownloads)
                 } label: {
                     // The glass toolbar already draws the circle around the symbol.
@@ -158,7 +161,6 @@ struct ContentView: View {
         .onAppear {
             fullscreen.hasComparison = { [weak model = model] in model?.selectedImageResult != nil }
             fullscreen.requiresTerminationReview = { [weak model = model] in model.map { !$0.canRestartForUpdate } ?? false }
-            model.refreshTools()
             accessibility.recordIsolatedTestConfiguration()
         }
         .onChange(of: fullscreen.isComparingFullscreen) { active in
@@ -235,14 +237,8 @@ struct ContentView: View {
         // detail minima must never push the bottom actions outside the window.
         GeometryReader { viewport in
           VStack(spacing: 0) {
-            if let update = updateController.readyUpdate,
-               !updateController.isBannerDismissed, !fullscreen.isComparingFullscreen {
-                UpdateBanner(
-                    update: update, currentVersion: updateController.currentVersion,
-                    needsPassword: updateController.needsPassword, canRestart: model.canRestartForUpdate,
-                    restart: updateController.restartToUpdate,
-                    dismiss: { updateController.isBannerDismissed = true }
-                )
+            if !fullscreen.isComparingFullscreen && !updateController.isWindowVisible {
+                UpdateBanner(controller: updateController, canRestart: model.canRestartForUpdate)
             }
             if model.interruptedSession != nil && !fullscreen.isComparingFullscreen {
                 ScrollView { interruptedSessionPanel.padding(12) }

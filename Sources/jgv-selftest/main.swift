@@ -109,6 +109,7 @@ struct SelfTest {
         runFastPhotoModelTests(into: &failures)
         await runCustomModelTests(into: &failures)
         await runRealESRGANRetryTests(into: &failures)
+        await runEnginePerformanceTests(into: &failures)
         await runImageOutputFormatTests(into: &failures)
         await runImageMetadataTests(into: &failures)
         await runAnimatedImageTests(into: &failures)
@@ -133,6 +134,8 @@ struct SelfTest {
         await runCoreConcurrencyReviewTests(into: &failures)
         await runFaithfulGroupFailureTests(into: &failures)
         runVideoEstimateTests(into: &failures)
+        runImageEstimateTests(into: &failures)
+        runProcessingTimeTests(into: &failures)
         runUpdateTests(into: &failures)
         await runGenerativeTests(into: &failures)
 

@@ -7,29 +7,36 @@ extension AppModel {
     /// measurements when present, otherwise from the reference table.
     func refreshVideoUpscaleEstimate() {
         videoWorkloadTask?.cancel()
+        videoWorkloadTask = nil
         guard !isProcessing else { return }
         guard !mode.expectsImages, mode.performsUpscale, !selectedFiles.isEmpty,
               let ffprobe = toolStatus.ffprobe else {
-            videoUpscaleEstimate = nil
+            if videoUpscaleEstimate != nil { videoUpscaleEstimate = nil }
             return
         }
-        let files = Array(selectedFiles.prefix(500))
-        let options = self.options
-        var known = videoWorkloads.filter { files.contains($0.key) }
+        let files = selectedFiles.prefix(500)
+        let options = options
+        let input = browsingURL
+        let ffmpeg = toolStatus.ffmpeg
+        let calibration = aiCalibration
         videoWorkloadTask = Task { [weak self] in
-            for url in files where known[url] == nil {
-                if Task.isCancelled { return }
-                if let workload = await VideoUpscaleEstimate.workload(for: url, ffprobe: ffprobe) {
-                    known[url] = workload
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            var workloads: [VideoWorkload] = []
+            for url in files {
+                guard !Task.isCancelled else { return }
+                if let workload = await WorkspaceVideoMetadata.shared.workload(
+                    for: url, ffprobe: ffprobe, inspectingWith: url == input ? ffmpeg : nil
+                ) {
+                    workloads.append(workload.limited(to: options.videoRange(for: url)))
                 }
             }
+            guard !Task.isCancelled else { return }
+            let estimate = await Task.detached(priority: .utility) { [workloads] in
+                VideoUpscaleEstimate.summary(for: workloads, options: options, measured: calibration.secondsPerInputMegapixel)
+            }.value
             guard !Task.isCancelled, let self else { return }
-            self.videoWorkloads = known
-            self.videoUpscaleEstimate = VideoUpscaleEstimate.summary(
-                for: files.compactMap { url in known[url].map { $0.limited(to: options.videoRange(for: url)) } },
-                options: options,
-                measured: { self.aiCalibration.secondsPerInputMegapixel(for: $0) }
-            )
+            if self.videoUpscaleEstimate != estimate { self.videoUpscaleEstimate = estimate }
+            self.videoWorkloadTask = nil
         }
     }
 

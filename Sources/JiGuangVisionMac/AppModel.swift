@@ -7,40 +7,49 @@ import UniformTypeIdentifiers
 final class AppModel: ObservableObject {
     @Published var mode: TaskMode {
         didSet {
-            if !isRevertingFrozenConfiguration,
-               mode != oldValue,
-               (isTaskConfigurationFrozen || isProcessing) {
+            guard mode != oldValue, !isRevertingFrozenConfiguration else { return }
+            if isTaskConfigurationFrozen || isProcessing {
                 isRevertingFrozenConfiguration = true
                 mode = oldValue
                 isRevertingFrozenConfiguration = false
                 alertMessage = "已暂停任务的处理方式已锁定。请直接继续，或先放弃剩余任务。"
                 return
             }
+            cachedOptionsValid = nil
             cancelFileScan(resetStatus: true)
             swapSelectedQueue(from: oldValue, to: mode)
             closePreview()
             saveSettings()
             markPresetModifiedIfNeeded()
-            refreshModelRecommendation()
-            refreshVideoUpscaleEstimate()
+            if oldValue.expectsImages != mode.expectsImages || oldValue.performsUpscale != mode.performsUpscale {
+                refreshModelRecommendation()
+            }
+            refreshUpscaleEstimates()
         }
     }
     @Published var selectedFiles: [URL] = [] {
         didSet {
-            let previousPaths = Set(oldValue)
-            if selectedFiles.contains(where: { !previousPaths.contains($0) }) { showsImageResults = false }
+            guard selectedFiles != oldValue else { return }
+            cachedOptionsValid = nil
+            if showsImageResults {
+                let previousPaths = Set(oldValue)
+                if selectedFiles.contains(where: { !previousPaths.contains($0) }) { showsImageResults = false }
+            }
+            // A family change restores its own cursor and schedules one refresh.
+            guard !isSwappingQueues else { return }
             reconcileBrowsingSelection(previousFiles: oldValue)
-            if selectedFiles != oldValue { refreshVideoUpscaleEstimate() }
+            refreshUpscaleEstimates()
         }
     }
     @Published var browsingURL: URL? {
         didSet {
             guard browsingURL != oldValue else { return }
-            isLoadingWorkspacePreview = false
+            if isLoadingWorkspacePreview { isLoadingWorkspacePreview = false }
             browsingVideoTime = 0
-            browsingVideoDuration = nil
+            if browsingVideoDuration != nil { browsingVideoDuration = nil }
+            if workspacePreviewPixelSize != nil { workspacePreviewPixelSize = nil }
             workspacePreviewInput = nil
-            workspacePreviewSourceRevision = nil
+            if workspacePreviewSourceRevision != nil { workspacePreviewSourceRevision = nil }
             unavailableWorkspacePreviewInput = nil
         }
     }
@@ -70,20 +79,29 @@ final class AppModel: ObservableObject {
                 alertMessage = "已暂停任务的处理设置已锁定。请直接继续，或先放弃剩余任务。"
                 return
             }
-            if (oldValue.model != options.model || oldValue.customModelName != options.customModelName) && !isChangingModelFromRecommendation {
-                recommendationWasApplied = false
+            guard options != oldValue, !isRevertingFrozenConfiguration else { return }
+            cachedOptionsValid = nil
+            let modelChanged = oldValue.model != options.model || oldValue.customModelName != options.customModelName
+            if modelChanged && !isChangingModelFromRecommendation {
+                if recommendationWasApplied { recommendationWasApplied = false }
                 previousModelBeforeRecommendation = nil
             }
             if oldValue.imageEngine != options.imageEngine {
                 closePreview()
                 refreshModelRecommendation()
             }
-            if !isRevertingFrozenConfiguration,
+            if oldValue.outputDirectory != options.outputDirectory,
                oldValue.outputDirectory?.standardizedFileURL != options.outputDirectory?.standardizedFileURL {
                 applyChangedOutputDirectoryBoundary()
             }
-            if oldValue.model != options.model || oldValue.customModelName != options.customModelName || oldValue.scale != options.scale || oldValue.useTTA != options.useTTA
-                || oldValue.videoRangeSelections != options.videoRangeSelections {
+            let costChanged = modelChanged || oldValue.scale != options.scale || oldValue.useTTA != options.useTTA
+            if mode.expectsImages {
+                // Strength only changes the final blend, unless it reaches zero.
+                if costChanged || oldValue.imageEngine != options.imageEngine || oldValue.imageOutputSizing != options.imageOutputSizing
+                    || (oldValue.imageAIStrength > 0) != (options.imageAIStrength > 0) {
+                    refreshImageUpscaleEstimate()
+                }
+            } else if costChanged || oldValue.videoRangeSelections != options.videoRangeSelections {
                 refreshVideoUpscaleEstimate()
             }
             saveSettings()
@@ -91,13 +109,29 @@ final class AppModel: ObservableObject {
         }
     }
     @Published var toolStatus: ToolchainStatus
+    private var toolRefreshTask: Task<Void, Never>?
     @Published var isProcessing = false {
         didSet {
-            // A finished run may have recorded this Mac's speed.
-            if oldValue && !isProcessing { refreshVideoUpscaleEstimate() }
+            guard oldValue != isProcessing else { return }
+            if isProcessing {
+                // Do not seed a retry or a newly edited recipe with a stale whole-queue estimate.
+                let estimate = imageWorkloadTask == nil && activeRetryPlan == nil ? imageUpscaleEstimate?.seconds : nil
+                videoWorkloadTask?.cancel()
+                imageWorkloadTask?.cancel()
+                if runningQueue != nil { invalidateModelRecommendation() }
+                live.beginTiming(estimatedSeconds: estimate)
+            } else {
+                live.endTiming()
+                // A finished run may have recorded this Mac's speed.
+                refreshUpscaleEstimates()
+            }
         }
     }
-    @Published var isPaused = false
+    @Published var isPaused = false {
+        didSet {
+            if oldValue != isPaused { live.setPaused(isPaused) }
+        }
+    }
     /// Chosen during a batch and valid for that batch only.
     @Published var completionAction: CompletionAction = .none
     /// The action whose countdown is running.
@@ -119,7 +153,8 @@ final class AppModel: ObservableObject {
     }
     @Published var videoUpscaleEstimate: VideoUpscaleEstimateSummary?
     var videoWorkloadTask: Task<Void, Never>?
-    var videoWorkloads: [URL: VideoWorkload] = [:]
+    @Published var imageUpscaleEstimate: ImageUpscaleEstimateSummary?
+    var imageWorkloadTask: Task<Void, Never>?
     let aiCalibration: AIUpscaleCalibrationStore
     let completionNotifier = CompletionNotifier()
     var completionCounts = CompletionBadge(total: 0)
@@ -187,13 +222,17 @@ final class AppModel: ObservableObject {
     var recommendationSourceRevision: WorkspaceSourceRevision?
     @Published var workspacePreviewPixelSize: CGSize?
     var workspacePreviewInput: URL?
-    var workspacePreviewSourceRevision: WorkspaceSourceRevision?
+    @Published var workspacePreviewSourceRevision: WorkspaceSourceRevision?
     var unavailableWorkspacePreviewInput: URL?
     var fileScanGeneration = 0
     var previousModelBeforeRecommendation: UpscaleModel?
     var isChangingModelFromRecommendation = false
-    var recommendationDismissed = false
+    @Published var recommendationDismissed = false
     let settingsStore: AppSettingsStore?
+    private let settingsQueue = DispatchQueue(label: "JiGuang.SaveSettings", qos: .utility)
+    private var pendingSettingsSave: Task<Void, Never>?
+    private var cachedOptionsValid: Bool?
+    var isSwappingQueues = false
     let presetStore: ProcessingPresetStore
     @Published var availablePresets: [ProcessingPreset] = []
     var presetLoadIssue: String?
@@ -291,7 +330,11 @@ final class AppModel: ObservableObject {
         guard processInstanceLease.isHeld else { return }
         WorkspaceMediaLoader.locateFFmpeg = { ToolLocator.discover().ffmpeg }
         WorkspaceMediaLoader.shared.onMemoryPressure = {
-            Task { await ComparisonImagePipeline.shared.purge() }
+            Task {
+                await ComparisonImagePipeline.shared.purge()
+                await WorkspaceImageMetadata.shared.purge()
+                await WorkspaceVideoMetadata.shared.purge()
+            }
         }
         // GUI regression for the alert queue; isolated test launches only.
         if uiSmokeTestRoot != nil, let queued = ProcessInfo.processInfo.environment["JGV_UI_SMOKE_QUEUED_ALERTS"] {
@@ -345,7 +388,13 @@ final class AppModel: ObservableObject {
     }
 
     var canStart: Bool {
-        isReadyForProcessing && options.validationIssue(for: mode, inputs: selectedFiles) == nil
+        guard isReadyForProcessing else { return false }
+        if let cachedOptionsValid { return cachedOptionsValid }
+        // The button, its accessibility hint and the video sample share this
+        // result. The actual start still validates the precise batch afresh.
+        let valid = options.validationIssue(for: mode, inputs: selectedFiles) == nil
+        cachedOptionsValid = valid
+        return valid
     }
 
     // A retry validates only its actual inputs. The other start gates are shared.
@@ -435,8 +484,17 @@ final class AppModel: ObservableObject {
     var hasPreviewComparison: Bool { previewComparison != nil || enginePreviewComparison != nil }
 
     func refreshTools() {
-        toolStatus = ToolLocator.discover()
-        refreshVideoUpscaleEstimate()
+        toolRefreshTask?.cancel()
+        toolRefreshTask = Task { [weak self] in
+            let discovered = await Task.detached(priority: .utility) { ToolLocator.discover() }.value
+            guard let self, !Task.isCancelled else { return }
+            self.toolRefreshTask = nil
+            if self.toolStatus != discovered {
+                self.cachedOptionsValid = nil
+                self.toolStatus = discovered
+            }
+            self.refreshUpscaleEstimates()
+        }
     }
 
     func openReleaseDownloads() {
@@ -463,15 +521,39 @@ final class AppModel: ObservableObject {
         selectedPresetID = nil
         presetIsModified = false
         presetUndoSnapshot = nil
-        settingsStore?.reset()
-        saveSettings()
+        flushPendingSettingsSave(reset: true)
     }
 
-    func saveSettings() {
+    private var settingsSnapshot: SavedAppSettings {
         // A range from an earlier launch would quietly shorten the video when
         // the same file is opened again.
         var saved = options
         saved.videoRangeSelections = []
-        settingsStore?.save(SavedAppSettings(mode: mode, options: saved))
+        return SavedAppSettings(mode: mode, options: saved)
+    }
+
+    func saveSettings() {
+        guard let settingsStore else { return }
+        pendingSettingsSave?.cancel()
+        pendingSettingsSave = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(275)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            let snapshot = self.settingsSnapshot
+            self.pendingSettingsSave = nil
+            self.settingsQueue.async { settingsStore.save(snapshot) }
+        }
+    }
+
+    func flushPendingSettingsSave(reset: Bool = false) {
+        guard let settingsStore else { return }
+        let snapshot = reset || pendingSettingsSave != nil ? settingsSnapshot : nil
+        pendingSettingsSave?.cancel()
+        pendingSettingsSave = nil
+        // Drain any older, already-enqueued write before committing the latest
+        // snapshot, including when the debounce just expired during quit.
+        settingsQueue.sync {
+            if reset { settingsStore.reset() }
+            if let snapshot { settingsStore.save(snapshot) }
+        }
     }
 }

@@ -2,8 +2,15 @@ import JiGuangVisionCore
 import SwiftUI
 
 /// Start and end of the part of the browsed video that will be processed.
-struct VideoRangeSection: View {
-    @ObservedObject var model: AppModel
+struct VideoRangeSection: View, Equatable {
+    let model: AppModel
+    let input: URL?
+    let range: VideoRange?
+    let duration: Double?
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.input == rhs.input && lhs.range == rhs.range && lhs.duration == rhs.duration
+    }
 
     private enum Field { case start, end }
     /// Typed text and the file it belongs to: clicking another file ends the
@@ -26,8 +33,8 @@ struct VideoRangeSection: View {
                 field("视频开头", text: $draft.start, field: .start, identifier: "settings.videoRange.start")
             }
             .onAppear(perform: showStored)
-            .onChange(of: model.browsingURL) { _ in showStored() }
-            .onChange(of: stored) { _ in showStored() }
+            .onChange(of: input) { _ in showStored() }
+            .onChange(of: range) { _ in showStored() }
             .onChange(of: focus) { _ in commit() }
             LabeledContent("终点") {
                 field("视频结尾", text: $draft.end, field: .end, identifier: "settings.videoRange.end")
@@ -57,7 +64,7 @@ struct VideoRangeSection: View {
                     .accessibilityIdentifier("settings.videoRange.summary")
             }
         }
-        .disabled(model.browsingURL == nil)
+        .disabled(input == nil)
     }
 
     private func field(_ prompt: String, text: Binding<String>, field: Field, identifier: String) -> some View {
@@ -73,9 +80,9 @@ struct VideoRangeSection: View {
 
     private var summary: String {
         guard model.browsingURL != nil else { return "选中一个视频后可以只处理其中一段。" }
-        let whole = model.browsingVideoDuration.map { "全长 \(VideoRange.display($0))" }
+        let whole = duration.map { "全长 \(VideoRange.display($0))" }
         guard let stored else { return ["处理整个视频", whole].compactMap { $0 }.joined(separator: "，") }
-        let end = min(stored.end ?? .infinity, model.browsingVideoDuration ?? .infinity)
+        let end = min(stored.end ?? .infinity, duration ?? .infinity)
         let length = end.isFinite ? "共 \(VideoRange.display(max(0, end - stored.start)))" : nil
         return (["只处理 \(stored.displayString())", length, whole].compactMap { $0 }.joined(separator: "，"))
             + "。每个视频分别设置，声音、字幕和章节一起裁剪。"

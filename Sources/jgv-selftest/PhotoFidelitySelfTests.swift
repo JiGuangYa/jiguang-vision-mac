@@ -50,6 +50,29 @@ extension SelfTest {
             check(protected[(23 * 24 + 12) * 4 + 2] == 255,
                   "保护框不错误镜像到底部", into: &failures)
             let transparent = try fixture(128)
+            let mixed16 = try PhotoFidelityProcessor.compose16Bit(
+                source: transparent, ai: ai, strength: 0.25, rectangles: [box]
+            )
+            guard let data16 = mixed16.dataProvider?.data else { throw CocoaError(.fileReadUnknown) }
+            let samples = (data16 as Data).withUnsafeBytes { Array($0.bindMemory(to: UInt16.self)) }
+            let sourceAlpha = 128 * 257
+            let exact = (0..<24).allSatisfy { y in
+                let distance = min(5, max(0, y - 5))
+                let weight = 1024 * distance / 5
+                let base = UInt16((sourceAlpha * (4096 - weight) + 2048) / 4096)
+                let blue = UInt16((sourceAlpha * weight + 2048) / 4096)
+                return (0..<24).allSatisfy { x in
+                    let i = (y * 24 + x) * 4
+                    return samples[i + (y < 12 ? 0 : 1)] == base && samples[i + 2] == blue
+                        && samples[i + 3] == sourceAlpha
+                }
+            }
+            check(exact, "16 位并行融合逐样本保留保护框、羽化、取整和原始 alpha", into: &failures)
+            do {
+                _ = try PhotoFidelityProcessor.compose16Bit(source: source, ai: ai, strength: 1, rectangles: [],
+                    checkCancellation: { throw CancellationError() })
+                check(false, "16 位融合响应取消", into: &failures)
+            } catch is CancellationError { check(true, "16 位融合响应取消", into: &failures) }
             let alpha = pixels(try PhotoFidelityProcessor.compose(source: transparent, ai: ai, strength: 1, rectangles: []))
             check(stride(from: 3, to: alpha.count, by: 4).allSatisfy { alpha[$0] == 128 },
                   "融合保留来源 alpha，不变成不透明背景", into: &failures)

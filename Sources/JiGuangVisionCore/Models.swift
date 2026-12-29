@@ -503,7 +503,7 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
     }
 }
 
-public struct ToolchainStatus: Sendable {
+public struct ToolchainStatus: Sendable, Equatable {
     public let ffmpeg: URL?
     public let ffprobe: URL?
     public let realESRGAN: URL?
