@@ -310,6 +310,7 @@ extension ProcessingOptions {
     public func animatedImageIssue(for input: URL? = nil) -> String? {
         if imageEngine == .generative { return "动图不支持生成式重绘，请改用忠实超分" }
         if imageOutputSizing != .scale { return "动图只能按倍率放大，请把输出尺寸改为倍率" }
+        if photoAdjustments.isActive { return "动图不支持照片调整和画幅裁切，请先关闭这些选项" }
         let hasSelection = imageProtectionSelections.contains {
             !$0.rectangles.isEmpty && (input == nil || $0.input.standardizedFileURL == input?.standardizedFileURL)
         }

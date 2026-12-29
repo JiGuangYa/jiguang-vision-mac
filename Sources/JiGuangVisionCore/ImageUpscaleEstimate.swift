@@ -55,7 +55,7 @@ public enum ImageUpscaleEstimate {
             guard (1...Int(Int32.max)).contains(image.width), (1...Int(Int32.max)).contains(image.height),
                   image.frameCount > 0 else { continue }
             let plan = ImageTargetPlan.plan(sourceWidth: image.width, sourceHeight: image.height,
-                                            sizing: options.imageOutputSizing, scale: options.scale)
+                                            sizing: options.imageOutputSizing, scale: options.scale, crop: options.photoAdjustments.crop)
             guard !plan.outputLimitExceeded else { continue }
             imageCount += 1
             let frames = Double(image.frameCount)
