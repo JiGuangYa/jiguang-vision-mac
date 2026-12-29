@@ -23,10 +23,17 @@ public struct PhotoAdjustments: Equatable, Codable, Sendable {
     public var sharpen: PhotoFilterLevel = .off
     public var crop = PhotoCrop()
 
+    // The patch belongs only to this comparison run. It is never a preset,
+    // a queue override, or part of the serialized user's crop.
+    var preview: PhotoPreviewWindow?
+    private enum CodingKeys: String, CodingKey {
+        case preDenoise, grainPercent, grainSeed, sharpen, crop
+    }
+
     public init() {}
 
     public var hasFinishing: Bool { grainPercent > 0 || sharpen != .off }
-    public var isActive: Bool { preDenoise != .off || hasFinishing || crop.isActive }
+    public var isActive: Bool { preDenoise != .off || hasFinishing || crop.isActive || preview != nil }
 
     public var validationIssue: String? {
         guard (0...100).contains(grainPercent) else { return "自然微颗粒强度必须在 0%–100% 之间" }

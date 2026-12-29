@@ -3,9 +3,39 @@ import Foundation
 import UniformTypeIdentifiers
 
 extension PhotoAdjustments {
-    func plan(for image: CGImage, options: ProcessingOptions) throws -> ImageTargetPlan {
-        let plan = ImageTargetPlan.plan(sourceWidth: image.width, sourceHeight: image.height,
+    /// Share the actual filter and fusion limits with the inspector and
+    /// inference estimate. A tiny crop still has to decode its full source.
+    package func sizeIssue(width: Int, height: Int, plan: ImageTargetPlan) -> String? {
+        guard isActive else { return nil }
+        guard !plan.outputLimitExceeded, plan.finalWidth > 0, plan.finalHeight > 0 else {
+            return "图片太小或目标超限，请调整裁切比例或尺寸。"
+        }
+        if (preDenoise != .off && (plan.sourceCrop?.width ?? width) > ImageTargetPlan.maximumDimension)
+            || (hasFinishing && plan.finalWidth > ImageTargetPlan.maximumDimension) {
+            return "照片调整的画面宽度不能超过 32768 像素，请缩小尺寸。"
+        }
+        do {
+            try PhotoFidelityProcessor.validateSize(width: width, height: height)
+            try PhotoFidelityProcessor.validateSize(width: plan.finalWidth, height: plan.finalHeight)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func plan(width: Int, height: Int, options: ProcessingOptions) -> ImageTargetPlan {
+        let full = ImageTargetPlan.plan(sourceWidth: width, sourceHeight: height,
                                         sizing: options.imageOutputSizing, scale: options.scale, crop: crop)
+        guard let preview, !full.outputLimitExceeded else { return full }
+        return ImageTargetPlan(sourceCrop: preview.source, requestedScale: full.requestedScale,
+                               finalWidth: preview.output.width, finalHeight: preview.output.height,
+                               exceedsModel: full.exceedsModel,
+                               normalizedSourceRegion: preview.source.normalized(width: width, height: height),
+                               outputLimitExceeded: false)
+    }
+
+    func plan(for image: CGImage, options: ProcessingOptions) throws -> ImageTargetPlan {
+        let plan = plan(width: image.width, height: image.height, options: options)
         guard !plan.outputLimitExceeded else { throw ProcessorError.invalidMedia("图片太小或目标超限，请调整裁切比例或尺寸。") }
         return plan
     }

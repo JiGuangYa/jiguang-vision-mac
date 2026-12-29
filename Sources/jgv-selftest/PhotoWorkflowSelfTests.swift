@@ -79,8 +79,58 @@ extension SelfTest {
             check(conflict.validationIssue(for: .imageUpscale) != nil, "拒绝两种画幅模式重复裁切", into: &failures)
             try photoGeometryTests(input, options: recipe, into: &failures)
             try photoFilterTests(input, into: &failures)
+            try photoGridOrientationTests(into: &failures)
         } catch {
             check(false, "照片工作流自检异常 \(error)", into: &failures)
+        }
+    }
+
+    /// Build a non-square JPEG grid in stored coordinates, then rotate its
+    /// samples independently of BlockGrid. A mirrored partial block must
+    /// stay registered to the same physical seam, even after a crop.
+    private static func photoGridOrientationTests(into failures: inout [String]) throws {
+        let w = 37, h = 29
+        func raster(_ orientation: Int) throws -> [UInt16] {
+            let transposed = orientation >= 5
+            let width = transposed ? h : w, height = transposed ? w : h
+            let crop = PixelRect(x: 3, y: 3, width: width - 6, height: height - 6)
+            func stored(_ x: Int, _ y: Int) -> (Int, Int) {
+                let u = x + 3, v = y + 3
+                switch orientation {
+                case 2: return (w-1-u, v)
+                case 3: return (w-1-u, h-1-v)
+                case 4: return (u, h-1-v)
+                case 5: return (v, u)
+                case 6: return (v, h-1-u)
+                case 7: return (w-1-v, h-1-u)
+                case 8: return (w-1-v, u)
+                default: return (u, v)
+                }
+            }
+            var samples = [UInt16](repeating: 65535, count: crop.width * crop.height * 4)
+            for y in 0..<crop.height {
+                for x in 0..<crop.width {
+                    let (a, b) = stored(x, y)
+                    let block = 2400 * ((a / 8 + b / 8) % 2)
+                    samples[(y * crop.width + x) * 4] = UInt16(20101 + block + 75 * (a % 5 + b % 3))
+                }
+            }
+            try samples.withUnsafeMutableBufferPointer {
+                try PhotoFilters.clean($0.baseAddress!, width: crop.width, height: crop.height, level: .standard,
+                    grid: .init(crop: crop, width: width, height: height, orientation: orientation), checkCancellation: {})
+            }
+            var result = [UInt16](repeating: 0, count: w * h)
+            for y in 0..<crop.height {
+                for x in 0..<crop.width {
+                    let (a, b) = stored(x, y)
+                    result[b * w + a] = samples[(y * crop.width + x) * 4]
+                }
+            }
+            return result
+        }
+        let reference = try raster(1)
+        for orientation in 2...8 {
+            check(try raster(orientation) == reference, "JPEG 去块网格在裁切及 EXIF \(orientation) 后保持同一像素相位", into: &failures)
         }
     }
 
@@ -115,7 +165,17 @@ extension SelfTest {
         check(rounded.sourceCrop == PixelRect(x: 7, y: 14, width: 15, height: 29),
               "自由裁切的十进制半像素按最近像素一致舍入", into: &failures)
         let estimate = ImageUpscaleEstimate.summary(for: [.init(width: width, height: height)], options: options) { _ in 1 }
-        check(estimate?.seconds == 108 * 192 / 1_000_000.0, "估时按实际保留面积", into: &failures)
+        check(estimate?.seconds == 108 * 192 / 1_000_000.0 && estimate?.inputMegapixels == estimate?.seconds,
+              "估时与展示的推理像素均按实际保留面积", into: &failures)
+        var oversized = options
+        oversized.photoAdjustments.crop = PhotoCrop()
+        check(ImageUpscaleEstimate.summary(for: [.init(width: 9504, height: 6336)], options: oversized) { _ in 1 } == nil &&
+              ImageUpscaleEstimate.summary(for: [.init(width: 320, height: 240, frameCount: 6)], options: options) { _ in 1 } == nil,
+              "超出保真内存预算或不兼容的动图不计入照片估时", into: &failures)
+        let longName = input.deletingLastPathComponent().appendingPathComponent(String(repeating: "图", count: 78) + ".png")
+        let suggested = MediaProcessor().suggestedOutputURL(for: longName, mode: .imageUpscale, options: options)
+        check(suggested.lastPathComponent.hasSuffix("-Natural-2x-crop9x16-p1.0_1.0.png") &&
+              suggested.lastPathComponent.utf8.count <= 244, "长文件名保留倍率和画幅焦点后缀", into: &failures)
         var custom = options
         custom.outputNaming.nameTemplate = "{name}-{width}x{height}"
         let file = MediaProcessor().suggestedOutputURL(for: input, mode: .imageUpscale, options: custom,
@@ -186,6 +246,12 @@ extension SelfTest {
         guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
         let manual = ImageProtectionSelection(input: input, sourceSHA256: try PhotoFidelityProcessor.sourceSHA256(input),
             rectangles: [.init(x: 0, y: 0, width: 0.5, height: 1)])
+        let atNativeSize = input.deletingLastPathComponent().appendingPathComponent("native.png")
+        try PhotoFidelityProcessor.writeInterpolatedPNG(from: input, to: atNativeSize, scale: 1,
+                                                       bitsPerComponent: 16, colorSpace: space)
+        let native = try PhotoFidelityProcessor.orientedImage(at: atNativeSize)
+        check(native.width == w && native.height == h && native.bitsPerComponent == 16,
+              "原生 1× 自定义模型关闭 AI 时保留高精度原始尺寸", into: &failures)
         func finish(_ level: PhotoFilterLevel, _ grain: Int, _ seed: Int = 21) throws -> [UInt16] {
             var settings = ProcessingOptions(imageOutputFormat: .tiff, imageAIStrength: 0, imageProtectionSelections: [manual])
             settings.photoAdjustments.sharpen = level

@@ -14,6 +14,7 @@ public struct PreviewComparison: Identifiable, Sendable {
     public let rightModel: UpscaleModel
     public let workingDirectory: URL
     public let video: ComparisonVideoRequest?
+    public let photoOutput: String
     public var leftTitle: String { video?.left.title ?? leftModel.title }
     public var rightTitle: String { video?.right.title ?? rightModel.title }
 
@@ -26,7 +27,8 @@ public struct PreviewComparison: Identifiable, Sendable {
         leftModel: UpscaleModel,
         rightModel: UpscaleModel,
         workingDirectory: URL,
-        video: ComparisonVideoRequest? = nil
+        video: ComparisonVideoRequest? = nil,
+        photoOutput: String = "4 倍局部"
     ) {
         self.inputName = inputName
         self.cropKind = cropKind
@@ -37,6 +39,7 @@ public struct PreviewComparison: Identifiable, Sendable {
         self.rightModel = rightModel
         self.workingDirectory = workingDirectory
         self.video = video
+        self.photoOutput = photoOutput
     }
 }
 
@@ -90,20 +93,21 @@ public enum PreviewComparisonGenerator {
         let parent = parentDirectory ?? FileManager.default.temporaryDirectory
         let root = parent.appendingPathComponent("jgv-preview-\(UUID().uuidString)", isDirectory: true)
         do {
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
             progress("寻找人脸或画面主体")
             let crop = try await PhotoPreview.make(input: input, directory: root, processor: processor, options: options)
-            defer { crop.removeSnapshot() }
 
-            let models: (UpscaleModel, UpscaleModel) = family == .illustration
-                ? (.general, .animeDetailed)
-                : (.general, .fidelity)
+            let selected = options?.customModelName == nil ? options?.model ?? .general : .general
+            let alternative: UpscaleModel = family == .illustration ? .animeDetailed : .fidelity
+            let models = (selected, selected == alternative ? UpscaleModel.general : alternative)
             let leftDirectory = root.appendingPathComponent("left", isDirectory: true)
             let rightDirectory = root.appendingPathComponent("right", isDirectory: true)
             try FileManager.default.createDirectory(at: leftDirectory, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: rightDirectory, withIntermediateDirectories: true)
 
             progress("生成左侧：\(models.0.title)")
+            try processor.checkCancellation()
             let left = try await processor.process(
                 inputs: [crop.inferenceInput],
                 mode: .imageUpscale,
@@ -112,12 +116,15 @@ public enum PreviewComparisonGenerator {
             guard let leftURL = left.first else { throw PreviewError.noOutput }
 
             progress("生成右侧：\(models.1.title)")
+            try processor.checkCancellation()
             let right = try await processor.process(
                 inputs: [crop.inferenceInput],
                 mode: .imageUpscale,
                 options: crop.options(model: models.1, directory: rightDirectory)
             ) { _ in }
             guard let rightURL = right.first else { throw PreviewError.noOutput }
+            try crop.removeSnapshot()
+            try processor.checkCancellation()
 
             progress("局部对比已完成")
             return PreviewComparison(
@@ -128,7 +135,8 @@ public enum PreviewComparisonGenerator {
                 rightURL: rightURL,
                 leftModel: models.0,
                 rightModel: models.1,
-                workingDirectory: root
+                workingDirectory: root,
+                photoOutput: crop.outputDescription
             )
         } catch {
             try? FileManager.default.removeItem(at: root)
@@ -155,11 +163,11 @@ public enum EnginePreviewComparisonGenerator {
         let parent = parentDirectory ?? FileManager.default.temporaryDirectory
         let root = parent.appendingPathComponent("jgv-engine-preview-\(UUID().uuidString)", isDirectory: true)
         do {
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
             progress("寻找人脸或画面主体")
             let crop = try await PhotoPreview.make(input: input, directory: root, processor: processor,
                                                    options: options, limit: cropSize, engineComparison: true)
-            defer { crop.removeSnapshot() }
 
             let faithfulDirectory = root.appendingPathComponent("faithful", isDirectory: true)
             let generativeDirectory = root.appendingPathComponent("generative", isDirectory: true)
@@ -168,14 +176,17 @@ public enum EnginePreviewComparisonGenerator {
 
             let faithfulTitle = faithfulCustomModelName.map { "\($0)（自定义模型）" } ?? faithfulModel.title
             progress("生成忠实超分：\(faithfulTitle)")
+            try processor.checkCancellation()
             let faithful = try await processor.process(
                 inputs: [crop.inferenceInput],
                 mode: .imageUpscale,
                 options: crop.options(model: faithfulModel, directory: faithfulDirectory, custom: faithfulCustomModelName)
             ) { _ in }
             guard let faithfulURL = faithful.first else { throw PreviewError.noOutput }
+            try crop.removeSnapshot()
 
             progress("生成式重绘：种子 \(seed)")
+            try processor.checkCancellation()
             let generative = try await processor.process(
                 inputs: [crop.original],
                 mode: .imageUpscale,
@@ -191,6 +202,7 @@ public enum EnginePreviewComparisonGenerator {
                 progress("生成式重绘：\(update.detail)")
             }
             guard let generativeURL = generative.first else { throw PreviewError.noOutput }
+            try processor.checkCancellation()
 
             progress("双引擎局部对比已完成")
             return EnginePreviewComparison(

@@ -391,7 +391,8 @@ public enum PhotoFidelityProcessor {
                                             bitsPerComponent: Int = 8,
                                             colorSpace: CGColorSpace? = nil,
                                             checkCancellation: () throws -> Void = { try Task.checkCancellation() }) throws {
-        guard (2...4).contains(scale) else { throw ProcessorError.invalidMedia("原图插值倍率必须为 2–4") }
+        // A native 1× custom model can also be bypassed at zero strength.
+        guard (1...4).contains(scale) else { throw ProcessorError.invalidMedia("原图插值倍率必须为 1–4") }
         try checkCancellation()
         try autoreleasepool {
             try interpolate(input: input, output: output, scale: scale, bitsPerComponent: bitsPerComponent,

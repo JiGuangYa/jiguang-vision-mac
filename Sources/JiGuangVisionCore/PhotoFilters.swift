@@ -52,6 +52,9 @@ package enum PhotoFilters {
     package static func clean(_ pixels: UnsafeMutablePointer<UInt16>, width: Int, height: Int,
                       level: PhotoFilterLevel, grid: BlockGrid, checkCancellation: () throws -> Void) throws {
         guard level != .off else { return }
+        let started = PhotoPerformance.now
+        PhotoPerformance.record("beforePhotoCleanup", seconds: 0)
+        defer { PhotoPerformance.record("photoCleanup", since: started) }
         let threshold = (level == .light ? 32 : 52) * 257
         let center = level == .light ? 14 : 4
         try scan(pixels: pixels, width: width, height: height, checkCancellation: checkCancellation) {
@@ -110,8 +113,13 @@ package enum PhotoFilters {
         boxes: [PhotoFidelityProcessor.PixelBox], radius: Int, checkCancellation: () throws -> Void
     ) throws {
         guard photo.hasFinishing else { return }
+        let started = PhotoPerformance.now
+        PhotoPerformance.record("beforePhotoFinish", seconds: 0)
+        defer { PhotoPerformance.record("photoFinish", since: started) }
         let maximum = Int(Sample.max), outside = UInt8(radius + 1)
         let sharpen = photo.sharpen == .off ? 0 : (photo.sharpen == .light ? 36 : 68)
+        let rowWidth = photo.preview?.rowWidth ?? width
+        let offset = (photo.preview?.output.y ?? 0) * rowWidth + (photo.preview?.output.x ?? 0)
         var protection = [UInt8](repeating: outside, count: boxes.isEmpty ? 0 : width)
         try scan(pixels: pixels, width: width, height: height, checkCancellation: checkCancellation) {
             y, upper, row, lower, target in
@@ -141,7 +149,7 @@ package enum PhotoFilters {
                 }
                 if photo.grainPercent > 0 {
                     let envelope = max(0, min(alpha, min(value, alpha - value) * 4))
-                    let sample = noise(y * width + x, seed: photo.grainSeed)
+                    let sample = noise(offset + y * rowWidth + x, seed: photo.grainSeed)
                     delta += sample.value * envelope * photo.grainPercent * 12 * 256 / (65535 * 100 * 255)
                     rounding = sample.rounding
                 }

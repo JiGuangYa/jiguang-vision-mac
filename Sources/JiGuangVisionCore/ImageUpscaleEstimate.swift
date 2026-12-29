@@ -56,13 +56,16 @@ public enum ImageUpscaleEstimate {
                   image.frameCount > 0 else { continue }
             let plan = ImageTargetPlan.plan(sourceWidth: image.width, sourceHeight: image.height,
                                             sizing: options.imageOutputSizing, scale: options.scale, crop: options.photoAdjustments.crop)
-            guard !plan.outputLimitExceeded else { continue }
-            imageCount += 1
-            let frames = Double(image.frameCount)
-            inputMegapixels += Double(image.width) * Double(image.height) * frames / 1_000_000
-            guard let scale = plan.requestedScale else { continue }
+            guard !plan.outputLimitExceeded,
+                  !options.photoAdjustments.isActive || (image.frameCount == 1 &&
+                    options.photoAdjustments.sizeIssue(width: image.width, height: image.height, plan: plan) == nil)
+            else { continue }
             let width = plan.sourceCrop?.width ?? image.width
             let height = plan.sourceCrop?.height ?? image.height
+            imageCount += 1
+            let frames = Double(image.frameCount)
+            inputMegapixels += Double(width) * Double(height) * frames / 1_000_000
+            guard let scale = plan.requestedScale else { continue }
             byScale[scale, default: 0] += Double(width) * Double(height) * frames / 1_000_000
         }
         guard !byScale.isEmpty else { return nil }

@@ -13,13 +13,18 @@ private final class FidelityCancellation: @unchecked Sendable {
 }
 
 extension MediaProcessor {
-    func frozenFidelitySource(_ input: URL, in directory: URL, options: ProcessingOptions) throws -> URL {
-        guard options.requiresPhotoFidelityProcessing(for: input) else { return input }
+    func frozenFidelitySource(_ input: URL, in directory: URL, options: ProcessingOptions,
+                              forPreview: Bool = false) throws -> URL {
+        guard forPreview || options.requiresPhotoFidelityProcessing(for: input) else { return input }
         let snapshot = directory.appendingPathComponent("source-\(UUID().uuidString)").appendingPathExtension(input.pathExtension)
         try checkCancellation()
         // copyItem on a symbolic link would freeze the link, leaving both
         // inference and protection dependent on a mutable external file.
-        try FileManager.default.copyItem(at: input.resolvingSymlinksInPath(), to: snapshot)
+        let resolved = input.resolvingSymlinksInPath()
+        guard try FileManager.default.attributesOfItem(atPath: resolved.path)[.type] as? FileAttributeType == .typeRegular else {
+            throw ProcessorError.invalidMedia("无法固定原图，请检查源文件类型并重试。")
+        }
+        try FileManager.default.copyItem(at: resolved, to: snapshot)
         let attributes = try FileManager.default.attributesOfItem(atPath: snapshot.path)
         guard attributes[.type] as? FileAttributeType == .typeRegular else {
             throw ProcessorError.invalidMedia("无法固定原图，请检查源文件类型并重试。")

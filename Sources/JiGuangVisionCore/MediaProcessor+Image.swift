@@ -652,18 +652,19 @@ extension MediaProcessor {
         guard inputSize.width > 0, inputSize.height > 0 else {
             throw ProcessorError.invalidMedia("无法读取图片尺寸：\(input.lastPathComponent)")
         }
-        let plan = ImageTargetPlan.plan(sourceWidth: inputSize.width, sourceHeight: inputSize.height,
-                                        sizing: options.imageOutputSizing, scale: options.scale, crop: photo.crop)
+        let plan = photo.plan(width: inputSize.width, height: inputSize.height, options: options)
         guard !plan.outputLimitExceeded else {
             throw ProcessorError.invalidMedia("目标图片尺寸超出限制（\(ImageTargetPlan.outputLimitText)）")
         }
-        if options.requiresPhotoFidelityProcessing(for: input) {
+        if let issue = photo.sizeIssue(width: inputSize.width, height: inputSize.height, plan: plan) {
+            throw ProcessorError.invalidMedia(issue)
+        }
+        if !photo.isActive && options.requiresPhotoFidelityProcessing(for: input) {
             try PhotoFidelityProcessor.validateSize(width: plan.finalWidth, height: plan.finalHeight)
         }
         let normalizedInput: URL
         let orientation = features.orientation
         if photo.isActive {
-            try PhotoFidelityProcessor.validateSize(width: inputSize.width, height: inputSize.height)
             progress(ProgressUpdate(fraction: 0.04, stage: "准备照片", detail: "\(photo.summary) · 输出 \(plan.pixelSizeText)",
                                     kind: .log, input: input))
             normalizedInput = workRoot.appendingPathComponent("photo-\(UUID().uuidString).png")

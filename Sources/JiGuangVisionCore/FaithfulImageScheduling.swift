@@ -625,8 +625,7 @@ extension MediaProcessor {
             guard size.width > 0, size.height > 0 else { continue }
             // Both the requested and native scales are at most 4×.
             guard size.width <= Int.max / 4, size.height <= Int.max / 4 else { return Int64.max }
-            let plan = ImageTargetPlan.plan(sourceWidth: size.width, sourceHeight: size.height,
-                                            sizing: options.imageOutputSizing, scale: options.scale, crop: options.photoAdjustments.crop)
+            let plan = options.photoAdjustments.plan(width: size.width, height: size.height, options: options)
             guard !plan.outputLimitExceeded else { return Int64.max }
             let width = plan.sourceCrop?.width ?? size.width
             let height = plan.sourceCrop?.height ?? size.height

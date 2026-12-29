@@ -393,9 +393,10 @@ struct JiGuangVisionCLI {
             if flag == "--strip-metadata" { throw imageMetadataError }
             guard seen.insert(flag).inserted else { throw CLIError("请勿重复指定 \(flag)") }
             if !video && flag != "--output" {
-                let switches = ["--protect-text", "--protect-faces"]
+                let switches = ["--protect-text", "--protect-faces", "--tta"]
                 let values = ["--pre-denoise", "--grain", "--grain-seed", "--sharpen", "--crop", "--crop-focus",
-                              "--crop-size", "--ai-strength", "--protection-feather"]
+                              "--crop-size", "--ai-strength", "--protection-feather", "--scale", "--color-space",
+                              "--format", "--width", "--height", "--long-edge", "--short-edge", "--tile", "--preset", "--model"]
                 guard switches.contains(flag) || values.contains(flag) else {
                     throw CLIError("图片 compare 不支持 \(flag)，请使用照片调整选项")
                 }
@@ -403,6 +404,12 @@ struct JiGuangVisionCLI {
                 index += 1
                 if switches.contains(flag) { continue }
                 guard index < arguments.count, !arguments[index].hasPrefix("--") else { throw CLIError("\(flag) 缺少值") }
+                if flag == "--format", !["png", "tiff"].contains(arguments[index]) {
+                    throw CLIError("图片 compare 的 --format 仅支持无损 png 或 tiff")
+                }
+                if flag == "--model", UpscaleModel(rawValue: arguments[index]) == nil {
+                    throw CLIError("图片 compare 的 --model 需要内置模型名称")
+                }
                 photoArguments.append(arguments[index])
                 index += 1
                 continue
@@ -443,12 +450,14 @@ struct JiGuangVisionCLI {
                 processor: MediaProcessor(), parentDirectory: parent) { print("[视频局部对比] \($0)") }
         } else {
             var photo = try parseOptions(photoArguments, mode: .imageUpscale, input: input)
-            photo.scale = 4
+            if !seen.contains("--scale") && !seen.contains("--preset") { photo.scale = 4 }
+            guard photo.imageEngine == .faithful else { throw CLIError("双模型局部对比仅适用于忠实超分预设") }
             let recommendation = await VisualContentAnalyzer.analyze(urls: [input], expectsImages: true, sampleLimit: 1)
             comparison = try await PreviewComparisonGenerator.generate(input: input, family: recommendation?.family ?? .photo,
                 processor: MediaProcessor(), options: photo, parentDirectory: parent) { print("[局部对比] \($0)") }
         }
         print("裁切区域：\(comparison.cropKind)")
+        if !video { print("局部输出：\(comparison.photoOutput)") }
         print("原始局部：\(comparison.originalURL.path)")
         print("左侧 \(comparison.leftTitle)：\(comparison.leftURL.path)")
         print("右侧 \(comparison.rightTitle)：\(comparison.rightURL.path)")
@@ -826,7 +835,9 @@ struct JiGuangVisionCLI {
           jgv-cli probe <视频>
           jgv-cli recommend <图片或视频> [更多同类素材…]
           jgv-cli compare <图片> [--output 目录] [照片调整、裁切、--ai-strength 与自动保护选项]
-            两个模型均使用所选照片配方，展示保留区域内的 4 倍局部。
+            [--preset 名称或文件] [--model 内置模型] [--scale 2|3|4 或指定像素] [--format png|tiff]
+            [--color-space source|srgb] [--tile 分块] [--tta]
+            左侧使用所选内置模型，右侧自动选择另一模型。默认展示 4 倍局部，预览不写拍摄信息。
           jgv-cli compare <视频> [--at 秒] [--scale 2|3|4] [--output 目录]
             [--left-model 模型] [--right-model 模型] [--center-x 0...1] [--center-y 0...1]
             [--left-denoise off|light|medium|strong] [--right-denoise off|light|medium|strong]
