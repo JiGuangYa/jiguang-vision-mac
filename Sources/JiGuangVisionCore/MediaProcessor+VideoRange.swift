@@ -53,6 +53,77 @@ package struct VideoChapter: Sendable, Equatable {
     }
 }
 
+
+extension MediaProcessor {
+    /// Resolve the whole selection on the same picture grid before the first
+    /// output. Each pass below is the unmodified single-range media pipeline.
+    func processVideoRanges(
+        _ input: URL, completions: inout [BatchProcessingCompletion], session: PendingProcessingSession?,
+        mode: TaskMode, options: ProcessingOptions, tools: ToolchainStatus,
+        encoderSelections: EncoderSelectionCache, encoderFallbackHandler: EncoderFallbackHandler?,
+        recoveryCheckpointHandler: RecoveryCheckpointHandler?, progress: @escaping ProgressHandler
+    ) async throws {
+        let ranges = options.videoRanges(for: input)
+        guard ranges.count > 1 else {
+            let output = try await processVideo(input, mode: mode, options: options, tools: tools,
+                encoderSelections: encoderSelections, encoderFallbackHandler: encoderFallbackHandler,
+                recoveryCheckpointHandler: recoveryCheckpointHandler, session: session, progress: progress)
+            completions.append(.init(input: input, output: output))
+            return
+        }
+        guard let ffprobe = tools.ffprobe else { throw ProcessorError.missingTools(tools.missingSummary) }
+        let source = try await probe(input, ffprobe: ffprobe)
+        if let issue = VideoRangeSelection.issue(ranges, duration: source.duration) { throw ProcessorError.invalidOptions(issue) }
+        for range in ranges { _ = try range.window(in: source) }
+        try checkCancellation()
+        let publication: VideoRangePublication?
+        if options.resumeVideoSegments {
+            let directory = try prepareOutputDirectory(for: input, override: options.outputDirectory, options: options)
+            publication = try VideoRangePublication(input: input, mode: mode, options: options,
+                                                    directory: directory, session: session) { root in
+                try checkpointWorkingDirectory(root, input: input, handler: recoveryCheckpointHandler, progress: progress)
+            }
+        } else {
+            publication = nil
+        }
+        let offset = session?.publishedRanges(for: input).count ?? 0
+        for index in ranges.indices.dropFirst(offset) {
+            try checkCancellation()
+            var pass = options
+            pass.setVideoRange(ranges[index], for: input)
+            let position = VideoRangePosition(range: ranges[index], index: index, count: ranges.count)
+            let mapped: ProgressHandler = { update in
+                progress(ProgressUpdate(
+                    fraction: (Double(index - offset) + update.fraction) / Double(ranges.count - offset),
+                    stage: "\(position.title) · \(update.stage)", detail: update.detail, kind: update.kind,
+                    input: input, aiCostSample: update.aiCostSample, videoRange: position, videoSegments: update.videoSegments
+                ))
+            }
+            let output: URL
+            if let published = try publication?.committed(at: index) {
+                try persistRecoveryCheckpoint(.completed(input: input, output: published), handler: recoveryCheckpointHandler)
+                mapped(.init(fraction: 1, stage: "已发布，跳过", detail: published.path, kind: .completedFile, input: input))
+                output = published
+            } else {
+                do {
+                    output = try await processVideo(input, mode: mode, options: pass, tools: tools,
+                        encoderSelections: encoderSelections, encoderFallbackHandler: encoderFallbackHandler,
+                        recoveryCheckpointHandler: recoveryCheckpointHandler, session: session, sourceProbe: source,
+                        position: position, publication: publication, progress: mapped)
+                } catch {
+                    try rethrowIfCancelled(error)
+                    if let error = error as? ProcessorError, error.requiresBatchAbort { throw error }
+                    throw ProcessorError.invalidMedia("\(position.title)（\(position.range.displayString())）未完成，\(error.localizedDescription)")
+                }
+            }
+            completions.append(.init(input: input, output: output, videoRange: position))
+        }
+        do { try publication?.finish() } catch {
+            progress(.init(fraction: 1, stage: "区间已发布", detail: "未能清除区间记录，\(error.localizedDescription)", kind: .log))
+        }
+    }
+}
+
 extension MediaProcessor {
     /// The sound of a range is decoded to this and encoded once at the end.
     /// Neither output container copies it, so it always becomes AAC.

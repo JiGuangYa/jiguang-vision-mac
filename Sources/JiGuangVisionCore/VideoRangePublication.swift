@@ -1,0 +1,115 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+/// A multi-range run has a second, small checkpoint next to its segment
+/// directories. Before each *exclusive* rename, record the chosen destination
+/// and staged inode. This closes the window between rename and journal append
+/// and also gives --resume (without an app session) a durable range cursor.
+final class VideoRangePublication {
+    private struct Identity: Encodable {
+        let source: VideoSegmentTaskSignature.FileFingerprint
+        let mode: TaskMode
+        let recipe: ProcessingOptions
+    }
+
+    private struct Receipt: Codable {
+        let filename: String
+        let inode: UInt64
+        let size: Int64
+        let digest: String
+    }
+
+    let job: String
+    let root: URL
+    private let lock: AdvisoryFileLock
+    private var receipts: [Receipt]
+    private var file: URL { root.appendingPathComponent(VideoWorkDirectory.ledgerName) }
+
+    static func identity(input: URL, mode: TaskMode, options: ProcessingOptions) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var recipe = options.scopedToQueueInputs([input])
+        recipe.imageProtectionSelections = []
+        let data = try encoder.encode(Identity(source: VideoSegmentTaskSignature.fingerprint(of: input),
+                                               mode: mode, recipe: recipe))
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    init(input: URL, mode: TaskMode, options: ProcessingOptions, directory: URL,
+         session: PendingProcessingSession?, record: (URL) throws -> Void) throws {
+        let key = try Self.identity(input: input, mode: mode, options: options)
+        job = key
+        for candidate in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        where VideoWorkDirectory.belongs(candidate, to: session, input: input, job: key, ledger: true) {
+            guard let acquired = try? VideoWorkDirectory.acquire(candidate) else {
+                throw ProcessorError.invalidOptions("这个视频的区间任务正在使用中，请稍后再继续")
+            }
+            try VideoWorkDirectory.safeContents(candidate)
+            let url = candidate.appendingPathComponent(VideoWorkDirectory.ledgerName)
+            guard VideoWorkDirectory.regular(url),
+                  let data = try? QueueLocalFile.read(url, limit: 128 * 1024),
+                  let saved = try? JSONDecoder().decode([Receipt].self, from: data),
+                  saved.count <= options.videoRanges(for: input).count else {
+                throw ProcessorError.invalidOptions("区间发布记录不完整，请核对已完成的文件后再重新处理")
+            }
+            root = candidate
+            lock = acquired
+            receipts = saved
+            return
+        }
+        root = directory.appendingPathComponent(VideoWorkDirectory.prefix + UUID().uuidString, isDirectory: true)
+        try record(root)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        do {
+            lock = try AdvisoryFileLock.acquire(at: VideoSegmentCheckpointStore.lockURL(in: root), blocking: false)
+            receipts = []
+            try persist()
+            try VideoWorkDirectory.register(root, input: input, session: session?.identifier, rangeJob: key, ledger: true)
+        } catch {
+            try? FileManager.default.removeItem(at: root)
+            throw error
+        }
+    }
+
+    private func persist() throws {
+        try DurableFileSystem.writeAtomically(JSONEncoder().encode(receipts), to: file,
+                                              permissions: 0o600, temporaryPrefix: ".jgv-range-publications-")
+    }
+
+    func prepare(index: Int, staged: URL, destination: URL) throws {
+        guard let info = VideoWorkDirectory.info(staged, kind: S_IFREG),
+              info.st_size > 0, destination.deletingLastPathComponent().standardizedFileURL.path == root.deletingLastPathComponent().standardizedFileURL.path
+        else { throw CocoaError(.fileWriteUnknown) }
+        let receipt = Receipt(filename: destination.lastPathComponent, inode: info.st_ino, size: info.st_size,
+                              digest: try VideoSegmentTaskSignature.fingerprint(of: staged).headTailSHA256)
+        // Keep the absolute ordinal even when the GUI held an older prefix
+        // in its main session and this sidecar had to be recreated.
+        while receipts.count < index { receipts.append(.init(filename: "", inode: 0, size: 0, digest: "")) }
+        receipts = Array(receipts.prefix(index)) + [receipt]
+        try persist()
+    }
+
+    func committed(at index: Int) throws -> URL? {
+        guard index < receipts.count else { return nil }
+        let receipt = receipts[index]
+        let url = root.deletingLastPathComponent().appendingPathComponent(receipt.filename)
+        guard !receipt.filename.isEmpty, url.lastPathComponent == receipt.filename,
+              ["mov", "mkv", "mp4"].contains(url.pathExtension),
+              let info = VideoWorkDirectory.info(url, kind: S_IFREG),
+              info.st_ino == receipt.inode, info.st_size == receipt.size,
+              try VideoSegmentTaskSignature.fingerprint(of: url).headTailSHA256 == receipt.digest else {
+            guard index + 1 == receipts.count else {
+                throw ProcessorError.invalidOptions("先前发布的区间文件已被移动或替换，请核对输出目录")
+            }
+            // A collision or a cancellation before the final rename.
+            return nil
+        }
+        return url.standardizedFileURL
+    }
+
+    func finish() throws {
+        try VideoWorkDirectory.removeLocked(root)
+        lock.release()
+    }
+}

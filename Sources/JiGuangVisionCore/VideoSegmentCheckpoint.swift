@@ -184,6 +184,8 @@ public struct VideoSegmentCheckpointRecord: Codable, Equatable, Sendable {
     public let relativePath: String
     public let frameCount: Int
     public let byteCount: Int64
+    public let segmentSHA256: String?
+    public let directInterpolation: Bool?
     public let sourceFrameCount: Int?
     public let contextRelativePath: String?
     public let contextSHA256: String?
@@ -195,6 +197,7 @@ public struct VideoSegmentCheckpointRecord: Codable, Equatable, Sendable {
 
     package init(
         index: Int, relativePath: String, frameCount: Int, byteCount: Int64,
+        segmentSHA256: String? = nil, directInterpolation: Bool? = nil,
         sourceFrameCount: Int? = nil, contextRelativePath: String? = nil,
         contextSHA256: String? = nil, trailingSceneSignature: InterpolationSceneSignature? = nil,
         encoderIdentifier: String? = nil, animationKey: AnimationKeyframes.Handover? = nil
@@ -203,6 +206,8 @@ public struct VideoSegmentCheckpointRecord: Codable, Equatable, Sendable {
         self.relativePath = relativePath
         self.frameCount = frameCount
         self.byteCount = byteCount
+        self.segmentSHA256 = segmentSHA256
+        self.directInterpolation = directInterpolation
         self.sourceFrameCount = sourceFrameCount
         self.contextRelativePath = contextRelativePath
         self.contextSHA256 = contextSHA256
@@ -211,7 +216,7 @@ public struct VideoSegmentCheckpointRecord: Codable, Equatable, Sendable {
         self.encoderIdentifier = encoderIdentifier
     }
 
-    private enum CodingKeys: String, CodingKey { case index, relativePath, frameCount, byteCount, sourceFrameCount, contextRelativePath, contextSHA256, trailingSceneSignature, encoderIdentifier, animationKey }
+    private enum CodingKeys: String, CodingKey { case index, relativePath, frameCount, byteCount, segmentSHA256, directInterpolation, sourceFrameCount, contextRelativePath, contextSHA256, trailingSceneSignature, encoderIdentifier, animationKey }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -219,6 +224,8 @@ public struct VideoSegmentCheckpointRecord: Codable, Equatable, Sendable {
         relativePath = try c.decode(String.self, forKey: .relativePath)
         frameCount = try c.decode(Int.self, forKey: .frameCount)
         byteCount = try c.decode(Int64.self, forKey: .byteCount)
+        segmentSHA256 = try c.decodeIfPresent(String.self, forKey: .segmentSHA256)
+        directInterpolation = try c.decodeIfPresent(Bool.self, forKey: .directInterpolation)
         sourceFrameCount = try c.decodeIfPresent(Int.self, forKey: .sourceFrameCount)
         contextRelativePath = try c.decodeIfPresent(String.self, forKey: .contextRelativePath)
         contextSHA256 = try c.decodeIfPresent(String.self, forKey: .contextSHA256)
@@ -280,7 +287,9 @@ public enum VideoSegmentCheckpointStore {
     }
 
     public static func load(from root: URL) throws -> VideoSegmentCheckpoint {
-        try JSONDecoder().decode(VideoSegmentCheckpoint.self, from: Data(contentsOf: fileURL(in: root)))
+        let url = fileURL(in: root)
+        guard VideoWorkDirectory.regular(url) else { throw CocoaError(.fileReadCorruptFile) }
+        return try JSONDecoder().decode(VideoSegmentCheckpoint.self, from: QueueLocalFile.read(url, limit: 128 * 1024 * 1024))
     }
 
     public static func save(_ checkpoint: VideoSegmentCheckpoint, in root: URL) throws {
@@ -301,10 +310,11 @@ public enum VideoSegmentCheckpointStore {
             options: []
         ) else { return [] }
         return entries
-            .filter { $0.lastPathComponent.hasPrefix(".jgv-video-") }
+            .filter(VideoWorkDirectory.isRoot)
             .compactMap { root in
                 guard let values = try? root.resourceValues(forKeys: [.isDirectoryKey]), values.isDirectory == true,
-                      let checkpoint = try? load(from: root), checkpoint.signature == signature else { return nil }
+                      let checkpoint = try? load(from: root), checkpoint.signature == signature,
+                      checkpoint.formatVersion == VideoSegmentCheckpoint.currentFormatVersion else { return nil }
                 return (root, checkpoint)
             }
             .sorted { ($1.checkpoint.completedCount, $0.root.path) < ($0.checkpoint.completedCount, $1.root.path) }
@@ -319,21 +329,19 @@ public enum VideoSegmentCheckpointStore {
         excluding excludedRoot: URL? = nil
     ) {
         guard let entries = try? FileManager.default.contentsOfDirectory(at: outputDirectory, includingPropertiesForKeys: nil, options: []) else { return }
-        for root in entries where root.lastPathComponent.hasPrefix(".jgv-video-") {
+        // This legacy sweep is for a single, standalone CLI task only.
+        // A GUI task and a multi-range task each own separate directories.
+        for root in entries where VideoWorkDirectory.isRoot(root) {
             if let excludedRoot, root.standardizedFileURL == excludedRoot.standardizedFileURL { continue }
-            guard let lock = try? AdvisoryFileLock.acquire(at: lockURL(in: root), blocking: false) else { continue }
+            guard let owner = VideoWorkDirectory.owner(root), owner.session == nil, owner.rangeJob == nil,
+                  !owner.ledger, owner.input == inputPath, VideoWorkDirectory.markedInput(root) == inputPath,
+                  let lock = try? VideoWorkDirectory.acquire(root) else { continue }
             defer { lock.release() }
-            let loaded = try? load(from: root)
-            let belongs: Bool
-            if let loaded {
-                belongs = loaded.signature.input.path == inputPath
-                // The furthest progress of the same task was taken over; what is
-                // left without a segment is of no use to anyone.
-                if !belongs || (loaded.signature == signature && loaded.completedCount > 0) { continue }
-            } else {
-                guard let sidecar = try? String(contentsOf: inputURL(in: root), encoding: .utf8), sidecar == inputPath else { continue }
+            if let loaded = try? load(from: root) {
+                guard loaded.signature.input.path == inputPath,
+                      loaded.signature != signature || loaded.completedCount == 0 else { continue }
             }
-            try? FileManager.default.removeItem(at: root)
+            try? VideoWorkDirectory.removeLocked(root)
         }
     }
 
@@ -342,15 +350,33 @@ public enum VideoSegmentCheckpointStore {
         in root: URL,
         checkpoint: inout VideoSegmentCheckpoint
     ) throws {
-        for record in checkpoint.records where record.index >= index {
-            let url = root.appendingPathComponent(record.relativePath)
-            try? FileManager.default.removeItem(at: url)
-            if let contextRelativePath = record.contextRelativePath {
-                try? FileManager.default.removeItem(at: root.appendingPathComponent(contextRelativePath))
+        let segments = root.appendingPathComponent("segments", isDirectory: true)
+        guard VideoWorkDirectory.info(root, kind: S_IFDIR) != nil,
+              VideoWorkDirectory.info(segments, kind: S_IFDIR) != nil else { throw CocoaError(.fileReadNoPermission) }
+        for (ordinal, record) in checkpoint.records.enumerated() where ordinal >= index {
+            let number = String(format: "%05d", ordinal)
+            if ["mp4", "mov"].contains(where: { record.relativePath == "segments/segment_\(number).\($0)" }) {
+                let url = root.appendingPathComponent(record.relativePath)
+                if VideoWorkDirectory.regular(url) { try FileManager.default.removeItem(at: url) }
+            }
+            if record.contextRelativePath == "context_\(number).png" {
+                let url = root.appendingPathComponent("context_\(number).png")
+                if VideoWorkDirectory.regular(url) { try FileManager.default.removeItem(at: url) }
             }
         }
         checkpoint.truncate(after: index)
         try save(checkpoint, in: root)
+    }
+
+    static func digest(_ url: URL, check: () throws -> Void) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hash = SHA256()
+        while let part = try handle.read(upToCount: 1024 * 1024), !part.isEmpty {
+            try check()
+            hash.update(data: part)
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     public static func byteCount(of url: URL) -> Int64? {

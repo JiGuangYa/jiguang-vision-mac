@@ -877,7 +877,8 @@ public final class ProcessingSessionStore: @unchecked Sendable {
     /// cleared. Parents are compared both as recorded and with symlinks in
     /// existing ancestors resolved, because grouped image jobs create their
     /// work directory under the resolved output folder.
-    private func cleanupWorkDirectories(in sessions: [PendingProcessingSession], preservingVideoCheckpoints: Bool = false) -> [URL] {
+    private func cleanupWorkDirectories(in sessions: [PendingProcessingSession], preservingVideoCheckpoints: Bool = false,
+                                        videoCachesOnly: Bool = false) -> [URL] {
         var allowedParents = Set<String>()
         for session in sessions {
             let outputParents = [session.options.outputDirectory].compactMap { $0 }
@@ -891,9 +892,8 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             }
         }
 
-        let preservedInputs: Set<String> = preservingVideoCheckpoints
-            ? Set(sessions.flatMap { $0.remainingInputs.map { $0.standardizedFileURL.path } })
-            : []
+        let remaining = Set(sessions.flatMap { $0.remainingInputs.map(\.standardizedFileURL.path) })
+        let published = Set(sessions.flatMap { $0.completedOutputs.map(\.standardizedFileURL.path) })
         let manager = FileManager.default
         var failures: [URL] = []
         var visited = Set<String>()
@@ -907,16 +907,8 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             guard isKnownKind,
                   allowedParents.contains(parent.path)
                     || allowedParents.contains(canonicalDirectoryURL(parent).path) else { continue }
-            if preservingVideoCheckpoints, name.hasPrefix(".jgv-video-") {
-                let checkpointURL = VideoSegmentCheckpointStore.fileURL(in: normalized)
-                if let data = try? Data(contentsOf: checkpointURL),
-                   let checkpoint = try? JSONDecoder().decode(VideoSegmentCheckpoint.self, from: data),
-                   preservedInputs.contains(checkpoint.signature.input.path) {
-                    continue
-                }
-                // Old or malformed video folders have no resumable proof and
-                // fall through to the normal deletion path.
-            }
+            let video = name.hasPrefix(".jgv-video-")
+            if name.hasPrefix(".slv-video-") || (!video && (videoCachesOnly || sessions.first?.mode.expectsImages == false)) { continue }
             do {
                 _ = try manager.attributesOfItem(atPath: normalized.path)
             } catch {
@@ -927,6 +919,32 @@ public final class ProcessingSessionStore: @unchecked Sendable {
                 continue
             }
             do {
+                if video {
+                    guard let session = sessions.first, !session.mode.expectsImages, VideoWorkDirectory.isRoot(normalized),
+                          !published.contains(where: { $0 == normalized.path || $0.hasPrefix(normalized.path + "/") }) else { continue }
+                    let owner = VideoWorkDirectory.owner(normalized)
+                    let input: String
+                    if let owner {
+                        guard owner.session == session.identifier else { continue }
+                        input = owner.input
+                    } else {
+                        guard let path = VideoWorkDirectory.legacyInput(normalized), remaining.contains(path) else { continue }
+                        input = path
+                    }
+                    let expected = session.options.outputNaming.outputDirectory(for: URL(fileURLWithPath: input),
+                                                                               override: session.options.outputDirectory)
+                    guard expected.standardizedFileURL.path == parent.path else { continue }
+                    if videoCachesOnly && (owner?.ledger == true || !remaining.contains(input)) { continue }
+                    let lock = try VideoWorkDirectory.acquire(normalized)
+                    defer { lock.release() }
+                    guard VideoWorkDirectory.owner(normalized) == owner else { throw CocoaError(.fileReadNoPermission) }
+                    if preservingVideoCheckpoints, remaining.contains(input),
+                       owner?.ledger == true || VideoWorkDirectory.regular(VideoSegmentCheckpointStore.fileURL(in: normalized)) {
+                        continue
+                    }
+                    try VideoWorkDirectory.removeLocked(normalized)
+                    continue
+                }
                 try manager.removeItem(at: normalized)
             } catch {
                 if Self.isConfirmedMissingFileError(error) { continue }
@@ -934,6 +952,20 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             }
         }
         return failures
+    }
+
+    /// Explicit cache cleanup leaves the queue, publication receipts, preset
+    /// locks and all finished outputs intact. Never widen the on-disk scope
+    /// from a stale card or accept a different owner's request.
+    public func clearVideoCaches(for session: PendingProcessingSession) throws -> [URL] {
+        try withExclusiveAccess {
+            guard !session.mode.expectsImages, let stored = session.refreshed(from: try loadUnlocked()),
+                  stored.publishedVideoRanges == session.publishedVideoRanges else { throw ProcessingSessionStoreError.queueChanged }
+            let mounted = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: []) ?? []
+            let missing = Self.unmountedVolumeRoots(for: stored, mountedVolumeURLs: mounted)
+            guard missing.isEmpty else { throw ProcessingSessionStoreError.unmountedVolumes(missing.map(\.path)) }
+            return cleanupWorkDirectories(in: [stored], videoCachesOnly: true)
+        }
     }
 
     /// The caller's session plus the durable record with the same identity
@@ -1035,7 +1067,8 @@ public final class ProcessingSessionStore: @unchecked Sendable {
             }
             // A prepared card may omit confirmed-missing files. It may not
             // undo a later edit or replay a job that has since committed.
-            guard let recorded = session.refreshed(from: try loadUnlocked()) else {
+            guard let recorded = session.refreshed(from: try loadUnlocked()),
+                  recorded.publishedVideoRanges == session.publishedVideoRanges else {
                 throw ProcessingSessionStoreError.queueChanged
             }
             let expected = session.remainingInputs.map(\.standardizedFileURL)
@@ -1316,6 +1349,7 @@ public enum AtomicOutputCommitter {
         stagedOutput: URL,
         preferredDestination: URL,
         beforeCommit: () throws -> Void = {},
+        beforeRename: (URL) throws -> Void = { _ in },
         afterCommit: (URL) throws -> Void = { _ in },
         directorySynchronizer: ((URL) throws -> Void)? = nil
     ) throws -> URL {
@@ -1355,6 +1389,7 @@ public enum AtomicOutputCommitter {
             }
             // This is the final cancellable boundary. The potentially long
             // staged-file fsync has completed, but no destination exists yet.
+            try beforeRename(destination)
             try beforeCommit()
             if try renameExclusively(stagedOutput, to: destination) {
                 // Once rename succeeds the output is committed. Persist the
