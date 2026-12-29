@@ -9,6 +9,47 @@ private func need(_ value: Bool, _ message: String) throws {
     guard value else { throw ProcessorError.invalidMedia(message) }
 }
 
+/// Match ContentView's result identity change so each arrow replaces the
+/// focused canvas, rather than testing only the standalone Swift state.
+private struct ReviewHost: View {
+    @ObservedObject var model: AppModel
+    let controller: ComparisonFullscreenController
+    var body: some View {
+        if let result = model.selectedImageResult {
+            ResultComparisonView(result: result, model: model, fullscreen: controller)
+                .id(result.id)
+        }
+    }
+}
+
+@MainActor
+private func waitFor(_ message: String, _ satisfied: () -> Bool) async throws {
+    for _ in 0..<400 {
+        if satisfied() { return }
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    throw ProcessorError.invalidMedia(message)
+}
+
+@MainActor
+private func sendKey(_ code: UInt16, to window: NSWindow, down: Bool = true,
+                     modifiers: NSEvent.ModifierFlags = [], repeated: Bool = false) throws {
+    let character: String
+    switch code {
+    case 49: character = " "
+    case 53: character = "\u{1b}"
+    case 123: character = "\u{f702}"
+    case 124: character = "\u{f703}"
+    default: throw ProcessorError.invalidOptions("不支持的测试按键")
+    }
+    guard let event = NSEvent.keyEvent(with: down ? .keyDown : .keyUp, location: .zero, modifierFlags: modifiers,
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+        context: nil, characters: character, charactersIgnoringModifiers: character, isARepeat: repeated, keyCode: code) else {
+        throw ProcessorError.invalidMedia("无法创建原生键盘事件")
+    }
+    NSApp.sendEvent(event)
+}
+
 @main
 struct NativeReviewTests {
     @MainActor static func main() {
@@ -181,20 +222,46 @@ struct NativeReviewTests {
         model.showsImageResults = true
         let controller = ComparisonFullscreenController()
         controller.review.state.mode = .grid
-        let first = model.imageResults[0]
-        let content = ResultComparisonView(result: first, model: model, fullscreen: controller)
+        model.selectImageResult(model.imageResults[0].id)
+        controller.hasComparison = { [weak model] in model?.selectedImageResult != nil }
+        let content = ReviewHost(model: model, controller: controller)
         let view = NSHostingView(rootView: content)
         let rect = CGRect(x: 0, y: 0, width: 920, height: 646)
-        let window = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+        let previous = NSWorkspace.shared.frontmostApplication
+        let window = NSWindow(contentRect: rect, styleMask: [.titled, .resizable, .closable],
+                              backing: .buffered, defer: false)
+        window.collectionBehavior = [.fullScreenPrimary]
+        defer {
+            controller.detach()
+            window.orderOut(nil)
+            if NSApp.isActive { previous?.activate(options: []) }
+        }
         window.contentView = view
         view.frame = rect
-        window.setFrameOrigin(CGPoint(x: -3500, y: -3500))
-        window.orderBack(nil)
+        window.center()
+        if #available(macOS 14.0, *) { NSApp.activate() }
+        else { NSApp.activate(ignoringOtherApps: true) }
+        window.makeKeyAndOrderFront(nil)
         controller.attach(to: window)
+        try await waitFor("审片窗口未获得键盘焦点") { window.isKeyWindow }
+        try await Task.sleep(for: .milliseconds(300))
+        for eventType in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(with: eventType, location: CGPoint(x: 220, y: 210),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else {
+                throw ProcessorError.invalidMedia("无法创建鼠标事件")
+            }
+            NSApp.postEvent(event, atStart: false)
+        }
+        try await Task.sleep(for: .milliseconds(150))
         var snapshots = Set<Data>()
         for scale in [0, 2, 4] {
             if scale > 0 { controller.review.state.actualPixels(scale) }
-            if scale == 4 { _ = controller.review.state.key(code: 49, down: true) }
+            if scale == 4 {
+                try sendKey(49, to: window)
+                try sendKey(49, to: window, repeated: true)
+                try need(controller.review.state.holdingOriginal, "点击画布后空格或连发未生效")
+            }
             try await Task.sleep(for: .milliseconds(600))
             view.layoutSubtreeIfNeeded()
             guard let rep = view.bitmapImageRepForCachingDisplay(in: rect) else { throw ProcessorError.invalidMedia("无法绘制审片窗口") }
@@ -210,8 +277,51 @@ struct NativeReviewTests {
             print("实窗 \(rep.pixelsWide)×\(rep.pixelsHigh)，倍率 \(scale)，四格采样 \(colors.sorted())")
         }
         try need(snapshots.count == 3, "修改缩放或原图状态后页面没有重绘")
+        try sendKey(49, to: window, down: false, modifiers: [.shift])
+        try need(!controller.review.state.holdingOriginal, "修改修饰键后空格未能释放")
+        try sendKey(124, to: window)
+        try await waitFor("方向键未切换到第二张或焦点丢失") {
+            model.selectedImageResultID == model.imageResults[1].id && !controller.review.refocus
+        }
+        try sendKey(123, to: window)
+        try await waitFor("更换结果视图后方向键不再可用") {
+            model.selectedImageResultID == model.imageResults[0].id && !controller.review.refocus
+        }
+        controller.toggle()
+        try await waitFor("未进入真实全屏") {
+            window.styleMask.contains(.fullScreen) && controller.isComparingFullscreen &&
+                !controller.isTransitioning && window.isKeyWindow
+        }
+        window.makeFirstResponder(nil)
+        try sendKey(49, to: window)
+        try need(controller.review.state.holdingOriginal, "全屏未接管空格")
+        try sendKey(124, to: window)
+        try sendKey(49, to: window, down: false)
+        try await waitFor("全屏按住空格切换期间松键后仍停留在原图") {
+            model.selectedImageResultID == model.imageResults[1].id && !controller.review.refocus &&
+                !controller.review.state.holdingOriginal
+        }
+        try need(controller.review.state.pixelMultiplier == 4 && controller.review.state.mode == .grid,
+                 "全屏导航丢失像素倍率或四宫格")
+        controller.review.state.sameInputOnly = true
+        controller.review.state.magnify(by: 4)
+        try await Task.sleep(for: .milliseconds(250))
+        try sendKey(124, to: window, modifiers: [.shift])
+        try need(controller.review.state.pan.width == 64, "全屏换挡键平移未生效")
+        try sendKey(124, to: window)
+        try await waitFor("同图多模型误跳到其他原图") {
+            model.selectedImageResultID == model.imageResults[4].id && !controller.review.refocus
+        }
+        try sendKey(49, to: window)
+        try sendKey(53, to: window)
+        try await waitFor("退出键未退出全屏或遗留按键状态") {
+            !window.styleMask.contains(.fullScreen) && !controller.isComparingFullscreen &&
+                !controller.isTransitioning && !controller.review.state.holdingOriginal
+        }
+        print("原生全屏进出、方向键跨视图、按住空格与松键、换挡键平移 64 点、同图多模型切换通过")
         window.orderOut(nil)
         controller.detach()
+        if NSApp.isActive { previous?.activate(options: []) }
         model.mode = .videoUpscale
         model.addURLs([video])
         for _ in 0..<1400 where !model.canGeneratePreview { try await Task.sleep(for: .milliseconds(10)) }

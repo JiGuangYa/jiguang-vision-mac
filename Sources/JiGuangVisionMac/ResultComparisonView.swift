@@ -192,9 +192,17 @@ struct ResultComparisonView: View {
         }
     }
 
+    private func gridCells(_ items: [ImageResult]) -> [ComparisonReviewState.Cell] {
+        let index = items.firstIndex { $0.id == result.id } ?? 0
+        return ComparisonReviewState.cells(count: items.count, selected: index) { a, b in
+            items[a].input.standardizedFileURL == items[b].input.standardizedFileURL &&
+                items[a].sourceRegion == items[b].sourceRegion
+        }
+    }
+
     private func grid(_ size: CGSize) -> some View {
         let items = candidates
-        let cells = ComparisonReviewState.cells(count: items.count, selected: items.firstIndex { $0.id == result.id } ?? 0)
+        let cells = gridCells(items)
         let paneSize = state.paneSize(in: size)
         return VStack(spacing: 1) {
             ForEach(0..<2, id: \.self) { row in
@@ -273,10 +281,9 @@ struct ResultComparisonView: View {
         let sizes: [ComparisonPixelSize]
         if mode == .grid {
             let items = candidates
-            let index = items.firstIndex { $0.id == result.id } ?? 0
-            sizes = ComparisonReviewState.cells(count: items.count, selected: index).compactMap { items[$0.index].outputSize }
+            sizes = gridCells(items).compactMap { items[$0.index].outputSize ?? items[$0.index].sourceSize }
         } else {
-            sizes = [result.outputSize].compactMap { $0 }
+            sizes = [result.outputSize ?? result.sourceSize].compactMap { $0 }
         }
         let pane = state.paneSize(in: canvas)
         session.state.move(to: offset, images: sizes, pane: pane, backing: backingScale)
@@ -450,7 +457,7 @@ private struct ComparisonKeyboardSurface: NSViewRepresentable {
                     if self.bounds.contains(point) { window.makeFirstResponder(self) }
                     else if window.firstResponder === self { window.makeFirstResponder(nil) }
                 } else if !(window.firstResponder is NSTextView),
-                          self.fullscreen || window.firstResponder === self || self.session.state.holdingOriginal,
+                          self.fullscreen || window.firstResponder === self,
                           self.onKey(event) { return nil }
                 return event
             }

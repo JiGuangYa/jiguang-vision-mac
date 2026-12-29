@@ -43,9 +43,16 @@ final class ComparisonFullscreenController: NSObject, ObservableObject, NSWindow
         ] {
             NotificationCenter.default.addObserver(self, selector: selector, name: name, object: window)
         }
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.isComparingFullscreen,
-                  let window = self.window, event.window === window, window.attachedSheet == nil,
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+            guard let self, let window = self.window, event.window === window else { return event }
+            // The old key view can be gone before its successor is mounted
+            // when navigating while holding Space. The window owns key-up.
+            if event.type == .keyUp, event.keyCode == 49, self.review.state.holdingOriginal {
+                self.review.state.releaseKeys()
+                return nil
+            }
+            guard self.isComparingFullscreen, event.type == .keyDown, window.isKeyWindow,
+                  window.attachedSheet == nil, !(window.firstResponder is NSTextView),
                   event.keyCode == 53,
                   event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return event }
             self.toggle()
@@ -69,6 +76,7 @@ final class ComparisonFullscreenController: NSObject, ObservableObject, NSWindow
     func toggle() {
         guard let window, !isTransitioning else { return }
         if isComparingFullscreen {
+            releaseKeys()
             if enteredFullscreen, window.styleMask.contains(.fullScreen) {
                 isTransitioning = true
                 window.toggleFullScreen(nil)
@@ -125,6 +133,7 @@ final class ComparisonFullscreenController: NSObject, ObservableObject, NSWindow
     }
 
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        releaseKeys()
         isTransitioning = false
         isComparingFullscreen = false
         enteredFullscreen = false

@@ -33,6 +33,11 @@ extension SelfTest {
         let pair = ComparisonReviewState.cells(count: 2, selected: 0)
         check(pair.map(\.index) == [0, 1, 0, 1] && pair.map(\.original) == [false, false, true, true]
               && ComparisonReviewState.cells(count: 0, selected: 0).isEmpty, "双模型以对应原图补位，空结果不伪造内容", into: &failures)
+        let same = ComparisonReviewState.cells(count: 2, selected: 1, shareSource: { _, _ in true })
+        check(same.map(\.index) == [1, 0, 1] && same.map(\.original) == [false, false, true]
+              && ComparisonReviewState.cells(count: -1, selected: 0).isEmpty
+              && ComparisonReviewState.cells(count: Int.max, selected: Int.max - 1).map(\.index) == [Int.max-1, 0, 1, 2],
+              "同一来源只补一格原图，数量越界时不创建无效区间", into: &failures)
         let pane = state.paneSize(in: CGSize(width: 801, height: 601))
         check(pane == CGSize(width: 400, height: 300), "四宫格按两个轴分配等大画布", into: &failures)
         let images = [ComparisonPixelSize(width: 3200, height: 1800), .init(width: 1900, height: 2400),

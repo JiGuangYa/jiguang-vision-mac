@@ -83,12 +83,15 @@ class Workflow:
                    "-pix_fmt", fmt, "-f", "rawvideo", raw)
         return raw.read_bytes()
 
-    def fixture(self):
+    def verify_tools(self):
         tools = self.run(self.cli, "check")
         for name in ["Core ML 超分", "FFmpeg", "FFprobe"]:
             require(any(line.startswith(name) and "缺少" not in line for line in tools.splitlines()), tools)
         for name in ("span-photo-x2", "realesr-animevideov3-x2"):
             require((ROOT / f"vendor/models/coreml/{name}.mlmodelc").is_dir(), f"缺少真实模型 {name}")
+
+    def fixture(self):
+        self.verify_tools()
         self.image = self.work / "source.png"
         self.movie = self.work / "参考片 100%.mp4"
         self.media("-f", "lavfi", "-i", "testsrc2=size=384x192:rate=12:duration=2",
@@ -281,7 +284,7 @@ class Workflow:
         ffprobe = shutil.which("ffprobe")
         require(ffprobe and (ROOT / "vendor/models/coreml/span-photo-x2.mlmodelc").is_dir(),
                 "相机测试需要 FFprobe 和 SPAN 2 倍模型")
-        require("Core ML 超分" in self.run(self.cli, "check"), "未发现 Core ML")
+        self.verify_tools()
         def probe(file):
             return json.loads(self.run(ffprobe, "-v", "error", "-select_streams", "v:0",
                                        "-show_entries", "stream=width,height,pix_fmt", "-of", "json", file))["streams"][0]
@@ -310,6 +313,7 @@ class Workflow:
         require(0 < maximum <= budget and (not footprint or int(footprint[1]) <= budget), "相机保真融合超过内存预算")
 
     def native_window(self):
+        self.verify_tools()
         # Optional, links the Debug GUI objects built locally by SwiftPM.
         # An alternate entry point hosts the real views without launching the
         # installed application or accessing its settings and recovery data.

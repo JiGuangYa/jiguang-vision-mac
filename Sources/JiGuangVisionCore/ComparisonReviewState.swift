@@ -87,15 +87,24 @@ public struct ComparisonReviewState: Equatable, Sendable {
 
     /// Leading cell follows the selection. Never manufacture duplicate results
     /// to fill a grid. With two results the bottom row shows both originals.
-    public static func cells(count: Int, selected: Int) -> [Cell] {
-        guard (0..<count).contains(selected) else { return [] }
-        let results = (0..<min(4, count)).map { Cell(index: (selected + $0) % count, original: false) }
-        let originals = results.prefix(4 - results.count).map { Cell(index: $0.index, original: true) }
+    public static func cells(count: Int, selected: Int,
+                             shareSource: (Int, Int) -> Bool = { _, _ in false }) -> [Cell] {
+        guard selected >= 0, selected < count else { return [] }
+        let results = (0..<min(4, count)).map { offset in
+            let remaining = count - selected
+            return Cell(index: offset < remaining ? selected + offset : offset - remaining, original: false)
+        }
+        var originals = [Cell]()
+        for result in results where results.count + originals.count < 4 {
+            if !originals.contains(where: { shareSource($0.index, result.index) }) {
+                originals.append(Cell(index: result.index, original: true))
+            }
+        }
         return results + originals
     }
 
     public static func neighbor(_ index: Int, count: Int, next: Bool) -> Int? {
-        guard (0..<count).contains(index), count > 1 else { return nil }
+        guard count > 1, index >= 0, index < count else { return nil }
         if next { return index == count - 1 ? 0 : index + 1 }
         return index == 0 ? count - 1 : index - 1
     }
