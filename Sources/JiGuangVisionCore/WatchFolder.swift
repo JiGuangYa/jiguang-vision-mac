@@ -15,24 +15,35 @@ package struct WatchFolderConfiguration: Codable, Equatable, Sendable {
         let bookmark: Data
         let volume: String
         let inode: ino_t
+        let physicalPath: String
 
         init(_ selected: URL) throws {
             guard selected.isFileURL, (try selected.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink != true
             else { throw WatchFolderIssue("请选择本机文件夹，不能使用符号链接。") }
-            let url = selected.standardizedFileURL.resolvingSymlinksInPath()
+            let url = selected.standardizedFileURL.resolvingSymlinksInPath().standardizedFileURL
             let values = try url.resourceValues(forKeys: [.volumeIsLocalKey, .volumeUUIDStringKey, .isUbiquitousItemKey])
             guard values.volumeIsLocal == true, let uuid = values.volumeUUIDString, values.isUbiquitousItem != true
             else { throw WatchFolderIssue("仅支持已挂载的本地磁盘，请选择本机文件夹。") }
             self.url = url
             volume = uuid
-            inode = try Self.info(url).st_ino
+            physicalPath = try Self.physical(url)
+            inode = try Self.info(physicalPath, name: url.lastPathComponent).st_ino
             bookmark = try url.bookmarkData()
         }
 
-        private static func info(_ url: URL) throws -> stat {
+        // Foundation can shorten /private/var to the system alias /var.
+        // Resolve only the explicitly authorized root, never its descendants.
+        private static func physical(_ url: URL) throws -> String {
+            guard let pointer = realpath(url.path, nil) else { throw DurableFileSystem.posixError(errno) }
+            defer { free(pointer) }
+            guard let path = String(validatingCString: pointer) else { throw CocoaError(.fileReadInvalidFileName) }
+            return path
+        }
+
+        private static func info(_ path: String, name: String) throws -> stat {
             var info = stat()
-            let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
-            guard fd >= 0 else { throw WatchFolderIssue("无法读取“\(url.lastPathComponent)”，请重新选择文件夹以授权。") }
+            let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            guard fd >= 0 else { throw WatchFolderIssue("无法读取“\(name)”，请重新选择文件夹以授权。") }
             defer { close(fd) }
             guard fstat(fd, &info) == 0 else { throw DurableFileSystem.posixError(errno) }
             return info
@@ -43,10 +54,11 @@ package struct WatchFolderConfiguration: Codable, Equatable, Sendable {
             let resolved = try URL(resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting],
                                    relativeTo: nil, bookmarkDataIsStale: &stale)
             let values = try resolved.resourceValues(forKeys: [.volumeIsLocalKey, .volumeUUIDStringKey])
-            guard !stale, url.isFileURL, resolved.isFileURL, resolved.standardizedFileURL.path == url.path,
+            guard !stale, url.isFileURL, resolved.isFileURL,
+                  try Self.physical(resolved) == physicalPath, try Self.physical(url) == physicalPath,
                   values.volumeIsLocal == true, values.volumeUUIDString == volume
             else { throw WatchFolderIssue("文件夹位置或权限已改变，请重新选择目录以授权。") }
-            let info = try Self.info(url)
+            let info = try Self.info(physicalPath, name: url.lastPathComponent)
             guard info.st_ino == inode else { throw WatchFolderIssue("文件夹已被替换，请重新选择目录以授权。") }
             return info.st_dev
         }
@@ -60,6 +72,13 @@ package struct WatchFolderConfiguration: Codable, Equatable, Sendable {
     package var input: URL { source.url }
     package var output: URL { destination.url }
     fileprivate var sourceVolume: String { source.volume }
+    fileprivate func physicalInputPath(_ file: URL) -> String? {
+        let components = file.pathComponents
+        let root = input.pathComponents
+        guard components.count > root.count, components.starts(with: root),
+              !components.contains("..") else { return nil }
+        return source.physicalPath + "/" + components.dropFirst(root.count).joined(separator: "/")
+    }
     package var options: ProcessingOptions {
         var options = preset.options.withoutPresetExcludedValues
         options.outputDirectory = output
@@ -126,8 +145,9 @@ package struct WatchFolderFile: Codable, Hashable, Sendable {
     // Read only potential candidates, never all previously completed media.
     // Check the opened descriptor as well as lstat so an intervening rename,
     // FIFO or symlink substitution cannot pass the admission check.
-    fileprivate func readable(device: dev_t) -> Bool {
-        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY | O_SHLOCK)
+    fileprivate func readable(device: dev_t, in configuration: WatchFolderConfiguration) -> Bool {
+        guard let path = configuration.physicalInputPath(url) else { return false }
+        let fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY | O_SHLOCK)
         guard fd >= 0 else { return false }
         defer { close(fd) }
         var info = stat()
@@ -140,7 +160,7 @@ package struct WatchFolderFile: Codable, Hashable, Sendable {
 
     package func stillReady(in configuration: WatchFolderConfiguration) throws -> Bool {
         let device = try configuration.validate()
-        return fingerprint.volume == configuration.sourceVolume && readable(device: device)
+        return fingerprint.volume == configuration.sourceVolume && readable(device: device, in: configuration)
     }
 }
 
@@ -177,7 +197,7 @@ package struct WatchFolderScanner {
                   !excluded.contains(file.fingerprint),
                   let values = try? url.resourceValues(forKeys: [.isUbiquitousItemKey, .isHiddenKey]),
                   values.isUbiquitousItem != true, values.isHidden != true,
-                  file.readable(device: device) else { continue }
+                  file.readable(device: device, in: configuration) else { continue }
             let previous = observations[url]
             let count = previous?.file == file ? min(3, (previous?.count ?? 0) + 1) : 1
             next[url] = (file, count)
