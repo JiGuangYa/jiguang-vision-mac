@@ -409,6 +409,22 @@ enum QueueFixture {
         try require(model.selectedFiles == [video] && model.queuePresetLocks.isEmpty, "切换后配方串用")
         model.mode = .imageUpscale
         try require(model.queuePresetLocks[photos[1]]?.options == preset.options, "切回丢失锁定配方")
+        let digest = String(repeating: "1", count: 64)
+        let selection = ImageProtectionSelection(input: photos[0], sourceSHA256: digest,
+            rectangles: [.init(x: 0, y: 0, width: 0.5, height: 0.5)])
+        let full = (0..<128).map { index in
+            ImageProtectionSelection(input: root.appendingPathComponent("saved-\(index).png"),
+                                     sourceSHA256: digest, rectangles: selection.rectangles)
+        }
+        model.options.imageProtectionSelections = full
+        let prior = ProcessingHistoryEntry(input: photos[0], output: photos[1], elapsed: 1, grouped: false,
+            session: .init(mode: .imageUpscale, options: .init(imageProtectionSelections: [selection]),
+                           remainingInputs: [photos[0]]))
+        model.reuseHistory(prior)
+        try require(model.alertMessage != nil && model.options.imageProtectionSelections == full,
+                    "复用历史超出选区上限或删除了其他素材的保护框")
+        model.alertMessage = nil
+        model.options.imageProtectionSelections = []
         let url = root.appendingPathComponent("portable.jgvpreset")
         var personal = preset
         personal.options.outputDirectory = root

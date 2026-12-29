@@ -11,6 +11,13 @@ extension AppModel {
         var queues = parkedQueues
         let locks = sameFamily ? queuePresetLocks : queues.swap(outgoing: currentQueue, from: mode).locks
         do {
+            // Validate the complete saved selection set as the protection
+            // editor does. Per-recipe validation below only sees queued files.
+            if item.mode.expectsImages, restored.imageProtectionSelections != options.imageProtectionSelections,
+               let issue = ProcessingOptions(imageProtectionSelections: restored.imageProtectionSelections)
+                    .validationIssue(for: .imageUpscale) {
+                throw ProcessorError.invalidOptions(issue)
+            }
             if inputs.isEmpty, let issue = restored.scopedToQueueInputs([]).validationIssue(for: item.mode) {
                 throw ProcessorError.invalidOptions(issue)
             }
