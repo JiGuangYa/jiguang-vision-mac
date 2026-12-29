@@ -32,8 +32,8 @@ public struct OutputNaming: Codable, Sendable, Equatable, Hashable {
         var tail = suffix
         if let position {
             let range = position.range
-            let start = VideoRange.display(range.start).replacingOccurrences(of: ":", with: "-")
-            let end = range.end.map { VideoRange.display($0).replacingOccurrences(of: ":", with: "-") } ?? "片尾"
+            let start = VideoRange.marker(range.start).replacingOccurrences(of: ":", with: "-")
+            let end = range.end.map { VideoRange.marker($0).replacingOccurrences(of: ":", with: "-") } ?? "片尾"
             tail += String(format: "-区间%02d-", position.index + 1) + start + "至" + end
         }
         if tail.isEmpty { return isTemplateEnabled ? Self.sanitize(base) : base }

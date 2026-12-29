@@ -124,6 +124,7 @@ extension MediaProcessor {
                 }
             }
             completions.append(.init(input: input, output: output, videoRange: position))
+            if session == nil { try publication?.confirm(at: index) }
         }
         do { try publication?.finish() } catch {
             progress(.init(fraction: 1, stage: "区间已发布", detail: "未能清除区间记录，\(error.localizedDescription)", kind: .log))

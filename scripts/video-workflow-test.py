@@ -8,6 +8,7 @@ No accessibility authorization, application install or network access is require
 """
 import argparse
 import array
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -196,6 +197,7 @@ def exercise(build, root):
     precise = run(command("precise", "--range", "0-1.0004", "--range", "1.0004-2.0004"),
                   root, env, "precise")
     a, b = [Path(line[3:]) for line in precise.splitlines() if line.startswith("输出：")]
+    need("至00-01.0004" in a.name and "00-01.0004至00-02.0004" in b.name, "文件名丢失精确标记")
     numbers(a, range(25))
     numbers(b, range(25, 49))
     compare_audio(original, a, 0, 25 / 24)
@@ -215,17 +217,39 @@ def exercise(build, root):
     log = root / "interrupt.log"
     proc = launch(restart, log, env)
     deadline = time.monotonic() + 90
-    while not list((root / "restart").glob("*.mp4")) and proc.poll() is None and time.monotonic() < deadline:
+    def recorded():
+        for receipt in (root / "restart").glob(".jgv-video-*/video-range-publications.json"):
+            try:
+                items = json.loads(receipt.read_text())
+            except FileNotFoundError:
+                continue
+            if items and items[0].get("confirmed"):
+                return receipt
+        return None
+    while recorded() is None and proc.poll() is None and time.monotonic() < deadline:
         time.sleep(0.01)
     if proc.poll() is None:
         proc.send_signal(signal.SIGINT)
     finish(proc, log, None, 30)
     first, = (root / "restart").glob("*.mp4")
     identity = first.stat()
+    receipt = recorded()
+    need(receipt is not None, "已发布的区间缺少完成确认")
+    with (receipt.parent / ".video-segment.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        busy = run(restart, root, env, "busy", expected=None)
+        need("正在使用" in busy and first.stat().st_ino == identity.st_ino, "并发任务抢占区间记录或重复处理")
+    moved = root / "moved-first.mp4"
+    first.rename(moved)
+    try:
+        missing = run(restart, root, env, "missing", expected=None)
+        need("移动或替换" in missing and not list((root / "restart").glob("*.mp4")), "已确认的成品被移动后重复发布")
+    finally:
+        moved.rename(first)
     report = run(restart, root, env, "resume")
     need("已发布，跳过" in report and len(list((root / "restart").iterdir())) == 2 and
          first.stat().st_ino == identity.st_ino and first.stat().st_mtime_ns == identity.st_mtime_ns, "重启重复发布首区间")
-    print("CLI 中断后同一成品的 inode 和修改时间不变", flush=True)
+    print("CLI 中断后拒绝占用锁和成品被移走的续做，恢复原文件后 inode 和修改时间不变", flush=True)
 
     def gui(home, scenario, status=0):
         home = root / home

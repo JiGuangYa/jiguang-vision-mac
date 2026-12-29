@@ -142,13 +142,16 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
 
     public static func fingerprint(of url: URL) throws -> FileFingerprint {
         let normalized = url.standardizedFileURL
-        let values = try normalized.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey])
+        // Keep the selected path for queue identity but fingerprint what the
+        // decoder actually opens, not a symbolic link's short path string.
+        let target = normalized.resolvingSymlinksInPath()
+        let values = try target.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey])
         var directoryFlag = ObjCBool(false)
         _ = FileManager.default.fileExists(atPath: normalized.path, isDirectory: &directoryFlag)
         let isDirectory = values.isDirectory == true || directoryFlag.boolValue
         let size = Int64(values.fileSize ?? 0)
         let modification = values.contentModificationDate?.timeIntervalSince1970 ?? 0
-        let digest = isDirectory ? try directoryDigest(of: normalized) : try headTailDigest(of: normalized, size: size)
+        let digest = isDirectory ? try directoryDigest(of: target) : try headTailDigest(of: target, size: size)
         return FileFingerprint(path: normalized.path, size: size, modificationTime: modification, headTailSHA256: digest)
     }
 
@@ -189,6 +192,7 @@ public struct VideoSegmentCheckpointRecord: Codable, Equatable, Sendable {
     public let sourceFrameCount: Int?
     public let contextRelativePath: String?
     public let contextSHA256: String?
+    public let contextFileSHA256: String?
     public let trailingSceneSignature: InterpolationSceneSignature?
     /// Set when repeated animation pictures were removed: the context file is
     /// this key picture instead of the segment's last picture.
@@ -199,7 +203,8 @@ public struct VideoSegmentCheckpointRecord: Codable, Equatable, Sendable {
         index: Int, relativePath: String, frameCount: Int, byteCount: Int64,
         segmentSHA256: String? = nil, directInterpolation: Bool? = nil,
         sourceFrameCount: Int? = nil, contextRelativePath: String? = nil,
-        contextSHA256: String? = nil, trailingSceneSignature: InterpolationSceneSignature? = nil,
+        contextSHA256: String? = nil, contextFileSHA256: String? = nil,
+        trailingSceneSignature: InterpolationSceneSignature? = nil,
         encoderIdentifier: String? = nil, animationKey: AnimationKeyframes.Handover? = nil
     ) {
         self.index = index
@@ -211,12 +216,16 @@ public struct VideoSegmentCheckpointRecord: Codable, Equatable, Sendable {
         self.sourceFrameCount = sourceFrameCount
         self.contextRelativePath = contextRelativePath
         self.contextSHA256 = contextSHA256
+        self.contextFileSHA256 = contextFileSHA256
         self.trailingSceneSignature = trailingSceneSignature
         self.animationKey = animationKey
         self.encoderIdentifier = encoderIdentifier
     }
 
-    private enum CodingKeys: String, CodingKey { case index, relativePath, frameCount, byteCount, segmentSHA256, directInterpolation, sourceFrameCount, contextRelativePath, contextSHA256, trailingSceneSignature, encoderIdentifier, animationKey }
+    private enum CodingKeys: String, CodingKey {
+        case index, relativePath, frameCount, byteCount, segmentSHA256, directInterpolation, sourceFrameCount
+        case contextRelativePath, contextSHA256, contextFileSHA256, trailingSceneSignature, encoderIdentifier, animationKey
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -229,6 +238,7 @@ public struct VideoSegmentCheckpointRecord: Codable, Equatable, Sendable {
         sourceFrameCount = try c.decodeIfPresent(Int.self, forKey: .sourceFrameCount)
         contextRelativePath = try c.decodeIfPresent(String.self, forKey: .contextRelativePath)
         contextSHA256 = try c.decodeIfPresent(String.self, forKey: .contextSHA256)
+        contextFileSHA256 = try c.decodeIfPresent(String.self, forKey: .contextFileSHA256)
         trailingSceneSignature = try c.decodeIfPresent(InterpolationSceneSignature.self, forKey: .trailingSceneSignature)
         animationKey = try c.decodeIfPresent(AnimationKeyframes.Handover.self, forKey: .animationKey)
         encoderIdentifier = try c.decodeIfPresent(String.self, forKey: .encoderIdentifier)

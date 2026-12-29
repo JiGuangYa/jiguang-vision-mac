@@ -167,8 +167,8 @@ struct VideoRangeSection: View, Equatable {
         model.pendingVideoRangeEdit = nil
         draft = Draft(
             input: model.browsingURL,
-            start: stored.map { $0.start == 0 ? "" : VideoRange.display($0.start) } ?? "",
-            end: stored?.end.map(VideoRange.display) ?? ""
+            start: stored.map { $0.start == 0 ? "" : VideoRange.marker($0.start) } ?? "",
+            end: stored?.end.map(VideoRange.marker) ?? ""
         )
     }
 
@@ -176,7 +176,7 @@ struct VideoRangeSection: View, Equatable {
     /// stored times, which can be finer than the milliseconds shown.
     private func commit(previewOnly: Bool = false) {
         guard let input = draft.input, input == model.browsingURL else { return }
-        let shown = (stored.map { $0.start == 0 ? "" : VideoRange.display($0.start) } ?? "", stored?.end.map(VideoRange.display) ?? "")
+        let shown = (stored.map { $0.start == 0 ? "" : VideoRange.marker($0.start) } ?? "", stored?.end.map(VideoRange.marker) ?? "")
         guard (draft.start, draft.end) != shown else { showStored(); return }
         func seconds(_ text: String, _ name: String) throws -> Double? {
             text.allSatisfy(\.isWhitespace) ? nil : try VideoRange.parse(text, field: name)

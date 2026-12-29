@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import JiGuangVisionCore
@@ -11,10 +12,40 @@ extension SelfTest {
             try checkVideoMarkers(root, into: &failures)
             try checkRangeJournal(root, into: &failures)
             try checkVideoPublicationWindow(root, into: &failures)
+            try checkLinkedVideoIdentity(root, into: &failures)
             try checkVideoCleanup(root, into: &failures)
         } catch {
             check(false, "视频工作流自检异常：\(error)", into: &failures)
         }
+    }
+
+    private static func checkLinkedVideoIdentity(_ root: URL, into failures: inout [String]) throws {
+        let target = root.appendingPathComponent("actual.mov")
+        let alias = root.appendingPathComponent("selected.mov")
+        var data = Data(repeating: 3, count: 256 * 1024)
+        try data.write(to: target)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: target)
+        let selected = try VideoSegmentTaskSignature.fingerprint(of: alias)
+        let actual = try VideoSegmentTaskSignature.fingerprint(of: target)
+        check(selected.path == alias.path && selected.size == actual.size
+              && selected.headTailSHA256 == actual.headTailSHA256 && selected.modificationTime == actual.modificationTime,
+              "符号链接保留队列路径，签名核对解码器实际打开的文件", into: &failures)
+        data[data.count - 1] = 4
+        try data.write(to: target)
+        check(try VideoSegmentTaskSignature.fingerprint(of: alias).headTailSHA256 != selected.headTailSHA256,
+              "链接目标尾部变化不能复用原视频分段", into: &failures)
+        let context = root.appendingPathComponent("context_00000.png")
+        try data.write(to: context)
+        let headTail = try VideoSegmentTaskSignature.fingerprint(of: context).headTailSHA256
+        let full = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        check(VideoSegmentCheckpointStore.matchesContext(context, headTail: headTail, full: nil, check: {})
+              && VideoSegmentCheckpointStore.matchesContext(context, headTail: headTail, full: full, check: {}),
+              "原有 v2 和新交接图校验均可继续", into: &failures)
+        data[data.count / 2] ^= 0xff
+        try data.write(to: context)
+        check(try VideoSegmentTaskSignature.fingerprint(of: context).headTailSHA256 == headTail
+              && !VideoSegmentCheckpointStore.matchesContext(context, headTail: headTail, full: full, check: {}),
+              "首尾摘要相同的补帧上下文中部损坏也拒绝续做", into: &failures)
     }
 
     private static func checkVideoPublicationWindow(_ parent: URL, into failures: inout [String]) throws {
@@ -81,6 +112,8 @@ extension SelfTest {
             .compactMap { try $0.window(in: probe) }
         check(precise.map(\.firstFrame) == [0, 25] && precise.map(\.frameCount) == [25, 24],
               "比毫秒更精确的相邻标记不回吸到前一帧", into: &failures)
+        check(VideoRange(start: 1.0004, end: 2.000456).displayString() == "00:01.0004–00:02.000456",
+              "标记与历史显示保留微秒级输入", into: &failures)
         let ntsc = MediaProbe(width: 96, height: 64, fps: 30_000 / 1_001.0, duration: 12.012,
                               frameCount: 360, audioStreamCount: 1)
         for seconds in VideoSamplePlan.durations {

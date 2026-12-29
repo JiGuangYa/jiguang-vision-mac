@@ -64,7 +64,18 @@ public struct VideoRange: Codable, Sendable, Equatable, Hashable {
     }
 
     public func displayString() -> String {
-        "\(Self.display(start))–\(end.map(Self.display) ?? "片尾")"
+        "\(Self.marker(start))–\(end.map(Self.marker) ?? "片尾")"
+    }
+
+    /// Preserve typed sub-millisecond marks in filenames and history. Other
+    /// player clocks continue to use the compact millisecond representation.
+    package static func marker(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0, seconds <= maximumSeconds else { return display(seconds) }
+        let micros = Int((seconds * 1_000_000).rounded())
+        guard !micros.isMultiple(of: 1_000) else { return display(seconds) }
+        var fraction = String(format: "%06d", micros % 1_000_000)
+        while fraction.last == "0" { fraction.removeLast() }
+        return display(Double(micros / 1_000_000)) + "." + fraction
     }
 
     /// `mm:ss`, with hours and milliseconds only when there are any. The

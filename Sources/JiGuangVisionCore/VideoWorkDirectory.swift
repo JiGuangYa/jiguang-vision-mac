@@ -135,9 +135,17 @@ package struct VideoWorkDirectory: Codable, Equatable, Sendable {
         return lock
     }
 
-    static func removeLocked(_ root: URL) throws {
-        guard let directory = info(root, kind: S_IFDIR),
-              owner(root) != nil || legacyInput(root) != nil else { throw CocoaError(.fileReadNoPermission) }
+    static func removeLocked(_ root: URL, created: stat? = nil) throws {
+        guard let directory = info(root, kind: S_IFDIR) else { throw CocoaError(.fileReadNoPermission) }
+        if let created {
+            // A sample or a failed registration has no durable owner file.
+            // It may remove only the exact directory this run just created.
+            guard created.st_ino == directory.st_ino, created.st_dev == directory.st_dev else {
+                throw CocoaError(.fileReadNoPermission)
+            }
+        } else if owner(root) == nil && legacyInput(root) == nil {
+            throw CocoaError(.fileReadNoPermission)
+        }
         try safeContents(root)
         // Keep ownership and the lock until the data is gone. An immutable
         // segment or a full disk must leave a retryable, identifiable cache.

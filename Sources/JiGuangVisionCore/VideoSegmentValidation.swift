@@ -71,14 +71,15 @@ extension MediaProcessor {
             return record.contextRelativePath == nil && record.animationKey == nil
         }
         guard let scene = record.trailingSceneSignature, scene.rgb.count == 32 * 32 * 3,
-              scene.histogram.count == 24 else { return false }
+              scene.histogram.count == 24, scene.rgb.allSatisfy({ (0...1).contains($0) }),
+              scene.histogram.allSatisfy({ (0...1).contains($0) }) else { return false }
         if let relative = record.contextRelativePath {
             guard relative == String(format: "context_%05d.png", record.index), let hash = record.contextSHA256 else { return false }
             let context = root.appendingPathComponent(relative)
             // safeContents has already proved any other links are internal
             // PNG staging names left by the interrupted interpolation step.
-            return VideoWorkDirectory.info(context, kind: S_IFREG) != nil
-                && hash == (try? VideoSegmentTaskSignature.fingerprint(of: context).headTailSHA256)
+            return VideoSegmentCheckpointStore.matchesContext(context, headTail: hash, full: record.contextFileSHA256,
+                                                               check: checkCancellation)
         }
         return record.index + 1 == signature.chunkCount ||
             (direct && signature.interpolationSettings.engine == .system && !signature.interpolationSettings.deduplicateAnimationFrames)
@@ -113,6 +114,13 @@ extension MediaProcessor {
 }
 
 extension VideoSegmentCheckpointStore {
+    package static func matchesContext(_ context: URL, headTail: String, full: String?, check: () throws -> Void) -> Bool {
+        guard VideoWorkDirectory.info(context, kind: S_IFREG) != nil,
+              headTail == (try? VideoSegmentTaskSignature.fingerprint(of: context).headTailSHA256) else { return false }
+        guard let full else { return true }
+        return (try? digest(context, check: check)) == full
+    }
+
     static func acquireCandidate(in directory: URL, signature: VideoSegmentTaskSignature, input: URL,
                                  session: PendingProcessingSession?, job: String?) throws
     -> (root: URL, checkpoint: VideoSegmentCheckpoint, lock: AdvisoryFileLock)? {

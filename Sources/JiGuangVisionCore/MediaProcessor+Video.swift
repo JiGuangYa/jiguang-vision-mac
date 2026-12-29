@@ -719,6 +719,9 @@ extension MediaProcessor {
             progress: progress
         )
         try FileManager.default.createDirectory(at: initialWorkRoot, withIntermediateDirectories: false)
+        guard let createdRoot = VideoWorkDirectory.info(initialWorkRoot, kind: S_IFDIR) else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
         var checkpoint: VideoSegmentCheckpoint?
         var workRoot = initialWorkRoot
         var segmentLock: AdvisoryFileLock?
@@ -728,8 +731,7 @@ extension MediaProcessor {
                 try? FileManager.default.removeItem(at: workRoot.appendingPathComponent("chunk", isDirectory: true))
             }
             if !retainCheckpoint {
-                if !options.resumeVideoSegments { try? FileManager.default.removeItem(at: workRoot) }
-                else { try? VideoWorkDirectory.removeLocked(workRoot) }
+                try? VideoWorkDirectory.removeLocked(workRoot, created: workRoot == initialWorkRoot ? createdRoot : nil)
             }
             segmentLock?.release()
         }
@@ -771,7 +773,7 @@ extension MediaProcessor {
         if segmentResumeEnabled, let signature,
            let candidate = try VideoSegmentCheckpointStore.acquireCandidate(in: outputDirectory, signature: signature,
                 input: input, session: session, job: publication?.job) {
-            try VideoWorkDirectory.removeLocked(initialWorkRoot)
+            try VideoWorkDirectory.removeLocked(initialWorkRoot, created: createdRoot)
             segmentLock?.release()
             workRoot = candidate.root
             segmentLock = candidate.lock
@@ -1349,6 +1351,9 @@ extension MediaProcessor {
                         sourceFrameCount: sourceCount,
                         contextRelativePath: pendingContextRelativePath,
                         contextSHA256: committedContextSHA256,
+                        contextFileSHA256: try pendingContextRelativePath.map {
+                            try VideoSegmentCheckpointStore.digest(workRoot.appendingPathComponent($0), check: checkCancellation)
+                        },
                         trailingSceneSignature: chunkTrailingSceneSignature,
                         encoderIdentifier: encoder.identifier,
                         animationKey: animationKey

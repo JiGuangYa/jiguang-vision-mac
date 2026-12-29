@@ -19,6 +19,7 @@ final class VideoRangePublication {
         let inode: UInt64
         let size: Int64
         let digest: String
+        var confirmed: Bool?
     }
 
     let job: String
@@ -41,17 +42,17 @@ final class VideoRangePublication {
          session: PendingProcessingSession?, record: (URL) throws -> Void) throws {
         let key = try Self.identity(input: input, mode: mode, options: options)
         job = key
-        if let session, !session.publishedRanges(for: input).isEmpty {
+        if let session, let first = session.publishedRanges(for: input).first {
             // A locked partial run must never splice two versions of a source
             // or silently switch a modified custom model halfway through.
-            if session.publishedRanges(for: input).contains(where: { $0.job != nil && $0.job != key }) {
-                throw ProcessorError.invalidOptions("素材或配方已改变，无法接续已发布的区间。请恢复原文件或放弃剩余任务后重新标记")
-            }
-            for root in session.workDirectories {
-                guard let owner = VideoWorkDirectory.owner(root), owner.session == session.identifier, owner.ledger,
-                      owner.input == input.standardizedFileURL.path else { continue }
-                guard owner.rangeJob == key else {
-                    throw ProcessorError.invalidOptions("素材或配方已改变，无法接续已发布的区间。请恢复原文件或放弃剩余任务后重新标记")
+            let mismatch = ProcessorError.invalidOptions("素材或配方已改变，无法接续已发布的区间。请恢复原文件或放弃剩余任务后重新标记")
+            if let job = first.job {
+                guard job == key else { throw mismatch }
+            } else {
+                for root in session.workDirectories {
+                    guard let owner = VideoWorkDirectory.owner(root), owner.session == session.identifier, owner.ledger,
+                          owner.input == input.standardizedFileURL.path else { continue }
+                    guard owner.rangeJob == key else { throw mismatch }
                 }
             }
         }
@@ -59,6 +60,9 @@ final class VideoRangePublication {
         where VideoWorkDirectory.belongs(candidate, to: session, input: input, job: key, ledger: true) {
             guard let acquired = try? VideoWorkDirectory.acquire(candidate) else {
                 throw ProcessorError.invalidOptions("这个视频的区间任务正在使用中，请稍后再继续")
+            }
+            guard VideoWorkDirectory.belongs(candidate, to: session, input: input, job: key, ledger: true) else {
+                throw ProcessorError.invalidOptions("区间记录已被替换，请重新检查输出位置")
             }
             try VideoWorkDirectory.safeContents(candidate)
             let url = candidate.appendingPathComponent(VideoWorkDirectory.ledgerName)
@@ -81,13 +85,14 @@ final class VideoRangePublication {
         root = directory.appendingPathComponent(VideoWorkDirectory.prefix + name, isDirectory: true)
         try record(root)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        guard let created = VideoWorkDirectory.info(root, kind: S_IFDIR) else { throw CocoaError(.fileWriteNoPermission) }
         do {
             lock = try AdvisoryFileLock.acquire(at: VideoSegmentCheckpointStore.lockURL(in: root), blocking: false)
             receipts = []
             try persist()
             try VideoWorkDirectory.register(root, input: input, session: session?.identifier, rangeJob: key, ledger: true)
         } catch {
-            try? FileManager.default.removeItem(at: root)
+            try? VideoWorkDirectory.removeLocked(root, created: created)
             throw error
         }
     }
@@ -119,7 +124,7 @@ final class VideoRangePublication {
               let info = VideoWorkDirectory.info(url, kind: S_IFREG),
               info.st_ino == receipt.inode, info.st_size == receipt.size,
               try VideoSegmentTaskSignature.fingerprint(of: url).headTailSHA256 == receipt.digest else {
-            guard index + 1 == receipts.count else {
+            guard index + 1 == receipts.count, receipt.confirmed != true else {
                 throw ProcessorError.invalidOptions("先前发布的区间文件已被移动或替换，请核对输出目录")
             }
             // A collision or a cancellation before the final rename.
@@ -128,7 +133,27 @@ final class VideoRangePublication {
         return url.standardizedFileURL
     }
 
+    func confirm(at index: Int) throws {
+        guard receipts.indices.contains(index) else { throw CocoaError(.fileReadCorruptFile) }
+        guard receipts[index].confirmed != true else { return }
+        receipts[index].confirmed = true
+        try persist()
+    }
+
     func finish() throws {
+        // A hard exit between rename and defer may leave the just-completed
+        // pass's working directory. CLI jobs have no GUI session sweep.
+        if let owner = VideoWorkDirectory.owner(root), owner.session == nil, owner.ledger, owner.rangeJob == job {
+            let input = URL(fileURLWithPath: owner.input)
+            let directory = root.deletingLastPathComponent()
+            for item in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            where VideoWorkDirectory.belongs(item, to: nil, input: input, job: job) {
+                guard let acquired = try? VideoWorkDirectory.acquire(item) else { continue }
+                defer { acquired.release() }
+                guard VideoWorkDirectory.belongs(item, to: nil, input: input, job: job) else { continue }
+                try? VideoWorkDirectory.removeLocked(item)
+            }
+        }
         try VideoWorkDirectory.removeLocked(root)
         lock.release()
     }
