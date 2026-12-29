@@ -129,7 +129,7 @@ class Suite:
         print(next(line for line in tools.splitlines() if "Core ML 超分" in line), flush=True)
         self.pic, self.alpha, self.deep, self.opaque = make_inputs(root, env)
 
-    def job(self, fmt, *flags, sources=None, cli=None, failure=None, expect=None, require_ai=True):
+    def job(self, fmt, *flags, sources=None, cli=None, failure=None, expect=None, require_ai=True, env=None):
         self.count += 1
         dest = self.root / f"out-{self.count}"
         dest.mkdir()
@@ -137,7 +137,7 @@ class Suite:
         batch = len(sources) > 1
         command = [cli or self.args.cli, "batch-image" if batch else "image", *sources]
         log = run([*command, *(["--"] if batch else []), *MODEL, "--output", dest, *flags,
-                   *(["--format", fmt] if fmt else [])], self.root, self.env, failure=failure)
+                   *(["--format", fmt] if fmt else [])], self.root, env or self.env, failure=failure)
         files = sorted(dest.iterdir())
         if failure:
             require(not files, f"无效选项仍留下成品或暂存目录 {files}")
@@ -229,6 +229,24 @@ class Suite:
                 preset, _ = self.job(fmt, "--quality", level)
                 numeric, _ = self.job(fmt, "--quality", q)
                 require(np.array_equal(self.pixels(preset), self.pixels(numeric)), f"{fmt} {level} 映射错误")
+                if self.args.baseline:
+                    previous, _ = self.job(fmt, "--quality", level, cli=self.args.baseline)
+                    require(np.array_equal(self.pixels(previous), self.pixels(preset)), f"{fmt} {level} 旧档像素变化")
+        if self.args.baseline:
+            png, _ = self.job(None)
+            previous, _ = self.job(None, cli=self.args.baseline)
+            require(np.array_equal(self.pixels(png), self.pixels(previous)), "默认 PNG 与旧版像素不一致")
+            values = []
+            for cli in [self.args.baseline, self.args.cli]:
+                tiff, _ = self.job("tiff", "--long-edge", "336", sources=[self.deep], cli=cli)
+                with Image.open(tiff) as image:
+                    require(image.tag_v2[259] == 5 and tuple(image.tag_v2[258]) == (16,) * 4,
+                            "旧版或当前 TIFF 的默认 LZW 标签或位深错误")
+                raw = self.root / "default.raw"
+                run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", tiff, "-pix_fmt", "rgba64le", "-f", "rawvideo", raw],
+                    self.root, self.env)
+                values.append(raw.read_bytes())
+            require(len(values[0]) == 336 * 240 * 8 and values[0] == values[1], "默认 LZW 与旧版 RGBA16 不一致")
         print("默认高画质与三档映射一致" + ("，已对比旧版" if self.args.baseline else ""), flush=True)
 
     def paths(self):
@@ -262,6 +280,89 @@ class Suite:
                     and not np.array_equal(self.pixels(small, (336, 240)), self.pixels(large, (336, 240))),
                     f"重采样 {fmt} 质量不生效")
         print("原生直写、批量、保护文字、半强度、长边重采样和透明回退通过", flush=True)
+
+    def corners(self):
+        # Alpha-zero pixels still have recoverable RGB in the straight-alpha
+        # reference. A visual comparison or premultiplied decoder misses this.
+        alpha = np.full((H, W), 255, dtype=np.uint8)
+        alpha[:30, :30], alpha[-30:, :30] = 0, 1
+        alpha[-30:, -30:], alpha[:30, -30:] = 127, 254
+        source = self.root / "四角.png"
+        Image.fromarray(np.dstack([texture(), alpha])).save(source)
+        p3 = self.root / "四角 P3.png"
+        Image.fromarray(np.dstack([texture(), alpha])).save(p3, icc_profile=P3.read_bytes())
+        for source, flags, size in [(source, (), (448, 320)), (source, ("--long-edge", "337"), (337, 241)),
+                                    (p3, ("--long-edge", "337"), (337, 241))]:
+            png, _ = self.job("png", *flags, sources=[source])
+            reference = self.pixels(png, size)
+            corners = reference[::size[1]-1, ::size[0]-1, 3]
+            # The native and Display P3 paths keep 254. The existing FFmpeg
+            # Lanczos resize of this sRGB fixture rounds it to 255 in PNG.
+            right = 255 if flags and source != p3 else 254
+            require(np.array_equal(corners, [[0, right], [1, 127]]), f"透明度夹具错误 {source} {corners}")
+            hidden = reference[..., 3] == 0
+            if not flags:
+                require(np.any(reference[hidden, :3]), "原生倍率夹具缺少可区分的全透明 RGB")
+            for fmt in ("webp", "jpegxl"):
+                encoded, _ = self.job(fmt, *flags, "--quality", "lossless", "--name-template", "精确-{width}x{height}",
+                                      sources=[source])
+                require(encoded.name == f"精确-{size[0]}x{size[1]}.{SUFFIX.get(fmt, fmt)}", f"错误命名 {encoded}")
+                pixels = self.pixels(encoded, size)
+                mismatch = np.count_nonzero(pixels != reference, axis=(0, 1))
+                require(not np.any(mismatch), f"{fmt} 四角无损 RGBA 不一致 {mismatch}")
+                print(f"{fmt} {source.name} {size} 四角 alpha={corners.tolist()}，全透明 {hidden.sum()} 像素，RGBA 差值数 {mismatch}",
+                      flush=True)
+            fallback, _ = self.job("jpeg", *flags, "--quality", "100", "--name-template", "回退-{width}x{height}",
+                                   sources=[source], expect="png")
+            require(fallback.name == f"回退-{size[0]}x{size[1]}.png" and np.array_equal(self.pixels(fallback, size), reference),
+                    f"四角透明 JPEG 回退文件名或像素错误 {fallback.name}")
+            if not flags:
+                for fmt in ("heic", "avif", "webp", "jpegxl"):
+                    encoded, _ = self.job(fmt, "--quality", "100", sources=[source])
+                    actual = self.pixels(encoded, size)
+                    require(np.max(abs(actual[::size[1]-1, ::size[0]-1, 3] - corners)) <= 8
+                            and not np.array_equal(reference[~hidden, :3], actual[~hidden, :3]), f"{fmt} 100 档角落透明度或模式错误")
+        for wide in (True, False):
+            flags = [] if wide else ["--color-space", "srgb"]
+            png, _ = self.job("png", *flags, sources=[self.deep])
+            reference = self.pixels(png, (H * 2, W * 2))
+            for fmt in ("webp", "jpegxl"):
+                encoded, _ = self.job(fmt, "--quality", "lossless", *flags, sources=[self.deep])
+                require(np.array_equal(reference, self.pixels(encoded, (H * 2, W * 2))), f"{fmt} 颜色或透明像素错误")
+                if fmt == "webp":
+                    profile = self.tags(encoded).get("ICC_Profile:ProfileDescription", "")
+                    require(("P3" if wide else "sRGB") in profile, f"WebP ICC 错误 {profile}")
+                else:
+                    info = run(["jxlinfo", encoded], self.root, self.env)
+                    profile = next(line for line in info.splitlines() if line.startswith("Color space:"))
+                    require(("P3 primaries" if wide else "sRGB primaries") in profile, f"JPEG XL 色域错误 {profile}")
+                print(f"{fmt} {profile} 方向、RGBA 与参考 PNG 完全相同", flush=True)
+
+    def iptc(self):
+        source = self.root / "拍摄.jpg"
+        Image.fromarray(texture()).save(source, quality=98, icc_profile=P3.read_bytes())
+        run(["exiftool", "-q", "-overwrite_original", "-n", "-Make=TestCamera", "-Model=Format-Q",
+             "-DateTimeOriginal=2025:03:10 12:34:56", "-XMP-xmp:Rating=4", "-XMP-dc:Subject=needle",
+             "-IPTC:Keywords=IIMOnly", "-IPTC:City=PrivateTown", "-IPTC:Sub-location=PrivateLane",
+             "-XMP-iptcExt:LocationShownCity=PrivateDistrict", "-XMP-iptcCore:Location=PrivateCorner",
+             "-GPSLatitude=30.5", "-GPSLatitudeRef=N", "-GPSLongitude=120.5", "-GPSLongitudeRef=E",
+             "-XMP-exif:GPSLatitude=30.5", "-XMP-exif:GPSLongitude=120.5", "-Orientation=6", source],
+            self.root, self.env)
+        original = str(self.tags(source))
+        locations = ("PrivateTown", "PrivateLane", "PrivateDistrict", "PrivateCorner")
+        require(all(v in original for v in (*locations, "IIMOnly", "needle")), f"IPTC 夹具不完整 {original}")
+        for fmt, extra in [("webp", ("--quality", "lossless")), ("tiff", ("--tiff-compression", "zip"))]:
+            for flags, keep, strip in [((), False, False), (("--keep-location",), True, False),
+                                       (("--strip-metadata",), False, True)]:
+                path, _ = self.job(fmt, *extra, *flags, sources=[source])
+                self.verify_tags(path, keep=keep, strip=strip)
+                tags = self.tags(path)
+                require(("IIMOnly" in str(tags)) != strip, f"{fmt} IPTC 关键词保留/剥除错误 {tags}")
+                require(keep or all(v not in str(tags) for v in locations), f"{fmt} IPTC 隐私信息泄露 {tags}")
+                require(all(v == 320 for k, v in tags.items() if k.endswith(("ImageWidth", "PixelXDimension")))
+                        and all(v == 448 for k, v in tags.items() if k.endswith(("ImageHeight", "PixelYDimension"))),
+                        f"{fmt} 模板或旧方向尺寸残留 {tags}")
+        print("JPEG 原生 IPTC 与 XMP 关键词合并、位置保留/剥除、旋转后的实际尺寸通过", flush=True)
 
     def tiff(self):
         original = self.tags(self.deep)
@@ -339,6 +440,11 @@ class Suite:
             self.job(fmt, "--quality", "lossless", failure="无损")
         self.job("jpeg", "--tiff-compression", "lzw", failure="--format tiff")
         self.job("webp", "--long-edge", "16384", failure="16383")
+        self.job("webp", "--short-edge", "11703", failure="16383")
+        self.job("webp", "--fit-display", "16384x100", failure="16383")
+        wide = self.root / "宽8192.png"
+        Image.fromarray(np.tile(texture()[:32], (1, 37, 1))[:, :8192]).save(wide)
+        self.job("webp", sources=[wide], failure="16383")
         self.job("tiff", "--tiff-compression", "bad", failure="zip")
         self.job("webp", "--quality", "61", "--quality", "lossless", failure="只能指定一次")
         self.job("tiff", "--tiff-compression", "none", "--tiff-compression", "zip", failure="只能指定一次")
@@ -347,18 +453,69 @@ class Suite:
         run([self.args.cli, "video-upscale", self.pic, "--quality", "80"], self.root, self.env, failure="仅支持图片任务")
         print("CLI 非法参数、互斥、边界和空值拒绝通过", flush=True)
 
+    def overrides(self):
+        recipe = self.root / "调整.json"
+        recipe.write_text(json.dumps({"name": "测试预设", "mode": "imageUpscale", "options": {
+            "imageOutputFormat": "webp", "imageOutputQuality": "maximum",
+            "imageCompression": {"qualityPercent": 74, "lossless": True, "tiff": "lzw"},
+            "imageOutputSizing": {"kind": "longEdge", "pixels": 336}}}))
+        webp, _ = self.job(None, "--preset", recipe, expect="webp")
+        reference, _ = self.job("png", "--long-edge", "336")
+        require(np.array_equal(self.pixels(webp, (336, 240)), self.pixels(reference, (336, 240))),
+                "预设无损与长边未生效")
+        jpeg, _ = self.job(None, "--format", "jpeg", "--preset", recipe, "--scale", "2", "--quality", "80", expect="jpeg")
+        standard, _ = self.job("jpeg", "--quality", "standard")
+        require(np.array_equal(self.pixels(jpeg), self.pixels(standard)), "预设覆盖串用了无损、旧整数或长边")
+        tiff, _ = self.job(None, "--tiff-compression", "none", "--preset", recipe, "--format", "tiff", expect="tiff")
+        with Image.open(tiff) as image:
+            require(image.size == (336, 240) and image.tag_v2[259] == 1 and set(image.tag_v2[258]) == {16},
+                    "TIFF 预设覆盖的尺寸、压缩或位深不符")
+        print("CLI 预设、格式、质量和长边按最终参数生效", flush=True)
+
+    def faults(self):
+        # Inject failures at the external encoder boundary only. Source,
+        # inference, audit, verification and cleanup all use the actual CLI.
+        resources = self.root / "faults"
+        tools = resources / "tools"
+        tools.mkdir(parents=True)
+        proxy = tools / "ffmpeg"
+        proxy.write_text("\n".join([
+            f"#!{sys.executable}", "import os, shutil, sys", "args = sys.argv[1:]",
+            "if 'libwebp' in args or 'libjxl' in args:",
+            "    fault = os.environ['JGV_TEST_ENCODER_FAULT']",
+            "    if fault == 'missing': args[args.index('-c:v') + 1] = 'jgv_missing_encoder'",
+            "    if fault == 'empty': sys.exit(0)",
+            "    if fault == 'disguise':",
+            "        shutil.copyfile(args[args.index('-i') + 1], args[-1])",
+            "        sys.exit(0)",
+            "    if fault == 'lossy':",
+            "        if 'libwebp' in args: args[args.index('-lossless') + 1] = '0'",
+            "        else: args[args.index('-distance') + 1] = '1'",
+            f"real = {shutil.which('ffmpeg')!r}", "os.execv(real, [real, *args])", ""]))
+        proxy.chmod(0o700)
+        for fmt in ("webp", "jpegxl"):
+            for fault, message in (("missing", "编码器"), ("empty", "没有生成有效图片"),
+                                   ("disguise", "输出文件校验失败"), ("lossy", "输出文件校验失败")):
+                env = dict(self.env, JGV_TEST_ENCODER_FAULT=fault, JGV_RESOURCES_DIR=str(resources))
+                self.job(fmt, "--quality", "lossless", env=env, failure=message)
+        print("拒绝缺少编码器、空成品、PNG 伪装和实际有损的 WebP/JPEG XL，目录均为空", flush=True)
+
     def cancel(self):
-        # Observe the actual libwebp child. Do not replace it with a delayed
+        for fmt, codec in (("webp", "libwebp"), ("jpegxl", "libjxl")):
+            self.cancel_encoder(fmt, codec)
+
+    def cancel_encoder(self, fmt, codec):
+        # Observe the actual encoder child. Do not replace it with a delayed
         # stub or depend on when CLI stdout happens to be flushed.
         picture = self.root / "cancel.png"
         Image.fromarray(np.tile(texture(), (5, 5, 1))).save(picture)
-        destination = self.root / "cancel"
+        destination = self.root / f"cancel-{fmt}"
         destination.mkdir()
         log_path = self.root / "cancel.log"
         child = None
         with log_path.open("wb") as log, (self.root / "processes").open("w+b") as pids:
             process = subprocess.Popen([self.args.cli, "image", picture, *MODEL, "--output", destination,
-                                        "--format", "webp", "--quality", "lossless", "--ai-strength", "0"],
+                                        "--format", fmt, "--quality", "lossless", "--ai-strength", "0"],
                                        cwd=PROJECT, env=self.env, start_new_session=True,
                                        stdin=subprocess.DEVNULL, stdout=log, stderr=log)
             try:
@@ -366,11 +523,12 @@ class Suite:
                 while process.poll() is None and time.monotonic() < deadline:
                     pids.seek(0)
                     pids.truncate()
-                    status = subprocess.run(["pgrep", "-P", str(process.pid), "-f", "libwebp"], stdin=subprocess.DEVNULL,
+                    status = subprocess.run(["pgrep", "-P", str(process.pid), "-f", codec], stdin=subprocess.DEVNULL,
                                             stdout=pids, stderr=log, timeout=2)
                     if status.returncode == 0:
                         pids.seek(0)
                         child = int(pids.readline())
+                        cancelled_at = time.monotonic()
                         process.send_signal(signal.SIGINT)
                         break
                     time.sleep(0.03)
@@ -381,10 +539,12 @@ class Suite:
                     process.wait()
         message = log_path.read_text(errors="replace")
         require(child and code == 130 and "已取消" in message and not list(destination.iterdir()), message[-1200:])
+        elapsed = time.monotonic() - cancelled_at
+        require(elapsed <= 1, f"{codec} 取消耗时 {elapsed:.3f} 秒")
         try:
             os.kill(child, 0)
         except ProcessLookupError:
-            print("已取消正在编码的 libwebp，无子进程和暂存残留", flush=True)
+            print(f"已取消正在编码的 {codec}，{elapsed:.3f} 秒，退出 130，无子进程和暂存残留", flush=True)
         else:
             raise RuntimeError(f"取消后 FFmpeg 仍存在 {child}")
 
@@ -439,7 +599,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", type=Path, default=PROJECT / ".build/release/jgv-cli")
     parser.add_argument("--baseline", type=Path)
-    choices = ("invalid", "quality", "paths", "tiff", "metadata", "defaults", "animated", "cancel")
+    choices = ("invalid", "quality", "paths", "tiff", "metadata", "defaults", "animated", "cancel",
+               "corners", "iptc", "overrides", "faults")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--only", nargs="+", choices=choices)
     mode.add_argument("--build-gui", action="store_true")
@@ -453,7 +614,7 @@ def main():
         if args.build_gui:
             build_gui(args.cli.parent, root)
             return
-        for tool in ["ffmpeg", "ffprobe", "exiftool", "djxl", "sips"]:
+        for tool in ["ffmpeg", "ffprobe", "exiftool", "djxl", "jxlinfo", "sips"]:
             require(shutil.which(tool), f"缺少 {tool}")
         (root / "tmp").mkdir()
         env = dict(PATH=os.environ["PATH"], HOME=str(root), CFFIXED_USER_HOME=str(root),

@@ -932,7 +932,16 @@ extension MediaProcessor {
             let result: EncodedImageOutput
             switch options.imageOutputFormat {
             case .webp, .jpegXL:
-                result = try await encodeFFmpegImage(
+                // A still encoder can block inside a single large frame and
+                // never return to FFmpeg's SIGTERM handler in time. Its work
+                // is disposable. Keep the shorter grace period local to this
+                // child and retain GUI pause, cancellation and exit waiting.
+                let child = MediaProcessor(runner: ProcessRunner(cancellationEscalationDelay: 0.25),
+                                           generativeProcessor: generativeProcessor)
+                let id = UUID()
+                guard registerChildProcessor(child, identifier: id) else { throw ProcessorError.cancelled }
+                defer { unregisterChildProcessor(identifier: id) }
+                result = try await child.encodeFFmpegImage(
                     encodingInput, into: workDirectory, options: options, ffmpeg: ffmpeg, colorSpace: selected,
                     capture: features?.capture, width: expectedWidth, height: expectedHeight
                 )
