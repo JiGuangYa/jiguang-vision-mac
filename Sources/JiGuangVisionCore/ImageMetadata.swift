@@ -114,6 +114,7 @@ public enum ImageMetadata {
     package struct Input: Sendable {
         let url: URL
         let isCameraRAW: Bool
+        let cameraRevision: CameraRAW.Revision?
         let orientedSize: (width: Int, height: Int)
         let orientation: Int
         let workingColorSpace: CGColorSpace
@@ -125,6 +126,7 @@ public enum ImageMetadata {
             isCameraRAW = CameraRAW.isCandidate(url)
             if isCameraRAW {
                 let raw = try CameraRAW.Negative(rawSnapshot ?? url)
+                cameraRevision = raw.revision
                 self.url = url
                 orientation = raw.orientation
                 orientedSize = raw.orientedSize
@@ -135,6 +137,7 @@ public enum ImageMetadata {
                 capture = original
                 return
             }
+            cameraRevision = nil
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                   let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                   let width = properties[kCGImagePropertyPixelWidth] as? Int,
@@ -224,7 +227,10 @@ public enum ImageMetadata {
     public static func sanitizedProperties(
         sourceURL: URL?, size: (width: Int, height: Int), preserveLocation: Bool
     ) -> [CFString: Any] {
-        sanitizedProperties(sourceURL.flatMap(sourceProperties), size: size, preserveLocation: preserveLocation)
+        if let sourceURL, CameraRAW.isCandidate(sourceURL) {
+            return sanitizedProperties(Capture(at: sourceURL)?.properties, size: size, preserveLocation: preserveLocation)
+        }
+        return sanitizedProperties(sourceURL.flatMap(sourceProperties), size: size, preserveLocation: preserveLocation)
     }
 
     static func sanitizedProperties(

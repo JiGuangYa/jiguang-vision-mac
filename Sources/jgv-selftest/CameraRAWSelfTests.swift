@@ -43,6 +43,12 @@ extension SelfTest {
             check(exif?[kCGImagePropertyExifLensModel] as? String == "JGV Prime 35mm" &&
                   ImageMetadata.hasLocationData(at: input) && ImageMetadata.hasPreservableMetadata(at: input, preserveLocation: false),
                   "DNG 拍摄信息与位置分别可识别", into: &failures)
+            let stripped = ImageMetadata.sanitizedProperties(sourceURL: input, size: (512, 768), preserveLocation: false)
+            check(stripped[kCGImagePropertyDNGDictionary] == nil && stripped[kCGImagePropertyGPSDictionary] == nil &&
+                  stripped[kCGImagePropertyOrientation] as? Int == 1 &&
+                  (stripped[kCGImagePropertyExifDictionary] as? [CFString: Any])?[kCGImagePropertyExifLensModel] as? String == "JGV Prime 35mm",
+                  "RAW 元信息接口统一移除传感器布局与位置并保留拍摄信息", into: &failures)
+            try cameraIntegrityTests(input, data: before, in: root, into: &failures)
             let thumb = await ComparisonImagePipeline.shared.raster(at: input, maximumPixelDimension: 120)
             check(thumb?.image.width == 80 && thumb?.image.height == 120 &&
                   thumb?.pixelSize == ComparisonPixelSize(width: 256, height: 384),
@@ -71,6 +77,46 @@ extension SelfTest {
         } catch {
             check(false, "相机 RAW 自检失败：\(error.localizedDescription)", into: &failures)
         }
+    }
+
+    private static func cameraIntegrityTests(_ input: URL, data: Data, in root: URL, into failures: inout [String]) throws {
+        var refusedOverwrite = false
+        do { try ImageQualityAuditor.writeOrientationNormalizedPNG(from: input, to: input) }
+        catch { refusedOverwrite = true }
+        let unchanged = try Data(contentsOf: input) == data
+        check(refusedOverwrite && unchanged, "拒绝把 RAW 工作图写回原件", into: &failures)
+
+        let bad = root.appendingPathComponent("损坏.DNG")
+        defer { try? FileManager.default.removeItem(at: bad) }
+        // These corruptions leave the preview JPEG intact. The system decoder
+        // advertises a valid version even for the first two.
+        func slot(_ offset: Int, tag: Int) throws -> Int {
+            let count = Int(data[offset]) + Int(data[offset + 1]) * 256
+            for n in 0..<count {
+                let start = offset + 2 + 12 * n
+                if Int(data[start]) + Int(data[start + 1]) * 256 == tag { return start + 8 }
+            }
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        func long(_ offset: Int) -> Int {
+            Int(data.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)) })
+        }
+        let sensor = long(try slot(8, tag: 330))
+        let cases = [
+            (try slot(sensor, tag: 279), 8), (try slot(sensor, tag: 273), long(try slot(8, tag: 273))),
+            (try slot(sensor, tag: 259), 7), (try slot(sensor, tag: 33422), 0),
+            (try slot(8, tag: 274), 99), (try slot(8, tag: 330), Int(UInt32.max))
+        ]
+        var rejected = 0
+        for (offset, value) in cases {
+            var changed = data
+            var word = UInt32(value).littleEndian
+            withUnsafeBytes(of: &word) { changed.replaceSubrange(offset..<(offset + 4), with: $0) }
+            try changed.write(to: bad, options: .atomic)
+            if (try? CameraRAW.information(at: bad)) == nil && ComparisonImagePipeline.pixelSize(at: bad) == nil &&
+                (try? CameraRAW.render(at: bad, maximumPixelDimension: 32)) == nil { rejected += 1 }
+        }
+        check(rejected == cases.count, "拒绝条带截短、指向嵌图、伪压缩、无效 CFA、错误方向或越界 IFD", into: &failures)
     }
 
     private static func cameraTensorTests(in root: URL, into failures: inout [String]) throws {

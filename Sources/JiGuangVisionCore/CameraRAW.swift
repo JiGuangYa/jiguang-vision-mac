@@ -1,4 +1,5 @@
 import CoreImage
+import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -21,6 +22,7 @@ public enum CameraRAW {
     enum Failure: LocalizedError {
         case unreadable(URL)
         case tooLarge
+        case changed
 
         var errorDescription: String? {
             switch self {
@@ -28,7 +30,32 @@ public enum CameraRAW {
                 return "无法解码相机 RAW 原图（\(url.lastPathComponent)）。文件可能损坏，或此 Mac 不支持该机型或压缩方式。请重新复制原片、更新 macOS，或用相机软件导出 16 位 TIFF 后再试。"
             case .tooLarge:
                 return "相机 RAW 原图超出本机显影尺寸限制，请用相机软件裁切或缩小后再试。"
+            case .changed:
+                return "相机 RAW 原图在读取期间发生变化，请等待复制或保存完成后重试。"
             }
+        }
+    }
+
+    struct Revision: Equatable, Sendable {
+        private let device: dev_t
+        private let inode: ino_t
+        private let size: off_t
+        private let modified, changed: Int
+        private let modifiedNs, changedNs: Int
+
+        init(_ url: URL) throws {
+            var file = stat()
+            guard url.isFileURL, stat(url.path, &file) == 0,
+                  file.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), file.st_size > 0 else {
+                throw Failure.unreadable(url)
+            }
+            device = file.st_dev
+            inode = file.st_ino
+            size = file.st_size
+            modified = file.st_mtimespec.tv_sec
+            modifiedNs = file.st_mtimespec.tv_nsec
+            changed = file.st_ctimespec.tv_sec
+            changedNs = file.st_ctimespec.tv_nsec
         }
     }
 
@@ -40,17 +67,25 @@ public enum CameraRAW {
         let orientation: Int
         let width: Int
         let height: Int
+        let revision: Revision
 
         var orientedSize: (width: Int, height: Int) {
             (5...8).contains(orientation) ? (height, width) : (width, height)
         }
 
         init(_ url: URL) throws {
+            self = try autoreleasepool { try Negative(validating: url) }
+        }
+
+        private init(validating url: URL) throws {
             try Task.checkCancellation()
-            guard url.isFileURL,
-                  let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+            revision = try Revision(url)
+            let isDNG = url.pathExtension.lowercased() == "dng"
+            if isDNG { try CameraRAWDNG.validate(url) }
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
                   let identifier = CGImageSourceGetType(source) as String?,
                   let type = UTType(identifier), type.conforms(to: .rawImage),
+                  isDNG || identifier != "com.adobe.raw-image",
                   CGImageSourceGetStatus(source) == .statusComplete,
                   var properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                   let filter = CIRAWFilter(imageURL: url), filter.decoderVersion != .none,
@@ -59,7 +94,7 @@ public enum CameraRAW {
             }
             let size = filter.nativeSize
             guard let width = Int(exactly: size.width), let height = Int(exactly: size.height),
-                  width > 0, height > 0 else { throw Failure.unreadable(url) }
+                  width > 0, height > 0, (1...8).contains(filter.orientation.rawValue) else { throw Failure.unreadable(url) }
             // Bound the worst-case demosaic + working RGBA16 allocation before
             // asking Core Image to produce pixels, even for a hostile header.
             guard max(width, height) <= 32_768, width * height <= 100_000_000 else {
@@ -73,6 +108,7 @@ public enum CameraRAW {
             properties[kCGImagePropertyPixelHeight] = height
             properties[kCGImagePropertyOrientation] = orientation
             self.properties = properties
+            guard try revision == Revision(url) else { throw Failure.changed }
         }
     }
 
@@ -98,6 +134,11 @@ public enum CameraRAW {
     // One demosaic at a time across the queue, workspace and comparisons.
     // Cancellation while waiting for the slot does not depend on another file.
     private static let slot = DispatchSemaphore(value: 1)
+    private static let context = CIContext(options: [
+        .cacheIntermediates: false,
+        .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!,
+        .workingFormat: CIFormat.RGBAh
+    ])
 
     public static func render(
         at url: URL, maximumPixelDimension: Int? = nil, colorSpace: CGColorSpace? = nil,
@@ -135,11 +176,9 @@ public enum CameraRAW {
                                                        y: bounds.height / pixels.extent.height))
             }
             try checkCancellation()
-            let context = CIContext(options: [
-                .cacheIntermediates: false,
-                .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!,
-                .workingFormat: CIFormat.RGBAh
-            ])
+            // The serialized renderer can reuse one device context. Drop its
+            // texture cache before the model allocates a full output canvas.
+            defer { context.clearCaches() }
             guard let rendered = context.createCGImage(pixels, from: bounds, format: .RGBA16,
                                                         colorSpace: colorSpace ?? workingSpace, deferred: false),
                   rendered.bitsPerComponent == 16, rendered.width == width, rendered.height == height,
@@ -147,6 +186,7 @@ public enum CameraRAW {
                 throw Failure.unreadable(url)
             }
             try checkCancellation()
+            guard try raw.revision == Revision(url) else { throw Failure.changed }
             if rendered.alphaInfo == .noneSkipLast { return (rendered, size.width, size.height) }
             // A camera sensor has no transparency. Dropping the unused alpha
             // flag avoids a spurious JPEG-to-PNG fallback and reuses storage.

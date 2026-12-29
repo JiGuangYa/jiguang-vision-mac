@@ -34,25 +34,37 @@ extension CameraRAW {
         try ImageOutputEncoder.write(cropped, to: output, format: .png, quality: .high, capture: nil, preserveLocation: false)
     }
 
-    /// Only the prepared image enters the model. Preserve all sixteen bits in
-    /// this interchange file until CoreMLUpscaleImage converts to its UInt8
-    /// RGBA buffer (then Float16 tensor). Never tag it with camera metadata.
+    /// Keep the full RGB16 samples until Core ML tile preparation. Never tag
+    /// the interchange image with camera metadata.
     static func writePNG(
         from source: URL, to destination: URL, colorSpace: CGColorSpace?,
+        expectedSource: Revision? = nil,
         checkCancellation: () throws -> Void = { try Task.checkCancellation() }
     ) throws {
         try autoreleasepool {
+            let manager = FileManager.default
+            guard !manager.fileExists(atPath: destination.path) else {
+                throw ProcessorError.invalidMedia("相机 RAW 工作图路径已被占用，请更换输出目录后重试。")
+            }
+            if let expectedSource, try Revision(source) != expectedSource { throw Failure.changed }
             let frame = try render(at: source, colorSpace: colorSpace, checkCancellation: checkCancellation)
             try checkCancellation()
-            try ImageOutputEncoder.write(frame.image, to: destination, format: .png, quality: .high,
+            // Only complete, validated inputs may become visible to a
+            // directory prediction. Never open an existing source for write.
+            let temp = destination.deletingLastPathComponent().appendingPathComponent(".jgv-raw-\(UUID()).png")
+            defer { try? manager.removeItem(at: temp) }
+            try ImageOutputEncoder.write(frame.image, to: temp, format: .png, quality: .high,
                                          capture: nil, preserveLocation: false)
             try checkCancellation()
-            guard let properties = ImageMetadata.sourceProperties(at: destination),
+            guard let properties = ImageMetadata.sourceProperties(at: temp),
                   properties[kCGImagePropertyDepth] as? Int == 16,
                   properties[kCGImagePropertyPixelWidth] as? Int == frame.width,
                   properties[kCGImagePropertyPixelHeight] as? Int == frame.height else {
                 throw ProcessorError.outputValidationFailed("相机 RAW 工作图丢失位深或尺寸，请检查磁盘空间后重试。")
             }
+            if let expectedSource, try Revision(source) != expectedSource { throw Failure.changed }
+            try checkCancellation()
+            try manager.moveItem(at: temp, to: destination)
         }
     }
 }
@@ -64,6 +76,7 @@ extension MediaProcessor {
         let name = space.name == CGColorSpace.sRGB ? "sRGB" : "Display P3"
         progress(ProgressUpdate(fraction: fraction, stage: "相机 RAW 显影",
                                 detail: "16 位 \(name) · \(features.url.lastPathComponent)", input: features.url))
-        try CameraRAW.writePNG(from: source, to: destination, colorSpace: space, checkCancellation: checkCancellation)
+        try CameraRAW.writePNG(from: source, to: destination, colorSpace: space,
+                               expectedSource: features.cameraRevision, checkCancellation: checkCancellation)
     }
 }
