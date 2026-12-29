@@ -114,7 +114,8 @@ extension SelfTest {
               && decoder.decode(PendingProcessingSession.self, from: encoder.encode(pending)) == pending
               && store.preset(fromReference: file.path).options == options,
               "高级质量在设置、恢复、严格预设中往返且不改变动图旧档", into: &failures)
-        let invalid = try String(contentsOf: file, encoding: .utf8).replacingOccurrences(of: "73,", with: "59,")
+        let invalid = try String(contentsOf: file, encoding: .utf8)
+            .replacingOccurrences(of: #""qualityPercent":73"#, with: #""qualityPercent":59"#)
         try Data(invalid.utf8).write(to: file)
         check((try? store.preset(fromReference: file.path)) == nil, "严格预设拒绝越界的自定质量", into: &failures)
         options.selectImageOutputFormat(.jpeg)
@@ -122,6 +123,11 @@ extension SelfTest {
               "切换至 JPEG 清除无损并保留数值质量", into: &failures)
         options.selectImageOutputFormat(.tiff)
         check(options.imageCompression == ImageCompression(), "切换到 TIFF 恢复 LZW 并清除有损参数", into: &failures)
+        let legacy = ProcessingPreset(name: "原始三档", mode: .imageUpscale, options: options)
+        try store.export(legacy, to: file)
+        check(try !String(contentsOf: file, encoding: .utf8).contains("imageCompression")
+              && store.preset(fromReference: file.path).options == options,
+              "未启用新选项的严格预设仍沿用原结构", into: &failures)
     }
 
     private static func checkImageSizeEstimates(into failures: inout [String]) {

@@ -909,7 +909,7 @@ extension MediaProcessor {
             progress(ProgressUpdate(fraction: 0.994, stage: "拍摄信息", detail: "JPEG XL 格式暂不写入拍摄信息，需要保留时请改选 HEIC、JPEG 或 TIFF。", kind: .log, input: input))
         }
 
-        let encoded = try await Task.detached(priority: .userInitiated) { [self] in
+        let encoding = Task.detached(priority: .userInitiated) { [self] in
             let encodeStart = PhotoPerformance.now
             // VOSR keeps its source RGB space. Convert narrow non-sRGB images
             // before the lossy encoder attaches an sRGB tag.
@@ -946,7 +946,14 @@ extension MediaProcessor {
                 PhotoPerformance.record("validate", since: validateStart)
             }
             return result
-        }.value
+        }
+        // CLI interruption cancels the parent Task. Forward that signal to
+        // ProcessRunner as well as supporting the GUI's processor.cancel().
+        let encoded = try await withTaskCancellationHandler {
+            try await encoding.value
+        } onCancel: {
+            encoding.cancel()
+        }
         try checkCancellation()
         if encoded.fellBackToPNGForTransparency {
             progress(ProgressUpdate(fraction: 0.995, stage: "图片编码",

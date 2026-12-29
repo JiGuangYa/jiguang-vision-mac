@@ -296,6 +296,26 @@ class Suite:
                     require(pixels[:60, :, 3].mean() < 80 and pixels[-60:, :, 3].mean() > 245, "WebP 方向或透明度错误")
         print("P3、方向归一、EXIF/XMP、GPS 默认过滤、显式保留与全部剔除通过", flush=True)
 
+    def animated(self):
+        source = self.root / "animation.webp"
+        frames = [Image.fromarray(np.roll(texture(), x, axis=1)) for x in (0, 9, 25)]
+        frames[0].save(source, save_all=True, append_images=frames[1:], lossless=True, loop=2, duration=[90, 120, 60])
+        default, _ = self.job(None, sources=[source], expect="webp")
+        still, log = self.job("webp", "--quality", "lossless", sources=[source])
+        maximum, _ = self.job(None, "--quality", "maximum", sources=[source], expect="webp")
+        require("仅影响静态图片" in log and default.read_bytes() == still.read_bytes(),
+                "静态无损开关不应改变动图原有档位")
+        require(b"VP8 " in default.read_bytes() and b"VP8L" in maximum.read_bytes(), "动图高质量和最高档编码方式回归")
+        for path in (default, still, maximum):
+            with Image.open(path) as image:
+                require(image.size == (W * 2, H * 2) and image.info["loop"] == 2 and image.n_frames == 3,
+                        "WebP 动图画布、帧数或循环次数不符")
+                for n, delay in enumerate([90, 120, 60]):
+                    image.seek(n)
+                    image.load()
+                    require(image.info["duration"] == delay, "WebP 动图延时改变")
+        print("静态无损模式不影响 WebP 动图，动图原有最高档仍无损", flush=True)
+
     def invalid(self):
         for value in ["59", "101", "90.5", "70%", "+80", "max", "nine", ""]:
             self.job("jpeg", "--quality", value, failure="60–100")
@@ -399,7 +419,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", type=Path, default=PROJECT / ".build/release/jgv-cli")
     parser.add_argument("--baseline", type=Path)
-    choices = ("invalid", "quality", "paths", "tiff", "metadata", "defaults", "cancel")
+    choices = ("invalid", "quality", "paths", "tiff", "metadata", "defaults", "animated", "cancel")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--only", nargs="+", choices=choices)
     mode.add_argument("--build-gui", action="store_true")

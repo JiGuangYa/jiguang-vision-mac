@@ -23,6 +23,8 @@ enum ProcessingPresetFile {
         for key in ["outputDirectory", "outputNaming", "imageProtectionSelections", "videoRangeSelections"] {
             options.removeValue(forKey: key)
         }
+        // Keep the canonical schema-1 representation for existing presets.
+        if safe.options.imageCompression == .init() { options.removeValue(forKey: "imageCompression") }
         object["options"] = options
         return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
     }
