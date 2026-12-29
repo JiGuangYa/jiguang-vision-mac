@@ -443,10 +443,10 @@ public enum PhotoFidelityProcessor {
         let x0: Int, x1: Int, y0: Int, y1: Int
 
         init(_ box: ImageProtectionRectangle, width: Int, height: Int) {
-            x0 = max(0, Int(floor(box.x * Double(width))))
-            y0 = max(0, Int(floor(box.y * Double(height))))
-            x1 = min(width, Int(ceil((box.x + box.width) * Double(width))))
-            y1 = min(height, Int(ceil((box.y + box.height) * Double(height))))
+            x0 = max(0, Int(floor(photoPixelEdge(box.x * Double(width), dimension: width))))
+            y0 = max(0, Int(floor(photoPixelEdge(box.y * Double(height), dimension: height))))
+            x1 = min(width, Int(ceil(photoPixelEdge((box.x + box.width) * Double(width), dimension: width))))
+            y1 = min(height, Int(ceil(photoPixelEdge((box.y + box.height) * Double(height), dimension: height))))
         }
     }
 

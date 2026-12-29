@@ -31,21 +31,20 @@ extension ComparisonRaster {
     /// pixels. Lets a fill-cropped result line up with its source.
     public func cropped(to region: CGRect?) -> ComparisonRaster {
         let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
-        guard let region, region != unit else { return self }
+        guard let region, region != unit, region.origin.x.isFinite, region.origin.y.isFinite,
+              region.width.isFinite, region.height.isFinite, region.size.width > 0, region.size.height > 0 else { return self }
         let kept = region.intersection(unit)
         guard !kept.isNull, kept.width > 0, kept.height > 0 else { return self }
         // Round only arithmetic drift around integer edges. For a reduced
         // overview true fractional pixels must still be covered outwards.
         func edge(_ value: CGFloat, _ dimension: Int, _ rule: FloatingPointRoundingRule) -> CGFloat {
-            let pixel = value * CGFloat(dimension)
-            if abs(pixel - pixel.rounded()) <= 4 * CGFloat(dimension).ulp { return pixel.rounded() }
-            return pixel.rounded(rule)
+            photoPixelEdge(value * CGFloat(dimension), dimension: dimension).rounded(rule)
         }
         let left = edge(kept.minX, image.width, .down), top = edge(kept.minY, image.height, .down)
         let pixels = CGRect(x: left, y: top, width: edge(kept.maxX, image.width, .up) - left,
                             height: edge(kept.maxY, image.height, .up) - top)
             .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        guard let cropped = image.cropping(to: pixels) else { return self }
+        guard !pixels.isEmpty, let cropped = image.cropping(to: pixels) else { return self }
         return ComparisonRaster(image: cropped, pixelSize: ComparisonPixelSize(
             width: max(1, Int((kept.width * CGFloat(pixelSize.width)).rounded())),
             height: max(1, Int((kept.height * CGFloat(pixelSize.height)).rounded()))

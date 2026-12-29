@@ -107,6 +107,13 @@ extension SelfTest {
               "保护框只保留实际交集，换算到裁切区左上角并保留身份", into: &failures)
         check(manual.clipped(to: PixelRect(x: 91, y: 0, width: 60, height: 100), width: 200, height: 100) == nil,
               "完全在外的保护框不吸附至边缘", into: &failures)
+        let touching = ImageProtectionRectangle(x: 0.01, y: 0, width: 0.14, height: 1)
+        check(touching.clipped(to: PixelRect(x: 15, y: 0, width: 85, height: 90), width: 100, height: 90) == nil,
+              "保护框恰在裁框边界终止时不产生一列误保护", into: &failures)
+        let half = PhotoCrop(ratio: .free, position: .focus, x: 0.29, y: 0.57, width: 0.29, height: 0.57)
+        let rounded = ImageTargetPlan.plan(sourceWidth: 50, sourceHeight: 50, sizing: .scale, scale: 2, crop: half)
+        check(rounded.sourceCrop == PixelRect(x: 7, y: 14, width: 15, height: 29),
+              "自由裁切的十进制半像素按最近像素一致舍入", into: &failures)
         let estimate = ImageUpscaleEstimate.summary(for: [.init(width: width, height: height)], options: options) { _ in 1 }
         check(estimate?.seconds == 108 * 192 / 1_000_000.0, "估时按实际保留面积", into: &failures)
         var custom = options
@@ -123,6 +130,10 @@ extension SelfTest {
                                                width: 10.5 / Double(width), height: 7.5 / Double(height)))
         check(exact.image.width == 162 && exact.image.height == 77 && partial.image.width == 11 && partial.image.height == 9,
               "原图比较修正整数浮点漂移，非整数边界仍向外覆盖", into: &failures)
+        let outside = raster.cropped(to: CGRect(x: -0.25, y: 0, width: 0.25 + 12.0 / Double(width), height: 1))
+        check(outside.image.width == 12 && outside.pixelSize.width == 12 &&
+              raster.cropped(to: CGRect(x: CGFloat.nan, y: 0, width: 1, height: 1)) === raster,
+              "原图比较对越界像素求交，忽略无效范围", into: &failures)
     }
 
     private static func photoFilterTests(_ input: URL, into failures: inout [String]) throws {

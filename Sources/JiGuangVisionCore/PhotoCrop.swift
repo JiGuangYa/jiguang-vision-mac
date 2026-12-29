@@ -1,6 +1,13 @@
 import CoreGraphics
 import Foundation
 
+/// Ignore only the floating-point residue of normalizing and then projecting
+/// a pixel boundary. Fractional edges still cover every intersected pixel.
+func photoPixelEdge(_ pixel: Double, dimension: Int) -> Double {
+    let nearest = pixel.rounded()
+    return abs(pixel - nearest) <= 4 * Double(dimension).ulp ? nearest : pixel
+}
+
 /// All dimensions and focus coordinates refer to the upright, uncropped
 /// photograph. Focus is the desired centre, clamped to keep the crop inside.
 public struct PhotoCrop: Codable, Sendable, Equatable {
@@ -76,6 +83,11 @@ public struct PhotoCrop: Codable, Sendable, Equatable {
         guard isActive, validationIssue == nil, w > 0, h > 0,
               w <= Int(Int32.max), h <= Int(Int32.max) else { return nil }
         let cw: Int, ch: Int
+        func pixelPosition(_ fraction: Double, _ size: Int) -> Double {
+            // Half-pixel ties must round the same for a decimal from the CLI
+            // and for its nearest floating-point representation in a slider.
+            photoPixelEdge(fraction * Double(size) * 2, dimension: size * 2) / 2
+        }
         if let (a, b) = ratio.units {
             // Whole multiples avoid a second resize and a near-but-incorrect
             // aspect ratio on odd-sized originals.
@@ -84,12 +96,13 @@ public struct PhotoCrop: Codable, Sendable, Equatable {
             cw = a * multiple
             ch = b * multiple
         } else {
-            cw = max(1, Int((width * Double(w)).rounded()))
-            ch = max(1, Int((height * Double(h)).rounded()))
+            cw = max(1, Int(pixelPosition(width, w).rounded()))
+            ch = max(1, Int(pixelPosition(height, h).rounded()))
         }
         func origin(_ size: Int, _ kept: Int, _ focus: Double) -> Int {
             if position == .center || focus == 0.5 { return (size - kept) / 2 }
-            return min(size - kept, max(0, Int((focus * Double(size) - Double(kept) / 2).rounded())))
+            let offset = pixelPosition(focus, size) - Double(kept) / 2
+            return min(size - kept, max(0, Int(offset.rounded())))
         }
         return PixelRect(x: origin(w, cw, x), y: origin(h, ch, y), width: cw, height: ch)
     }
@@ -108,14 +121,15 @@ extension ImageProtectionRectangle {
     /// Intersect in oriented source pixels before rounding to output pixels.
     /// Do not slide an outside rectangle onto the nearest retained edge.
     package func clipped(to crop: PixelRect, width w: Int, height h: Int) -> Self? {
-        guard isValid else { return nil }
-        let original = CGRect(x: x * Double(w), y: y * Double(h),
-                              width: width * Double(w), height: height * Double(h))
-        let kept = original.intersection(crop.rect)
-        guard !kept.isEmpty, !kept.isNull else { return nil }
-        let result = Self(x: (kept.minX - Double(crop.x)) / Double(crop.width),
-                          y: (kept.minY - Double(crop.y)) / Double(crop.height),
-                          width: kept.width / Double(crop.width), height: kept.height / Double(crop.height), id: id)
+        guard isValid, w > 0, h > 0, crop.width > 0, crop.height > 0 else { return nil }
+        let left = max(Double(crop.x), photoPixelEdge(x * Double(w), dimension: w))
+        let top = max(Double(crop.y), photoPixelEdge(y * Double(h), dimension: h))
+        let right = min(crop.rect.maxX, photoPixelEdge((x + width) * Double(w), dimension: w))
+        let bottom = min(crop.rect.maxY, photoPixelEdge((y + height) * Double(h), dimension: h))
+        guard left < right, top < bottom else { return nil }
+        let result = Self(x: (left - Double(crop.x)) / Double(crop.width),
+                          y: (top - Double(crop.y)) / Double(crop.height),
+                          width: (right - left) / Double(crop.width), height: (bottom - top) / Double(crop.height), id: id)
         return result.isValid ? result : nil
     }
 }
