@@ -111,15 +111,19 @@ package struct EngineBenchmarkReport: Codable, Sendable, Equatable {
 
 package struct BenchmarkStore: Sendable {
     private let file: URL?
+    let temporaryRoot: URL
 
     package init(environment: [String: String] = ProcessInfo.processInfo.environment) {
         let support: URL?
         if let root = environment["JGV_UI_SMOKE_TEST_ROOT"], !root.isEmpty {
-            support = URL(fileURLWithPath: root, isDirectory: true).appendingPathComponent("Library/Application Support")
-        } else if environment["JGV_ISOLATED_TOOL_DISCOVERY"] == "1" {
-            support = nil
+            // macOS Foundation can ignore TMPDIR. Keep test frames and
+            // persisted calibration under the same explicit isolation root.
+            temporaryRoot = URL(fileURLWithPath: root, isDirectory: true)
+            support = temporaryRoot.appendingPathComponent("Library/Application Support")
         } else {
-            support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            temporaryRoot = FileManager.default.temporaryDirectory
+            support = environment["JGV_ISOLATED_TOOL_DISCOVERY"] == "1" ? nil
+                : FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         }
         file = support?.appendingPathComponent("JiGuang Vision Mac/benchmark-v1.json")
     }

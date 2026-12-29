@@ -32,7 +32,7 @@ package enum EngineBenchmark {
             }
         }
         try Task.checkCancellation()
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("jgv-benchmark-\(UUID())")
+        let root = store.temporaryRoot.appendingPathComponent("jgv-benchmark-\(UUID())")
         let input = root.appendingPathComponent("source")
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: input, withIntermediateDirectories: true)
