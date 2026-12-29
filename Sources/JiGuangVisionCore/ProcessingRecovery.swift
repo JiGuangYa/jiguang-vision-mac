@@ -19,6 +19,7 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
     private var completedInputPaths: Set<String>
     public private(set) var completedOutputs: [URL]
     private var completedOutputPaths: Set<String>
+    public private(set) var publishedVideoRanges: [PublishedVideoRange]
     public private(set) var workDirectories: [URL]
     private var workDirectoryPaths: Set<String>
 
@@ -96,6 +97,7 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
         options: ProcessingOptions,
         remainingInputs: [URL],
         completedOutputs: [URL] = [],
+        publishedVideoRanges: [PublishedVideoRange] = [],
         workDirectories: [URL] = [],
         presetLocks: QueuePresetLocks = QueuePresetLocks(),
         retryPlan: FailedRetryPlan? = nil,
@@ -111,6 +113,7 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
         pendingInputs = remainingInputs
         completedInputPaths = []
         self.completedOutputs = completedOutputs
+        self.publishedVideoRanges = publishedVideoRanges
         completedOutputPaths = Set(completedOutputs.map { $0.standardizedFileURL.path })
         self.workDirectories = workDirectories
         workDirectoryPaths = Set(workDirectories.map { $0.standardizedFileURL.path })
@@ -124,12 +127,18 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
     }
 
     public mutating func markCompleted(input: URL, output: URL) {
+        let normalizedOutput = output.standardizedFileURL
+        let isNew = completedOutputPaths.insert(normalizedOutput.path).inserted
+        if isNew { completedOutputs.append(normalizedOutput) }
+        // The exclusive output rename serializes ranges in selection order.
+        // An already folded journal line must not advance the cursor twice.
+        if let position = nextVideoRange(for: input) {
+            guard isNew, !publishedVideoRanges.contains(where: { $0.output == normalizedOutput }) else { return }
+            publishedVideoRanges.append(.init(input: input.standardizedFileURL, output: normalizedOutput, position: position))
+            if !position.isLast { return }
+        }
         completedInputPaths.insert(input.standardizedFileURL.path)
         if !presetLocks.isEmpty { presetLocks.assign(nil, to: [input]) }
-        let normalizedOutput = output.standardizedFileURL
-        if completedOutputPaths.insert(normalizedOutput.path).inserted {
-            completedOutputs.append(normalizedOutput)
-        }
     }
 
     fileprivate mutating func rememberHistory(_ history: ProcessingHistoryEntry?) {
@@ -169,7 +178,7 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
         case options
         case presetLocks, retryPlan, queueRevision, pendingHistory
         case remainingInputs
-        case completedOutputs
+        case completedOutputs, publishedVideoRanges
         case workDirectories
     }
 
@@ -185,6 +194,21 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
         queueRevision = try container.decodeIfPresent(UInt64.self, forKey: .queueRevision) ?? 0
         completedInputPaths = []
         completedOutputs = try container.decode([URL].self, forKey: .completedOutputs)
+        publishedVideoRanges = try container.decodeIfPresent([PublishedVideoRange].self, forKey: .publishedVideoRanges) ?? []
+        var seenOutputs = Set<URL>()
+        var offsets = [URL: Int]()
+        for item in publishedVideoRanges {
+            let ranges = options.videoRanges(for: item.input)
+            let index = offsets[item.input.standardizedFileURL, default: 0]
+            guard !mode.expectsImages, item.input.isFileURL, item.output.isFileURL,
+                  ranges.count > 1, index < ranges.count,
+                  item.position == VideoRangePosition(range: ranges[index], index: index, count: ranges.count),
+                  seenOutputs.insert(item.output.standardizedFileURL).inserted else {
+                throw DecodingError.dataCorruptedError(forKey: .publishedVideoRanges, in: container,
+                                                       debugDescription: "已完成区间的顺序或来源不符")
+            }
+            offsets[item.input.standardizedFileURL] = index + 1
+        }
         let outputPaths = Set(completedOutputs.map { $0.standardizedFileURL.path })
         completedOutputPaths = outputPaths
         let history = try container.decodeIfPresent([ProcessingHistoryEntry].self, forKey: .pendingHistory) ?? []
@@ -207,6 +231,7 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
         if !pendingHistory.isEmpty { try container.encode(pendingHistory, forKey: .pendingHistory) }
         try container.encode(remainingInputs, forKey: .remainingInputs)
         try container.encode(completedOutputs, forKey: .completedOutputs)
+        if !publishedVideoRanges.isEmpty { try container.encode(publishedVideoRanges, forKey: .publishedVideoRanges) }
         try container.encode(workDirectories, forKey: .workDirectories)
     }
 
@@ -220,6 +245,7 @@ public struct PendingProcessingSession: Codable, Sendable, Equatable {
             && lhs.queueRevision == rhs.queueRevision
             && lhs.remainingInputs == rhs.remainingInputs
             && lhs.completedOutputs == rhs.completedOutputs
+            && lhs.publishedVideoRanges == rhs.publishedVideoRanges
             && lhs.workDirectories == rhs.workDirectories
     }
 }

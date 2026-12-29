@@ -223,7 +223,13 @@ public final class RunningQueue: @unchecked Sendable {
             }
             stateLock.withLock {
                 switch change {
-                case .completed(let input, let output): currentSession.markCompleted(input: input, output: output)
+                case .completed(let input, let output):
+                    currentSession.markCompleted(input: input, output: output)
+                    if !grouped, waveClock != nil, currentSession.nextVideoRange(for: input) != nil {
+                        let now = ProcessInfo.processInfo.systemUptime
+                        waveClock = ProcessingTimeEstimate(start: now, estimatedSeconds: nil)
+                        waveClock?.setPaused(paused, at: now)
+                    }
                 case .workDirectory(let directory): currentSession.registerWorkDirectory(directory)
                 case .appendedInputs, .reorderedInputs, .removedInput: break
                 }

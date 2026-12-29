@@ -469,6 +469,16 @@ public struct ProcessingOptions: Codable, Sendable, Equatable {
         if tileSize != 0 && tileSize < 32 {
             return "显存分块必须为自动或至少 32"
         }
+        if !mode.expectsImages, !videoRangeSelections.isEmpty {
+            guard videoRangeSelections.count <= Self.maximumVideoRangeSelections,
+                  videoRangeSelections.allSatisfy({ $0.input.isFileURL }),
+                  Set(videoRangeSelections.map(\.input.standardizedFileURL)).count == videoRangeSelections.count else {
+                return "视频处理范围重复或过多，请重新标记"
+            }
+            for item in videoRangeSelections {
+                if let reason = VideoRangeSelection.issue(item.ranges) { return reason }
+            }
+        }
         if !mode.expectsImages && !(1...64).contains(chunkStorageLimitGB) {
             return "每段临时空间上限必须在 1–64 GB 之间"
         }
@@ -771,6 +781,11 @@ public struct ProgressUpdate: Sendable {
     /// AI upscaling speed measured so far in a video chunk, for calibrating
     /// time estimates on this Mac.
     public let aiCostSample: AIUpscaleCostSample?
+    public let videoRange: VideoRangePosition?
+    public let videoSegments: VideoSegmentProgress?
+    public var finishesInput: Bool {
+        kind == .failedFile || (kind == .completedFile && (videoRange?.isLast ?? true))
+    }
 
     public init(
         fraction: Double,
@@ -778,7 +793,9 @@ public struct ProgressUpdate: Sendable {
         detail: String = "",
         kind: Kind = .stage,
         input: URL? = nil,
-        aiCostSample: AIUpscaleCostSample? = nil
+        aiCostSample: AIUpscaleCostSample? = nil,
+        videoRange: VideoRangePosition? = nil,
+        videoSegments: VideoSegmentProgress? = nil
     ) {
         self.fraction = min(1, max(0, fraction))
         self.stage = stage
@@ -786,6 +803,8 @@ public struct ProgressUpdate: Sendable {
         self.kind = kind
         self.input = input
         self.aiCostSample = aiCostSample
+        self.videoRange = videoRange
+        self.videoSegments = videoSegments
     }
 }
 
@@ -812,9 +831,12 @@ public struct BatchProcessingCompletion: Sendable, Equatable {
     public let input: URL
     public let output: URL
 
-    public init(input: URL, output: URL) {
+    public let videoRange: VideoRangePosition?
+
+    public init(input: URL, output: URL, videoRange: VideoRangePosition? = nil) {
         self.input = input
         self.output = output
+        self.videoRange = videoRange
     }
 }
 

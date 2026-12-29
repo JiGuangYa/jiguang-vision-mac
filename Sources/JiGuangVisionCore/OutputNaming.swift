@@ -27,6 +27,20 @@ public struct OutputNaming: Codable, Sendable, Equatable, Hashable {
         self.folderRoots = folderRoots.map { $0.standardizedFileURL }
     }
 
+    /// Reserve space for the distinguishing part even with a long custom template.
+    func videoBase(_ base: String, position: VideoRangePosition?) -> String {
+        var tail = suffix
+        if let position {
+            let range = position.range
+            let start = VideoRange.display(range.start).replacingOccurrences(of: ":", with: "-")
+            let end = range.end.map { VideoRange.display($0).replacingOccurrences(of: ":", with: "-") } ?? "片尾"
+            tail += String(format: "-区间%02d-", position.index + 1) + start + "至" + end
+        }
+        if tail.isEmpty { return isTemplateEnabled ? Self.sanitize(base) : base }
+        let safeTail = Self.sanitize(tail, maxUTF8Bytes: 96)
+        return Self.sanitize(base, maxUTF8Bytes: 240 - safeTail.utf8.count) + safeTail
+    }
+
     public var isTemplateEnabled: Bool {
         guard let nameTemplate else { return false }
         return !nameTemplate.isEmpty

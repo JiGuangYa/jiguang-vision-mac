@@ -82,9 +82,30 @@ public struct VideoRangeSelection: Codable, Sendable, Equatable, Hashable {
     public let input: URL
     public let range: VideoRange
 
-    public init(input: URL, range: VideoRange) {
+    // Keep the original single-range coding keys intact. The 128-entry
+    // history remains per source, so eviction can never split a selection.
+    private let additionalRanges: [VideoRange]?
+    public var ranges: [VideoRange] { [range] + (additionalRanges ?? []) }
+    public static let maximumCount = 32
+
+    public init(input: URL, range: VideoRange, additionalRanges: [VideoRange] = []) {
         self.input = input.standardizedFileURL
         self.range = range
+        self.additionalRanges = additionalRanges.isEmpty ? nil : additionalRanges
+    }
+
+    public static func issue(_ ranges: [VideoRange], duration: Double = .infinity) -> String? {
+        guard ranges.count <= maximumCount else { return "每个视频最多标记 \(maximumCount) 个区间" }
+        for (index, range) in ranges.enumerated() {
+            if let reason = range.issue(forDuration: duration) { return "区间 \(index + 1) 的\(reason)" }
+            guard range.start <= VideoRange.maximumSeconds, (range.end ?? 0) <= VideoRange.maximumSeconds else {
+                return "区间 \(index + 1) 的时间超出可处理范围"
+            }
+            if index > 0, range.start < (ranges[index - 1].end ?? .infinity) {
+                return "请按时间顺序标记处理范围，区间 \(index + 1) 不得与前一区间重叠"
+            }
+        }
+        return nil
     }
 }
 
@@ -96,10 +117,18 @@ extension ProcessingOptions {
         videoRangeSelections.last { $0.input.standardizedFileURL == input.standardizedFileURL }?.range
     }
 
+    public func videoRanges(for input: URL) -> [VideoRange] {
+        videoRangeSelections.last { $0.input.standardizedFileURL == input.standardizedFileURL }?.ranges ?? []
+    }
+
     public mutating func setVideoRange(_ range: VideoRange?, for input: URL) {
+        setVideoRanges(range.map { [$0] } ?? [], for: input)
+    }
+
+    public mutating func setVideoRanges(_ ranges: [VideoRange], for input: URL) {
         videoRangeSelections.removeAll { $0.input.standardizedFileURL == input.standardizedFileURL }
-        if let range, !range.isWholeVideo {
-            videoRangeSelections.append(VideoRangeSelection(input: input, range: range))
+        if let first = ranges.first, !first.isWholeVideo || ranges.count > 1 {
+            videoRangeSelections.append(VideoRangeSelection(input: input, range: first, additionalRanges: Array(ranges.dropFirst())))
         }
         videoRangeSelections = videoRangeSelections.suffix(Self.maximumVideoRangeSelections)
     }

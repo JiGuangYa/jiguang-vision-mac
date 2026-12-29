@@ -36,7 +36,12 @@ public struct ProcessingHistoryEntry: Codable, Equatable, Sendable, Identifiable
         snapshot.outputDirectory = nil
         snapshot.outputNaming.folderRoots = []
         if mode.expectsImages { snapshot.videoRangeSelections = [] }
-        else { snapshot.imageProtectionSelections = [] }
+        else {
+            snapshot.imageProtectionSelections = []
+            if let position = session.nextVideoRange(for: input) {
+                snapshot.setVideoRange(position.range, for: input)
+            }
+        }
         options = snapshot
     }
 
