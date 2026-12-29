@@ -353,9 +353,33 @@ def exercise(build, root):
         print(f"监视成品 {target.name}，{item['presetName']}，{item['elapsedSeconds']:.3f} 秒")
     require(outputs == set(destination.iterdir()) and sum(it["mode"] == "imageUpscale" for it in history) == 4,
             "监视产生重复、漏项或额外输出")
+    require(len(records["published"]) == 6 and not records["unassigned"], "成品身份未完整持久化")
+    claims = root / "交错恢复"
+    auto = claims / "监视/已完成"
+    manual = claims / "手动视频成品"
+    auto.mkdir(parents=True)
+    for media in (image, video):
+        (claims / media.name).write_bytes(media.read_bytes())
+    for stage in ("claims-cancel", "claims-manual", "claims-resume"):
+        result = run([binary], claims, dict(env, AUTOMATION_STAGE=stage, JGV_UI_SMOKE_TEST_ROOT=str(claims),
+                     HOME=str(claims), CFFIXED_USER_HOME=str(claims), TMPDIR=str(claims)), stage, timeout=180)
+        require("WATCH_WORKFLOW_OK" in result, result[-3000:])
+        print(result.strip()[-1000:], flush=True)
+    claim_support = claims / "Library/Application Support/JiGuang Vision Mac"
+    records = json.loads((claim_support / "watch-records.json").read_bytes())
+    history = json.loads((claim_support / "history.json").read_bytes())
+    require(len(history) == 3 and len(records["completed"]) == len(records["published"]) == 2 and not records["held"]
+            and not (claim_support / "recovery/pending-session.json").exists(), "监视与手动结算互相污染")
+    require(len(list(manual.iterdir())) == 1 and len(list(auto.iterdir())) == 2, "手动或监视成品数量错误")
+    for index, item in enumerate(history):
+        target = Path(unquote(urlparse(item["output"]).path))
+        require(target.parent == (manual if index == 2 else auto) and item["presetName"] == "动漫视频 2×",
+                f"同路径交错任务的配方或目录错误 {target}")
+        decode(target, 192, 128, 12, f"claim-{index}")
+    require((auto.parent / "同路径.mp4").read_bytes() == video.read_bytes(), "同路径交错测试改写原素材")
     require(not list(root.rglob(".jgv-*")) and not (support / "recovery/pending-session.json").exists(),
             "验收后有未清理的暂存文件或队列恢复记录")
-    print("自动化工作流验收通过，已独立解码 4 张监视图片和 2 段监视视频", flush=True)
+    print("自动化工作流验收通过，已独立解码 4 张监视图片、4 段监视视频和 1 段同路径手动视频", flush=True)
 
 
 def main():
