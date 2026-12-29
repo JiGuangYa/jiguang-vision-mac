@@ -961,7 +961,9 @@ extension MediaProcessor {
             }
             PhotoPerformance.record("encode", since: encodeStart)
             try checkCancellation()
-            if options.imageOutputFormat != .png {
+            // External codecs have already passed this same ImageIO gate
+            // and a strict FFmpeg decode while their child was registered.
+            if options.imageOutputFormat != .png && !options.imageOutputFormat.usesFFmpeg {
                 let validateStart = PhotoPerformance.now
                 try ImageOutputEncoder.validateEncoded(
                     result.url, expectedWidth: expectedWidth, expectedHeight: expectedHeight,

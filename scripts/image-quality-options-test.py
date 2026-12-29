@@ -480,7 +480,8 @@ class Suite:
         tools.mkdir(parents=True)
         proxy = tools / "ffmpeg"
         proxy.write_text("\n".join([
-            f"#!{sys.executable}", "import os, shutil, sys", "args = sys.argv[1:]",
+            f"#!{sys.executable}", "import os, shutil, subprocess, sys", "args = sys.argv[1:]",
+            f"real = {shutil.which('ffmpeg')!r}",
             "if 'libwebp' in args or 'libjxl' in args:",
             "    fault = os.environ['JGV_TEST_ENCODER_FAULT']",
             "    if fault == 'missing': args[args.index('-c:v') + 1] = 'jgv_missing_encoder'",
@@ -488,17 +489,24 @@ class Suite:
             "    if fault == 'disguise':",
             "        shutil.copyfile(args[args.index('-i') + 1], args[-1])",
             "        sys.exit(0)",
+            "    if fault == 'truncated':",
+            "        subprocess.run([real, *args], stdin=subprocess.DEVNULL, check=True, timeout=30)",
+            "        os.truncate(args[-1], os.stat(args[-1]).st_size // 2)",
+            "        sys.exit(0)",
             "    if fault == 'lossy':",
             "        if 'libwebp' in args: args[args.index('-lossless') + 1] = '0'",
             "        else: args[args.index('-distance') + 1] = '1'",
-            f"real = {shutil.which('ffmpeg')!r}", "os.execv(real, [real, *args])", ""]))
+            "os.execv(real, [real, *args])", ""]))
         proxy.chmod(0o700)
         for fmt in ("webp", "jpegxl"):
             for fault, message in (("missing", "编码器"), ("empty", "没有生成有效图片"),
                                    ("disguise", "输出文件校验失败"), ("lossy", "输出文件校验失败")):
                 env = dict(self.env, JGV_TEST_ENCODER_FAULT=fault, JGV_RESOURCES_DIR=str(resources))
                 self.job(fmt, "--quality", "lossless", env=env, failure=message)
-        print("拒绝缺少编码器、空成品、PNG 伪装和实际有损的 WebP/JPEG XL，目录均为空", flush=True)
+            for quality in ("60", "100", "lossless"):
+                env = dict(self.env, JGV_TEST_ENCODER_FAULT="truncated", JGV_RESOURCES_DIR=str(resources))
+                self.job(fmt, "--quality", quality, env=env, failure="输出文件校验失败")
+        print("拒绝缺编码器、空成品、PNG 伪装、伪无损和三个档位截半的 WebP/JPEG XL，目录均为空", flush=True)
 
     def cancel(self):
         for fmt, codec in (("webp", "libwebp"), ("jpegxl", "libjxl")):

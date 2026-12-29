@@ -80,32 +80,40 @@ extension MediaProcessor {
                                   space: colorSpace, capture: capture, preserveLocation: options.preserveLocation,
                                   check: checkCancellation)
         }
-        if compression.lossless {
-            try await verifyLosslessPixels(source: source, output: output, ffmpeg: ffmpeg, deep: deep,
-                                           width: width, height: height, format: format)
-        }
+        try await validateExternalImage(output, ffmpeg: ffmpeg, width: width, height: height,
+                                        expectsAlpha: hasAlpha, format: format,
+                                        losslessSource: compression.lossless ? source : nil, deep: deep)
         finished = true
         return EncodedImageOutput(url: output, format: format, fellBackToPNGForTransparency: false,
                                   sourceHasTransparentPixels: hasAlpha)
     }
 
-    /// ImageIO can premultiply away invisible RGB. Compare straight channel
-    /// values from two complete decodes for explicit lossless requests only.
-    /// Stream the hashes, never whole frames, through ProcessRunner.
-    private func verifyLosslessPixels(
-        source: URL, output: URL, ffmpeg: URL, deep: Bool, width: Int, height: Int, format: ImageOutputFormat
+    /// ImageIO can report statusComplete for a partially decoded JPEG XL
+    /// and can premultiply away invisible RGB. Require a complete second
+    /// decode, and compare straight channels for explicit lossless requests.
+    /// Only hashes, never whole frames, pass through ProcessRunner.
+    package func validateExternalImage(
+        _ output: URL, ffmpeg: URL, width: Int, height: Int, expectsAlpha: Bool,
+        format: ImageOutputFormat, losslessSource: URL? = nil, deep: Bool = false
     ) async throws {
         try checkCancellation()
-        let mismatch = ProcessorError.outputValidationFailed("\(format.title) 无损像素校验失败，请改选 PNG 或 TIFF")
+        try ImageOutputEncoder.validateEncoded(output, expectedWidth: width, expectedHeight: height, expectsAlpha: expectsAlpha)
+        try checkCancellation()
+        let mismatch = ProcessorError.outputValidationFailed(losslessSource == nil
+            ? "\(format.title) 图片未完整解码，请改选 PNG 或 TIFF"
+            : "\(format.title) 无损像素校验失败，请改选 PNG 或 TIFF")
+        let channels = deep ? 8 : 4
+        guard width > 0, height > 0, width <= Int.max / channels / height else { throw mismatch }
+        var args = ["-nostdin", "-hide_banner", "-loglevel", "error", "-xerror"]
+        if let losslessSource { args += ["-f", "png_pipe", "-i", losslessSource.path] }
+        args += ["-f", format == .webp ? "webp_pipe" : "jpegxl_pipe", "-i", output.path, "-map", "0:v:0"]
+        if losslessSource != nil { args += ["-map", "1:v:0"] }
+        args += ["-c:v", "rawvideo", "-threads", "1", "-pix_fmt", deep ? "rgba64le" : "rgba",
+                 "-f", "framehash", "-hash", "sha256", "pipe:1"]
         let text: String
         do {
-            text = try await runner.run(executable: ffmpeg, arguments: [
-                "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
-                "-f", "png_pipe", "-i", source.path,
-                "-f", format == .webp ? "webp_pipe" : "jpegxl_pipe", "-i", output.path,
-                "-map", "0:v:0", "-map", "1:v:0", "-c:v", "rawvideo", "-threads", "1",
-                "-pix_fmt", deep ? "rgba64le" : "rgba", "-f", "framehash", "-hash", "sha256", "pipe:1",
-            ], maximumCapturedOutputBytes: 4096, separatesStandardError: true)
+            text = try await runner.run(executable: ffmpeg, arguments: args, maximumCapturedOutputBytes: 4096,
+                                        separatesStandardError: true)
         } catch ProcessorError.processFailed {
             try checkCancellation()
             throw mismatch
@@ -116,10 +124,10 @@ extension MediaProcessor {
         for line in lines {
             let fields = line.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
             guard fields.count == 6, let index = Int(fields[0]), index == 0 || index == 1,
-                  hashes[index] == nil, Int(fields[4]) == width * height * (deep ? 8 : 4),
+                  hashes[index] == nil, Int(fields[4]) == width * height * channels,
                   fields[5].count == 64, fields[5].allSatisfy(\.isHexDigit) else { throw mismatch }
             hashes[index] = fields[5]
         }
-        guard hashes.count == 2, hashes[0] == hashes[1] else { throw mismatch }
+        guard hashes[0] != nil, hashes[1] == (losslessSource == nil ? nil : hashes[0]) else { throw mismatch }
     }
 }

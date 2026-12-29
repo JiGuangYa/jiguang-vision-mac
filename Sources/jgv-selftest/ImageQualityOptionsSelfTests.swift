@@ -61,9 +61,10 @@ extension SelfTest {
                         damagedBytes.removeLast(damagedBytes.count / 2)
                     }
                     try damagedBytes.write(to: damaged)
-                    check((try? ImageOutputEncoder.validateEncoded(
-                        damaged, expectedWidth: 64, expectedHeight: 48, expectsAlpha: true
-                    )) == nil, "\(format.title) 拒绝与静态图不符的头或损坏的像素流", into: &failures)
+                    let accepted: Void? = try? await MediaProcessor().validateExternalImage(
+                        damaged, ffmpeg: ffmpeg, width: 64, height: 48, expectsAlpha: true, format: format
+                    )
+                    check(accepted == nil, "\(format.title) 拒绝与静态图不符的头或损坏的像素流", into: &failures)
                     if format == .webp {
                         let data = try Data(contentsOf: encoded.url)
                         let truncated = root.appendingPathComponent("short.webp")
