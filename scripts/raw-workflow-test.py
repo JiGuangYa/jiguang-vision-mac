@@ -43,7 +43,7 @@ class Workflow:
         (home / "tmp").mkdir()
         self.env = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(home / "tmp"),
                         JGV_ISOLATED_TOOL_DISCOVERY="1", JGV_RESOURCES_DIR=str(PROJECT / "vendor"), JGV_PHOTO_PROFILE="1",
-                        JGV_UI_SMOKE_TEST_ROOT=str(home), JGV_PRESETS_FILE=str(home / "presets.json"))
+                        JGV_UI_SMOKE_TEST_ROOT=str(home), JGV_PRESETS_FILE=str(home / "presets.json"), JGV_DISABLE_UPDATES="1")
         for variable in ("JGV_GENERATIVE_MODELS_DIR", "JGV_DISABLE_COREML_UPSCALE"):
             self.env.pop(variable, None)
 
@@ -66,7 +66,7 @@ class Workflow:
         require(result == code, f"{command[:3]} 退出 {result}，预期 {code}\n{text[-3000:]}")
         return text
 
-    def fixtures(self):
+    def fixtures(self, build_native=None):
         # Only compile the small fixture generator / workspace driver here.
         # Production algorithms come from the existing SwiftPM product.
         build = self.cli.parent
@@ -81,10 +81,22 @@ class Workflow:
             for item in json.loads(pif.read_text()):
                 for config in item["contents"].get("buildConfigurations", []):
                     package = config.get("buildSettings", {}).get("SWIFT_PACKAGE_NAME", package)
+        compiler = ["xcrun", "swiftc", "-j", "2", "-target", f"{platform.machine()}-apple-macosx13.0",
+                    "-swift-version", "6", "-strict-concurrency=complete", "-warnings-as-errors", "-warn-concurrency",
+                    "-parse-as-library", "-package-name", package, "-I", modules, *objects]
+        if build_native:
+            # This optional, much larger build runs separately, outside the GPU lock.
+            mac = PROJECT / "Sources/JiGuangVisionMac"
+            app = mac / "JiGuangVisionMacApp.swift"
+            source = app.read_text()
+            require(source.count("\n@main\n") == 1, "无法识别应用入口")
+            entry = self.root / app.name
+            entry.write_text(source.replace("\n@main\n", "\n"))
+            self.run(*compiler, *(p for p in sorted(mac.glob("*.swift")) if p != app), entry,
+                     "scripts/raw-workspace-tests.swift", "-o", build_native, timeout=300)
+            return
         driver = self.root / "driver"
-        self.run("xcrun", "swiftc", "-j", "2", "-target", f"{platform.machine()}-apple-macosx13.0",
-                 "-swift-version", "6", "-strict-concurrency=complete", "-warnings-as-errors", "-warn-concurrency",
-                 "-parse-as-library", "-package-name", package, "-I", modules, *objects, "Sources/jgv-selftest/CameraRAWFixture.swift",
+        self.run(*compiler, "Sources/jgv-selftest/CameraRAWFixture.swift",
                  "Sources/JiGuangVisionMac/WorkspaceMetadata.swift", "Sources/JiGuangVisionMac/GUISmokeSession.swift",
                  "Sources/JiGuangVisionMac/WorkspaceMediaLoader.swift", "Sources/JiGuangVisionMac/FinderServices.swift",
                  "scripts/raw-workflow-tests.swift", "-o", driver)
@@ -161,35 +173,108 @@ class Workflow:
             time.sleep(0.005)
         raise RuntimeError("默认 Core ML 路径未观察到完整工作图")
 
-    def cancel(self):
-        folder = self.root / "interrupted"
+    def cancel(self, batch=False):
+        folder = self.root / ("interrupted-batch" if batch else "interrupted")
+        source = self.root / "cancel.DNG"
+        command = ("image", source)
+        if batch:
+            second = self.root / "cancel-two.dng"
+            shutil.copyfile(source, second)
+            command = ("batch-image", source, second, "--", "--model", "photo-fast", "--ai-strength", "0.5")
+
         def interrupt(process, end):
+            log = self.root / f"{self.counter}.log"
             while process.poll() is None and time.monotonic() < end:
-                if any(folder.glob(".jgv-image-*")):
-                    # The processor has opened the registered work root.
-                    time.sleep(0.035)
+                if (batch and b"JGV_PROFILE cameraRGB16ToFloat16 " in log.read_bytes()) or (
+                        not batch and any(folder.glob(".jgv-image-*"))):
+                    if not batch:
+                        time.sleep(0.035)
                     self.interrupted = time.monotonic()
                     process.send_signal(signal.SIGINT)
                     return
                 time.sleep(0.003)
             raise RuntimeError("取消前未进入 RAW 处理")
-        log = self.run(self.cli, "image", self.root / "cancel.DNG", "--output", folder, code=130,
+        log = self.run(self.cli, *command, "--output", folder, code=130,
                        observe=interrupt, timeout=30)
         require("已取消" in log and not list(folder.iterdir()), "取消后留有成品或临时文件\n" + log)
-        print(f"SIGINT 退出 130，响应 {(time.monotonic() - self.interrupted) * 1000:.0f} ms")
+        elapsed = time.monotonic() - self.interrupted
+        print(f"{'批量推理' if batch else '单张显影'} SIGINT 退出 130，响应 {elapsed * 1000:.0f} ms")
+        require(elapsed <= 1, "取消响应超过 1 秒")
 
-    def verify(self):
+    def mixed_batch(self, source, reference):
+        # Mix a camera file with a normal JPEG whose name resembles a staging
+        # file. The latter must be byte-identical after grouping and standalone.
+        plain = self.root / "oriented-input.jpg"
+        with Image.open(self.root / "normalized.png") as picture:
+            picture.convert("RGB").save(plain, quality=94)
+        recipe = ("--model", "photo-fast", "--format", "tiff")
+        alone = self.root / "ordinary"
+        log = self.run(self.cli, "image", plain, "--output", alone, *recipe)
+        require("cameraRGB16ToFloat16" not in log, log)
+        output = self.root / "mixed"
+        log = self.run(self.cli, "batch-image", source, plain, "--", "--output", output, *recipe)
+        require(log.count("JGV_PROFILE cameraRGB16ToFloat16 ") == 1 and "AI 批量图片超分" in log, log)
+        ordinary, = alone.glob("*.tif")
+        grouped, = output.glob("oriented-input*.tif")
+        raw, = output.glob("vertical*.tif")
+        with Image.open(ordinary) as first, Image.open(grouped) as second:
+            require(np.array_equal(np.asarray(first), np.asarray(second)), "混合批量改变了普通 JPG 的处理结果")
+        self.capture(raw, (512, 768))
+        check_pixels(raw, reference)
+        print("混合批量中只有 RAW 进入高位深张量，普通 JPEG 单张与合批像素一致")
+
+    def location(self, source):
+        # Generate a second DNG in the private fixture directory, so location
+        # exists independently in the GPS IFD, XMP and IPTC. Never edit input.
+        tagged = self.root / "locations.DNG"
+        self.run("exiftool", "-n", "-o", tagged, "-XMP-exif:GPSLatitude=31.2", "-XMP-exif:GPSLongitude=121.4",
+                 "-XMP-photoshop:City=JGVTestTown", "-IPTC:City=JGVTestTown", "-XMP-iptcCore:Location=JGVTestTown", source)
+        before = tagged.stat().st_mtime_ns, hashlib.sha256(tagged.read_bytes()).digest()
+        fields = json.loads(self.run("exiftool", "-n", "-a", "-G1", "-j", tagged))[0]
+        require(all(key in fields for key in ("GPS:GPSLatitude", "XMP-exif:GPSLatitude", "IPTC:City",
+                                               "XMP-photoshop:City", "XMP-iptcCore:Location")), "未写入独立定位字段")
+        result, _ = self.image("privacy", tagged, "--model", "photo-fast", "--format", "jpeg")
+        self.capture(result, (512, 768))
+        fields = self.run("exiftool", "-n", "-a", "-G1", "-j", result)
+        require("GPS" not in fields and "JGVTestTown" not in fields and b"JGVTestTown" not in result.read_bytes(),
+                "位置从第二份 XMP 或 IPTC 泄露")
+        require(before == (tagged.stat().st_mtime_ns, hashlib.sha256(tagged.read_bytes()).digest()), "相机元数据被改写")
+        print("GPS IFD、XMP 和 IPTC 的独立位置字段均已移除")
+
+    def burst(self):
+        output = self.root / "burst"
+        files = [self.root / name for name in ("cancel.DNG", "cancel-two.dng", "cancel-three.DNG")]
+        shutil.copyfile(files[0], files[2])
+        log = self.run("/usr/bin/time", "-l", self.cli, "batch-image", *files, "--", "--model", "photo-fast",
+                       "--format", "jpeg", "--output", output, timeout=180)
+        rss = int(next(line.split()[0] for line in log.splitlines() if "maximum resident set size" in line))
+        peak = int(next(line.split()[0] for line in log.splitlines() if "peak memory footprint" in line))
+        after = [int(line.split()[4]) for line in log.splitlines() if line.startswith("JGV_PROFILE total ")]
+        print(f"连续三张 6 MP RAW，RSS {rss}，物理峰值 {peak}，逐项结束 {after}")
+        require(0 < rss <= 1200 * 2**20 and 0 < peak <= 1200 * 2**20 and len(after) == 3 and
+                after[-1] - after[0] < 96 * 2**20, "连续 RAW 处理峰值或末项增长过大")
+        require(log.count("JGV_PROFILE cameraRGB16ToFloat16 ") == 3 and len(list(output.glob("*.jpg"))) == 3, log)
+        for path in output.glob("*.jpg"):
+            self.capture(path, (4096, 6144))
+
+    def verify(self, native=None):
         root = self.root
         source = root / "inputs/vertical.dNg"
         bad = root / "invalid"
         bad.mkdir()
         data = source.read_bytes()
         (bad / "truncated.DNG").write_bytes(data[:-500])
+        for name, changed in damaged_negatives(data):
+            (bad / name).write_bytes(changed)
         Image.new("RGB", (400, 272), "green").save(bad / "false.dng", "TIFF")
         Image.new("RGB", (400, 272), "blue").save(bad / "false.NEF", "JPEG")
         for ext in ("CR3", "ARW", "rAf", "orf", "RW2"):
             (bad / f"damaged.{ext}").write_bytes(data[:8])
         before = snapshot(root)
+        if native:
+            print(self.run(native.resolve(), root, timeout=180).strip())
+            self.capture(next((root / "workspace-results").glob("*.png")), (512, 768))
+            self.capture(next((root / "workspace-results").glob("*.jpg")), (1152, 768), wide=False)
         raw = self.metadata(source)
         require(raw["FileType"] == "DNG" and raw["Orientation"] == 6 and raw.get("LensModel") == "JGV Prime 35mm"
                 and abs(raw["GPSLatitude"] - 31.2) < 0.0001, "源 DNG 信息错误")
@@ -213,6 +298,13 @@ class Workflow:
         other = self.deep(root / "level.png")
         require(normalized.shape == (384, 256, 3) and np.mean(np.abs(normalized.astype(float) - np.rot90(other, -1))) < 40,
                 "DNG 方向有误或重复转正")
+        for number, expected in [(2, np.fliplr(other)), (3, np.rot90(other, 2)), (4, np.flipud(other)),
+                                 (5, other.transpose(1, 0, 2)), (7, np.rot90(other.transpose(1, 0, 2), 2)),
+                                 (8, np.rot90(other))]:
+            oriented = self.deep(root / f"direction-{number}.png")
+            require(oriented.shape == expected.shape and np.mean(np.abs(oriented.astype(float) - expected)) < 40,
+                    f"DNG 方向 {number} 翻转或旋转错误")
+        print("八种 EXIF 方向与独立旋转、镜像对照均吻合")
         for name in ("row", "workspace", "review", "fidelity", "normalized"):
             check_pixels(root / f"{name}.png", target)
         default, log = self.image("default", source, observe=self.observe_input)
@@ -231,6 +323,7 @@ class Workflow:
         require("Core ML · span-photo-x2" in log and jpg.suffix == ".jpg", log)
         require(log.count("JGV_PROFILE cameraRGB16ToFloat16 ") == 1, "照片直写未走高位深张量路径\n" + log)
         self.capture(jpg, (512, 768), gps=True)
+        self.location(source)
         compatible, _ = self.image("compatible", source, "--preset", root / "camera.jgvpreset", "--strip-metadata")
         self.capture(compatible, (512, 768), wide=False, stripped=True)
         check_pixels(compatible, target)
@@ -268,6 +361,7 @@ class Workflow:
             check_pixels(path, target if portrait else np.rot90(target))
         print("递归目录批量 2 成功 1 失败，已排除输出子树")
         shutil.rmtree(folder)
+        self.mixed_batch(source, target)
         compare = root / "compare"
         log = self.run(self.cli, "compare", source, "--output", compare, timeout=180)
         crops = list(compare.rglob("preview-source.png"))
@@ -277,13 +371,23 @@ class Workflow:
         require(crop.shape == (320, 320, 3) and crop[:, :, 1].std() > 600, "局部对比误用嵌图")
         for broken in sorted(bad.iterdir()):
             output = root / "rejected"
+            info = self.run(self.cli, "probe", broken, code=1)
+            require("无法解码相机 RAW" in info and "16 位 TIFF" in info, info)
             log = self.run(self.cli, "image", broken, "--output", output, code=1)
             require("无法解码相机 RAW" in log and "16 位 TIFF" in log and not list(output.glob("*")), log)
         print(f"遇到 {len(list(bad.iterdir()))} 个损坏、截断或伪装文件均拒绝")
         self.cancel()
+        self.cancel(batch=True)
         large, log = self.image("large", root / "cancel.DNG", *fast, "--format", "jpeg")
         require("Core ML · span-photo-x2" in log, log)
         self.capture(large, (4096, 6144))
+        self.burst()
+        full, log = self.image("camera24", root / "camera24.DNG", *fast, "--format", "jpeg")
+        self.capture(full, (8064, 12096))
+        require("JGV_PROFILE cameraRGB16ToFloat16 " in log and "质量闸门" in log, log)
+        peak = int(next(line.split()[0] for line in log.splitlines() if "peak memory footprint" in line))
+        print(f"24 MP RAW → 8064×12096，物理峰值 {peak}")
+        require(0 < peak <= 2048 * 2**20, "24 MP RAW 占用超限")
         require(snapshot(root) == before and not list(root.rglob(".jgv-*")), "写入了原件、旁车或遗留临时文件")
 
 
@@ -294,8 +398,27 @@ def profile(path):
 
 
 def snapshot(root):
-    files = [*(root / "inputs").rglob("*"), *(root / "invalid").iterdir(), root / "cancel.DNG"]
+    files = [*(root / "inputs").rglob("*"), *(root / "invalid").iterdir(), root / "cancel.DNG", root / "camera24.DNG"]
     return {p: (p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest()) for p in files if p.is_file()}
+
+
+def damaged_negatives(data):
+    def slot(offset, tag):
+        count, = struct.unpack_from("<H", data, offset)
+        return next(index + 8 for index in range(offset + 2, offset + 2 + 12 * count, 12)
+                    if struct.unpack_from("<H", data, index)[0] == tag)
+    sensor, = struct.unpack_from("<I", data, slot(8, 330))
+    jpeg, = struct.unpack_from("<I", data, slot(8, 273))
+    for name, offset, value in (
+            ("invalid-camera", slot(8, 50708) - 8, 50705), ("no-matrix", slot(8, 50721) - 8, 50718),
+            ("short-strip", slot(sensor, 279), 8), ("points-to-jpeg", slot(sensor, 273), jpeg),
+            ("false-compression", slot(sensor, 259), 7), ("invalid-cfa", slot(sensor, 33422), 0),
+            ("oversized-array", slot(sensor, 273) - 4, 0xffffffff), ("bad-offset", slot(8, 330), 0xffffffff),
+            ("invalid-orientation", slot(8, 274), 13), ("newer-decoder-required", slot(8, 50707), 2)):
+        copy = bytearray(data)
+        struct.pack_into("<H" if name in {"invalid-camera", "no-matrix"} else "<I", copy, offset, value)
+        yield name + ".DNG", copy
+    yield "renamed.CR3", data
 
 
 def sensor_reference(data):
@@ -328,14 +451,20 @@ def check_pixels(path, target):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("cli", nargs="?", type=Path, default=PROJECT / ".build/release/jgv-cli")
-    cli = parser.parse_args().cli.resolve()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--build-native", type=Path, help="只编译原生 AppModel 驱动到指定路径，须在 GPU 锁外运行")
+    mode.add_argument("--native", type=Path, help="加测已编译的原生 AppModel 驱动")
+    args = parser.parse_args()
+    cli = args.cli.resolve()
     require(cli.is_file(), f"未找到 {cli}")
     for tool in ("xcrun", "ffprobe", "ffmpeg", "exiftool"):
         require(shutil.which(tool), f"需要本机 {tool}")
     with tempfile.TemporaryDirectory(prefix="raw-workflow-", dir=PROJECT / ".build") as name:
         workflow = Workflow(Path(name), cli)
-        workflow.fixtures()
-        workflow.verify()
+        workflow.fixtures(args.build_native)
+        if args.build_native:
+            return
+        workflow.verify(args.native)
         print("相机 RAW 全流程通过")
 
 

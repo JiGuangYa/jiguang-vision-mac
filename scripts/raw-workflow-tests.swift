@@ -34,6 +34,16 @@ struct CameraRAWWorkflow {
             try CameraRAWFixture.write(input)
             try CameraRAWFixture.write(level, orientation: 1)
             try CameraRAWFixture.write(root.appendingPathComponent("cancel.DNG"), width: 3072, height: 2048)
+            try CameraRAWFixture.write(root.appendingPathComponent("camera24.DNG"), width: 6048, height: 4032)
+            for orientation in [2, 3, 4, 5, 7, 8] {
+                try autoreleasepool {
+                    let alternative = root.appendingPathComponent("direction.dng")
+                    defer { try? FileManager.default.removeItem(at: alternative) }
+                    try CameraRAWFixture.write(alternative, orientation: orientation)
+                    let frame = try CameraRAW.render(at: alternative)
+                    try save(frame.image, to: root.appendingPathComponent("direction-\(orientation).png"))
+                }
+            }
             try checkFinder([input, level])
             let sizes = try await WorkspaceImageMetadata.shared.sourceSizes(for: [input, level])
             let loads = await WorkspaceImageMetadata.shared.workloads(for: [input, level])
@@ -67,6 +77,7 @@ struct CameraRAWWorkflow {
             try ImageQualityAuditor.writeOrientationNormalizedPNG(from: level, to: root.appendingPathComponent("level.png"))
             try writeTensor(in: root)
             try await generativeBoundary(in: root, input: input)
+            try await changedSource(in: root, input: input, replacement: level)
             try save(PhotoFidelityProcessor.orientedImage(at: input), to: root.appendingPathComponent("fidelity.png"))
             try await checkQueue(in: root, first: input)
             // An asymmetric box in the oriented image. The independent reader
@@ -81,6 +92,26 @@ struct CameraRAWWorkflow {
             FileHandle.standardError.write(Data("RAW 验收失败：\(error.localizedDescription)\n".utf8))
             exit(1)
         }
+    }
+
+    private static func changedSource(in root: URL, input: URL, replacement: URL) async throws {
+        let file = root.appendingPathComponent("replaced.dng")
+        let output = root.appendingPathComponent("replaced")
+        let data = try Data(contentsOf: replacement)
+        try FileManager.default.copyItem(at: input, to: file)
+        do {
+            _ = try await MediaProcessor().process(inputs: [file], mode: .imageUpscale, options: .init(outputDirectory: output)) {
+                if $0.stage == "相机 RAW 显影" { try? data.write(to: file, options: .atomic) }
+            }
+            throw ProcessorError.invalidMedia("未拒绝显影中的原件替换")
+        } catch {
+            try require(error.localizedDescription.contains("原图在读取期间发生变化") &&
+                        (try FileManager.default.contentsOfDirectory(atPath: output.path)).isEmpty,
+                        "替换相机文件后错误使用旧尺寸或旧元数据")
+        }
+        let media = try await WorkspaceMediaLoader.shared.load(file, maximumPixel: 96)
+        try require(media.image.width == 96 && media.image.height == 64, "工作区未在替换后重新读图")
+        print("检查信息后替换原件已拒绝，临时目录清理且工作区读到新版本")
     }
 
     // Exercise the same decoder and tile writer as both prediction lanes.
