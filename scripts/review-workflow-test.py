@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -225,6 +226,44 @@ class Workflow:
         print(self.run(self.tests, "--comparison-batch-fixture", self.work, "review-memory", timeout=180).strip())
         require(not list(self.work.rglob(".jgv-*")), "存在未清理的暂存文件")
 
+    def camera(self, path, output_format):
+        """Exercise the extended single-photo budget on a local 6048x4032 JPEG."""
+        # Resolve data through an independent copy, including for symlinks.
+        original = self.work / "camera.jpg"
+        shutil.copyfile(path, original)
+        out = self.work / "camera-output"
+        timing = self.work / "camera-time.txt"
+        ffprobe = shutil.which("ffprobe")
+        require(ffprobe and (ROOT / "vendor/models/coreml/span-photo-x2.mlmodelc").is_dir(),
+                "相机测试需要 FFprobe 和 SPAN 2 倍模型")
+        require("Core ML 超分" in self.run(self.cli, "check"), "未发现 Core ML")
+        def probe(file):
+            return json.loads(self.run(ffprobe, "-v", "error", "-select_streams", "v:0",
+                                       "-show_entries", "stream=width,height,pix_fmt", "-of", "json", file))["streams"][0]
+        source = probe(original)
+        require([source["width"], source["height"]] == [6048, 4032], "需要 6048×4032 的相机 JPEG")
+        log = self.run("/usr/bin/time", "-l", "-o", timing, self.cli, "image", original, "--scale", "2",
+                       "--model", "photo-fast", "--ai-strength", "0.75", "--protect-text", "--protect-faces",
+                       "--protection-feather", "8", "--format", output_format, "--output", out, timeout=240)
+        require("保真融合完成" in log and "自动人脸区" in log and "质量闸门" in log, "相机处理未进入保护与质检")
+        outputs = list(out.iterdir())
+        require(len(outputs) == 1 and not list(self.work.rglob(".jgv-*")), "相机输出数量或清理状态异常")
+        result = probe(outputs[0])
+        require(sorted([result["width"], result["height"]]) == [8064, 12096], "未生成 2 倍完整画布")
+        if output_format == "tiff":
+            require(result["pix_fmt"] in {"rgb48le", "rgb48be", "rgba64le", "rgba64be"}, "成品 TIFF 不是 16 位")
+        audit = self.run(self.cli, "audit-image", original, outputs[0], "--scale", "2", "--engine", "faithful", timeout=120)
+        require("图片质量审计通过" in audit, "独立质量审计未通过")
+        metrics = timing.read_text()
+        maximum = int(re.search(r"(\d+)\s+maximum resident set size", metrics)[1])
+        footprint = re.search(r"(\d+)\s+peak memory footprint", metrics)
+        budget = 32 * 12096 * 8064 + 512 * 1024 * 1024
+        print(next(line for line in log.splitlines() if "自动人脸区" in line))
+        print(f"相机 {output_format} {result}，输出 {outputs[0].stat().st_size} 字节")
+        print(audit.strip())
+        print(metrics.splitlines()[0].strip(), f"RSS {maximum}，footprint {footprint[1] if footprint else '未报告'}，预算 {budget}")
+        require(0 < maximum <= budget and (not footprint or int(footprint[1]) <= budget), "相机保真融合超过内存预算")
+
     def native_window(self):
         # Optional, links the Debug GUI objects built locally by SwiftPM.
         # An alternate entry point hosts the real views without launching the
@@ -250,6 +289,8 @@ def main():
     parser.add_argument("--cli", type=Path, default=ROOT / ".build/release/jgv-cli")
     parser.add_argument("--selftest", type=Path, default=ROOT / ".build/release/jgv-selftest")
     parser.add_argument("--native-window", action="store_true", help="单独运行隔离的 Debug 原生窗口验收")
+    parser.add_argument("--camera-photo", type=Path, help="单独实测本地 6048×4032 相机 JPEG，仅在内存预算充足的机器运行")
+    parser.add_argument("--camera-format", choices=("jpeg", "tiff"), default="jpeg")
     args = parser.parse_args()
     # Darwin URL.standardizedFileURL can collapse /private/var to /var.
     # Use one unambiguous path for the isolation guard and the queue journal.
@@ -257,6 +298,9 @@ def main():
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="jgv-review-", dir=scratch) as directory:
         suite = Workflow(Path(directory).resolve(), args)
+        if args.camera_photo:
+            suite.camera(args.camera_photo, args.camera_format)
+            return
         if args.native_window:
             suite.native_window()
             return

@@ -133,6 +133,19 @@ extension SelfTest {
                     checkCancellation: { throw CancellationError() })
                 check(false, "融合响应取消", into: &failures)
             } catch is CancellationError { check(true, "融合响应取消", into: &failures) }
+            let gib: UInt64 = 1_024 * 1_024 * 1_024
+            let camera = 6_048 * 4_032 * 4
+            let limited = PhotoFidelityProcessor.pixelLimit(physicalMemory: 8 * gib)
+            let supported = PhotoFidelityProcessor.pixelLimit(physicalMemory: 16 * gib)
+            check(limited == 96_000_000 && limited < camera && supported >= camera &&
+                  supported == 100_000_000 && UInt64(supported * 32) + gib / 2 <= 4 * gib &&
+                  PhotoFidelityProcessor.pixelLimit(physicalMemory: .max) == supported,
+                  "按 16 位峰值预算容纳 6048×4032 的 2 倍结果，小内存保留旧上限", into: &failures)
+            let fitsCamera = (try? PhotoFidelityProcessor.validateScaledSize(width: 6_048, height: 4_032, scale: 2)) != nil
+            check(fitsCamera == (camera <= PhotoFidelityProcessor.maximumPixels)
+                  && (try? PhotoFidelityProcessor.validateSize(width: 10_001, height: 10_000)) == nil
+                  && (try? PhotoFidelityProcessor.validateSize(width: 48_001, height: 2_001)) == nil,
+                  "按本机预算放行相机照片，仍拒绝超过一亿像素或超长边的扩展画布", into: &failures)
             do {
                 try PhotoFidelityProcessor.validateSize(width: Int.max, height: 2)
                 check(false, "拒绝溢出与超预算画布", into: &failures)

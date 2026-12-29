@@ -61,7 +61,20 @@ public struct PhotoFidelityReport: Sendable {
 
 public enum PhotoFidelityProcessor {
     public static let featherRange = 0...64
-    public static let maximumPixels = 96_000_000
+    // Retain the established 96 MP path on small machines. The scheduler
+    // already isolates larger results. Only admit the extra pixels when a
+    // conservative 16-bit working set fits one quarter of physical memory:
+    // source, AI, destination and an encoder/decoder scratch image at 8 B/px
+    // each, plus 512 MiB for model, strip, Vision and framework overhead.
+    private static let standardPixels = 96_000_000
+    public static let maximumPixels = pixelLimit(physicalMemory: ProcessInfo.processInfo.physicalMemory)
+
+    package static func pixelLimit(physicalMemory: UInt64) -> Int {
+        let budget = physicalMemory / 4
+        let overhead: UInt64 = 512 * 1_024 * 1_024
+        guard budget > overhead else { return standardPixels }
+        return max(standardPixels, min(100_000_000, Int((budget - overhead) / 32)))
+    }
 
     public static func sourceSHA256(_ url: URL,
                                     checkCancellation: @Sendable () throws -> Void = { try Task.checkCancellation() }) throws -> String {
@@ -226,7 +239,10 @@ public enum PhotoFidelityProcessor {
     public static func validateSize(width: Int, height: Int) throws {
         let (count, overflow) = width.multipliedReportingOverflow(by: height)
         guard width > 0, height > 0, !overflow, count <= maximumPixels else {
-            throw ProcessorError.invalidMedia("保真融合图片超过 96 MP 内存预算，请降低倍率。")
+            throw ProcessorError.invalidMedia("保真融合图片超过本机 \(maximumPixels / 1_000_000) MP 内存预算，请降低倍率。")
+        }
+        if count > standardPixels && max(width, height) > ImageTargetPlan.maximumDimension {
+            throw ProcessorError.invalidMedia("大图保真融合最长边不能超过 32768 像素，请降低倍率。")
         }
     }
 
@@ -316,7 +332,7 @@ public enum PhotoFidelityProcessor {
         let order: CGBitmapInfo = sixteenBit ? .byteOrder16Little : .byteOrder32Big
         let format = order.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
         let rowBytes = width * (bits / 2)
-        let byteCount = rowBytes * height // Bounded by validateSize (96 MP × 8).
+        let byteCount = rowBytes * height // Bounded by validateSize (at most 100 MP × 8).
         // A different-sized malloc block from each previous photo can stay
         // resident in the allocator cache. An anonymous, zero-filled mapping
         // is private to this image and unmapped on its final release.
