@@ -115,7 +115,7 @@ final class AppModel: ObservableObject {
             guard oldValue != isProcessing else { return }
             if isProcessing {
                 // Do not seed a retry or a newly edited recipe with a stale whole-queue estimate.
-                let estimate = imageWorkloadTask == nil && activeRetryPlan == nil ? imageUpscaleEstimate?.seconds : nil
+                let estimate = initialProcessingEstimateSeconds
                 videoWorkloadTask?.cancel()
                 imageWorkloadTask?.cancel()
                 if runningQueue != nil { invalidateModelRecommendation() }
@@ -156,6 +156,7 @@ final class AppModel: ObservableObject {
     @Published var imageUpscaleEstimate: ImageUpscaleEstimateSummary?
     var imageWorkloadTask: Task<Void, Never>?
     let aiCalibration: AIUpscaleCalibrationStore
+    var videoQueueTimeEstimate: VideoQueueTimeEstimate?
     @Published var interpolationEstimateSeconds: Double?
     let completionNotifier = CompletionNotifier()
     var completionCounts = CompletionBadge(total: 0)

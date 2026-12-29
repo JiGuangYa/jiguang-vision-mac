@@ -10,25 +10,34 @@ package actor CoreMLUpscaleRunner {
     private static let shared = CoreMLUpscaleRunner()
     private var cache: [Network] = []
     private var preparingModel = false
-    private static let pressureEpoch = OSAllocatedUnfairLock(initialState: UInt64(0))
+    private static let memory = OSAllocatedUnfairLock(initialState: (epoch: UInt64(0), constrained: false))
     private let preparation = DispatchQueue(label: "JiGuangVision.CoreML.prepare", qos: .userInitiated)
     private let composition = DispatchQueue(label: "JiGuangVision.CoreML.compose", qos: .userInitiated)
-    private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical])
+    private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical])
 
     private init() {
-        pressure.setEventHandler {
+        pressure.setEventHandler { [weak pressure] in
+            guard let event = pressure?.data else { return }
             // Invalidate a debounce or a load immediately, even while the
             // actor is finishing a synchronous prediction.
-            Self.pressureEpoch.withLock { $0 &+= 1 }
-            Task { await Self.shared.purge() }
+            let constrained = event.contains(.warning) || event.contains(.critical)
+            Self.setMemoryConstrained(constrained)
+            if constrained { Task { await Self.shared.purge() } }
         }
         pressure.resume()
     }
 
     private func purge() { cache.removeAll() }
 
+    package static func setMemoryConstrained(_ constrained: Bool) {
+        memory.withLock {
+            $0.constrained = constrained
+            if constrained { $0.epoch &+= 1 }
+        }
+    }
+
     package static func releaseModels() async {
-        pressureEpoch.withLock { $0 &+= 1 }
+        memory.withLock { $0.epoch &+= 1 }
         await shared.purge()
     }
 
@@ -39,9 +48,11 @@ package actor CoreMLUpscaleRunner {
     /// Called by a background-priority view task. A cancelled selection or
     /// memory warning can never repopulate the LRU after the synchronous load.
     package static func prewarm(_ url: URL, delay: Duration = .seconds(2)) async throws {
-        let epoch = pressureEpoch.withLock { $0 }
+        let runner = shared
+        let state = memory.withLock { $0 }
+        guard !state.constrained else { throw CancellationError() }
         try await Task.sleep(for: delay)
-        try await shared.prime(url, epoch: epoch)
+        try await runner.prime(url, epoch: state.epoch)
     }
 
     // Transfer a freshly created network exactly once to the prediction
@@ -54,14 +65,19 @@ package actor CoreMLUpscaleRunner {
     private func prime(_ url: URL, epoch: UInt64) async throws {
         @Sendable func check() throws {
             try Task.checkCancellation()
-            guard Self.pressureEpoch.withLock({ $0 }) == epoch else { throw CancellationError() }
+            guard Self.memory.withLock({ $0.epoch == epoch && !$0.constrained }) else { throw CancellationError() }
         }
         try check()
+        // A superseded selection may still be inside MLModel's synchronous
+        // initializer. Its reservation is released as soon as it returns.
+        while preparingModel {
+            try await Task.sleep(for: .milliseconds(100))
+            try check()
+        }
         if cache.contains(where: { $0.url == url }) {
             _ = try network(at: url)
             return
         }
-        guard !preparingModel else { return }
         preparingModel = true
         defer { preparingModel = false }
         if cache.count == 2 { cache.removeFirst() }

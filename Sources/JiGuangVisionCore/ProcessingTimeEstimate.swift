@@ -1,5 +1,48 @@
 import Foundation
 
+/// A partial preview can be useful in the inspector, but it is never a prior
+/// for a running job. Bind each complete estimate to its exact queue and recipe.
+package struct VideoQueueTimeEstimate: Sendable {
+    package static let limit = 500
+    private let inputs: [URL]
+    private let mode: TaskMode
+    private let options: ProcessingOptions
+    private let tools: ToolchainStatus
+    private let total: Double
+
+    package init?(
+        inputs: [URL], mode: TaskMode, options: ProcessingOptions, tools: ToolchainStatus,
+        workloads: [VideoWorkload], upscale: VideoUpscaleEstimateSummary?, interpolation: Double?
+    ) {
+        guard !mode.expectsImages, (1...Self.limit).contains(inputs.count), inputs.count == workloads.count,
+              workloads.allSatisfy({ $0.frameCount > 0 && $0.width > 0 && $0.height > 0 }),
+              !mode.performsUpscale || upscale?.videoCount == inputs.count,
+              !mode.performsInterpolation || (interpolation ?? 0) > 0 else { return nil }
+        for (index, input) in inputs.enumerated() where options.videoRange(for: input) != nil {
+            guard workloads[index].duration > 0 else { return nil }
+        }
+        let seconds = (mode.performsUpscale ? upscale?.seconds ?? 0 : 0)
+            + (mode.performsInterpolation ? interpolation ?? 0 : 0)
+        guard seconds.isFinite, seconds > 0 else { return nil }
+        self.inputs = inputs.map(\.standardizedFileURL)
+        self.mode = mode
+        self.options = options
+        self.tools = tools
+        total = seconds
+    }
+
+    package func seconds(
+        selected: [URL], queued: [URL]?, mode: TaskMode, options: ProcessingOptions, tools: ToolchainStatus,
+        computing: Bool, retrying: Bool
+    ) -> Double? {
+        guard !computing, !retrying, let queued, mode == self.mode, options == self.options,
+              tools == self.tools, selected.count == inputs.count, queued.count == inputs.count,
+              selected.map(\.standardizedFileURL) == inputs, queued.map(\.standardizedFileURL) == inputs
+        else { return nil }
+        return total
+    }
+}
+
 /// All timestamps come from the same monotonic clock. No wall-clock reads or
 /// timers are needed to replay a run, including multiple intervals on pause.
 public struct ProcessingTimeEstimate: Sendable {

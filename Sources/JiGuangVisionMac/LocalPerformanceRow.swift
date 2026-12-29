@@ -69,8 +69,9 @@ struct LocalPerformanceRow: View {
         .onChange(of: idle) { available in
             if !available, operation != nil { cancel() }
         }
-        .onChange(of: model.options.interpolationSettings) { _ in refreshInterpolation() }
-        .onChange(of: model.options.interpolationFactor) { _ in refreshInterpolation() }
+        .onChange(of: model.options) { _ in
+            if !model.mode.expectsImages { model.refreshVideoUpscaleEstimate() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refresh = UUID()
         }
@@ -100,10 +101,6 @@ struct LocalPerformanceRow: View {
             }
             operation = nil
         }
-    }
-
-    private func refreshInterpolation() {
-        if model.mode.performsInterpolation { model.refreshVideoUpscaleEstimate() }
     }
 
     private func install(_ value: EngineBenchmarkReport?) {
