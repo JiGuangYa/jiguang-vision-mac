@@ -5,6 +5,7 @@ import os
 /// One delegate per attempt. URLSession retains it until didCompleteWithError.
 final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate {
     private struct State {
+        var meter = UpdateDownloadMeter()
         var lastReport: ContinuousClock.Instant?
         var lastFraction: Double?
         var saved: Result<Void, Error>?
@@ -29,24 +30,36 @@ final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate {
     }
 
     func urlSession(
+        _ session: URLSession, downloadTask: URLSessionDownloadTask,
+        didResumeAtOffset fileOffset: Int64, expectedTotalBytes: Int64
+    ) {
+        state.withLock { $0 = State() }
+        report(bytes: fileOffset, expected: expectedTotalBytes)
+    }
+
+    func urlSession(
         _ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
         totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64
     ) {
-        let value = UpdateDownloadProgress(
-            bytesWritten: totalBytesWritten, expectedBytes: totalBytesExpectedToWrite, manifestLength: manifestLength
-        )
+        // A 206 Content-Length can describe only the remaining range.
+        let partial = resuming && (downloadTask.response as? HTTPURLResponse)?.statusCode == 206
+        report(bytes: totalBytesWritten, expected: partial && manifestLength > 0 ? manifestLength : totalBytesExpectedToWrite)
+    }
+
+    private func report(bytes: Int64, expected: Int64) {
         let now = ContinuousClock.now
-        let shouldReport = state.withLock { state in
+        let value = state.withLock { state -> UpdateDownloadProgress? in
+            let value = state.meter.sample(bytes: bytes, expected: expected, manifestLength: manifestLength, now: now)
             let fraction = value.fraction
             if let last = state.lastReport, last.duration(to: now) < .milliseconds(100),
                fraction != 1, abs((fraction ?? 0) - (state.lastFraction ?? 0)) < 0.005 {
-                return false
+                return nil
             }
             state.lastReport = now
             state.lastFraction = fraction
-            return true
+            return value
         }
-        if shouldReport { DispatchQueue.main.async { [progress] in progress(value) } }
+        if let value { DispatchQueue.main.async { [progress] in progress(value) } }
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {

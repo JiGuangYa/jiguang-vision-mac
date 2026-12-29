@@ -288,6 +288,7 @@ struct JiGuangVisionMacApp: App {
             CommandGroup(after: .appInfo) {
                 Button("检查更新…") { updateController.checkForUpdates() }
                     .disabled(!updateController.isEnabled)
+                    .accessibilityIdentifier("update.check")
             }
             CommandGroup(after: .newItem) {
                 Button("选择文件…") { model.chooseFiles() }

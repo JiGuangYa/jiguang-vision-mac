@@ -8,6 +8,8 @@ extension SelfTest {
         runUpdateReleaseNotesTests(into: &failures)
         runUpdateProgressTests(into: &failures)
         runUpdateDownloadPolicyTests(into: &failures)
+        runUpdateMeterTests(into: &failures)
+        runUpdateRetryTests(into: &failures)
         do {
             let json = """
             {"version":"1.6.0","build":113,"minimumSystemVersion":"13.0",
@@ -57,8 +59,10 @@ extension SelfTest {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }
             let fixture = UpdateFixture(root: root, key: key)
+            runGUISmokeRoutingTests(in: root, into: &failures)
             let (archive, manifest) = try fixture.makeUpdate(build: 113)
             let staged = try fixture.stage(archive, manifest)
+            runUpdateSessionTests(ready: staged, into: &failures)
             check(staged.manifest == manifest && staged.bundleURL.lastPathComponent == "JiGuang Vision.app",
                   "更新暂存接受签名有效的新应用", into: &failures)
 

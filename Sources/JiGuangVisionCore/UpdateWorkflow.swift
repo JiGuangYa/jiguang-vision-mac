@@ -66,6 +66,7 @@ public struct UpdateDownloadProgress: Sendable, Equatable {
     public let totalBytes: Int64?
     public let retryAttempt: Int?
     public let retryDelaySeconds: Int?
+    var measurement: Measurement?
 
     public init(
         bytesWritten: Int64, expectedBytes: Int64? = nil, manifestLength: Int64? = nil,

@@ -5,25 +5,21 @@ import Security
 
 @MainActor
 final class UpdateController: ObservableObject {
-    enum Phase: Equatable {
-        case idle
-        case checking
-        case available(UpdateManifest)
-        case downloading(UpdateManifest, UpdateDownloadProgress)
-        case preparing(UpdateManifest)
-        case ready(StagedUpdate)
-        case installing(StagedUpdate)
-        case upToDate(version: String)
-        case cannotUpdateInPlace
-        case failed(manifest: UpdateManifest?, message: String)
-    }
+    typealias Phase = UpdateSessionState.Phase
 
-    @Published private(set) var phase: Phase = .idle
+    @Published private var state = UpdateSessionState()
+    private(set) var phase: Phase {
+        get { state.phase }
+        set { state.phase = newValue }
+    }
     // A newer offer can coexist with a previously verified build until it too passes verification.
     @Published private(set) var readyUpdate: StagedUpdate? {
         didSet { needsPassword = readyUpdate != nil && !UpdateInstaller.canReplaceWithoutAuthorization(appURL) }
     }
-    @Published var isBannerDismissed = false
+    var isBannerDismissed: Bool {
+        get { state.isBannerDismissed }
+        set { state.isBannerDismissed = newValue }
+    }
     @Published private var window: UpdateWindow?
     private(set) var needsPassword = false
 
@@ -36,7 +32,7 @@ final class UpdateController: ObservableObject {
     private let environment: [String: String]
     private let defaults: UserDefaults
     private static let skippedBuildKey = "SkippedUpdateBuild"
-    private var deferredBuild: Int?
+    private var skippedBuild: Int? { defaults.object(forKey: Self.skippedBuildKey) as? Int }
     private let session = URLSession(configuration: .ephemeral)
     private weak var model: AppModel?
     private var periodicCheck: Task<Void, Never>?
@@ -64,12 +60,7 @@ final class UpdateController: ObservableObject {
 
     var isWindowVisible: Bool { window != nil }
 
-    var isActivelyUpdating: Bool {
-        switch phase {
-        case .downloading, .preparing, .installing: true
-        default: false
-        }
-    }
+    var isActivelyUpdating: Bool { state.isActivelyUpdating }
 
     func start(model: AppModel) {
         self.model = model
@@ -94,15 +85,12 @@ final class UpdateController: ObservableObject {
     private func check(userInitiated: Bool) {
         guard isEnabled, model?.processInstanceLease.isHeld == true, let currentBuild else { return }
         if userInitiated {
-            switch phase {
-            case .checking, .available, .downloading, .preparing, .ready, .installing:
+            let action = state.manualCheck(skippedBuild: skippedBuild)
+            showWindow()
+            if action == .showCurrent {
                 // Reopening a banner takes priority over a periodic check for a newer build.
                 if phase != .checking { cancelCheck() }
-                showWindow()
                 return
-            default:
-                phase = .checking
-                showWindow()
             }
         } else if isWindowVisible || isActivelyUpdating {
             return
@@ -124,8 +112,7 @@ final class UpdateController: ObservableObject {
                 let manifest = try JSONDecoder().decode(UpdateManifest.self, from: data)
                 let decision = UpdatePromptDecision.decide(
                     manifest: manifest, currentBuild: currentBuild, readyBuild: readyUpdate?.manifest.build,
-                    skippedBuild: defaults.object(forKey: Self.skippedBuildKey) as? Int,
-                    deferredBuild: deferredBuild, userInitiated: phase == .checking
+                    skippedBuild: skippedBuild, deferredBuild: state.deferredBuild, userInitiated: phase == .checking
                 )
                 switch decision {
                 case .ignore: break
@@ -156,11 +143,9 @@ final class UpdateController: ObservableObject {
     }
 
     func skipAvailableVersion() {
-        guard case .available(let manifest) = phase else { return }
-        defaults.set(manifest.build, forKey: Self.skippedBuildKey)
-        phase = readyUpdate.map(Phase.ready) ?? .idle
+        guard let build = state.skip(ready: readyUpdate) else { return }
+        defaults.set(build, forKey: Self.skippedBuildKey)
         window?.close()
-        isBannerDismissed = true
     }
 
     func deferUpdate() {
@@ -170,25 +155,16 @@ final class UpdateController: ObservableObject {
     // The title bar, Escape and the footer buttons share the same dismissal rules.
     func windowWillClose() {
         window = nil
-        switch phase {
-        case .available(let manifest):
-            deferredBuild = manifest.build
-            isBannerDismissed = false
-        case .ready:
-            isBannerDismissed = false
-        case .checking, .upToDate, .cannotUpdateInPlace, .failed:
-            cancelCheck()
-            phase = readyUpdate.map(Phase.ready) ?? .idle
-        case .idle, .downloading, .preparing, .installing:
-            break
-        }
+        if phase == .checking { cancelCheck() }
+        state.close(ready: readyUpdate)
     }
 
     func startDownload() {
-        guard case .available(let manifest) = phase, isEnabled, model?.processInstanceLease.isHeld == true,
+        guard case .available = phase, isEnabled, model?.processInstanceLease.isHeld == true,
               let bundleIdentifier, let currentBuild else { return }
         guard UpdateInstaller.canUpdate(appURL) else { phase = .cannotUpdateInPlace; return }
-        phase = .downloading(manifest, UpdateDownloadProgress(bytesWritten: 0, manifestLength: manifest.length))
+        guard let manifest = state.beginDownload() else { return }
+        cancelCheck()
         downloadTask = Task {
             defer { if !Task.isCancelled { downloadTask = nil } }
             // A cancelled attempt may still be unwinding inside ditto when the user retries.
@@ -233,15 +209,8 @@ final class UpdateController: ObservableObject {
     }
 
     func cancelDownload() {
-        let manifest: UpdateManifest
-        switch phase {
-        case .downloading(let current, _), .preparing(let current): manifest = current
-        default: return
-        }
+        guard state.cancelDownload() else { return }
         stopDownload()
-        phase = .available(manifest)
-        deferredBuild = manifest.build
-        isBannerDismissed = false
         window?.close()
     }
 
@@ -270,17 +239,22 @@ final class UpdateController: ObservableObject {
                 return
             } catch {
                 try Task.checkCancellation()
-                guard UpdateDownloadPolicy.isRetryable(error),
-                      let delay = UpdateDownloadPolicy.retryDelay(afterAttempt: attempt),
-                      case .downloading(_, let progress) = phase else { throw error }
-                resumeData = (error as? URLError)?.downloadTaskResumeData
+                let status = (transfer.response as? HTTPURLResponse)?.statusCode
+                guard let retry = UpdateDownloadPolicy.retry(
+                    after: error, attempt: attempt, resuming: resumeData != nil, status: status
+                ), case .downloading(_, let progress) = phase else { throw error }
+                resumeData = retry.resumeData
                 attempt += 1
-                for seconds in (1...Int(delay.components.seconds)).reversed() {
+                // A Mac can sleep through the entire backoff.
+                let deadline = ContinuousClock.now.advanced(by: retry.delay)
+                while true {
+                    let seconds = UpdateDownloadPolicy.secondsUntilRetry(deadline: deadline, now: .now)
+                    guard seconds > 0 else { break }
                     phase = .downloading(manifest, UpdateDownloadProgress(
                         bytesWritten: progress.bytesWritten, expectedBytes: progress.totalBytes,
                         retryAttempt: attempt, retryDelaySeconds: seconds
                     ))
-                    try await Task.sleep(for: .seconds(1))
+                    try await Task.sleep(until: deadline.advanced(by: .seconds(1 - seconds)), clock: .continuous)
                     try Task.checkCancellation()
                 }
                 phase = .downloading(manifest, UpdateDownloadProgress(
@@ -295,12 +269,11 @@ final class UpdateController: ObservableObject {
     ) async throws {
         activeTransfer = transfer
         defer { if activeTransfer === transfer { activeTransfer = nil } }
-        let identifier = transfer.taskIdentifier
         try await withCheckedThrowingContinuation { continuation in
             transfer.delegate = UpdateDownloadDelegate(
                 destination: archive, manifestLength: manifest.length, resuming: resuming, completion: continuation
-            ) { [weak self] progress in
-                guard let self, self.activeTransfer?.taskIdentifier == identifier else { return }
+            ) { [weak self, weak transfer] progress in
+                guard let self, let transfer, self.activeTransfer === transfer else { return }
                 self.phase = .downloading(manifest, progress)
             }
             transfer.resume()

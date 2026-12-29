@@ -102,7 +102,7 @@ private struct UpdatePanelView: View {
             case .downloading(let manifest, let progress):
                 header("正在下载更新…", subtitle: versionChange(manifest))
                 downloadProgress(progress)
-                downloadButtons
+                downloadButtons(background: "后台下载")
             case .preparing(let manifest):
                 header("正在准备更新…", subtitle: versionChange(manifest))
                 VStack(alignment: .leading, spacing: 8) {
@@ -110,7 +110,7 @@ private struct UpdatePanelView: View {
                     Text("正在校验签名并解压更新包，请稍候。")
                         .foregroundStyle(.secondary)
                 }
-                downloadButtons
+                downloadButtons(background: "后台准备")
             case .ready(let update):
                 header("更新已就绪", subtitle: versionChange(update.manifest), ready: true)
                 readyDetails
@@ -175,6 +175,7 @@ private struct UpdatePanelView: View {
                     }
                     Text(title)
                         .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("update.title")
                 }
                 .font(.title2.weight(.semibold))
                 Text(subtitle)
@@ -220,7 +221,7 @@ private struct UpdatePanelView: View {
                 .accessibilityLabel("下载进度")
                 .accessibilityIdentifier("update.progress")
             HStack {
-                Text(progress.byteCountText)
+                Text(progress.byteCountText).accessibilityIdentifier("update.bytes")
                 Spacer()
                 if let percentage = progress.percentageText {
                     Text(percentage).fontWeight(.semibold)
@@ -232,6 +233,16 @@ private struct UpdatePanelView: View {
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
                     .accessibilityIdentifier("update.retryStatus")
+            } else {
+                // Expire the last speed even when URLSession has stopped
+                // delivering callbacks (offline, sleep or a stalled server).
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    Text(progress.transferText(at: .now) ?? "正在估算下载速度和剩余时间…")
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("update.speed")
+                }
             }
         }
     }
@@ -279,15 +290,17 @@ private struct UpdatePanelView: View {
             .accessibilityIdentifier("update.later")
     }
 
-    private var downloadButtons: some View {
+    private func downloadButtons(background: String) -> some View {
         HStack(spacing: 10) {
             Spacer()
-            Button("后台下载", action: controller.deferUpdate)
+            Button(background, action: controller.deferUpdate)
                 .visionSecondaryButtonStyle()
+                .keyboardShortcut("w", modifiers: .command)
                 .accessibilityIdentifier("update.background")
             Button("取消", action: controller.cancelDownload)
                 .visionSecondaryButtonStyle()
                 .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("取消更新")
                 .accessibilityIdentifier("update.cancel")
         }
     }
