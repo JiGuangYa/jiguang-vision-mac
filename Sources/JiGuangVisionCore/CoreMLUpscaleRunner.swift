@@ -334,7 +334,7 @@ package actor CoreMLUpscaleRunner {
                     }
                 }
                 // For very large photos, never keep two output canvases alive.
-                if UInt64(result.image.rgba.count) > ProcessInfo.processInfo.physicalMemory / 16 {
+                if !EnginePerformanceProfile.current.mayOverlapImageEncoding(bytes: result.image.rgba.count) {
                     try await encoding?.value
                     encoding = nil
                 }
