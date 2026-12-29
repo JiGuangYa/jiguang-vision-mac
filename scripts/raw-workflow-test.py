@@ -173,9 +173,9 @@ class Workflow:
             time.sleep(0.005)
         raise RuntimeError("默认 Core ML 路径未观察到完整工作图")
 
-    def cancel(self, batch=False):
-        folder = self.root / ("interrupted-batch" if batch else "interrupted")
-        source = self.root / "cancel.DNG"
+    def cancel(self, batch=False, writing=False):
+        folder = self.root / ("interrupted-write" if writing else "interrupted-batch" if batch else "interrupted")
+        source = self.root / ("camera24.DNG" if writing else "cancel.DNG")
         command = ("image", source)
         if batch:
             second = self.root / "cancel-two.dng"
@@ -185,9 +185,17 @@ class Workflow:
         def interrupt(process, end):
             log = self.root / f"{self.counter}.log"
             while process.poll() is None and time.monotonic() < end:
-                if (batch and b"JGV_PROFILE cameraRGB16ToFloat16 " in log.read_bytes()) or (
-                        not batch and any(folder.glob(".jgv-image-*"))):
-                    if not batch:
+                if writing:
+                    try:
+                        ready = any(p.stat().st_size > 256 * 1024 for p in folder.glob(".jgv-image-*/.jgv-raw-*.png"))
+                    except FileNotFoundError:
+                        ready = False
+                elif batch:
+                    ready = b"JGV_PROFILE cameraRGB16ToFloat16 " in log.read_bytes()
+                else:
+                    ready = any(folder.glob(".jgv-image-*"))
+                if ready:
+                    if not batch and not writing:
                         time.sleep(0.035)
                     self.interrupted = time.monotonic()
                     process.send_signal(signal.SIGINT)
@@ -198,7 +206,8 @@ class Workflow:
                        observe=interrupt, timeout=30)
         require("已取消" in log and not list(folder.iterdir()), "取消后留有成品或临时文件\n" + log)
         elapsed = time.monotonic() - self.interrupted
-        print(f"{'批量推理' if batch else '单张显影'} SIGINT 退出 130，响应 {elapsed * 1000:.0f} ms")
+        phase = "24 MP 工作图写入" if writing else "批量推理" if batch else "单张显影"
+        print(f"{phase} SIGINT 退出 130，响应 {elapsed * 1000:.0f} ms")
         require(elapsed <= 1, "取消响应超过 1 秒")
 
     def mixed_batch(self, source, reference):
@@ -284,6 +293,11 @@ class Workflow:
                 and "31.2" not in probe and "121.4" not in probe, probe)
         print(probe.strip())
         normalized = self.deep(root / "normalized.png")
+        require(np.array_equal(self.deep(root / "workspace.png"), normalized),
+                "分带写入未逐位保持 ImageIO 独立写出的显影画布")
+        require(np.array_equal(self.deep(root / "bands.png"), self.deep(root / "reference.png")),
+                "跨分带或末尾不足整带处有像素差异")
+        print("分带工作图与 ImageIO 独立编码的 1024×640 RGB16 画布全通道相同")
         tensor = np.fromfile(root / "input.f16", dtype="<f2").reshape(3, 384, 256).transpose(1, 2, 0)
         expected = (normalized.astype(np.float64) / 65535).astype(np.float16)
         rounded = (np.rint(normalized.astype(np.float64) / 257) / 255).astype(np.float16)
@@ -324,6 +338,10 @@ class Workflow:
         require(log.count("JGV_PROFILE cameraRGB16ToFloat16 ") == 1, "照片直写未走高位深张量路径\n" + log)
         self.capture(jpg, (512, 768), gps=True)
         self.location(source)
+        square, log = self.image("square", source, *fast, "--fit-display", "512x512", "--display-fit", "fill", "--tta")
+        require(log.count("JGV_PROFILE cameraRGB16ToFloat16 ") == 1, "裁切后没有把 RAW 低位传入模型\n" + log)
+        self.capture(square, (512, 512))
+        check_pixels(square, target[32:160, :])
         compatible, _ = self.image("compatible", source, "--preset", root / "camera.jgvpreset", "--strip-metadata")
         self.capture(compatible, (512, 768), wide=False, stripped=True)
         check_pixels(compatible, target)
@@ -377,6 +395,7 @@ class Workflow:
             require("无法解码相机 RAW" in log and "16 位 TIFF" in log and not list(output.glob("*")), log)
         print(f"遇到 {len(list(bad.iterdir()))} 个损坏、截断或伪装文件均拒绝")
         self.cancel()
+        self.cancel(writing=True)
         self.cancel(batch=True)
         large, log = self.image("large", root / "cancel.DNG", *fast, "--format", "jpeg")
         require("Core ML · span-photo-x2" in log, log)
@@ -398,7 +417,8 @@ def profile(path):
 
 
 def snapshot(root):
-    files = [*(root / "inputs").rglob("*"), *(root / "invalid").iterdir(), root / "cancel.DNG", root / "camera24.DNG"]
+    files = [*(root / "inputs").rglob("*"), *(root / "invalid").iterdir(), root / "cancel.DNG",
+             root / "camera24.DNG", root / "bands.dng"]
     return {p: (p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest()) for p in files if p.is_file()}
 
 

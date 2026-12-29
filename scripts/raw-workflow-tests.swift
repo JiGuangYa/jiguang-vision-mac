@@ -35,6 +35,14 @@ struct CameraRAWWorkflow {
             try CameraRAWFixture.write(level, orientation: 1)
             try CameraRAWFixture.write(root.appendingPathComponent("cancel.DNG"), width: 3072, height: 2048)
             try CameraRAWFixture.write(root.appendingPathComponent("camera24.DNG"), width: 6048, height: 4032)
+            // Two full bands plus a partial one. Independently write the
+            // same camera raster with ImageIO for a whole-pixel comparison.
+            try autoreleasepool {
+                let bands = root.appendingPathComponent("bands.dng")
+                try CameraRAWFixture.write(bands, orientation: 1, width: 1024, height: 640)
+                try save(CameraRAW.render(at: bands).image, to: root.appendingPathComponent("reference.png"))
+                try ImageQualityAuditor.writeOrientationNormalizedPNG(from: bands, to: root.appendingPathComponent("bands.png"))
+            }
             for orientation in [2, 3, 4, 5, 7, 8] {
                 try autoreleasepool {
                     let alternative = root.appendingPathComponent("direction.dng")

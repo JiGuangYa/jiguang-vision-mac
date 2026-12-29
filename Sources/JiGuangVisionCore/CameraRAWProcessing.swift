@@ -53,8 +53,7 @@ extension CameraRAW {
             // directory prediction. Never open an existing source for write.
             let temp = destination.deletingLastPathComponent().appendingPathComponent(".jgv-raw-\(UUID()).png")
             defer { try? manager.removeItem(at: temp) }
-            try ImageOutputEncoder.write(frame.image, to: temp, format: .png, quality: .high,
-                                         capture: nil, preserveLocation: false)
+            try CameraRAWWorkPNG.write(frame.image, to: temp, check: checkCancellation)
             try checkCancellation()
             guard let properties = ImageMetadata.sourceProperties(at: temp),
                   properties[kCGImagePropertyDepth] as? Int == 16,
