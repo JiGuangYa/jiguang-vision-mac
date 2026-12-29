@@ -28,11 +28,19 @@ public struct ImageUpscaleEstimateSummary: Equatable, Sendable {
 }
 
 public enum ImageUpscaleEstimate {
+    public static func durationDescription(seconds: Double) -> String {
+        if seconds.isFinite, seconds >= 0, seconds < 60 {
+            return seconds < 1 ? "不到 1 秒" : "约 \(Int(seconds.rounded())) 秒"
+        }
+        return VideoUpscaleEstimate.durationDescription(seconds: seconds)
+    }
+
     /// Estimate inference only. Strength changes the final blend, not the cost of
     /// inference. Display and pixel targets may need different scales in one run.
     public static func summary(
         for workloads: [ImageWorkload],
         options: ProcessingOptions,
+        tools: ToolchainStatus? = nil,
         measured: (AIUpscaleCostKey) -> Double?
     ) -> ImageUpscaleEstimateSummary? {
         guard options.imageEngine == .faithful, options.imageAIStrength > 0, options.imageAIStrength <= 1,
@@ -69,11 +77,12 @@ public enum ImageUpscaleEstimate {
         var fastSeconds = 0.0
         let compare = !model.isCustom && options.model != .photoFast
         for (scale, megapixels) in byScale {
-            let selected = cost(AIUpscaleCostKey(currentModel: model, requestedScale: scale, usesTTA: options.useTTA))
+            let selected = cost(AIUpscaleCostKey(options: options, scale: scale, tools: tools))
             seconds += megapixels * selected.seconds
             local = local && selected.local
             if compare {
-                let fast = cost(AIUpscaleCostKey(model: .photoFast, requestedScale: scale, usesTTA: options.useTTA))
+                let fast = cost(AIUpscaleCostKey(options: ProcessingOptions(model: .photoFast, useTTA: options.useTTA),
+                                                 scale: scale, tools: tools))
                 fastSeconds += megapixels * fast.seconds
             }
         }

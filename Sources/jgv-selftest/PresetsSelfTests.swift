@@ -11,7 +11,9 @@ extension SelfTest {
         defer { try? FileManager.default.removeItem(at: root) }
         let store = ProcessingPresetStore(fileURL: file)
         let builtIns = store.builtInPresets()
-        check(builtIns.count == 6 && builtIns.allSatisfy { $0.validationIssue == nil }, "预设内置场景与参数有效", into: &failures)
+        check(builtIns.count == 7 && builtIns.allSatisfy { $0.validationIssue == nil }, "预设内置场景与参数有效", into: &failures)
+        check(builtIns[6].name == "照片 2× 极速" && builtIns[6].options.scale == 2 && builtIns[6].options.model == .photoFast,
+              "新增极速预设使用原生 2× 轻量模型", into: &failures)
         check(store.builtInPresets().map(\.id) == builtIns.map(\.id), "内置预设 ID 固定", into: &failures)
         let custom = ProcessingPreset(name: "测试预设", mode: .imageUpscale,
                                       options: ProcessingOptions(scale: 4, outputDirectory: URL(fileURLWithPath: "/tmp/out")),
@@ -84,7 +86,7 @@ extension SelfTest {
         let unknown = try? JSONDecoder().decode(ProcessingPreset.self, from: Data("{\"name\":\"未知字段\",\"mode\":\"imageUpscale\",\"newField\":42}".utf8))
         check(unknown != nil, "未知预设字段被忽略", into: &failures)
         try? Data("[{\"name\":\"坏条目\"},{\"name\":\"健康\",\"mode\":\"imageUpscale\",\"options\":{\"scale\":2}}]".utf8).write(to: file)
-        check(store.preset(named: "健康") != nil && store.load().count == 7, "单个损坏预设不影响其他预设", into: &failures)
+        check(store.preset(named: "健康") != nil && store.load().count == builtIns.count + 1, "单个损坏预设不影响其他预设", into: &failures)
         do {
             let rename = ProcessingPreset(name: "改名 A", mode: .imageUpscale, options: ProcessingOptions())
             try store.saveCustom(rename)
@@ -100,7 +102,7 @@ extension SelfTest {
             check(!backups.isEmpty && store.preset(named: "损坏后新增") != nil, "整体损坏文件先备份再写入", into: &failures)
         } catch { check(false, "整体损坏文件先备份再写入", into: &failures) }
         try? Data(repeating: 0, count: ProcessingPresetStore.maximumFileBytes + 1).write(to: file)
-        check(store.load().count == 6, "超大预设文件被拒绝读取", into: &failures)
+        check(store.load().count == builtIns.count, "超大预设文件被拒绝读取", into: &failures)
 
         runPresetNameTests(folder: root, into: &failures)
         runPresetConcurrencyTests(folder: root, into: &failures)

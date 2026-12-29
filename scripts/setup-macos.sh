@@ -3,6 +3,7 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 project_dir="$(cd "$script_dir/.." && pwd)"
+source "$script_dir/coreml-upscale-models.sh"
 vendor_dir="$project_dir/vendor"
 tools_dir="$vendor_dir/tools"
 real_models_dir="$vendor_dir/models/realesrgan"
@@ -329,11 +330,22 @@ else
   fi
 fi
 
+# Loose ncnn weights stay in vendor/ for development and fallback testing.
+if ! check_coreml_upscale_models "$vendor_dir/models/coreml"; then
+  echo "准备运行 ./scripts/build-coreml-models.sh 生成 Core ML 超分模型…"
+  "$script_dir/build-coreml-models.sh"
+  check_coreml_upscale_models "$vendor_dir/models/coreml"
+fi
 echo "工具准备完成。"
 "$script_dir/build-app.sh"
 
 if [[ "${1:-}" == "--install" ]]; then
   source_app="$project_dir/dist/JiGuang Vision.app"
+  check_coreml_upscale_models "$source_app/Contents/Resources/models/coreml"
+  [[ -x "$source_app/Contents/Resources/tools/realesrgan-ncnn-vulkan" ]] || {
+    echo "缺少自定义模型引擎 realesrgan-ncnn-vulkan，已停止安装。" >&2
+    exit 1
+  }
   target_app="/Applications/JiGuang Vision.app"
   legacy_target_app="/Applications/JiGuang Vision Mac.app"
   install_backups=()

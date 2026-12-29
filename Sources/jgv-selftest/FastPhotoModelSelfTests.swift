@@ -10,9 +10,10 @@ extension SelfTest {
             for model in UpscaleModel.allCases {
                 for scale in 2...4 {
                     let inference = model.inferenceScale(for: scale)
-                    let expectedScale = model == .anime ? scale : (model == .photoFast && scale == 2 ? 2 : 4)
+                    let expectedScale = model == .anime ? scale : ([.fidelity, .photoFast].contains(model) && scale == 2 ? 2 : 4)
                     let expectedName = model == .photoFast
-                        ? (scale == 2 ? "realesrgan-x2plus" : "realesr-general-wdn-x4v3") : model.rawValue
+                        ? (scale == 2 ? "realesrgan-x2plus" : "realesr-general-wdn-x4v3")
+                        : (model == .fidelity && scale == 2 ? "realesrgan-x2plus" : model.rawValue)
                     check(inference == expectedScale && model.engineModelName(forInferenceScale: inference) == expectedName,
                           "\(model.rawValue) \(scale)× 映射兼容", into: &failures)
                     let args = processor.realESRGANArguments(input: root, output: root, models: root,
@@ -47,8 +48,8 @@ extension SelfTest {
                 samples: [[VisualClassificationObservation(identifier: "person", confidence: 0.99)]], expectsImages: true)
             check(decision?.recommendedModel == .general, "照片建议仍推荐原有模型", into: &failures)
             for scale in 2...4 {
-                let fast = AIUpscaleCostKey(model: .photoFast, requestedScale: scale, usesTTA: false)
-                let normal = AIUpscaleCostKey(model: .general, requestedScale: scale, usesTTA: false)
+                let fast = AIUpscaleCostKey(model: .photoFast, requestedScale: scale, usesTTA: false, usesCoreML: false)
+                let normal = AIUpscaleCostKey(model: .general, requestedScale: scale, usesTTA: false, usesCoreML: false)
                 let expected = VideoUpscaleEstimate.referenceSecondsPerInputMegapixel(for: normal) / (scale == 2 ? 3.2 : 16.4)
                 check(abs(VideoUpscaleEstimate.referenceSecondsPerInputMegapixel(for: fast) - expected) < 0.0001,
                       "照片快速 \(scale)× 使用本项目实测比例估计", into: &failures)

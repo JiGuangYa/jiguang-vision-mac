@@ -8,6 +8,7 @@ struct InspectorQuality: InspectorSection {
     let sizing: ImageOutputSizing
     let scale: Int
     let tileSize: Int
+    let usesCoreML: Bool
     let customName: String?
     let customModels: [CustomModelRecord]
     let seed: Int
@@ -65,13 +66,15 @@ struct InspectorQuality: InspectorSection {
                     .pickerStyle(.segmented)
                     .accessibilityIdentifier("settings.upscaleFactor")
                 }
-                Picker("显存分块", selection: actions.options.tileSize) {
-                    Text("自动").tag(0)
+                Picker("显存分块", selection: usesCoreML ? .constant(0) : actions.options.tileSize) {
+                    Text(usesCoreML ? "由 Core ML 模型决定" : "自动").tag(0)
                     Text("128").tag(128)
                     Text("256").tag(256)
                     Text("512").tag(512)
                 }
                 .pickerStyle(.menu)
+                .disabled(usesCoreML)
+                .help(usesCoreML ? "分块尺寸由编译后的模型决定。此选项仅对 ncnn 模型生效。" : "选择 ncnn 推理分块尺寸")
                 .accessibilityIdentifier("settings.tileSize")
             }
         } header: {

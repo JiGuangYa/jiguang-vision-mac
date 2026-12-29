@@ -13,14 +13,14 @@ extension SelfTest {
 
         let reference = estimate([photo], options)
         check(reference?.imageCount == 1 && reference?.inputMegapixels == mp
-              && reference?.seconds == mp * 28 && reference?.isMeasuredOnThisMac == false
-              && reference?.fastModelSeconds == mp * (28 / 3.2)
-              && reference?.usesOnlyDoubleScale == true && reference?.suggestsFastModel == true,
-              "24.4 MP 照片保真按 4× 推理估时，推荐专用 2× 照片模型", into: &failures)
+              && reference?.seconds == mp * 0.82 && reference?.isMeasuredOnThisMac == false
+              && reference?.fastModelSeconds == mp * 0.16
+              && reference?.usesOnlyDoubleScale == true && reference?.suggestsFastModel == false,
+              "24.4 MP 照片保真按原生 2× 推理估时，比较 SPAN 轻量模型", into: &failures)
         let small = ImageWorkload(width: 1000, height: 1000)
         let animation = ImageWorkload(width: 1000, height: 500, frameCount: 6)
         let batch = estimate([small, animation, ImageWorkload(width: 0, height: 1)], options)
-        check(batch?.imageCount == 2 && batch?.inputMegapixels == 4 && batch?.seconds == 112
+        check(batch?.imageCount == 2 && batch?.inputMegapixels == 4 && batch?.seconds == 4 * 0.82
               && estimate([small], options)?.suggestsFastModel == false,
               "照片队列累计有效尺寸与动图帧数，不给短任务提速提示", into: &failures)
         var changed = options
@@ -32,7 +32,7 @@ extension SelfTest {
               "插值、生成式、空队列、无效尺寸不显示 AI 估时", into: &failures)
         changed = options
         changed.useTTA = true
-        check(estimate([photo], changed)?.seconds == mp * 28 * 8, "图片 TTA 使用独立八次推理的参考速度", into: &failures)
+        check(estimate([photo], changed)?.seconds == mp * 0.82 * 8, "图片 TTA 使用独立八次推理的参考速度", into: &failures)
         changed = options
         changed.model = .photoFast
         check(estimate([photo], changed)?.fastModelSeconds == nil, "已选照片快速不重复推荐", into: &failures)
@@ -40,7 +40,7 @@ extension SelfTest {
         check(estimate([photo], changed) == nil && estimate([small], changed)?.usesOnlyDoubleScale == false,
               "指定目标尺寸按实际推理倍率估算，已覆盖目标尺寸不算 AI 时间", into: &failures)
 
-        let selected = AIUpscaleCostKey(model: .fidelity, requestedScale: 4, usesTTA: false)
+        let selected = AIUpscaleCostKey(model: .fidelity, requestedScale: 2, usesTTA: false)
         let fast = AIUpscaleCostKey(model: .photoFast, requestedScale: 2, usesTTA: false)
         store.record(AIUpscaleCostSample(key: selected, secondsPerInputMegapixel: 60))
         store.record(AIUpscaleCostSample(key: fast, secondsPerInputMegapixel: 30))

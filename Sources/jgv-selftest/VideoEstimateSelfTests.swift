@@ -47,7 +47,7 @@ extension SelfTest {
         let badContainer = try await workload([:], formatDuration: "inf")
         check(badContainer == nil, "R2-07 容器兜底时长非有限时不显示估时", into: &failures)
         let huge = VideoWorkload(frameCount: 10_000_000, width: Int(Int32.max), height: Int(Int32.max))
-        check(VideoUpscaleEstimate.summary(for: [huge], options: ProcessingOptions(), measured: { _ in nil }) == nil,
+        check(VideoUpscaleEstimate.summary(for: [huge], options: ProcessingOptions(), measured: { _ in 28 }) == nil,
               "R2-07 预计分钟数超出整数范围时不生成摘要", into: &failures)
         let tooMany = VideoWorkload(frameCount: Int.max, width: 1, height: 1)
         check(VideoUpscaleEstimate.summary(for: [tooMany, tooMany], options: ProcessingOptions(), measured: { _ in nil }) == nil,
@@ -76,8 +76,8 @@ extension SelfTest {
         let measured = VideoUpscaleEstimate.summary(for: clip, options: photo, measured: { $0 == photoKey ? 39 : nil })
         let frameMegapixels = 1_800 * 640.0 * 360 / 1_000_000
         check(
-            reference.map { abs($0.seconds - frameMegapixels * 28) < 0.01 && !$0.isMeasuredOnThisMac } == true
-                && reference?.fastModelSeconds.map { abs($0 - frameMegapixels * 0.9) < 0.01 } == true
+            reference.map { abs($0.seconds - frameMegapixels * 3.2) < 0.01 && !$0.isMeasuredOnThisMac } == true
+                && reference?.fastModelSeconds.map { abs($0 - frameMegapixels * 0.15) < 0.01 } == true
                 && reference?.frameCount == 1_800 && reference?.videoCount == 1
                 && measured.map { abs($0.seconds - frameMegapixels * 39) < 0.01 && $0.isMeasuredOnThisMac } == true,
             "视频预计耗时先用参考速度，有本机实测时改用实测，并给出快速模型对比",
@@ -94,7 +94,7 @@ extension SelfTest {
                     for: [VideoWorkload(frameCount: 0, width: 640, height: 360)], options: photo, measured: { _ in nil }
                 ) == nil
                 && VideoUpscaleEstimate.summary(for: clip, options: tta, measured: { _ in nil })
-                    .map { abs($0.seconds - frameMegapixels * 28 * 8) < 0.01 } == true,
+                    .map { abs($0.seconds - frameMegapixels * 3.2 * 8) < 0.01 } == true,
             "快速模型自身不再对比，空队列无预估，TTA 按八倍推理估算",
             into: &failures
         )

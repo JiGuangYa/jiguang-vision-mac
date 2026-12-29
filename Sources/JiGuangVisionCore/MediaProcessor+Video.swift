@@ -1058,7 +1058,6 @@ extension MediaProcessor {
                     processedFrames = sourceFrames
                     processedFrameCount = sourceCount
                     if mode.performsUpscale {
-                        guard let realESRGAN = tools.realESRGAN, let realESRGANModels = tools.modelDirectory(for: options) else { throw ProcessorError.missingTools("缺少 Real-ESRGAN") }
                         let inferenceScale = options.currentModel.inferenceScale(for: options.scale)
                         // RIFE needs frames at the target size; otherwise the encoder
                         // resizes while reading, without another set of PNG frames.
@@ -1074,19 +1073,17 @@ extension MediaProcessor {
                             stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
                             detail: "\(options.currentModel.title) · \(options.scale)x"
                         ))
-                        try await runRealESRGAN(
-                            executable: realESRGAN,
+                        try await runFaithfulUpscale(
+                            tools: tools,
                             input: sourceFrames,
                             output: upscaledFrames,
                             outputIsDirectory: true,
-                            models: realESRGANModels,
                             options: options,
                             inferenceScale: inferenceScale,
                             start: chunkBase + chunkSpan * 0.16,
                             end: chunkBase + chunkSpan * (requiresResize ? 0.52 : (interpolationEnabled ? 0.58 : 0.78)),
                             stage: "AI 超分 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
                             expectedItemCount: sourceCount,
-                            costKey: AIUpscaleCostKey(currentModel: options.currentModel, requestedScale: options.scale, usesTTA: options.useTTA),
                             inputMegapixels: Double(probe.width) * Double(probe.height) / 1_000_000,
                             longestEdge: max(probe.width, probe.height),
                             progress: progress

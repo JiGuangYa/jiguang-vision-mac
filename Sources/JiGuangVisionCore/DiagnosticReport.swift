@@ -435,18 +435,20 @@ public enum DiagnosticPrivacy {
     ) -> [DiagnosticToolSummary] {
         let validatesSelectedUpscaleModel = mode.performsUpscale
             && !options.usesGenerativeImageEngine(for: mode)
-        let selectedUpscaleModelIsAvailable = !validatesSelectedUpscaleModel
+        let coreML = status.coreMLModelURL(for: options, inferenceScale: options.model.inferenceScale(for: options.scale))
+        let selectedUpscaleModelIsAvailable = !validatesSelectedUpscaleModel || coreML != nil
             || status.modelDirectory(for: options).map { directory in
                 options.currentModel.isCustom || options.model.isAvailable(in: directory)
             } ?? false
+        let engine = coreML == nil ? "Real-ESRGAN" : "Core ML 超分"
         let upscaleModelName = validatesSelectedUpscaleModel
-            ? "Real-ESRGAN 模型（当前选择：\(options.currentModel.title)）"
-            : "Real-ESRGAN 模型"
+            ? "\(engine) 模型（当前选择：\(options.currentModel.title)）"
+            : "\(engine) 模型"
         let tools: [(name: String, url: URL?, isAvailable: Bool)] = [
             ("FFmpeg", status.ffmpeg, status.ffmpeg != nil),
             ("FFprobe", status.ffprobe, status.ffprobe != nil),
             ("Real-ESRGAN", status.realESRGAN, status.realESRGAN != nil),
-            (upscaleModelName, status.realESRGANModels, selectedUpscaleModelIsAvailable),
+            (upscaleModelName, coreML ?? status.modelDirectory(for: options), selectedUpscaleModelIsAvailable),
             ("RIFE", status.rife, status.rife != nil),
             ("RIFE 模型", status.rifeModel, status.rifeModel != nil),
             ("VOSR Core ML", status.generativeModels, status.generativeModels != nil),

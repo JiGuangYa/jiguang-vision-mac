@@ -213,7 +213,7 @@ extension MediaProcessor {
             progressSink.submit(ProgressUpdate(
                 fraction: Double(wave.first?.inputRange.lowerBound ?? 0) / Double(inputs.count),
                 stage: "忠实图片有界调度",
-                detail: "第 \(waveOffset + 1)/\(waves.count) 波 · \(wave.count) 个进程 · \(waveBudgetDetail)",
+                detail: "第 \(waveOffset + 1)/\(waves.count) 波 · \(wave.count) 个任务 · \(waveBudgetDetail)",
                 kind: .log,
                 input: wave.first?.inputRange.first.map { inputs[$0] }
             ))

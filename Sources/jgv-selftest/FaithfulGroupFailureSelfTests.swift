@@ -192,7 +192,7 @@ extension SelfTest {
             switch scenario {
             case "ai-samples":
                 let inputs = try makeFolders(["A"], in: scenarioRoot)
-                let key = AIUpscaleCostKey(currentModel: options.currentModel, requestedScale: 2, usesTTA: false)
+                let key = AIUpscaleCostKey(currentModel: options.currentModel, requestedScale: 2, usesTTA: false, usesCoreML: false)
                 for fixture in ["single", "mixed", "uniform"] {
                     if fixture == "uniform" { try writeGradientPNG(inputs[1], width: 48, height: 32) }
                     let recorder = FaithfulProgressRecorder()

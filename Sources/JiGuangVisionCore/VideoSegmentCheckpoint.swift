@@ -108,8 +108,12 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
     ) throws -> Self {
         let inputFingerprint = try fingerprint(of: input)
         let range = rangeWindow
-        let relevantTools: [URL] = [tools.ffmpeg, tools.ffprobe, tools.realESRGAN, tools.modelDirectory(for: options), tools.rife, tools.rifeModel]
-            .compactMap { $0 }
+        let coreMLModel = mode.performsUpscale
+            ? tools.coreMLModelURL(for: options, inferenceScale: options.model.inferenceScale(for: options.scale)) : nil
+        let relevantTools: [URL] = [
+            tools.ffmpeg, tools.ffprobe, coreMLModel == nil ? tools.realESRGAN : nil,
+            coreMLModel ?? tools.modelDirectory(for: options), tools.rife, tools.rifeModel
+        ].compactMap { $0 }
         return Self(
             input: inputFingerprint,
             mode: mode,
