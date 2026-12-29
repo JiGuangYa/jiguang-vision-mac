@@ -52,6 +52,9 @@ package final class DirectInterpolationPipeline: Sendable {
     private let width: Int
     private let height: Int
     private let sceneCurve: [Float]
+    private let sceneGrid: SceneGrid
+    private let readScratch: Scratch
+    private let writeScratch: Scratch
     private let pool: UncheckedPool
     private struct UncheckedPool: @unchecked Sendable { let value: CVPixelBufferPool }
 
@@ -63,6 +66,9 @@ package final class DirectInterpolationPipeline: Sendable {
         self.width = width
         self.height = height
         sceneCurve = Self.sceneCurve(for: dynamicRange)
+        sceneGrid = SceneGrid(width: width, height: height)
+        readScratch = Scratch(width: width)
+        writeScratch = Scratch(width: width)
         var pool: CVPixelBufferPool?
         CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, [
             kCVPixelBufferIOSurfacePropertiesKey: [:] as NSDictionary,
@@ -247,16 +253,32 @@ package final class DirectInterpolationPipeline: Sendable {
 
     private static let stripHeight = 16
 
-    /// Calls `body` for strips that fit the processor's cache, with room for
-    /// one strip of floats.
-    private func forEachStrip(_ body: (_ firstRow: Int, _ rows: Int, _ floats: inout vImage_Buffer) -> Bool) throws {
-        let rowBytes = width * 4 * MemoryLayout<Float>.stride
-        let scratch = UnsafeMutableRawPointer.allocate(byteCount: rowBytes * Self.stripHeight, alignment: 64)
-        defer { scratch.deallocate() }
-        for row in stride(from: 0, to: height, by: Self.stripHeight) {
-            let rows = min(Self.stripHeight, height - row)
-            var floats = vImage_Buffer(data: scratch, height: vImagePixelCount(rows), width: vImagePixelCount(width * 4), rowBytes: rowBytes)
-            guard body(row, rows, &floats) else { throw ProcessorError.outputValidationFailed("系统补帧无法转换画面格式") }
+    /// Decoder and encoder run concurrently, each with its own cache-sized
+    /// strip. Keep the two vImage conversions (and their exact HDR rounding).
+    private final class Scratch: @unchecked Sendable {
+        private let lock = NSLock()
+        private let storage: UnsafeMutableRawPointer
+        private let rowBytes: Int
+
+        init(width: Int) {
+            rowBytes = width * 4 * MemoryLayout<Float>.stride
+            storage = .allocate(byteCount: rowBytes * stripHeight, alignment: 64)
+        }
+
+        deinit { storage.deallocate() }
+
+        func forEachStrip(height: Int, _ body: (Int, Int, inout vImage_Buffer) -> Bool) throws {
+            // The pointer is never exposed outside this synchronous scope.
+            try lock.withLock {
+                for row in stride(from: 0, to: height, by: stripHeight) {
+                    let rows = min(stripHeight, height - row)
+                    var floats = vImage_Buffer(data: storage, height: vImagePixelCount(rows),
+                        width: vImagePixelCount(rowBytes / MemoryLayout<Float>.stride), rowBytes: rowBytes)
+                    guard body(row, rows, &floats) else {
+                        throw ProcessorError.outputValidationFailed("系统补帧无法转换画面格式")
+                    }
+                }
+            }
         }
     }
 
@@ -266,14 +288,16 @@ package final class DirectInterpolationPipeline: Sendable {
 
     private func halfFloatBuffer(from picture: PipePicture) throws -> CVPixelBuffer {
         let buffer = try makeBuffer()
-        CVPixelBufferLockBaseAddress(buffer, [])
+        guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else {
+            throw ProcessorError.outputValidationFailed("系统补帧无法锁定画面内存")
+        }
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
         guard let address = CVPixelBufferGetBaseAddress(buffer), let source = picture.bytes.baseAddress else {
             throw ProcessorError.outputValidationFailed("系统补帧无法读写画面内存")
         }
         let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
         let flags = vImage_Flags(kvImageDoNotTile)
-        try forEachStrip { row, rows, floats in
+        try readScratch.forEachStrip(height: height) { row, rows, floats in
             var integers = strip(source, rowBytes: width * 8, row: row, rows: rows)
             var halves = strip(address, rowBytes: rowBytes, row: row, rows: rows)
             return vImageConvert_16UToF(&integers, &floats, 0, 1 / 65_535, flags) == kvImageNoError
@@ -284,14 +308,16 @@ package final class DirectInterpolationPipeline: Sendable {
 
     private func picture(from buffer: CVPixelBuffer) throws -> PipePicture {
         let picture = PipePicture(byteCount: width * height * 8)
-        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+            throw ProcessorError.outputValidationFailed("系统补帧无法锁定画面内存")
+        }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard let address = CVPixelBufferGetBaseAddress(buffer), let target = picture.bytes.baseAddress else {
             throw ProcessorError.outputValidationFailed("系统补帧无法读写画面内存")
         }
         let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
         let flags = vImage_Flags(kvImageDoNotTile)
-        try forEachStrip { row, rows, floats in
+        try writeScratch.forEachStrip(height: height) { row, rows, floats in
             var halves = strip(address, rowBytes: rowBytes, row: row, rows: rows)
             var integers = strip(target, rowBytes: width * 8, row: row, rows: rows)
             return vImageConvert_Planar16FtoPlanarF(&halves, &floats, flags) == kvImageNoError
@@ -322,32 +348,54 @@ package final class DirectInterpolationPipeline: Sendable {
     /// The counterpart of `MediaProcessor.interpolationSceneSignature`: 32×32
     /// averages, here of up to 8×8 points each.
     private func sceneSignature(of picture: PipePicture) -> InterpolationSceneSignature {
-        Self.sceneSignature(of: UnsafeRawBufferPointer(picture.bytes).bindMemory(to: UInt16.self), width: width, height: height, curve: sceneCurve)
+        Self.sceneSignature(of: UnsafeRawBufferPointer(picture.bytes).bindMemory(to: UInt16.self),
+                            grid: sceneGrid, curve: sceneCurve)
+    }
+
+    private struct SceneGrid: Sendable {
+        let columns: [[Int]]
+        let rows: [[Int]]
+
+        init(width: Int, height: Int) {
+            func offsets(_ length: Int, stride: Int) -> [[Int]] {
+                (0..<32).map { cell in
+                    let start = cell * length / 32, end = max(start + 1, (cell + 1) * length / 32)
+                    let count = min(8, end - start)
+                    return (0..<count).map { index in
+                        let position = start + (2 * index + 1) * (end - start) / (2 * count)
+                        return min(length - 1, position) * stride
+                    }
+                }
+            }
+            columns = offsets(width, stride: 4)
+            rows = offsets(height, stride: width * 4)
+        }
     }
 
     package static func sceneSignature(of pixels: UnsafeBufferPointer<UInt16>, width: Int, height: Int, curve: [Float]) -> InterpolationSceneSignature {
+        sceneSignature(of: pixels, grid: SceneGrid(width: width, height: height), curve: curve)
+    }
+
+    private static func sceneSignature(
+        of pixels: UnsafeBufferPointer<UInt16>, grid: SceneGrid, curve: [Float]
+    ) -> InterpolationSceneSignature {
         let side = 32, bins = 8
-        func points(_ cell: Int, _ length: Int) -> [Int] {
-            let start = cell * length / side, end = max(start + 1, (cell + 1) * length / side), count = min(8, end - start)
-            return (0..<count).map { min(length - 1, start + (2 * $0 + 1) * (end - start) / (2 * count)) }
-        }
-        let columns = (0..<side).map { points($0, width) }, rows = (0..<side).map { points($0, height) }
         var rgb: [Double] = []
         rgb.reserveCapacity(side * side * 3)
         var histogram = [Double](repeating: 0, count: bins * 3)
-        for row in rows {
-            for column in columns {
-                var sum = (Float(0), Float(0), Float(0))
+        for row in grid.rows {
+            for column in grid.columns {
+                var sum = SIMD3<Float>.zero
                 for y in row {
                     for x in column {
-                        let at = (y * width + x) * 4
-                        sum.0 += curve[Int(pixels[at] >> 6)]
-                        sum.1 += curve[Int(pixels[at + 1] >> 6)]
-                        sum.2 += curve[Int(pixels[at + 2] >> 6)]
+                        let at = y + x
+                        sum.x += curve[Int(pixels[at] >> 6)]
+                        sum.y += curve[Int(pixels[at + 1] >> 6)]
+                        sum.z += curve[Int(pixels[at + 2] >> 6)]
                     }
                 }
-                for (channel, total) in [sum.0, sum.1, sum.2].enumerated() {
-                    let value = Double(total) / Double(row.count * column.count)
+                for channel in 0..<3 {
+                    let value = Double(sum[channel]) / Double(row.count * column.count)
                     rgb.append(value)
                     histogram[channel * bins + min(bins - 1, Int(value * Double(bins)))] += 1 / Double(side * side)
                 }
@@ -595,9 +643,11 @@ extension MediaProcessor {
     /// standard output. Converted sources take their usual 8-bit step, so the
     /// result does not depend on the way.
     package static func rawExtractionArguments(
-        input: URL, chunk: VideoChunkFrameRange, probe: MediaProbe, fieldOrder: VideoFieldOrder?, handling: VideoInputHandling
+        input: URL, chunk: VideoChunkFrameRange, probe: MediaProbe, fieldOrder: VideoFieldOrder?,
+        handling: VideoInputHandling, allowHardwareDecoding: Bool = true
     ) -> [String] {
-        let source = videoExtractionSource(input: input, chunk: chunk, probe: probe, fieldOrder: fieldOrder, handling: handling)
+        let source = videoExtractionSource(input: input, chunk: chunk, probe: probe, fieldOrder: fieldOrder,
+                                           handling: handling, allowHardwareDecoding: allowHardwareDecoding)
         let layout = handling.keepsColor(of: probe.source.color)
             ? "scale=flags=bicubic+accurate_rnd+full_chroma_int,format=rgba64le" : "format=rgb24,format=rgba64le"
         return ["-hide_banner", "-loglevel", "warning", "-nostats", "-y"] + source.input

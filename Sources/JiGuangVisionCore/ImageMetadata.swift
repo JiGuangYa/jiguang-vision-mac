@@ -53,11 +53,78 @@ public enum ImageMetadata {
         }
     }
 
+    /// Only immutable ImageIO property-list values and copied metadata cross
+    /// tasks. Editing always takes place on a fresh mutable copy.
+    struct Capture: @unchecked Sendable {
+        let url: URL
+        let properties: [CFString: Any]
+        let metadata: CGImageMetadata?
+
+        init?(at url: URL) {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return nil }
+            self.init(url: url, source: source, properties: properties)
+        }
+
+        init(url: URL, source: CGImageSource, properties: [CFString: Any]) {
+            self.url = url
+            self.properties = properties
+            metadata = CGImageSourceCopyMetadataAtIndex(source, 0, nil)
+        }
+
+        var hasLocationData: Bool {
+            if properties[kCGImagePropertyGPSDictionary] != nil { return true }
+            if let iptc = properties[kCGImagePropertyIPTCDictionary] as? [CFString: Any],
+               iptc.keys.contains(where: { isLocationIPTCKey($0 as String) }) { return true }
+            guard let metadata else { return false }
+            return !paths(in: metadata, where: isLocationTag).isEmpty
+        }
+    }
+
+    package struct Input: Sendable {
+        let url: URL
+        let orientedSize: (width: Int, height: Int)
+        let orientation: Int
+        let workingColorSpace: CGColorSpace
+        let hasNonSRGBColorProfile: Bool
+        let hasLocationData: Bool
+        let capture: Capture?
+
+        init(at url: URL, options: ProcessingOptions) throws {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let width = properties[kCGImagePropertyPixelWidth] as? Int,
+                  let height = properties[kCGImagePropertyPixelHeight] as? Int else {
+                throw ImageQualityAuditError.cannotDecode(url.lastPathComponent)
+            }
+            self.url = url
+            orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+            orientedSize = ImageQualityAuditor.orientedPixelSize(width: width, height: height, orientation: orientation)
+            let info = colorInfo(source: source, properties: properties)
+            workingColorSpace = options.imageColorSpace == .source ? info.space : sRGB
+            hasNonSRGBColorProfile = info.nonSRGB
+            let original = options.preserveMetadata ? Capture(url: url, source: source, properties: properties) : nil
+            hasLocationData = original?.hasLocationData == true
+            capture = hasPreservableMetadata(properties, preserveLocation: options.preserveLocation) ? original : nil
+        }
+
+        var megapixels: Double { Double(orientedSize.width) * Double(orientedSize.height) / 1_000_000 }
+        var longestEdge: Int { max(orientedSize.width, orientedSize.height) }
+
+        func finalizeDuringResize(options: ProcessingOptions) -> Bool {
+            options.imageOutputFormat == .png && !options.requiresPhotoFidelityProcessing(for: url)
+                && (capture != nil || workingColorSpace.name != CGColorSpace.sRGB || options.imageColorSpace == .sRGB)
+        }
+
+        var requiresNormalization: Bool {
+            orientation != 1 || !SupportedMedia.nativeUpscaleExtensions.contains(url.pathExtension.lowercased())
+                || hasNonSRGBColorProfile || workingColorSpace.name != CGColorSpace.sRGB
+        }
+    }
+
     /// A copy of the source's tags without those that no longer apply.
-    static func tags(at url: URL, preserveLocation: Bool) -> CGMutableImageMetadata? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let metadata = CGImageSourceCopyMetadataAtIndex(source, 0, nil),
-              let copy = CGImageMetadataCreateMutableCopy(metadata) else { return nil }
+    static func tags(in capture: Capture, preserveLocation: Bool) -> CGMutableImageMetadata? {
+        guard let metadata = capture.metadata, let copy = CGImageMetadataCreateMutableCopy(metadata) else { return nil }
         for path in paths(in: metadata, where: {
             isStorageTag(prefix: $0, name: $1) || (!preserveLocation && isLocationTag(prefix: $0, name: $1))
         }) {
@@ -66,17 +133,39 @@ public enum ImageMetadata {
         return copy
     }
 
-    public static func workingColorSpace(at url: URL, preference: ImageColorSpace) -> CGColorSpace {
-        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard preference == .source,
-              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let space = image.colorSpace,
-              space.model == .rgb else { return srgb }
-        if CGColorSpaceUsesITUR_2100TF(space) || CGColorSpaceUsesExtendedRange(space) {
-            return CGColorSpace(name: CGColorSpace.displayP3) ?? srgb
+    private static var sRGB: CGColorSpace {
+        CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    }
+
+    static func colorInfo(at url: URL) -> (space: CGColorSpace, nonSRGB: Bool) {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return (sRGB, false)
         }
-        return space.isWideGamutRGB ? space : srgb
+        return colorInfo(source: source, properties: properties)
+    }
+
+    private static func colorInfo(
+        source: CGImageSource, properties: [CFString: Any]
+    ) -> (space: CGColorSpace, nonSRGB: Bool) {
+        let srgb = sRGB
+        // Vendor sRGB profiles can have different ICC bytes. A missing name,
+        // on the other hand, does not rule out a wide-gamut ICC or HDR signal.
+        let name = properties[kCGImagePropertyProfileName] as? String
+        if name?.localizedCaseInsensitiveContains("sRGB") == true { return (srgb, false) }
+        guard let space = CGImageSourceCreateImageAtIndex(
+            source, 0, [kCGImageSourceShouldCache: false] as CFDictionary
+        )?.colorSpace else { return (srgb, false) }
+        let different = space.name != CGColorSpace.sRGB && !CFEqual(space, srgb)
+        guard space.model == .rgb else { return (srgb, name != nil && different) }
+        if CGColorSpaceUsesITUR_2100TF(space) || CGColorSpaceUsesExtendedRange(space) {
+            return (CGColorSpace(name: CGColorSpace.displayP3) ?? srgb, true)
+        }
+        return (space.isWideGamutRGB ? space : srgb, different)
+    }
+
+    public static func workingColorSpace(at url: URL, preference: ImageColorSpace) -> CGColorSpace {
+        preference == .source ? colorInfo(at: url).space : sRGB
     }
 
     public static func sourceProperties(at url: URL) -> [CFString: Any]? {
@@ -89,7 +178,13 @@ public enum ImageMetadata {
     public static func sanitizedProperties(
         sourceURL: URL?, size: (width: Int, height: Int), preserveLocation: Bool
     ) -> [CFString: Any] {
-        guard let sourceURL, var properties = sourceProperties(at: sourceURL) else {
+        sanitizedProperties(sourceURL.flatMap(sourceProperties), size: size, preserveLocation: preserveLocation)
+    }
+
+    static func sanitizedProperties(
+        _ original: [CFString: Any]?, size: (width: Int, height: Int), preserveLocation: Bool
+    ) -> [CFString: Any] {
+        guard var properties = original else {
             return [kCGImagePropertyOrientation: 1, kCGImagePropertyPixelWidth: size.width, kCGImagePropertyPixelHeight: size.height]
         }
         properties[kCGImagePropertyOrientation] = 1
@@ -103,7 +198,12 @@ public enum ImageMetadata {
     }
 
     public static func hasPreservableMetadata(at url: URL, preserveLocation: Bool) -> Bool {
-        guard var properties = sourceProperties(at: url) else { return false }
+        guard let properties = sourceProperties(at: url) else { return false }
+        return hasPreservableMetadata(properties, preserveLocation: preserveLocation)
+    }
+
+    static func hasPreservableMetadata(_ original: [CFString: Any], preserveLocation: Bool) -> Bool {
+        var properties = original
         properties.removeValue(forKey: kCGImagePropertyPixelWidth)
         properties.removeValue(forKey: kCGImagePropertyPixelHeight)
         properties.removeValue(forKey: kCGImagePropertyOrientation)
@@ -126,13 +226,7 @@ public enum ImageMetadata {
     }
 
     public static func hasLocationData(at url: URL) -> Bool {
-        guard let properties = sourceProperties(at: url) else { return false }
-        if properties[kCGImagePropertyGPSDictionary] != nil { return true }
-        if let iptc = properties[kCGImagePropertyIPTCDictionary] as? [CFString: Any],
-           iptc.keys.contains(where: { isLocationIPTCKey($0 as String) }) { return true }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let metadata = CGImageSourceCopyMetadataAtIndex(source, 0, nil) else { return false }
-        return !paths(in: metadata, where: isLocationTag).isEmpty
+        Capture(at: url)?.hasLocationData == true
     }
 
     public static func removeOrientationValues(_ properties: inout [CFString: Any]) {
@@ -218,17 +312,24 @@ public enum ImageMetadata {
         from sourceURL: URL, to destinationURL: URL, width: Int, height: Int,
         colorSpace: CGColorSpace, bitsPerComponent: Int = 8
     ) throws {
+        let resized = try resizedImage(from: sourceURL, width: width, height: height,
+                                       colorSpace: colorSpace, bitsPerComponent: bitsPerComponent)
+        try ImageOutputEncoder.write(resized, to: destinationURL, format: .png, quality: .standard,
+                                     capture: nil, preserveLocation: false)
+    }
+
+    static func resizedImage(
+        from sourceURL: URL, width: Int, height: Int, colorSpace: CGColorSpace, bitsPerComponent: Int
+    ) throws -> CGImage {
         guard width > 0, height > 0, [8, 16].contains(bitsPerComponent),
               let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, [
                 kCGImageSourceShouldCacheImmediately: true
-              ] as CFDictionary),
-              let destination = CGImageDestinationCreateWithURL(
-                destinationURL as CFURL, "public.png" as CFString, 1, nil
-              ) else {
+              ] as CFDictionary) else {
             throw ProcessorError.outputValidationFailed("无法缩放图片")
         }
-        let sourceHasAlpha = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])?[kCGImagePropertyHasAlpha] as? Bool
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let sourceHasAlpha = properties?[kCGImagePropertyHasAlpha] as? Bool
         let hasAlpha = sourceHasAlpha == true ||
             ![.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo)
         let alphaInfo = hasAlpha ? CGImageAlphaInfo.premultipliedLast : CGImageAlphaInfo.noneSkipLast
@@ -241,7 +342,7 @@ public enum ImageMetadata {
         // Real-ESRGAN emits untagged RGB. Assign the remembered working space
         // before drawing so CoreGraphics does not reinterpret those values as
         // sRGB and convert them a second time.
-        let sourceDepth = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])?[kCGImagePropertyDepth] as? Int ?? image.bitsPerComponent
+        let sourceDepth = properties?[kCGImagePropertyDepth] as? Int ?? image.bitsPerComponent
         let drawable = sourceDepth <= 8 && image.bitsPerComponent == 8
             ? retaggedImage(image, as: colorSpace)
             : (image.copy(colorSpace: colorSpace) ?? image)
@@ -249,24 +350,17 @@ public enum ImageMetadata {
         guard let resized = context.makeImage() else {
             throw ProcessorError.outputValidationFailed("无法生成缩放图片")
         }
-        CGImageDestinationAddImage(destination, resized, [
-            kCGImagePropertyOrientation: 1,
-            kCGImagePropertyPixelWidth: width,
-            kCGImagePropertyPixelHeight: height
-        ] as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else {
-            throw ProcessorError.outputValidationFailed("无法写入缩放图片")
-        }
+        return resized
     }
 
     /// Reinterpret RGB channel bytes in a new ICC space without converting
     /// them. Real-ESRGAN writes an sRGB chunk even though its input pixels were
     /// deliberately kept in the selected working space.
     public static func retaggedImage(_ image: CGImage, as colorSpace: CGColorSpace) -> CGImage {
+        if let current = image.colorSpace, CFEqual(current, colorSpace) { return image }
         guard image.colorSpace?.model == .rgb,
               colorSpace.model == .rgb,
-              let providerData = image.dataProvider?.data,
-              let provider = CGDataProvider(data: providerData) else {
+              let provider = image.dataProvider else {
             return image.copy(colorSpace: colorSpace) ?? image
         }
         return CGImage(

@@ -144,7 +144,9 @@ extension MediaProcessor {
         output: URL,
         models: URL,
         options: ProcessingOptions,
-        inferenceScale: Int
+        inferenceScale: Int,
+        outputIsDirectory: Bool = false,
+        profile: EnginePerformanceProfile = .current
     ) -> [String] {
         var arguments = [
             "-i", input.path,
@@ -153,6 +155,7 @@ extension MediaProcessor {
             "-n", options.currentModel.engineModelName(forInferenceScale: inferenceScale),
             "-m", models.path,
             "-t", String(options.tileSize),
+            "-j", profile.realESRGANJobs(outputIsDirectory: outputIsDirectory),
             "-g", "0",
             "-f", "png",
             // One "<input> -> <output> done" line per saved image is the only

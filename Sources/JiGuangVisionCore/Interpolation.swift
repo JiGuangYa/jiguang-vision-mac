@@ -526,7 +526,9 @@ final class SystemFrameRateConversionRunner: @unchecked Sendable {
             throw ProcessorError.outputValidationFailed("系统补帧无法解码 PNG：\(url.lastPathComponent)")
         }
         guard let buffer = makePixelBuffer(width: width, height: height, pool: pool) else { return nil }
-        CVPixelBufferLockBaseAddress(buffer, [])
+        guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else {
+            throw ProcessorError.outputValidationFailed("系统补帧无法锁定画面内存")
+        }
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
         guard let address = CVPixelBufferGetBaseAddress(buffer), let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: address, width: width, height: height, bitsPerComponent: 16, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer), space: colorSpace, bitmapInfo: CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.floatComponents.rawValue) else {
@@ -564,14 +566,26 @@ final class SystemFrameRateConversionRunner: @unchecked Sendable {
     }
 
     private func writePNG(buffer: CVPixelBuffer, to url: URL, width: Int, height: Int) throws {
-        CVPixelBufferLockBaseAddress(buffer, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        let provider = CVPixelBufferGetBaseAddress(buffer).flatMap {
-            CGDataProvider(data: Data(bytes: $0, count: CVPixelBufferGetDataSize(buffer)) as CFData)
+        // Let the provider own the read lock and the buffer. CoreGraphics
+        // can retain the image past draw(), so an unowned no-copy Data view
+        // would race the next use of a pooled frame.
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+            throw ProcessorError.outputValidationFailed("系统补帧无法锁定画面内存")
+        }
+        let retained = Unmanaged.passRetained(buffer)
+        guard let address = CVPixelBufferGetBaseAddress(buffer),
+              let provider = CGDataProvider(dataInfo: retained.toOpaque(), data: address,
+                  size: CVPixelBufferGetBytesPerRow(buffer) * height, releaseData: { info, _, _ in
+                      guard let info else { return }
+                      let frame = Unmanaged<CVPixelBuffer>.fromOpaque(info).takeRetainedValue()
+                      CVPixelBufferUnlockBaseAddress(frame, .readOnly)
+                  }) else {
+            CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+            retained.release()
+            throw ProcessorError.outputValidationFailed("系统补帧无法读取画面内存")
         }
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-              let provider,
               let image = CGImage(width: width, height: height, bitsPerComponent: 16, bitsPerPixel: 64, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer), space: colorSpace, bitmapInfo: CGBitmapInfo.byteOrder16Little.union(.floatComponents).union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)), provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else {
             throw ProcessorError.outputValidationFailed("系统补帧无法恢复 sRGB 颜色")
         }

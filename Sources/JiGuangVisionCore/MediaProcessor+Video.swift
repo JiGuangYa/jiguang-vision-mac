@@ -214,6 +214,54 @@ extension MediaProcessor {
         videoStartTime + (Double(frame) - 0.5) / fps
     }
 
+    /// VideoToolbox returns NV12/P010. Restore the software decoder's
+    /// planar layout before any colour conversion or FFmpeg uses a different
+    /// chroma upsampler. ProRes still differs even after that conversion.
+    package static func supportsHardwareDecoding(probe: MediaProbe, fieldOrder: VideoFieldOrder?) -> Bool {
+        let source = probe.source
+        guard fieldOrder == nil, !source.isFlaggedInterlaced, source.timeline == nil,
+              source.orientation == .upright, !source.hasDolbyVision,
+              source.color.effectiveRange == "tv", probe.width.isMultiple(of: 2), probe.height.isMultiple(of: 2),
+              max(probe.width, probe.height) >= 1_920 else { return false }
+        switch (source.codecName.lowercased(), source.color.pixelFormat, source.color.bitDepth) {
+        case ("h264", "yuv420p", 8), ("hevc", "yuv420p", 8), ("hevc", "yuv420p10le", 10): return true
+        default: return false
+        }
+    }
+
+    /// Each attempt owns only its chunk's unpublished pictures or temporary
+    /// segment. Retry after the decoder has stopped and the partial output
+    /// is gone. Never mix earlier hardware frames with a software retry.
+    package func decodeVideoChunk<Value>(
+        hardware: inout Bool, partialOutput: URL, directory: Bool, fraction: Double,
+        progress: ProgressHandler, attempt: (Bool) async throws -> Value
+    ) async throws -> Value {
+        try checkCancellation()
+        do {
+            return try await attempt(hardware)
+        } catch {
+            try rethrowIfCancelled(error)
+            try checkCancellation()
+            guard hardware, let failure = error as? ProcessorError else { throw error }
+            switch failure {
+            case .processFailed(let command, _, _) where directory || command == "FFmpeg（解码）": break
+            case .noFrames, .outputValidationFailed: break
+            default: throw error
+            }
+            hardware = false
+            progress(ProgressUpdate(fraction: fraction, stage: "视频解码",
+                detail: "VideoToolbox 解码失败，改用软件解码重试：\(error.localizedDescription)", kind: .log))
+            if FileManager.default.fileExists(atPath: partialOutput.path) {
+                try FileManager.default.removeItem(at: partialOutput)
+            }
+            if directory {
+                try FileManager.default.createDirectory(at: partialOutput, withIntermediateDirectories: true)
+            }
+            try checkCancellation()
+            return try await attempt(false)
+        }
+    }
+
     /// Selects one chunk's frames by absolute presentation time. `-copyts`
     /// keeps source timestamps, so every chunk's `trim` compares against the
     /// same half-frame boundaries and adjacent windows partition the stream.
@@ -231,9 +279,11 @@ extension MediaProcessor {
         probe: MediaProbe,
         fieldOrder: VideoFieldOrder? = nil,
         handling: VideoInputHandling = VideoInputHandling(),
-        outputDirectory: URL
+        outputDirectory: URL,
+        allowHardwareDecoding: Bool = true
     ) -> [String] {
-        let source = videoExtractionSource(input: input, chunk: chunk, probe: probe, fieldOrder: fieldOrder, handling: handling)
+        let source = videoExtractionSource(input: input, chunk: chunk, probe: probe, fieldOrder: fieldOrder,
+                                           handling: handling, allowHardwareDecoding: allowHardwareDecoding)
         return ["-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-nostats", "-y"] + source.input
             + (source.filters.isEmpty ? [] : ["-vf", source.filters.joined(separator: ",")]) + source.frameLimit
             + [
@@ -246,7 +296,8 @@ extension MediaProcessor {
     /// What to read for a chunk and how to filter it, whatever the pictures
     /// are written to.
     static func videoExtractionSource(
-        input: URL, chunk: VideoChunkFrameRange, probe: MediaProbe, fieldOrder: VideoFieldOrder?, handling: VideoInputHandling
+        input: URL, chunk: VideoChunkFrameRange, probe: MediaProbe, fieldOrder: VideoFieldOrder?,
+        handling: VideoInputHandling, allowHardwareDecoding: Bool
     ) -> (input: [String], filters: [String], frameLimit: [String]) {
         let turnsExplicitly = fieldOrder != nil && probe.source.orientation.filter != nil
         func boundary(beforeFrame frame: Int) -> Double {
@@ -254,6 +305,10 @@ extension MediaProcessor {
         }
         var arguments = ["-copyts"] + (turnsExplicitly ? ["-noautorotate"] : [])
         var filters: [String] = []
+        if allowHardwareDecoding, supportsHardwareDecoding(probe: probe, fieldOrder: fieldOrder) {
+            arguments += ["-xerror", "-hwaccel", "videotoolbox"]
+            filters.append("format=\(probe.source.color.pixelFormat)")
+        }
         let cleaningEnabled = handling.denoise != .off || handling.deblock || handling.deband
         if let fieldOrder { filters.append("bwdif=mode=send_frame:parity=\(fieldOrder.rawValue):deint=all") }
         let map = "0:v:\(probe.source.streamOrdinal)"
@@ -757,6 +812,7 @@ extension MediaProcessor {
         var segmentURLs: [URL] = []
         var totalOutputFrames = 0
         var extractedSourceFrames = 0
+        var hardware = Self.supportsHardwareDecoding(probe: wholeProbe, fieldOrder: fieldOrder)
         var currentChunkIndex = 0
         var currentTemporarySegmentURL: URL?
         var currentTemporaryContextURL: URL?
@@ -902,6 +958,16 @@ extension MediaProcessor {
                 var pendingContextRelativePath: String?
                 var chunkTrailingSceneSignature: InterpolationSceneSignature?
                 var animationKey: AnimationKeyframes.Handover?
+                func validateExtractedFrames(_ count: Int) throws {
+                    guard count > 0 else { throw ProcessorError.noFrames }
+                    if let issue = Self.videoChunkExtractionIssue(
+                        chunk: sourceChunk, extractedFrameCount: count,
+                        previouslyExtractedFrameCount: extractedSourceFrames,
+                        reportedSourceFrameCount: probe.frameCountIsReported ? probe.frameCount : nil
+                    ) {
+                        throw ProcessorError.outputValidationFailed(issue)
+                    }
+                }
                 if let direct {
                     let part = DirectInterpolationPipeline.Part(
                         firstFrame: chunk.firstFrame, hasLeadingFrame: chunkIndex > 0,
@@ -909,32 +975,32 @@ extension MediaProcessor {
                     )
                     let lead = part.hasLeadingFrame ? 1 : 0
                     let stage = "系统补帧 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)"
-                    let result = try await direct.run(
-                        ffmpeg: ffmpeg,
-                        decoderArguments: Self.rawExtractionArguments(
-                            input: input,
-                            chunk: VideoChunkFrameRange(index: sourceChunk.index, firstFrame: sourceChunk.firstFrame - lead, frameCount: sourceChunk.frameCount.map { $0 + lead }),
-                            probe: wholeProbe, fieldOrder: fieldOrder, handling: options.videoInputHandling
-                        ),
-                        encoderArguments: Self.rawEncodingArguments(
-                            width: probe.width, height: probe.height, fps: targetFPS, encoder: encoder, source: probe.source,
-                            keepsColor: keepsColor, hdr10Parameters: hdr10Parameters, output: temporarySegmentURL
-                        ),
-                        part: part, sourceFrameRate: probe.fps, targetFrameRate: generationFPS
-                    ) { completed, total in
-                        let percent = Double(completed) / Double(max(1, total))
-                        progress(ProgressUpdate(
-                            fraction: chunkBase + chunkSpan * 0.89 * percent, stage: stage,
-                            detail: "\(Int((percent * 100).rounded()))% · 已生成 \(completed)/\(total) 帧"
-                        ))
-                    }
-                    if let issue = Self.videoChunkExtractionIssue(
-                        chunk: sourceChunk,
-                        extractedFrameCount: result.sourceFrameCount,
-                        previouslyExtractedFrameCount: extractedSourceFrames,
-                        reportedSourceFrameCount: probe.frameCountIsReported ? probe.frameCount : nil
-                    ) {
-                        throw ProcessorError.outputValidationFailed(issue)
+                    let result = try await decodeVideoChunk(
+                        hardware: &hardware, partialOutput: temporarySegmentURL, directory: false,
+                        fraction: chunkBase, progress: progress
+                    ) { enabled in
+                        let result = try await direct.run(
+                            ffmpeg: ffmpeg,
+                            decoderArguments: Self.rawExtractionArguments(
+                                input: input,
+                                chunk: VideoChunkFrameRange(index: sourceChunk.index, firstFrame: sourceChunk.firstFrame - lead, frameCount: sourceChunk.frameCount.map { $0 + lead }),
+                                probe: wholeProbe, fieldOrder: fieldOrder, handling: options.videoInputHandling,
+                                allowHardwareDecoding: enabled
+                            ),
+                            encoderArguments: Self.rawEncodingArguments(
+                                width: probe.width, height: probe.height, fps: targetFPS, encoder: encoder, source: probe.source,
+                                keepsColor: keepsColor, hdr10Parameters: hdr10Parameters, output: temporarySegmentURL
+                            ),
+                            part: part, sourceFrameRate: probe.fps, targetFrameRate: generationFPS
+                        ) { completed, total in
+                            let percent = Double(completed) / Double(max(1, total))
+                            progress(ProgressUpdate(
+                                fraction: chunkBase + chunkSpan * 0.89 * percent, stage: stage,
+                                detail: "\(Int((percent * 100).rounded()))% · 已生成 \(completed)/\(total) 帧"
+                            ))
+                        }
+                        try validateExtractedFrames(result.sourceFrameCount)
+                        return result
                     }
                     if result.cutCount > 0 {
                         progress(ProgressUpdate(
@@ -947,41 +1013,39 @@ extension MediaProcessor {
                     processedFrameCount = result.outputFrameCount
                     chunkTrailingSceneSignature = result.trailingSceneSignature
                 } else {
-                    _ = try await runner.run(
-                        executable: ffmpeg,
-                        arguments: Self.videoChunkExtractionArguments(
-                            input: input,
-                            chunk: sourceChunk,
-                            probe: wholeProbe,
-                            fieldOrder: fieldOrder,
-                            handling: options.videoInputHandling,
-                            outputDirectory: sourceFrames
-                        ),
-                        maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
-                        onOutput: ffmpegProgressForwarder(
-                            start: chunkBase,
-                            end: chunkBase + chunkSpan * 0.15,
-                            stage: "提取画面 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
-                            expectedFrameCount: expectedSourceCount,
-                            progress: progress
+                    sourceCount = try await decodeVideoChunk(
+                        hardware: &hardware, partialOutput: sourceFrames, directory: true,
+                        fraction: chunkBase, progress: progress
+                    ) { enabled in
+                        _ = try await runner.run(
+                            executable: ffmpeg,
+                            arguments: Self.videoChunkExtractionArguments(
+                                input: input,
+                                chunk: sourceChunk,
+                                probe: wholeProbe,
+                                fieldOrder: fieldOrder,
+                                handling: options.videoInputHandling,
+                                outputDirectory: sourceFrames, allowHardwareDecoding: enabled
+                            ),
+                            maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                            onOutput: ffmpegProgressForwarder(
+                                start: chunkBase,
+                                end: chunkBase + chunkSpan * 0.15,
+                                stage: "提取画面 · 分段 \(chunkIndex + 1)/\(plan.chunkCount)",
+                                expectedFrameCount: expectedSourceCount,
+                                progress: progress
+                            )
                         )
-                    )
-                    sourceCount = countFrames(in: sourceFrames)
-                    guard sourceCount > 0 else { throw ProcessorError.noFrames }
-                    if let issue = Self.videoChunkExtractionIssue(
-                        chunk: sourceChunk,
-                        extractedFrameCount: sourceCount,
-                        previouslyExtractedFrameCount: extractedSourceFrames,
-                        reportedSourceFrameCount: probe.frameCountIsReported ? probe.frameCount : nil
-                    ) {
-                        throw ProcessorError.outputValidationFailed(issue)
+                        let count = countFrames(in: sourceFrames)
+                        try validateExtractedFrames(count)
+                        return count
                     }
                     extractedSourceFrames += sourceCount
 
                     var sceneCutPairPositions: [Int] = []
                     let sceneAnalysisHadLeadingContext = precedingInterpolationSceneSignature != nil
                     if interpolationEnabled {
-                        let analysis = try interpolationSceneCutPairPositions(
+                        let analysis = try await interpolationSceneCutPairPositions(
                             in: sourceFrames,
                             frameCount: sourceCount,
                             leadingSignature: precedingInterpolationSceneSignature
@@ -1024,6 +1088,7 @@ extension MediaProcessor {
                             expectedItemCount: sourceCount,
                             costKey: AIUpscaleCostKey(currentModel: options.currentModel, requestedScale: options.scale, usesTTA: options.useTTA),
                             inputMegapixels: Double(probe.width) * Double(probe.height) / 1_000_000,
+                            longestEdge: max(probe.width, probe.height),
                             progress: progress
                         )
                         let upscaledCount = countFrames(in: upscaledFrames)
@@ -1230,7 +1295,8 @@ extension MediaProcessor {
                                     input: processedFrames,
                                     output: interpolatedFrames,
                                     generatedFrameCount: framePlan.generatedFrameCount,
-                                    model: rifeModel
+                                    model: rifeModel,
+                                    width: probe.width * outputScale, height: probe.height * outputScale
                                 ),
                                 maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                                 onOutput: rifeProgressForwarder(
@@ -1667,17 +1733,20 @@ extension MediaProcessor {
         input: URL,
         output: URL,
         generatedFrameCount: Int,
-        model: URL
+        model: URL,
+        width: Int = 0, height: Int = 0,
+        profile: EnginePerformanceProfile = .current
     ) -> [String] {
         [
             "-i", input.path,
             "-o", output.path,
             "-n", String(generatedFrameCount),
             "-m", model.path,
+            "-j", profile.rifeJobs(width: width, height: height),
             "-g", "0",
             "-f", "%08d.png",
             "-v",
-        ]
+        ] + (EnginePerformanceProfile.usesUHD(width: width, height: height) ? ["-u"] : [])
     }
 
     /// Counts RIFE's per-frame "done" lines against the frames this chunk
@@ -1917,31 +1986,38 @@ extension MediaProcessor {
         )
     }
 
-    func interpolationSceneCutPairPositions(
+    package func interpolationSceneCutPairPositions(
         in directory: URL,
         frameCount: Int,
         leadingSignature: InterpolationSceneSignature?
-    ) throws -> (pairStartPositions: [Int], trailingSignature: InterpolationSceneSignature) {
+    ) async throws -> (pairStartPositions: [Int], trailingSignature: InterpolationSceneSignature) {
         guard frameCount > 0 else { throw ProcessorError.noFrames }
-        var pairStartPositions: [Int] = []
-        var previousSignature = leadingSignature
-        var nextPairStartPosition = 0
-        for frameNumber in 1...frameCount {
+        let workers = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount / 2))
+        var previous = leadingSignature
+        var cuts: [Int] = []
+        // One small wave at a time also bounds retained 32x32 signatures.
+        for first in stride(from: 0, to: frameCount, by: workers) {
             try checkCancellation()
-            let sourceFrame = try frame(numbered: frameNumber, in: directory)
-            let currentSignature = try autoreleasepool {
-                try Self.interpolationSceneSignature(at: sourceFrame)
-            }
-            if let previousSignature {
-                if Self.isInterpolationSceneCut(previousSignature, currentSignature) {
-                    pairStartPositions.append(nextPairStartPosition)
+            try await withThrowingTaskGroup(of: (Int, InterpolationSceneSignature).self) { group in
+                for index in first..<min(first + workers, frameCount) {
+                    group.addTask { [self] in
+                        try checkCancellation()
+                        let url = try frame(numbered: index + 1, in: directory)
+                        return try autoreleasepool { (index, try Self.interpolationSceneSignature(at: url)) }
+                    }
                 }
-                nextPairStartPosition += 1
+                var wave: [(Int, InterpolationSceneSignature)] = []
+                for try await result in group { wave.append(result) }
+                for (index, signature) in wave.sorted(by: { $0.0 < $1.0 }) {
+                    if let previous, Self.isInterpolationSceneCut(previous, signature) {
+                        cuts.append(leadingSignature == nil ? index - 1 : index)
+                    }
+                    previous = signature
+                }
             }
-            previousSignature = currentSignature
         }
-        guard let trailingSignature = previousSignature else { throw ProcessorError.noFrames }
-        return (pairStartPositions, trailingSignature)
+        guard let previous else { throw ProcessorError.noFrames }
+        return (cuts, previous)
     }
 
     /// Positions of the pictures that differ from the one shown before them,

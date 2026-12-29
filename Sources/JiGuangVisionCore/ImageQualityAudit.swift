@@ -274,16 +274,7 @@ public enum ImageQualityAuditor {
     }
 
     public static func hasNonSRGBColorProfile(at url: URL) -> Bool {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let profileName = properties[kCGImagePropertyProfileName] as? String else { return false }
-        // Vendors ship different ICC bytes for the same sRGB space. Inspect the
-        // profile name before creating an image so those inputs stay untouched.
-        if profileName.localizedCaseInsensitiveContains("sRGB") { return false }
-        guard let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let colorSpace = image.colorSpace,
-              let srgb = CGColorSpace(name: CGColorSpace.sRGB) else { return false }
-        return colorSpace.name != CGColorSpace.sRGB && !CFEqual(colorSpace, srgb)
+        ImageMetadata.colorInfo(at: url).nonSRGB
     }
 
     public static func writeOrientationNormalizedPNG(
@@ -346,7 +337,9 @@ public enum ImageQualityAuditor {
             kCGImageSourceThumbnailMaxPixelSize: sampleMaximum,
             kCGImageSourceShouldCacheImmediately: true,
         ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              CGImageSourceGetStatus(source) == .statusComplete,
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
             throw ImageQualityAuditError.cannotDecode(url.lastPathComponent)
         }
         return image

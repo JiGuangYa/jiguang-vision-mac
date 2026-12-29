@@ -245,8 +245,7 @@ extension SelfTest {
         let pausePID = (try? String(contentsOf: pausePIDFile, encoding: .utf8))
             .flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
         let pauseRequested = pauseRunner.pause()
-        try? await Task.sleep(for: .milliseconds(80))
-        let pauseState = pausePID.map(processState) ?? ""
+        let pauseState = await stoppedState(pausePID)
         let resumed = pauseRunner.resume()
         await pauseRunner.cancelAndWait()
         _ = try? await pauseTask.value
@@ -267,8 +266,8 @@ extension SelfTest {
         let pausedCancelStarted = await waitForFile(at: pausedCancelPIDFile, timeout: 2)
         let pausedCancelPID = (try? String(contentsOf: pausedCancelPIDFile, encoding: .utf8))
             .flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        _ = pausedCancelRunner.pause()
-        let pausedCancelState = pausedCancelPID.map(processState) ?? ""
+        let pausedCancelRequested = pausedCancelRunner.pause()
+        let pausedCancelState = await stoppedState(pausedCancelPID)
         await pausedCancelRunner.cancelAndWait()
         _ = try? await pausedCancelTask.value
         let pausedCancelGone = pausedCancelPID.map { pid in
@@ -277,7 +276,7 @@ extension SelfTest {
         } ?? false
         print("JGV_PAUSE_CANCEL_PS state=\(pausedCancelState.trimmingCharacters(in: .whitespacesAndNewlines)) gone=\(pausedCancelGone)")
         check(
-            pausedCancelStarted && pausedCancelState.contains("T") && pausedCancelGone,
+            pausedCancelStarted && pausedCancelRequested && pausedCancelState.contains("T") && pausedCancelGone,
             "暂停状态取消先唤醒再终止，正常退出路径无孤儿",
             into: &failures
         )
@@ -315,6 +314,19 @@ extension SelfTest {
             try? await Task.sleep(for: .milliseconds(10))
         }
         return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    /// Sending SIGSTOP succeeds before the kernel has necessarily exposed
+    /// the stopped state to ps, particularly under concurrent build load.
+    private static func stoppedState(_ pid: pid_t?) async -> String {
+        guard let pid else { return "" }
+        let deadline = ContinuousClock.now + .seconds(1)
+        var state = processState(pid)
+        while !state.contains("T"), !state.isEmpty, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+            state = processState(pid)
+        }
+        return state
     }
 
     private static func processState(_ pid: pid_t) -> String {

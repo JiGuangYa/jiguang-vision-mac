@@ -21,10 +21,22 @@ private final class RetryProgress: @unchecked Sendable {
 extension SelfTest {
     static func runRealESRGANRetryTests(into failures: inout [String]) async {
         let gib: UInt64 = 1_024 * 1_024 * 1_024
-        check(MediaProcessor.realESRGANTileSizes(requested: 0, physicalMemory: 8 * gib) == [128, 64, 32],
-              "8 GiB 自动从 128 开始", into: &failures)
-        check(MediaProcessor.realESRGANTileSizes(requested: 0, physicalMemory: 16 * gib) == [0, 128, 64, 32],
-              "大内存自动从 0 开始", into: &failures)
+        func tiles(_ memory: UInt64, model: UpscaleModel = .general, scale: Int = 4,
+                   requested: Int = 0, longestEdge: Int? = nil) -> [Int] {
+            let profile = EnginePerformanceProfile(physicalMemory: memory * gib, activeProcessorCount: 10)
+            return profile.realESRGANTileSizes(requested: requested, model: ProcessingOptions(model: model).currentModel,
+                                               inferenceScale: scale, longestEdge: longestEdge)
+        }
+        check(tiles(8) == [128, 64, 32] && tiles(4, model: .anime) == [128, 64, 32],
+              "不超过 8 GiB 自动从 128 开始", into: &failures)
+        check(tiles(16) == [512, 256, 128, 64, 32] && tiles(32, model: .fidelity) == tiles(16),
+              "大内存自动从 512 开始并保留逐级回退", into: &failures)
+        check(tiles(12, model: .photoFast, scale: 2).first == 256 && tiles(12, model: .photoFast).first == 512
+              && tiles(16, model: .photoFast, scale: 2).first == 512, "按照 x2plus 与 x4v3 实际网络调节分块", into: &failures)
+        check(tiles(16, longestEdge: 256) == [256, 128, 64, 32] && tiles(16, longestEdge: 23) == [32]
+              && tiles(16, model: .anime, longestEdge: 257).first == 512, "小图自动选择能容纳整图的最小分块", into: &failures)
+        check(tiles(8, requested: 384) == [384] && tiles(32, requested: 96) == [96],
+              "手动分块不受内存限制或自动重试影响", into: &failures)
         for marker in ["vkAllocateMemory failed", "OUT OF MEMORY", "outofmem", "cannot allocate memory",
                        "memory allocation failed", "out_of_device_memory", "out_of_host_memory"] {
             check(MediaProcessor.isRealESRGANMemoryFailure(marker), "识别显存错误 \(marker)", into: &failures)
@@ -60,7 +72,7 @@ extension SelfTest {
                   echo partial > "$output"
                 fi
                 if [[ "$scenario" == ordinary ]]; then echo 'invalid input'; exit 3; fi
-                if [[ "$tile" == 0 || "$tile" == 128 || "$scenario" == exhausted ]]; then
+                if [[ "$tile" -ge 128 || "$scenario" == exhausted ]]; then
                   echo 'input -> partial.png done'
                   echo 'vkAllocateMemory failed'
                   if [[ "$scenario" == zero-status ]]; then exit 0; fi
@@ -98,11 +110,11 @@ extension SelfTest {
                     .split(separator: "\n").compactMap { Int($0) }
                 let expected: [Int]
                 switch scenario {
-                case "ordinary", "cancel": expected = [0]
+                case "ordinary", "cancel": expected = [512]
                 case "manual": expected = [128]
-                case "exhausted": expected = [0, 128, 64, 32]
+                case "exhausted": expected = [512, 256, 128, 64, 32]
                 case "low-memory": expected = [128, 64]
-                default: expected = [0, 128, 64]
+                default: expected = [512, 256, 128, 64]
                 }
                 check(attempts == expected, "\(scenario) 分块尝试顺序 \(expected)", into: &failures)
                 let shouldFail = ["ordinary", "manual", "exhausted", "cancel"].contains(scenario)
@@ -117,7 +129,8 @@ extension SelfTest {
                     check(result == "complete\n", "\(scenario) 成功仅留下完整输出", into: &failures)
                 }
                 if scenario == "single" {
-                    check(recorded.logs == ["显存不足，分块由 0 改为 128 重试", "显存不足，分块由 128 改为 64 重试"],
+                    check(recorded.logs == ["显存不足，分块由 512 改为 256 重试", "显存不足，分块由 256 改为 128 重试",
+                                            "显存不足，分块由 128 改为 64 重试"],
                           "每次重试发送 log 进度", into: &failures)
                 }
                 if scenario == "ordinary" || scenario == "manual" {

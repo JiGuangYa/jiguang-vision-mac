@@ -143,7 +143,7 @@ public enum PhotoFidelityProcessor {
 
     /// One image at a time, in the existing staging directory and before commit.
     public static func process(input: URL, selectionInput: URL, aiOutput: URL, output: URL,
-                               options: ProcessingOptions,
+                               options: ProcessingOptions, colorSpace: CGColorSpace? = nil,
                                checkCancellation: @escaping @Sendable () throws -> Void = { try Task.checkCancellation() }) throws -> PhotoFidelityReport {
         try checkCancellation()
         if let issue = options.validationIssue(for: .imageUpscale) { throw ProcessorError.invalidMedia(issue) }
@@ -162,11 +162,11 @@ public enum PhotoFidelityProcessor {
         let result = try (options.imageOutputFormat == .tiff
             ? compose16Bit(source: source, ai: ai, strength: options.imageAIStrength,
                           rectangles: automatic + (manual?.rectangles ?? []),
-                          colorSpace: ImageMetadata.workingColorSpace(at: selectionInput, preference: options.imageColorSpace),
+                          colorSpace: colorSpace ?? ImageMetadata.workingColorSpace(at: selectionInput, preference: options.imageColorSpace),
                           checkCancellation: checkCancellation)
             : compose(source: source, ai: ai, strength: options.imageAIStrength,
                       rectangles: automatic + (manual?.rectangles ?? []),
-                      colorSpace: ImageMetadata.workingColorSpace(at: selectionInput, preference: options.imageColorSpace),
+                      colorSpace: colorSpace ?? ImageMetadata.workingColorSpace(at: selectionInput, preference: options.imageColorSpace),
                       checkCancellation: checkCancellation))
         try checkCancellation()
         guard let destination = CGImageDestinationCreateWithURL(output as CFURL, UTType.png.identifier as CFString, 1, nil) else {
@@ -252,7 +252,7 @@ public enum PhotoFidelityProcessor {
         guard let baseData = baseline.data, let aiData = detail.data else { throw ProcessorError.invalidMedia("无法读取 16 位保真画布") }
         let baseBytes = baseData.assumingMemoryBound(to: UInt16.self)
         let aiBytes = aiData.assumingMemoryBound(to: UInt16.self)
-        var mask = [UInt16](repeating: 0, count: width * height)
+        var mask = [UInt16](repeating: 0, count: rectangles.isEmpty ? 0 : width * height)
         for box in rectangles {
             let x0 = max(0, Int(floor(box.x * Double(width)))), y0 = max(0, Int(floor(box.y * Double(height))))
             let x1 = min(width, Int(ceil((box.x + box.width) * Double(width)))), y1 = min(height, Int(ceil((box.y + box.height) * Double(height))))
@@ -264,27 +264,8 @@ public enum PhotoFidelityProcessor {
                 }
             }
         }
-        let globalWeight = Int((strength * 4096).rounded())
-        let batchRows = 256
-        var batchStart = 0
-        while batchStart < height {
-            try checkCancellation()
-            let end = min(height, batchStart + batchRows)
-            for y in batchStart..<end {
-                for x in 0..<width {
-                    let pixel = y * width + x, offset = pixel * 4
-                    let weight = globalWeight * (65_535 - Int(mask[pixel])) / 65_535
-                    if weight == 0 { continue }
-                    let sourceAlpha = Int(baseBytes[offset + 3]), detailAlpha = Int(aiBytes[offset + 3])
-                    for channel in 0..<3 {
-                        let adjusted = detailAlpha == 0 ? sourceAlpha == 0 ? 0 : Int(baseBytes[offset + channel]) :
-                            min(sourceAlpha, (Int(aiBytes[offset + channel]) * sourceAlpha + detailAlpha / 2) / detailAlpha)
-                        baseBytes[offset + channel] = UInt16((Int(baseBytes[offset + channel]) * (4096 - weight) + adjusted * weight + 2048) / 4096)
-                    }
-                }
-            }
-            batchStart = end
-        }
+        try blend(mask: mask, base: baseBytes, detail: aiBytes, width: width, height: height,
+                  strength: strength, checkCancellation: checkCancellation)
         guard let result = baseline.makeImage() else { throw ProcessorError.invalidMedia("无法生成 16 位保真结果") }
         return result
     }
@@ -315,7 +296,7 @@ public enum PhotoFidelityProcessor {
         guard let baseData = baseline.data, let aiData = detail.data else { throw ProcessorError.invalidMedia("无法读取保真画布") }
         let baseBytes = baseData.assumingMemoryBound(to: UInt8.self)
         let aiBytes = aiData.assumingMemoryBound(to: UInt8.self)
-        var mask = [UInt8](repeating: 0, count: width * height)
+        var mask = [UInt8](repeating: 0, count: rectangles.isEmpty ? 0 : width * height)
         // Fully preserve each requested box. Feather only OUTSIDE its boundary.
         for box in rectangles {
             let x0 = max(0, Int(floor(box.x * Double(width)))), y0 = max(0, Int(floor(box.y * Double(height))))
@@ -330,52 +311,66 @@ public enum PhotoFidelityProcessor {
                 }
             }
         }
-        let globalWeight = Int((strength * 4096).rounded())
-        if globalWeight > 0 {
-            // Rows are blended in parallel bands. Cancellation is checked on
-            // the calling thread between batches, where its closure is valid.
-            let batchRows = 256
-            let bandCount = max(1, ProcessInfo.processInfo.activeProcessorCount)
-            try mask.withUnsafeBufferPointer { maskBytes in
-                let buffers = BlendBuffers(mask: maskBytes, base: baseBytes, detail: aiBytes)
-                var batchStart = 0
-                while batchStart < height {
-                    try checkCancellation()
-                    let batchEnd = min(height, batchStart + batchRows)
-                    let bandRows = (batchEnd - batchStart + bandCount - 1) / bandCount
-                    let firstRow = batchStart
-                    DispatchQueue.concurrentPerform(iterations: (batchEnd - batchStart + bandRows - 1) / bandRows) { band in
-                        let start = firstRow + band * bandRows
-                        blendRows(start..<min(batchEnd, start + bandRows), width: width, globalWeight: globalWeight, buffers: buffers)
-                    }
-                    batchStart = batchEnd
-                }
-            }
-        }
+        try blend(mask: mask, base: baseBytes, detail: aiBytes, width: width, height: height,
+                  strength: strength, checkCancellation: checkCancellation)
         guard let result = baseline.makeImage() else { throw ProcessorError.invalidMedia("无法生成保真结果") }
         return result
     }
 
-    /// The canvases shared by the parallel blend; each band writes its own rows.
-    private struct BlendBuffers: @unchecked Sendable {
-        let mask: UnsafeBufferPointer<UInt8>
-        let base: UnsafeMutablePointer<UInt8>
-        let detail: UnsafeMutablePointer<UInt8>
+    /// The pointers are valid for the synchronous dispatch only. Each band
+    /// owns distinct destination rows and shares a read-only mask and detail.
+    private struct BlendBuffers<Sample>: @unchecked Sendable {
+        let mask: UnsafeBufferPointer<Sample>
+        let base: UnsafeMutablePointer<Sample>
+        let detail: UnsafePointer<Sample>
     }
 
-    private static func blendRows(_ rows: Range<Int>, width: Int, globalWeight: Int, buffers: BlendBuffers) {
+    private static func blend<Sample: FixedWidthInteger & UnsignedInteger & Sendable>(
+        mask: [Sample], base: UnsafeMutablePointer<Sample>, detail: UnsafePointer<Sample>,
+        width: Int, height: Int, strength: Double, checkCancellation: () throws -> Void
+    ) throws {
+        let globalWeight = Int((strength * 4096).rounded())
+        let workers = max(1, ProcessInfo.processInfo.activeProcessorCount)
+        try mask.withUnsafeBufferPointer { maskBytes in
+            let buffers = BlendBuffers(mask: maskBytes, base: base, detail: detail)
+            // Keep cancellation on the caller's task, including zero strength.
+            for first in stride(from: 0, to: height, by: 256) {
+                try checkCancellation()
+                guard globalWeight > 0 else { continue }
+                let count = min(height - first, 256)
+                let bands = min(count, workers)
+                DispatchQueue.concurrentPerform(iterations: bands) { band in
+                    let start = first + band * count / bands
+                    let end = first + (band + 1) * count / bands
+                    blendRows(start..<end, width: width, globalWeight: globalWeight, buffers: buffers)
+                }
+            }
+        }
+    }
+
+    private static func blendRows<Sample: FixedWidthInteger & UnsignedInteger & Sendable>(
+        _ rows: Range<Int>, width: Int, globalWeight: Int, buffers: BlendBuffers<Sample>
+    ) {
         let mask = buffers.mask, base = buffers.base, detail = buffers.detail
+        let full = Int(Sample.max)
         for y in rows {
             for x in 0..<width {
                 let pixel = y * width + x, offset = pixel * 4
-                let weight = globalWeight * (255 - Int(mask[pixel])) / 255
+                let weight = mask.isEmpty ? globalWeight : globalWeight * (full - Int(mask[pixel])) / full
                 if weight == 0 { continue }
                 let sourceAlpha = Int(base[offset + 3]), detailAlpha = Int(detail[offset + 3])
-                // Keep original transparency, including when the model altered alpha.
+                // Keep the original alpha and integer rounding at both depths.
                 for channel in 0..<3 {
-                    let adjusted = detailAlpha == 0 ? Int(base[offset + channel]) :
-                        min(sourceAlpha, (Int(detail[offset + channel]) * sourceAlpha + detailAlpha / 2) / detailAlpha)
-                    base[offset + channel] = UInt8((Int(base[offset + channel]) * (4096 - weight) + adjusted * weight + 2048) / 4096)
+                    let original = Int(base[offset + channel])
+                    let adjusted: Int
+                    if detailAlpha == 0 {
+                        adjusted = Sample.bitWidth == 16 && sourceAlpha == 0 ? 0 : original
+                    } else if detailAlpha == sourceAlpha {
+                        adjusted = min(sourceAlpha, Int(detail[offset + channel]))
+                    } else {
+                        adjusted = min(sourceAlpha, (Int(detail[offset + channel]) * sourceAlpha + detailAlpha / 2) / detailAlpha)
+                    }
+                    base[offset + channel] = Sample((original * (4096 - weight) + adjusted * weight + 2048) / 4096)
                 }
             }
         }
