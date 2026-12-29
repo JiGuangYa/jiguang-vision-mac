@@ -1,5 +1,20 @@
 import Foundation
 
+extension PendingProcessingSession {
+    /// A normal per-file failure can leave useful work (for example a failed
+    /// mux). Keep its session until the user retries or explicitly discards it.
+    public func hasPendingVideoProgress() -> Bool {
+        guard !mode.expectsImages else { return false }
+        let remaining = Set(remainingInputs.map(\.standardizedFileURL.path))
+        if publishedVideoRanges.contains(where: { remaining.contains($0.input.standardizedFileURL.path) }) { return true }
+        return workDirectories.contains { root in
+            guard let owner = VideoWorkDirectory.owner(root), owner.session == identifier, !owner.ledger,
+                  remaining.contains(owner.input) else { return false }
+            return ((try? VideoSegmentCheckpointStore.load(from: root))?.completedCount ?? 0) > 0
+        }
+    }
+}
+
 extension MediaProcessor {
     /// Read-only preview. Rebuild the effective per-input recipe and the
     /// picture grid from today's source. Takeover repeats all checks with the
@@ -17,10 +32,11 @@ extension MediaProcessor {
         var summaries: [String] = []
         for input in session.remainingInputs {
             if Task.isCancelled { return nil }
+            if summaries.count >= 3 { break }
             let position = session.nextVideoRange(for: input)
             let prefix = "《\(input.lastPathComponent)》" + (position.map { "\($0.title) · " } ?? "")
             guard let roots = byInput[input.standardizedFileURL.path] else {
-                if let position { summaries.append(prefix + "已发布 \(position.index) 个区间，从当前区间开始") }
+                if let position, position.index > 0 { summaries.append(prefix + "已发布 \(position.index) 个区间，从当前区间开始") }
                 continue
             }
             do {
@@ -69,7 +85,6 @@ extension MediaProcessor {
             } catch {
                 summaries.append(prefix + "暂时无法校验缓存，接管时会重新检查")
             }
-            if summaries.count == 3 { break }
         }
         return summaries.isEmpty ? nil : summaries.joined(separator: "\n")
     }

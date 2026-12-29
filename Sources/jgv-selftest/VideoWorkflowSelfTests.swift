@@ -82,7 +82,7 @@ extension SelfTest {
               "部分发布后重启，不能再移除或改写单项配方", into: &failures)
         let preview = MediaProcessor().suggestedOutputURL(for: input, mode: .videoUpscale, options: options)
         check(preview.lastPathComponent.contains("区间01-00-00至00-02"), "文件名预览包含首个区间", into: &failures)
-        check(cursor.remainingInputs == [input] && cursor.presetLocks == locks && cursor.completedOutputs == [first]
+        check(cursor.hasPendingVideoProgress() && cursor.remainingInputs == [input] && cursor.presetLocks == locks && cursor.completedOutputs == [first]
               && position?.index == 1 && position?.range == ranges[1] && queue.activeInputs == [input],
               "首个成品不能释放来源队列行或单项预设锁", into: &failures)
         check(cursor.pendingHistory.first?.options.videoRanges(for: input) == [ranges[0]]

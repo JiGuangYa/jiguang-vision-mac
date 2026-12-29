@@ -285,12 +285,11 @@ extension AppModel {
                         self.selectedImageResultID = results.first?.id
                     }
                 }
-                if !selectedMode.expectsImages, report.failures.contains(where: {
-                    !queue.session.publishedRanges(for: $0.input).isEmpty
-                }) {
+                if !selectedMode.expectsImages, !report.failures.isEmpty,
+                   await Task.detached(priority: .utility, operation: { queue.session.hasPendingVideoProgress() }).value {
                     // Preserve the cursor even across relaunch after a media
                     // failure. The next retry must skip the committed prefix.
-                    await self.applyInterruptedSessionState(terminalStage: "部分区间未完成",
+                    await self.applyInterruptedSessionState(terminalStage: "视频处理已暂停",
                                                             failureDetail: report.failures.first?.message)
                     self.failedItems = report.failures
                 } else {
