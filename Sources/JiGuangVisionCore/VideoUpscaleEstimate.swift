@@ -236,10 +236,13 @@ public enum VideoUpscaleEstimate {
 /// UI tests pass nil defaults and keep measurements in memory only.
 public final class AIUpscaleCalibrationStore: @unchecked Sendable {
     private static let defaultsKey = "JiGuangVisionMac.aiUpscaleSecondsPerMegapixel.v2"
+    private static let timestampsKey = "JiGuangVisionMac.aiUpscaleSampleDates.v1"
 
     private let defaults: (any SettingsBackend)?
     private let lock = NSLock()
     private var values: [String: Double]
+    private var timestamps: [String: Double]
+    private var benchmark: EngineBenchmarkReport?
 
     public convenience init(defaults: UserDefaults?) {
         self.init(backend: defaults.map(UserDefaultsBackend.init))
@@ -248,12 +251,34 @@ public final class AIUpscaleCalibrationStore: @unchecked Sendable {
     package init(backend: (any SettingsBackend)?) {
         self.defaults = backend
         values = backend?.doubles(forKey: Self.defaultsKey) ?? [:]
+        timestamps = backend?.doubles(forKey: Self.timestampsKey) ?? [:]
+    }
+
+    @discardableResult
+    package func apply(_ report: EngineBenchmarkReport?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard benchmark != report else { return false }
+        benchmark = report
+        return true
+    }
+
+    package var benchmarkReport: EngineBenchmarkReport? {
+        lock.lock()
+        defer { lock.unlock() }
+        return benchmark
+    }
+
+    private func cost(for key: AIUpscaleCostKey) -> Double? {
+        if let benchmark, (timestamps[key.storageKey] ?? 0) < benchmark.measuredAt.timeIntervalSince1970,
+           let speed = benchmark.secondsPerInputMegapixel(for: key) { return speed }
+        return values[key.storageKey].flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
     }
 
     public func secondsPerInputMegapixel(for key: AIUpscaleCostKey) -> Double? {
         lock.lock()
         defer { lock.unlock() }
-        return values[key.storageKey]
+        return cost(for: key)
     }
 
     /// Keeps the latest measurement. Returns true when the stored value
@@ -263,15 +288,18 @@ public final class AIUpscaleCalibrationStore: @unchecked Sendable {
         let value = sample.secondsPerInputMegapixel
         guard value.isFinite, value > 0 else { return false }
         lock.lock()
-        let previous = values[sample.key.storageKey]
+        let previous = cost(for: sample.key)
         guard previous.map({ abs($0 - value) / $0 > 0.01 }) ?? true else {
             lock.unlock()
             return false
         }
         values[sample.key.storageKey] = value
+        timestamps[sample.key.storageKey] = Date().timeIntervalSince1970
         let snapshot = values
+        let dates = timestamps
         lock.unlock()
         defaults?.set(snapshot, forKey: Self.defaultsKey)
+        defaults?.set(dates, forKey: Self.timestampsKey)
         return true
     }
 }

@@ -104,6 +104,27 @@ struct JiGuangVisionCLI {
                 print("\(preset.name)\t\(kind)\t\(preset.mode.rawValue)")
             }
 
+        case "benchmark":
+            if arguments == ["--help"] || arguments == ["-h"] {
+                print("jgv-cli benchmark [--json] [--show]  实测 Core ML、RIFE 与系统补帧并刷新本机校准；--show 仅读取上次报告和样例估时。")
+                return
+            }
+            guard arguments.allSatisfy({ ["--show", "--json"].contains($0) }),
+                  Set(arguments).count == arguments.count else {
+                throw CLIError("benchmark 只接受 --json 和 --show")
+            }
+            let report: EngineBenchmarkReport
+            if arguments.contains("--show") {
+                guard let stored = BenchmarkStore().load() else { throw CLIError("没有可用的本机校准，请先运行 jgv-cli benchmark") }
+                report = stored
+            } else {
+                report = try await EngineBenchmark.run(tools: ToolLocator.discover()) { stage in
+                    FileHandle.standardError.write(Data("正在测速：\(stage)\n".utf8))
+                }
+            }
+            FileHandle.standardOutput.write(try report.displayJSON() + Data([10]))
+            guard report.canSave else { throw CLIError("基准未全部通过，请检查本机引擎。原有校准未被覆盖。") }
+
         case "check":
             let status = ToolLocator.discover()
             print("FFmpeg: \(status.ffmpeg?.path ?? "缺少")")
@@ -702,6 +723,7 @@ struct JiGuangVisionCLI {
         JiGuang Vision 命令行工具
 
           jgv-cli version
+          jgv-cli benchmark [--json] [--show]（实测超分与补帧，输出 JSON 并刷新本机耗时校准。--show 仅读取上次报告和样例估时）
           jgv-cli check
           jgv-cli presets
           jgv-cli models list

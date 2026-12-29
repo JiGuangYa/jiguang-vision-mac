@@ -220,6 +220,49 @@ package actor CoreMLUpscaleRunner {
         return (canvas.withLock { $0.image }, seconds)
     }
 
+    /// One warm-up, then four real tiles in one render. Charge the same
+    /// interior pixels as a large image (two 16-pixel halos per axis).
+    static func benchmark(_ url: URL, scale: Int) async throws -> EngineBenchmarkReport.Measurement {
+        try await shared.measure(url, scale: scale)
+    }
+
+    private func measure(_ url: URL, scale: Int) throws -> EngineBenchmarkReport.Measurement {
+        try Task.checkCancellation()
+        let network = try network(at: url)
+        let width = network.width - 32, height = network.height - 32
+        guard (1...1024).contains(width), (1...1024).contains(height) else {
+            throw ProcessorError.invalidMedia("基准模型分块尺寸无效")
+        }
+        func predict(_ side: Int) throws -> (image: CoreMLUpscaleImage, seconds: Double) {
+            let w = width * side, h = height * side
+            var bytes = Data(count: w * h * 4)
+            bytes.withUnsafeMutableBytes { raw in
+                let pixels = raw.bindMemory(to: UInt8.self)
+                for y in 0..<h {
+                    for x in 0..<w {
+                        let offset = (y * w + x) * 4
+                        pixels[offset] = UInt8(truncatingIfNeeded: x)
+                        pixels[offset + 1] = UInt8(truncatingIfNeeded: y)
+                        pixels[offset + 2] = UInt8(truncatingIfNeeded: x ^ y)
+                        pixels[offset + 3] = 255
+                    }
+                }
+            }
+            let sample = CoreMLUpscaleImage(width: w, height: h, space: CGColorSpaceCreateDeviceRGB(),
+                                            hasAlpha: false, rgba: bytes)
+            return try infer(sample, modelURL: url, expectedScale: scale, useTTA: false,
+                             checkCancellation: { try Task.checkCancellation() }, progress: { _ in })
+        }
+        _ = try predict(1)
+        let result = try predict(2)
+        guard result.image.width == width * 2 * scale, result.image.height == height * 2 * scale,
+              result.image.rgba.withUnsafeBytes({ raw in
+                  stride(from: 0, to: raw.count, by: 4 * 101).contains { raw[$0] != raw[0] }
+              }) else { throw ProcessorError.outputValidationFailed("基准模型未生成有效画面") }
+        return try .init(url.deletingPathExtension().lastPathComponent, width: width, height: height,
+                         count: 4, seconds: result.seconds, frames: false)
+    }
+
     /// A still only needs its input until prediction finishes. Keep decoding
     /// outside the serial model lane and release the source before encoding.
     static func renderPhoto(
