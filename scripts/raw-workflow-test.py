@@ -89,7 +89,7 @@ class Workflow:
     def metadata(self, path):
         return json.loads(self.run("exiftool", "-j", "-n", path))[0]
 
-    def deep(self, path):
+    def deep(self, path, region=None):
         # FFmpeg reads the actual channel samples, independently of ImageIO.
         stream = json.loads(self.run("ffprobe", "-v", "error", "-show_streams", "-of", "json", path))["streams"][0]
         require(stream["pix_fmt"] in {"rgb48be", "rgb48le", "rgba64be", "rgba64le"}, f"{path} 位深错误 {stream['pix_fmt']}")
@@ -97,9 +97,12 @@ class Workflow:
         self.run("ffmpeg", "-nostdin", "-v", "error", "-y", "-i", path, "-frames:v", "1",
                  "-f", "rawvideo", "-pix_fmt", "rgb48le", data)
         pixels = np.fromfile(data, dtype="<u2").reshape((stream["height"], stream["width"], 3))
-        distinct = np.unique(pixels[:, :, 1]).size
-        require(distinct > 512 and (pixels % 257 != 0).mean() > 0.8, f"{path} 疑似 8 位扩展，绿色仅 {distinct} 级")
-        print(f"{path.name} {stream['pix_fmt']} 绿色 {distinct} 级")
+        # A protected TIFF at 100% AI strength has true source precision
+        # inside the protection box and an 8-bit model result outside it.
+        samples = pixels if region is None else pixels[region]
+        distinct = np.unique(samples[:, :, 1]).size
+        require(distinct > 512 and (samples % 257 != 0).mean() > 0.8, f"{path} 疑似 8 位扩展，绿色仅 {distinct} 级")
+        print(f"{path.name} {stream['pix_fmt']} {'保护区' if region else ''}绿色 {distinct} 级")
         return pixels
 
     def capture(self, path, size, *, gps=False, stripped=False, wide=True):
@@ -207,9 +210,20 @@ class Workflow:
         for value in ("0", "0.5"):
             tiff, log = self.image("deep-" + value, source, *fast, "--format", "tiff", "--ai-strength", value)
             self.capture(tiff, (512, 768))
-            self.deep(tiff)
+            pixels = self.deep(tiff)
             check_pixels(tiff, target)
             require(("Core ML · span-photo-x2" in log) == (value != "0"), log)
+            if value == "0":
+                protected, = (root / "protected").glob("*.tif")
+                self.capture(protected, (512, 768))
+                box = np.s_[96:288, 128:384]
+                control = np.s_[480:672, 128:384]
+                mixed = self.deep(protected, box)
+                delta = np.abs(mixed.astype(np.int32) - pixels)
+                inside, outside = delta[box], delta[control]
+                require(inside.max() == 0 and outside.mean() > 100, "相机原件的手动保护框、方向或位深不一致")
+                require((mixed[control] % 257 == 0).all(), "对照区域不是原生 AI 推理结果")
+                print(f"保护区最大通道误差 {inside.max()}，镜像对照区域平均差 {outside.mean():.1f}")
 
         folder = root / "inputs/output"
         folder.mkdir()
@@ -238,6 +252,9 @@ class Workflow:
             require("无法解码相机 RAW" in log and "16 位 TIFF" in log and not list(output.glob("*")), log)
         print(f"遇到 {len(list(bad.iterdir()))} 个损坏、截断或伪装文件均拒绝")
         self.cancel()
+        large, log = self.image("large", root / "cancel.DNG", *fast, "--format", "jpeg")
+        require("Core ML · span-photo-x2" in log, log)
+        self.capture(large, (4096, 6144))
         require(snapshot(root) == before and not list(root.rglob(".jgv-*")), "写入了原件、旁车或遗留临时文件")
 
 

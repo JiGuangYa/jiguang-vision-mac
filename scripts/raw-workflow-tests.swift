@@ -60,6 +60,13 @@ struct CameraRAWWorkflow {
             try ImageQualityAuditor.writeOrientationNormalizedPNG(from: level, to: root.appendingPathComponent("level.png"))
             try save(PhotoFidelityProcessor.orientedImage(at: input), to: root.appendingPathComponent("fidelity.png"))
             try await checkQueue(in: root, first: input)
+            // An asymmetric box in the oriented image. The independent reader
+            // compares its interior to the all-interpolation TIFF pixel by pixel.
+            let selection = ImageProtectionSelection(input: input, sourceSHA256: try PhotoFidelityProcessor.sourceSHA256(input),
+                rectangles: [ImageProtectionRectangle(x: 0.25, y: 0.125, width: 0.5, height: 0.25)])
+            let protected = ProcessingOptions(imageOutputFormat: .tiff, model: .photoFast,
+                outputDirectory: root.appendingPathComponent("protected"), imageProtectionSelections: [selection])
+            _ = try await MediaProcessor().process(inputs: [input], mode: .imageUpscale, options: protected) { _ in }
             print("工作区、原图对比、保真原片、队列锁、重试及历史复用通过")
         } catch {
             FileHandle.standardError.write(Data("RAW 验收失败：\(error.localizedDescription)\n".utf8))
