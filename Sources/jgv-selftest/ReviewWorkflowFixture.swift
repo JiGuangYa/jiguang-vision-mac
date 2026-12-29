@@ -213,6 +213,30 @@ extension SelfTest {
             print("保真融合 \(width)×\(height) \(bits) 位 三轮峰值字节 \(peaks) 上限 \(budget)")
             try verifyReview(peaks[0] > 0 && peaks[2] < budget && peaks[2] - peaks[0] < 80 * 1024 * 1024,
                              "大图峰值超预算或每轮增长")
+            try autoreleasepool {
+                guard let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                    space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+                    let image = canvas.makeImage() else { throw ProcessorError.invalidMedia("无法创建取消对照图") }
+                for _ in 0..<2 {
+                    var checks = 0
+                    func interrupt() throws {
+                        checks += 1
+                        // Cancel after mapping, the baseline draw and at least one band.
+                        if checks == 4 { throw CancellationError() }
+                    }
+                    do {
+                        _ = try bits == 16
+                            ? PhotoFidelityProcessor.compose16Bit(source: image, ai: image, strength: 0.5,
+                                                                  rectangles: [], checkCancellation: interrupt)
+                            : PhotoFidelityProcessor.compose(source: image, ai: image, strength: 0.5,
+                                                             rectangles: [], checkCancellation: interrupt)
+                        throw ProcessorError.invalidMedia("分带处理中取消却返回了结果")
+                    } catch is CancellationError { try verifyReview(checks == 4, "取消发生在映射分配之前") }
+                }
+            }
+            let afterCancellation = try resident()
+            print("分带中途取消两轮后常驻字节 \(afterCancellation)")
+            try verifyReview(afterCancellation < idle + 80 * 1024 * 1024, "中途取消未释放映射")
         }
     }
 }

@@ -59,6 +59,12 @@ extension SelfTest {
             let face = PhotoFidelityProcessor.faceProtectionRect(CGRect(x: 0, y: 0.8, width: 0.4, height: 0.2))
             check(face?.isValid == true && face?.x == 0 && face?.y == 0 && (face?.width ?? 0) < 0.45,
                   "Vision 人脸框从左下原点映射到左上并裁去越界余量", into: &failures)
+            let corner = PhotoFidelityProcessor.faceProtectionRect(CGRect(x: 0.8, y: 0, width: 0.2, height: 0.25))
+            let invalid = ImageProtectionRectangle(x: 1.0000001, y: 0, width: 0.0000001, height: 1)
+            check(corner?.isValid == true && abs((corner?.x ?? 0) - 0.78) < 0.00001
+                  && abs((corner?.y ?? 0) - 0.715) < 0.00001 && !invalid.isValid
+                  && PhotoFidelityProcessor.faceProtectionRect(CGRect(x: CGFloat.nan, y: 0, width: 1, height: 1)) == nil,
+                  "右下人脸余量在图内截断，拒绝无穷大及画布外起点", into: &failures)
             do {
                 _ = try PhotoFidelityProcessor.detectFaces(in: source, checkCancellation: { throw CancellationError() })
                 check(false, "已取消的人脸检测不得继续", into: &failures)
@@ -66,6 +72,10 @@ extension SelfTest {
             var draft = ImageProtectionHistory(regions: [box])
             let second = ImageProtectionRectangle(x: 0.2, y: 0.4, width: 0.5, height: 0.5)
             draft.put(second)
+            draft.select(at: CGPoint(x: 0.9, y: 0.9))
+            draft.deleteSelected()
+            check(draft.selected == nil && draft.regions == [box, second],
+                  "点击空白后取消选择，删除键不误删上次的区域", into: &failures)
             draft.select(at: CGPoint(x: 0.1, y: 0.1))
             draft.deleteSelected()
             check(draft.regions == [second], "点选后只移除选中保护框", into: &failures)
@@ -77,6 +87,11 @@ extension SelfTest {
             check(draft.regions == [second] && draft.radius == 4 && draft.canRedo, "重做删除，撤销半径调整", into: &failures)
             draft.clear()
             check(draft.regions.isEmpty && !draft.canRedo, "新操作舍弃过期的重做记录", into: &failures)
+            var sanitized = ImageProtectionHistory(regions: [box, invalid, box], radius: Int.max)
+            sanitized.deleteSelected()
+            sanitized.undo()
+            check(sanitized.radius == 4 && sanitized.regions == [box] && sanitized.selected == box.id,
+                  "异常草稿不生成重复或越界保护框", into: &failures)
             // Include a short final strip. Each AI row carries its own
             // value so a flipped or re-used conversion buffer cannot pass.
             let bandWidth = 17, bandHeight = 531
@@ -97,6 +112,10 @@ extension SelfTest {
             let band16Result = try PhotoFidelityProcessor.compose16Bit(source: source, ai: bands, strength: 1, rectangles: [])
             check(pixels(bandResult) == raw && pixels(band16Result) == raw,
                   "分带复用保持全图逐行像素、垂直方向、奇数宽和末段不足整带的 8/16 位值", into: &failures)
+            let feather64 = pixels(try PhotoFidelityProcessor.compose(source: source, ai: ai, strength: 1,
+                rectangles: [box, box], featherRadius: 64))
+            check(feather64[2] == 0 && feather64[edge] > 0 && feather64[edge] < feather64[edge + 96],
+                  "最大羽化半径支持重叠和画布外截断", into: &failures)
             let transparent = try fixture(128)
             let mixed16 = try PhotoFidelityProcessor.compose16Bit(
                 source: transparent, ai: ai, strength: 0.25, rectangles: [box]

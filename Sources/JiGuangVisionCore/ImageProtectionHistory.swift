@@ -13,7 +13,10 @@ public struct ImageProtectionHistory: Sendable {
     private var future: [Draft] = []
 
     public init(regions: [ImageProtectionRectangle] = [], radius: Int = 4) {
-        current = Draft(regions: regions, selected: regions.first?.id, radius: radius)
+        var ids = Set<UUID>()
+        let valid = Array(regions.lazy.filter { $0.isValid && ids.insert($0.id).inserted }.prefix(32))
+        current = Draft(regions: valid, selected: valid.first?.id,
+                        radius: PhotoFidelityProcessor.featherRange.contains(radius) ? radius : 4)
     }
 
     public var regions: [ImageProtectionRectangle] { current.regions }
@@ -21,7 +24,7 @@ public struct ImageProtectionHistory: Sendable {
     public var selected: UUID? {
         get { current.selected }
         set {
-            if current.regions.contains(where: { $0.id == newValue }) { current.selected = newValue }
+            if newValue == nil || current.regions.contains(where: { $0.id == newValue }) { current.selected = newValue }
         }
     }
     public var canUndo: Bool { !past.isEmpty }

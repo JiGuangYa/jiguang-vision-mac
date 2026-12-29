@@ -1,6 +1,17 @@
 import CoreGraphics
 import Foundation
 
+/// The Vision monitor runs on a dispatch queue. It cannot see the Swift
+/// task's cancellation bit there, including when a CLI operation is stopped.
+private final class FidelityCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    func cancel() { lock.withLock { cancelled = true } }
+    func check() throws {
+        if lock.withLock({ cancelled }) { throw CancellationError() }
+    }
+}
+
 extension MediaProcessor {
     func frozenFidelitySource(_ input: URL, in directory: URL, options: ProcessingOptions) throws -> URL {
         guard options.requiresPhotoFidelityProcessing(for: input) else { return input }
@@ -27,16 +38,23 @@ extension MediaProcessor {
                                 detail: "融合原图插值，在本机检测已启用的保护区域。", input: selectionInput))
         let fused = stagedOutput.deletingLastPathComponent().appendingPathComponent("fidelity-\(UUID().uuidString).png")
         defer { try? FileManager.default.removeItem(at: fused) }
+        let cancellation = FidelityCancellation()
         let work = Task.detached(priority: .userInitiated) {
             try autoreleasepool {
                 try PhotoFidelityProcessor.process(input: input, selectionInput: selectionInput,
                     aiOutput: stagedOutput, output: fused, options: options, colorSpace: colorSpace,
-                    checkCancellation: { try self.checkCancellation() })
+                    checkCancellation: {
+                        try cancellation.check()
+                        try self.checkCancellation()
+                    })
             }
         }
         let report = try await withTaskCancellationHandler {
             try await work.value
-        } onCancel: { work.cancel() }
+        } onCancel: {
+            cancellation.cancel()
+            work.cancel()
+        }
         try checkCancellation()
         // Both files are unpublished, owned by this exact processing work root.
         _ = try FileManager.default.replaceItemAt(stagedOutput, withItemAt: fused)

@@ -30,7 +30,7 @@ public struct ImageProtectionRectangle: Codable, Equatable, Sendable, Identifiab
     }
 
     public var isValid: Bool {
-        [x, y, width, height].allSatisfy(\.isFinite) && x >= 0 && y >= 0 &&
+        [x, y, width, height].allSatisfy(\.isFinite) && x >= 0 && x < 1 && y >= 0 && y < 1 &&
             width > 0 && height > 0 && x + width <= 1.000001 && y + height <= 1.000001
     }
 }
@@ -123,15 +123,12 @@ public enum PhotoFidelityProcessor {
         request.recognitionLanguages = ["ja-JP", "en-US", "zh-Hans", "zh-Hant", "ko-KR"].filter { supported.contains($0) }
         // Only geometry is used. Recognized strings are neither rendered nor saved.
         try performVision(request, image: image, checkCancellation: checkCancellation)
-        return (request.results ?? []).prefix(256).map { observation in
+        return (request.results ?? []).prefix(256).compactMap { observation in
             let box = observation.boundingBox
             let paddingX = max(3 / Double(image.width), box.height * 0.12)
             let paddingY = max(3 / Double(image.height), box.height * 0.20)
-            let x = max(0, box.minX - paddingX), y = max(0, 1 - box.maxY - paddingY)
-            return ImageProtectionRectangle(x: x, y: y,
-                width: min(1 - x, box.width + paddingX * 2),
-                height: min(1 - y, box.height + paddingY * 2))
-        }.filter(\.isValid)
+            return protectionRect(box, paddingX: paddingX, paddingY: paddingY)
+        }
     }
 
     public static func detectFaces(
@@ -147,9 +144,16 @@ public enum PhotoFidelityProcessor {
     }
 
     package static func faceProtectionRect(_ boundingBox: CGRect) -> ImageProtectionRectangle? {
+        protectionRect(boundingBox, paddingX: boundingBox.width * 0.1, paddingY: boundingBox.height * 0.14)
+    }
+
+    private static func protectionRect(_ boundingBox: CGRect, paddingX: CGFloat, paddingY: CGFloat) -> ImageProtectionRectangle? {
         // Vision uses an upright image and a lower-left origin. Leave a small
         // margin for the jaw/forehead, clipping each edge independently.
-        let padded = boundingBox.insetBy(dx: -boundingBox.width * 0.1, dy: -boundingBox.height * 0.14)
+        guard boundingBox.origin.x.isFinite, boundingBox.origin.y.isFinite,
+              boundingBox.size.width.isFinite, boundingBox.size.height.isFinite,
+              boundingBox.size.width > 0, boundingBox.size.height > 0 else { return nil }
+        let padded = boundingBox.insetBy(dx: -paddingX, dy: -paddingY)
             .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
         guard !padded.isNull, !padded.isEmpty else { return nil }
         let region = ImageProtectionRectangle(x: padded.minX, y: max(0, 1 - padded.maxY),
@@ -422,11 +426,15 @@ public enum PhotoFidelityProcessor {
         first: Int, boxes: [PixelBox], radius: Int
     ) {
         let base = buffers.base, detail = buffers.detail
+        // At most 65 distances, including the fully unprotected sentinel.
+        // Keep the established integer rounding at both component depths.
         let full = Int(Sample.max)
-        var mask = [Int](repeating: 0, count: boxes.isEmpty ? 0 : width)
+        let outside = UInt8(radius + 1)
+        let weights = boxes.isEmpty ? [] : (0...Int(outside)).map { globalWeight * (full * $0 / Int(outside)) / full }
+        var mask = [UInt8](repeating: outside, count: boxes.isEmpty ? 0 : width)
         for y in rows {
             if !mask.isEmpty {
-                mask.withUnsafeMutableBufferPointer { $0.update(repeating: 0) }
+                mask.withUnsafeMutableBufferPointer { $0.update(repeating: outside) }
                 for box in boxes {
                     let dy = max(0, max(box.y0 - first - y, first + y - box.y1 + 1))
                     guard dy <= radius else { continue }
@@ -434,13 +442,13 @@ public enum PhotoFidelityProcessor {
                     // protection when two outside feather bands overlap.
                     for x in max(0, box.x0 - radius)..<min(width, box.x1 + radius) {
                         let d = max(dy, max(box.x0 - x, x - box.x1 + 1))
-                        mask[x] = max(mask[x], full - full * d / (radius + 1))
+                        mask[x] = min(mask[x], UInt8(d))
                     }
                 }
             }
             for x in 0..<width {
                 let pixel = y * width + x, offset = pixel * 4
-                let weight = mask.isEmpty ? globalWeight : globalWeight * (full - mask[x]) / full
+                let weight = mask.isEmpty ? globalWeight : weights[Int(mask[x])]
                 if weight == 0 { continue }
                 let sourceAlpha = Int(base[offset + 3]), detailAlpha = Int(detail[offset + 3])
                 // Keep the original alpha and integer rounding at both depths.

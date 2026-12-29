@@ -150,6 +150,7 @@ struct ImageProtectionEditor: View {
                     .accessibilityIdentifier("protection.add")
                 if !regions.isEmpty {
                     Picker("当前区域", selection: $history.selected) {
+                        Text("未选择").tag(UUID?.none)
                         ForEach(Array(regions.enumerated()), id: \.element.id) { index, box in
                             Text("区域 \(index + 1)").tag(Optional(box.id))
                         }
@@ -164,26 +165,27 @@ struct ImageProtectionEditor: View {
                      ? "预估文字 \(loaded?.automatic.count ?? 0) · 人脸 \(loaded?.faces.count ?? 0)" : "自动检测未开启")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if let index = regions.firstIndex(where: { $0.id == selected }) {
+            if let box = regions.first(where: { $0.id == selected }) {
                 HStack(spacing: 16) {
-                    adjustment("左", field: \.x, index: index)
-                    adjustment("上", field: \.y, index: index)
-                    adjustment("宽", field: \.width, index: index)
-                    adjustment("高", field: \.height, index: index)
-                }
+                    adjustment("左", field: \.x, box: box)
+                    adjustment("上", field: \.y, box: box)
+                    adjustment("宽", field: \.width, box: box)
+                    adjustment("高", field: \.height, box: box)
+                }.id(box.id)
             }
         }.disabled(saving)
     }
 
-    private func adjustment(_ label: String, field: WritableKeyPath<ImageProtectionRectangle, Double>, index: Int) -> some View {
-        Stepper(value: Binding(get: { regions.indices.contains(index) ? regions[index][keyPath: field] * 100 : 0 }, set: { value in
-            guard regions.indices.contains(index) else { return }
-            var box = regions[index]
+    private func adjustment(_ label: String, field: WritableKeyPath<ImageProtectionRectangle, Double>, box target: ImageProtectionRectangle) -> some View {
+        Stepper(value: Binding(get: {
+            (regions.first(where: { $0.id == target.id }) ?? target)[keyPath: field] * 100
+        }, set: { value in
+            guard !saving, selected == target.id, var box = regions.first(where: { $0.id == target.id }) else { return }
             box[keyPath: field] = min(1, max(field == \.width || field == \.height ? 0.01 : 0, value / 100))
             box.x = min(box.x, 1 - box.width); box.y = min(box.y, 1 - box.height)
             history.put(box)
         }), in: (field == \.width || field == \.height ? 1 : 0)...100, step: 1) {
-            Text("\(label) \(Int((regions[index][keyPath: field] * 100).rounded()))%")
+            Text("\(label) \(Int((target[keyPath: field] * 100).rounded()))%")
                 .monospacedDigit().font(.caption)
         }.accessibilityLabel("保护区域\(label)百分比")
          .accessibilityIdentifier("protection.adjust.\(label)")
@@ -207,6 +209,9 @@ struct ImageProtectionEditor: View {
                 loaded = payload
                 if let existing, existing.sourceSHA256 == payload.hash {
                     history = ImageProtectionHistory(regions: existing.rectangles, radius: featherRadius)
+                    if history.regions != existing.rectangles {
+                        notice = "旧记录含无效或重复区域，请检查保留的保护框后再保存。"
+                    }
                 } else {
                     history = ImageProtectionHistory(radius: featherRadius)
                     if existing != nil { notice = "源文件已变化，旧保护框未载入。请重新框选。" }
