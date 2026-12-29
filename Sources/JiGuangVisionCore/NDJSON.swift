@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// The regular command parser still owns validation. Only remove --json in
@@ -5,6 +6,25 @@ import Foundation
 package struct NDJSONArguments {
     package let arguments: [String]
     package let enabled: Bool
+    package let keepsSegments: Bool
+
+    // Keep the preliminary --preset / --model lookups on the same option
+    // boundaries as the parser, including values which look like switches.
+    private static let switches: Set<String> = [
+        "--protect-text", "--tta", "--preserve-folders", "--preserve-dates", "--resume",
+        "--deblock", "--deband", "--dedupe", "--strip-metadata", "--keep-location",
+        "--no-subtitles", "--replace", "--show"
+    ]
+    private static let literalValues: Set<String> = ["--output", "--name-template", "--preset"]
+
+    package static func optionIndex(_ flag: String, in options: [String]) -> Int? {
+        var index = 0
+        while index < options.count {
+            if options[index] == flag { return index }
+            index += switches.contains(options[index]) ? 1 : 2
+        }
+        return nil
+    }
 
     package init(_ tokens: [String]) {
         var rest = tokens[...]
@@ -16,6 +36,7 @@ package struct NDJSONArguments {
         guard let command = rest.popFirst() else {
             arguments = []
             enabled = json
+            keepsSegments = false
             return
         }
         var parsed = [command]
@@ -26,30 +47,41 @@ package struct NDJSONArguments {
         case "audit-image", "audit-video": 2
         default: 0
         }
-        let acceptsPaths = ["recommend", "models"].contains(command)
-        // New value-taking options work automatically. Register switches here.
-        let switches: Set<String> = [
-            "--protect-text", "--tta", "--preserve-folders", "--preserve-dates", "--resume",
-            "--deblock", "--deband", "--dedupe", "--strip-metadata", "--keep-location",
-            "--no-subtitles", "--replace", "--show"
-        ]
+        var resume = false
         while let token = rest.popFirst() {
-            let isPath = inBatchPaths || positional > 0 || acceptsPaths
-            if token == "--json", !(isPath && FileManager.default.fileExists(atPath: token)) {
-                json = true
-                continue
+            let modelPath = command == "models" && parsed.dropFirst().first == "import"
+            if token == "--json" {
+                // A literal batch input may itself be a directory named
+                // "--json". Never let that directory disable models list,
+                // models remove or an option following the delimiter.
+                let pathPosition = inBatchPaths || modelPath || command == "recommend" ||
+                    (positional > 0 && (rest.first?.hasPrefix("--") ?? true))
+                let literalName = command == "models" && parsed == ["models", "remove"]
+                    && json && rest.isEmpty
+                if !literalName && !(pathPosition && FileManager.default.fileExists(atPath: token)) {
+                    json = true
+                    continue
+                }
             }
             parsed.append(token)
             if inBatchPaths {
                 if token == "--" { inBatchPaths = false }
             } else if positional > 0 {
                 positional -= 1
-            } else if !acceptsPaths, token.hasPrefix("--"), !switches.contains(token), let value = rest.popFirst() {
-                parsed.append(value)
+            } else if command != "models", command != "recommend", token.hasPrefix("--") {
+                if token == "--resume" { resume = true }
+                // --json cannot be a number or an enum value. In particular
+                // a trailing flag on an incomplete command must select NDJSON
+                // for the parser's missing-value error.
+                if !Self.switches.contains(token), let value = rest.first,
+                   value != "--json" || Self.literalValues.contains(token) {
+                    parsed.append(rest.removeFirst())
+                }
             }
         }
         arguments = parsed
         enabled = json
+        keepsSegments = resume && ["video-upscale", "interpolate", "enhance"].contains(command)
     }
 }
 
@@ -93,10 +125,31 @@ package final class NDJSONStream: @unchecked Sendable {
     private var succeeded = 0
     private var failed = 0
     private var ended = false
+    private var broken = false
+    private var onWriteFailure: (@Sendable () -> Void)?
 
     package init(command: String, destination: FileHandle = .standardOutput) {
         self.command = command
         self.destination = destination
+        // A reader may stop at any event, including while a queue owns
+        // staging files. Limit SIGPIPE suppression to this descriptor.
+        _ = fcntl(destination.fileDescriptor, F_SETNOSIGPIPE, 1)
+    }
+
+    package var writeFailed: Bool { lock.withLock { broken } }
+
+    package func cancelOnWriteFailure(_ cancel: @escaping @Sendable () -> Void) {
+        let alreadyBroken = lock.withLock {
+            if !ended { onWriteFailure = cancel }
+            return broken
+        }
+        if alreadyBroken { cancel() }
+    }
+
+    package func cancelling() {
+        lock.withLock {
+            write(Event(event: "cancelling", input: singleInput, fraction: fraction, message: "正在取消并清理临时文件…"))
+        }
     }
 
     package func beginProcessing(_ inputs: [URL]) {
@@ -109,6 +162,7 @@ package final class NDJSONStream: @unchecked Sendable {
 
     package func progress(_ update: ProgressUpdate) {
         lock.withLock {
+            guard !ended else { return }
             let input = update.input?.path ?? singleInput
             fraction = max(fraction, update.fraction)
             switch update.kind {
@@ -162,6 +216,7 @@ package final class NDJSONStream: @unchecked Sendable {
             }
             write(summary)
             ended = true
+            onWriteFailure = nil
         }
     }
 
@@ -181,9 +236,12 @@ package final class NDJSONStream: @unchecked Sendable {
             bytes.append(0x0a)
             try destination.write(contentsOf: bytes)
         } catch {
-            // A broken output stream cannot carry diagnostics or a partial
-            // human-readable line. Don't interrupt the media commit boundary.
+            // Cancellation handlers may themselves emit progress. Never
+            // invoke them under this lock or unwind a commit callback.
+            broken = true
             ended = true
+            if let cancel = onWriteFailure { DispatchQueue.global().async(execute: cancel) }
+            onWriteFailure = nil
         }
     }
 }

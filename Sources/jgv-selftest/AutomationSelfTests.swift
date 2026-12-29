@@ -27,6 +27,19 @@ extension SelfTest {
         let raw = ["image", "--原图.png", "--output", "--json"]
         check(!NDJSONArguments(raw).enabled && NDJSONArguments(["--json"] + raw).arguments == raw,
               "以双短横开头的源文件和输出目录保持原样", into: &failures)
+        let incomplete = ["image", "源.png", "--scale"]
+        let unknown = ["batch-image", "--素材.png", "--", "--unknown"]
+        for tokens in [incomplete, unknown, ["audit-video", "原片", "成品", "--expected-fps"]] {
+            let parsed = NDJSONArguments(tokens + ["--json"])
+            check(parsed.enabled && parsed.arguments == tokens, "缺少值或未知选项时末尾机器输出标记仍生效", into: &failures)
+        }
+        let options = ["--name-template", "--preset", "--tta", "--output", "--model", "--preset", "照片 2× 极速"]
+        check(NDJSONArguments.optionIndex("--preset", in: options) == 5 &&
+              NDJSONArguments.optionIndex("--model", in: options) == nil,
+              "预解析预设与模型不会误取输出路径或模板", into: &failures)
+        let video = ["video-upscale", "--resume", "--name-template", "--resume"]
+        check(!NDJSONArguments(video).keepsSegments && NDJSONArguments(video + ["--resume"]).keepsSegments,
+              "取消提示只依据真实续跑开关", into: &failures)
 
         let log = root.appendingPathComponent("events.ndjson")
         try Data().write(to: log)
@@ -53,6 +66,33 @@ extension SelfTest {
         check(rows.last?["exitCode"] as? Int == 2 && rows.last?["attempted"] as? Int == 2
               && rows.last?["succeeded"] as? Int == 1 && rows.last?["failed"] as? Int == 1,
               "机器输出独立统计重复路径与部分失败", into: &failures)
+
+        let pipe = Pipe()
+        let broken = NDJSONStream(command: "image", destination: pipe.fileHandleForWriting)
+        try pipe.fileHandleForReading.close()
+        broken.beginProcessing([special])
+        try pipe.fileHandleForWriting.close()
+        check(broken.writeFailed, "读取端关闭时捕获管道错误，保留处理器清理机会", into: &failures)
+
+        let concurrent = root.appendingPathComponent("concurrent.ndjson")
+        try Data().write(to: concurrent)
+        let file = try FileHandle(forWritingTo: concurrent)
+        let parallel = NDJSONStream(command: "batch-image", destination: file)
+        parallel.beginProcessing(Array(repeating: special, count: 96))
+        DispatchQueue.concurrentPerform(iterations: 96) { index in
+            parallel.progress(.init(fraction: Double(index) / 95, stage: "并发结果", detail: "\(index)",
+                                    kind: index.isMultiple(of: 3) ? .failedFile : .completedFile, input: special))
+        }
+        parallel.finish(exitCode: 2, code: "batch_failed", message: "部分失败")
+        try file.close()
+        let events = try Data(contentsOf: concurrent).split(separator: 10).compactMap {
+            try JSONSerialization.jsonObject(with: Data($0)) as? [String: Any]
+        }
+        check(events.count == 99 && events.last?["attempted"] as? Int == 96 &&
+              events.last?["succeeded"] as? Int == 64 && events.last?["failed"] as? Int == 32 &&
+              events.filter { $0["status"] as? String == "failed" }.count == 32 &&
+              events.enumerated().allSatisfy { $0.element["sequence"] as? Int == $0.offset + 1 },
+              "并发成功与失败逐项发出，计数与终态一致", into: &failures)
     }
 
     private static func testWatchFolder(root: URL, into failures: inout [String]) throws {

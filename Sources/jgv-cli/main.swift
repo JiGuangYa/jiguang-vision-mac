@@ -10,9 +10,12 @@ struct JiGuangVisionCLI {
         let json = parsed.enabled ? NDJSONStream(command: parsed.arguments.first ?? "help") : nil
         let work = Task { try await run(parsed.arguments, json: json) }
         let interruption = CLIInterruption(cancelling: work, json: json)
+        json?.cancelOnWriteFailure { work.cancel() }
+        defer { withExtendedLifetime(interruption) {} }
         do {
             try await work.value
             json?.finish()
+            if json?.writeFailed == true { exit(1) }
         } catch where interruption.wasRequested && !(error is GenerativeModelInstallError) {
             // Cancellation stops the external tool; the pipeline's own cleanup
             // removes its staging directories while the error unwinds. A tool
@@ -21,8 +24,7 @@ struct JiGuangVisionCLI {
             // installer ignores cancellation once its commit has begun; its
             // own errors then describe the real model state (for example a
             // rollback that did not finish) and are printed as they are.
-            let keepsSegments = ProcessInfo.processInfo.arguments.contains("--resume")
-            let message = keepsSegments
+            let message = parsed.keepsSegments
                 ? "已取消：外部工具已停止，已完成的视频分段已保留，下次带 --resume 可接着做。\n"
                 : "已取消：外部工具已停止，未完成的临时文件已清理。\n"
             if let json { json.finish(exitCode: 130, code: "cancelled", message: String(message.dropLast())) }
@@ -46,6 +48,16 @@ struct JiGuangVisionCLI {
             return
         }
         arguments.removeFirst()
+
+        if json != nil {
+            switch command {
+            case "check", "version", "--version", "-V", "presets", "help", "--help", "-h":
+                guard arguments.isEmpty else { throw CLIError("\(command) 不接受其他参数") }
+            case "probe":
+                guard arguments.count == 1 else { throw CLIError("probe 需要一个输入文件") }
+            default: break
+            }
+        }
 
         switch command {
         case "version", "--version", "-V":
@@ -195,6 +207,7 @@ struct JiGuangVisionCLI {
             ) else {
                 throw CLIError("无法分析输入素材")
             }
+            try Task.checkCancellation()
             if let json {
                 return json.result([
                     "family": recommendation.family.rawValue, "confidence": recommendation.confidence,
@@ -408,6 +421,7 @@ struct JiGuangVisionCLI {
             if !roots.isEmpty { batchOptions.outputNaming.folderRoots = roots }
             guard !inputs.isEmpty else { throw CLIError("batch-image 没有找到支持的图片") }
             json?.beginProcessing(inputs)
+            if json?.writeFailed == true { throw CancellationError() }
             let report = try await MediaProcessor().processBatch(
                 inputs: inputs,
                 mode: .imageUpscale,
@@ -446,6 +460,7 @@ struct JiGuangVisionCLI {
             }
             let options = try parseOptions(arguments, mode: mode, input: URL(fileURLWithPath: path))
             json?.beginProcessing([URL(fileURLWithPath: path)])
+            if json?.writeFailed == true { throw CancellationError() }
             let outputs = try await MediaProcessor().process(
                 inputs: [URL(fileURLWithPath: path)],
                 mode: mode,
@@ -481,7 +496,7 @@ struct JiGuangVisionCLI {
     private static func parseOptions(_ arguments: [String], mode: TaskMode, input: URL?) throws -> ProcessingOptions {
         var optionArguments = arguments
         var options = ProcessingOptions()
-        if let presetIndex = optionArguments.firstIndex(of: "--preset") {
+        if let presetIndex = NDJSONArguments.optionIndex("--preset", in: optionArguments) {
             guard presetIndex + 1 < optionArguments.count else { throw CLIError("--preset 缺少名称或文件") }
             let reference = optionArguments[presetIndex + 1]
             let preset: ProcessingPreset
@@ -492,7 +507,7 @@ struct JiGuangVisionCLI {
             optionArguments.removeSubrange(presetIndex...presetIndex + 1)
         }
         // Resolve custom model before --scale so 1× remains order-independent.
-        if let modelIndex = optionArguments.firstIndex(of: "--model"), modelIndex + 1 < optionArguments.count {
+        if let modelIndex = NDJSONArguments.optionIndex("--model", in: optionArguments), modelIndex + 1 < optionArguments.count {
             let modelValue = optionArguments[modelIndex + 1]
             if modelValue.hasPrefix("custom:") {
                 let name = String(modelValue.dropFirst("custom:".count))
@@ -795,6 +810,8 @@ struct JiGuangVisionCLI {
           处理事件包括 start、progress、result（input、output 或失败信息）和 summary。
           警告、错误和取消也写入标准输出。退出码：成功 0，失败 1，部分失败 2，取消 130。
           示例：jgv-cli batch-image 照片 -- --json --scale 2
+          如果输入名为 --json，请写作 ./--json，或将输出标记放在命令前。
+          --output、--name-template、--preset 后的 --json 会保留为参数值。
 
           jgv-cli version
           jgv-cli check
@@ -899,7 +916,9 @@ private final class CLIInterruption: @unchecked Sendable {
             source.setEventHandler { [weak self] in
                 guard let self else { return }
                 if self.markRequested() {
-                    if json == nil {
+                    if let json {
+                        json.cancelling()
+                    } else {
                         FileHandle.standardError.write(Data("\n正在取消并清理临时文件…（再按一次 Ctrl-C 立即退出）\n".utf8))
                     }
                     work.cancel()

@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import plistlib
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -87,7 +88,7 @@ def invalid_number(value):
     raise ValueError("JSON 不是有限数值 " + value)
 
 
-def stream(cli, args, root, env, name, expected=0, counts=None, cancel=False):
+def stream(cli, args, root, env, name, expected=0, counts=None, cancel=None):
     """Tail the actual stdout file while the process runs. Never deadlock on pipes."""
     path = root / (name + ".ndjson")
     stderr = root / (name + ".stderr")
@@ -115,7 +116,7 @@ def stream(cli, args, root, env, name, expected=0, counts=None, cancel=False):
                             and row["command"] == command, f"{name} 序列或版本错误 {row}")
                     event = row["event"]
                     require(event in {"start", "progress", "log", "working_directory", "result", "warning",
-                                      "error", "cancelled", "summary"}, f"{name} 未知事件 {event}")
+                                      "error", "cancelling", "cancelled", "summary"}, f"{name} 未知事件 {event}")
                     if "fraction" in row:
                         require(type(row["fraction"]) in (float, int) and last <= row["fraction"] <= 1,
                                 f"{name} 无效进度 {row}")
@@ -123,10 +124,12 @@ def stream(cli, args, root, env, name, expected=0, counts=None, cancel=False):
                     if event == "progress":
                         require("fraction" in row and row["stage"] and isinstance(row["detail"], str),
                                 f"{name} 缺少进度字段")
-                        if cancel and not signalled:
+                        if cancel and not signalled and row["fraction"] >= 0.02:
                             require(proc.poll() is None, "进度只在进程退出后可读")
-                            proc.send_signal(signal.SIGINT)
+                            proc.send_signal(cancel)
                             signalled = True
+                    if event == "cancelling":
+                        require(signalled and row["message"] and "fraction" in row, "取消事件缺少实时进度")
                     if event in ("error", "cancelled"):
                         require(row["code"] and row["message"] and row["exitCode"] == expected,
                                 f"{name} 错误缺少结构信息")
@@ -147,13 +150,17 @@ def stream(cli, args, root, env, name, expected=0, counts=None, cancel=False):
     errors = stderr.read_text(errors="replace")
     require(proc.returncode == expected and rows and not pending, f"{name} 退出码 {proc.returncode}，"
             f"预期 {expected}，末行 {pending}，{rows[-3:]}，{errors[-1000:]}")
-    require(not any(word in errors for word in ("错误：", "警告：", "正在取消")), f"{name} 夹杂人类提示 {errors}")
+    require(not errors, f"{name} 标准错误不为空 {errors[:1200]}")
     events = [r["event"] for r in rows]
     summary = rows[-1]
     require(events.count("summary") == 1 and events[-1] == "summary" and summary["exitCode"] == expected,
             f"{name} 终态不唯一或退出码错误")
-    require(events.count("error") == int(expected in (1, 2)) and events.count("cancelled") == int(cancel)
-            and signalled == cancel, f"{name} 错误或取消计数错误")
+    require(events.count("error") == int(expected in (1, 2)) and events.count("cancelled") == int(bool(cancel))
+            and events.count("cancelling") == int(bool(cancel)) and signalled == bool(cancel),
+            f"{name} 错误或取消计数错误")
+    if cancel:
+        require(events.index("cancelling") < events.index("cancelled") and "working_directory" in events,
+                "未在实际处理阶段中断或缺少取消过程事件")
     results = [r for r in rows if r["event"] == "result"]
     if counts:
         total, good, bad = counts
@@ -167,6 +174,35 @@ def stream(cli, args, root, env, name, expected=0, counts=None, cancel=False):
         require(results and isinstance(results[-1]["data"], dict), f"{name} 缺少命令结构化结果")
     print(f"{name} 退出 {expected}，{len(rows)} 行，进度 {events.count('progress')}，结果 {len(results)}", flush=True)
     return results
+
+
+def disconnect(cli, video, output, root, env):
+    """Consume actual NDJSON into a log until the working directory is registered, then hang up."""
+    errors = root / "disconnect.stderr"
+    with (root / "disconnect.ndjson").open("wb") as log, errors.open("wb") as err:
+        proc = subprocess.Popen([cli, "--json", "video-upscale", video, "--preset", "动漫视频 2×", "--output", output],
+                                cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
+                                start_new_session=True, bufsize=0)
+        try:
+            pending = b""
+            deadline = time.monotonic() + 45
+            with proc.stdout as reader:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    require(remaining > 0 and select.select([reader], [], [], remaining)[0], "等待管道事件超时")
+                    block = os.read(reader.fileno(), 65536)
+                    require(block, "管道提前关闭")
+                    log.write(block)
+                    *lines, pending = (pending + block).split(b"\n")
+                    if any(json.loads(line)["event"] == "working_directory" for line in lines):
+                        break
+            require(proc.wait(timeout=30) == 1, f"读取端消失后进程异常退出 {proc.returncode}")
+        except BaseException:
+            stop(proc)
+            raise
+    require(not errors.read_bytes() and (not output.exists() or not list(output.iterdir())),
+            "管道断开后有未清理的暂存文件、成品或额外诊断")
+    print("管道消费者退出后 CLI 正常清理并返回 1", flush=True)
 
 
 def exercise(build, root):
@@ -217,6 +253,11 @@ def exercise(build, root):
     check("install", "install-generative-models", "--json", expected=1)
     check("unknown", "--json", "not-a-command", expected=1)
     check("invalid", "image", image, "--scale", "99", "--json", expected=1)
+    check("missing-number", "image", image, "--scale", "--json", expected=1)
+    check("missing-template", "image", image, "--preset", "照片 2× 极速", "--json", "--name-template", expected=1)
+    check("unknown-option", "image", image, "--what", "--json", expected=1)
+    check("missing-batch", "batch-image", "--", "--json", expected=1)
+    check("extra-probe", "probe", video, image, "--json", expected=1)
     probe = check("probe", "probe", video, "--json")[0]["data"]
     require((probe["width"], probe["height"], probe["fps"], probe["frameCount"]) == (96, 64, 12, 12),
             "媒体探测结果错误")
@@ -232,6 +273,9 @@ def exercise(build, root):
     single = check("image", "--json", "image", special, "--name-template", "--json", *recipe, counts=(1, 1, 0))[0]
     require(single["input"] == str(special) and Path(single["output"]).name == "--json.png", "路径转义或选项值被吞掉")
     decode(single["output"], 256, 192, 1, "image-verify")
+    literal = check("literal", "image", image, "--name-template", "--preset", "--preset", "照片 2× 极速",
+                    "--output", "--model", "--json", counts=(1, 1, 0))[0]
+    require(Path(literal["output"]) == root / "--model/--preset.png", "模板值或输出目录被提前解析为选项")
     audit = check("audit-image", "audit-image", special, single["output"], "--scale", "2", "--json")[0]["data"]
     require(audit["passed"] and audit["width"] == 256 and "lumaCorrelation" in audit, "图像审计字段不完整")
     broken = root / "损坏.png"
@@ -244,6 +288,9 @@ def exercise(build, root):
     directory.mkdir()
     nested = directory / "内部.png"
     nested.write_bytes(image.read_bytes())
+    check("models-collision", "models", "list", "--json")
+    check("models-first", "models", "--json", "list")
+    check("probe-first", "probe", "--json", video)
     mixed = check("partial", "batch-image", leading.name, broken, directory.name, "--", *recipe, "--json",
                   expected=2, counts=(3, 2, 1))
     require({r["input"] for r in mixed} == set(map(str, (leading, broken, nested))), "双短横开头的批量输入路径被吞掉")
@@ -251,6 +298,9 @@ def exercise(build, root):
         if row["status"] == "succeeded":
             decode(row["output"], 256, 192, 1, f"partial-{index}")
     check("batch", "batch-image", leading.name, image, "--", "--json", *recipe, counts=(2, 2, 0))
+    repeated = check("repeated", "--json", "batch-image", leading.name, leading.name, broken, broken, "--",
+                     *recipe, expected=2, counts=(4, 2, 2))
+    require(len({r["output"] for r in repeated if "output" in r}) == 2, "重复路径成品被覆盖")
     directory.rename(root / "已测双短横路径")
     encoded = check("video", "video-upscale", video, "--json", "--preset", "动漫视频 2×",
                     "--output", out, counts=(1, 1, 0))[0]["output"]
@@ -260,9 +310,11 @@ def exercise(build, root):
     long_clip = root / "取消.mp4"
     generate(long_clip, "testsrc2=size=160x96:rate=24:duration=10", "-c:v", "libx264", "-pix_fmt", "yuv420p")
     cancelled = root / "取消输出"
-    check("cancel", "--json", "video-upscale", long_clip, "--preset", "动漫视频 2×", "--output", cancelled,
-          expected=130, cancel=True, counts=(1, 0, 0))
-    require(not cancelled.exists() or not list(cancelled.iterdir()), "取消遗留未提交成品或暂存目录")
+    for name, sig in [("cancel", signal.SIGINT), ("terminate", signal.SIGTERM)]:
+        check(name, "--json", "video-upscale", long_clip, "--preset", "动漫视频 2×", "--output", cancelled,
+              expected=130, cancel=sig, counts=(1, 0, 0))
+        require(not cancelled.exists() or not list(cancelled.iterdir()), "取消遗留未提交成品或暂存目录")
+    disconnect(cli, long_clip, cancelled, root, env)
     print("已在进程运行时逐行读取进度并触发中断，退出码 0、1、2、130 全部符合预期", flush=True)
 
     binary = build_harness(build, root)
