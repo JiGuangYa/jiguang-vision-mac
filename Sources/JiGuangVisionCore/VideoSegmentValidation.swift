@@ -15,7 +15,8 @@ extension MediaProcessor {
         var valid = 0
         while valid < min(saved.records.count, signature.chunkCount) {
             try checkCancellation()
-            let end = min(valid + 4, saved.records.count, signature.chunkCount)
+            let end = min(valid + QueueExecutionPolicy.current.concurrency(4), saved.records.count, signature.chunkCount)
+            QueueExecutionPolicy.observe?(.probeWave, end - valid)
             var firstBad = end
             await withTaskGroup(of: Int?.self) { group in
                 for index in valid..<end {

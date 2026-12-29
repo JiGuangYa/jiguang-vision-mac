@@ -100,7 +100,8 @@ enum StagedPNG {
 
     private static func matches(_ band: Data, frame: CoreMLUpscaleImage, first: Int, rows: Int) -> Bool {
         let width = frame.width
-        let workers = min(rows, 4, max(1, ProcessInfo.processInfo.activeProcessorCount / 2))
+        let workers = QueueExecutionPolicy.current.concurrency(min(rows, 4, ProcessInfo.processInfo.activeProcessorCount / 2))
+        QueueExecutionPolicy.observe?(.verify, workers)
         let failed = OSAllocatedUnfairLock(initialState: false)
         DispatchQueue.concurrentPerform(iterations: workers) { worker in
             let ok = frame.rgba.withUnsafeBytes { pixels in

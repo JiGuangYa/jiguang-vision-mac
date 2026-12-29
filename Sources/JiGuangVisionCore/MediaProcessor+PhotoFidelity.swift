@@ -48,7 +48,7 @@ extension MediaProcessor {
         let fused = stagedOutput.deletingLastPathComponent().appendingPathComponent("fidelity-\(UUID().uuidString).png")
         defer { try? FileManager.default.removeItem(at: fused) }
         let cancellation = FidelityCancellation()
-        let work = Task.detached(priority: .userInitiated) {
+        let work = QueueExecutionPolicy.detached {
             try autoreleasepool {
                 try PhotoFidelityProcessor.process(input: input, selectionInput: selectionInput, frozenInput: frozenInput,
                     aiOutput: stagedOutput, output: fused, options: options, colorSpace: colorSpace,

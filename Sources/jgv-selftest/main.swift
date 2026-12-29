@@ -10,6 +10,11 @@ struct SelfTest {
         guard setenv("JGV_ISOLATED_TOOL_DISCOVERY", "1", 1) == 0,
               unsetenv("JGV_GENERATIVE_MODELS_DIR") == 0 else { exit(1) }
         let arguments = ProcessInfo.processInfo.arguments
+        if arguments.count == 3, arguments[1] == "--energy-policy-fixture" {
+            do { try await EnergyPolicyFixture.run(arguments[2]) }
+            catch { FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8)); exit(1) }
+            return
+        }
         if arguments.count == 5, arguments[1] == "--process-fidelity-fixture" {
             do {
                 var options = try JSONDecoder().decode(ProcessingOptions.self, from: Data(contentsOf: URL(fileURLWithPath: arguments[3])))

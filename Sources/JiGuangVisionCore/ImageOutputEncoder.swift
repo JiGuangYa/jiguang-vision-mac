@@ -482,7 +482,7 @@ public enum ImageOutputEncoder {
     ) -> Bool {
         let plane = AlphaPlane(bytes: bytes)
         let found = OSAllocatedUnfairLock(initialState: false)
-        let bands = min(height, max(1, ProcessInfo.processInfo.activeProcessorCount))
+        let bands = QueueExecutionPolicy.current.concurrency(min(height, ProcessInfo.processInfo.activeProcessorCount))
         DispatchQueue.concurrentPerform(iterations: bands) { band in
             for y in (band * height / bands)..<((band + 1) * height / bands) {
                 if found.withLock({ $0 }) { return }

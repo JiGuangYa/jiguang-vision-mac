@@ -147,6 +147,7 @@ package final class DirectInterpolationPipeline: Sendable {
         func write(count: Int, _ make: @escaping @Sendable (Int) throws -> Data) async throws {
             if !overlap { return try await pipes.write(count: count, make) }
             try await writing?.value
+            QueueExecutionPolicy.observe?(.asyncWrite, count)
             writing = Task { try await pipes.write(count: count, make) }
         }
 
@@ -197,6 +198,7 @@ package final class DirectInterpolationPipeline: Sendable {
                 }
                 progress(min(output - plan.outputStart, expectedOutputCount), expectedOutputCount)
                 current = following
+                QueueExecutionPolicy.observe?(.retireAnchor, 1)
                 position += 1
                 if !overlap { reading = read(position - decodedFirst + 1) }
             }
@@ -214,6 +216,7 @@ package final class DirectInterpolationPipeline: Sendable {
             }
             try await writing?.value
             writing = nil
+            QueueExecutionPolicy.observe?(.retireAnchor, 1)
             guard output - plan.outputStart == (try outputCount(for: sourceFrameCount)) else {
                 throw ProcessorError.outputValidationFailed("系统补帧分段输出帧数不完整")
             }
@@ -251,7 +254,7 @@ package final class DirectInterpolationPipeline: Sendable {
 
     package static func destinationBatchLimit(width: Int, height: Int) -> Int {
         guard width > 0, height > 0 else { return 0 }
-        return max(1, min(8, 128 * 1_024 * 1_024 / 8 / width / height))
+        return QueueExecutionPolicy.current.concurrency(min(8, 128 * 1_024 * 1_024 / 8 / width / height))
     }
 
     /// Preserve the same references when a large pair spans multiple requests.
@@ -270,6 +273,7 @@ package final class DirectInterpolationPipeline: Sendable {
                 submissionMode: submissionMode, destinationFrames: destinations
               ) else { throw ProcessorError.outputValidationFailed("系统补帧无法创建 RGhA 帧") }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            QueueExecutionPolicy.observe?(.convert, destinations.count)
             session.process(parameters: parameters) { _, error in
                 if let error { continuation.resume(throwing: ProcessorError.outputValidationFailed("系统补帧失败：\(error.localizedDescription)")) }
                 else { continuation.resume() }
@@ -476,8 +480,7 @@ final class DirectPipePair: @unchecked Sendable {
 
         init(name: String, executable: URL, arguments: [String]) {
             self.name = name
-            process.executableURL = executable
-            process.arguments = arguments
+            QueueExecutionPolicy.current.configure(process, executable: executable, arguments: arguments)
             process.standardError = errors
             process.terminationHandler = { [exited] _ in exited.leave() }
         }
@@ -532,13 +535,17 @@ final class DirectPipePair: @unchecked Sendable {
     private let pictures = Pipe()
     private let results = Pipe()
     private let processor: MediaProcessor
-    private let readQueue = DispatchQueue(label: "com.jiguang.vision.direct.read", qos: .userInitiated)
-    private let writeQueue = DispatchQueue(label: "com.jiguang.vision.direct.write", qos: .userInitiated)
+    private let readQueue: DispatchQueue
+    private let writeQueue: DispatchQueue
     private let lock = NSLock()
     private var stopped = false
     private var firstFailure: Error?
 
     init(ffmpeg: URL, decoderArguments: [String], encoderArguments: [String], processor: MediaProcessor) {
+        // Backpressure on one descriptor must never occupy the other lane.
+        let qos = QueueExecutionPolicy.current.ioQoS
+        readQueue = DispatchQueue(label: "com.jiguang.vision.direct.read", qos: qos)
+        writeQueue = DispatchQueue(label: "com.jiguang.vision.direct.write", qos: qos)
         decoder = Child(name: "FFmpeg（解码）", executable: ffmpeg, arguments: decoderArguments)
         encoder = Child(name: "FFmpeg（编码）", executable: ffmpeg, arguments: encoderArguments)
         self.processor = processor
@@ -626,10 +633,14 @@ final class DirectPipePair: @unchecked Sendable {
     }
 
     private func perform<T: Sendable>(on queue: DispatchQueue, _ body: @escaping @Sendable () throws -> T) async throws -> T {
-        try await withCheckedThrowingContinuation { continuation in
+        let policy = QueueExecutionPolicy.current, observer = QueueExecutionPolicy.observe
+        return try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
                 do {
-                    continuation.resume(returning: try autoreleasepool { try body() })
+                    let result = try QueueExecutionPolicy.$current.withValue(policy) {
+                        try QueueExecutionPolicy.$observe.withValue(observer) { try autoreleasepool(invoking: body) }
+                    }
+                    continuation.resume(returning: result)
                 } catch {
                     // The other queue may be blocked waiting for another
                     // frame. Wake it now, before anyone awaits this task.
@@ -687,6 +698,7 @@ final class DirectPipePair: @unchecked Sendable {
                 if let failure = try waitForDecoder() { throw failure }
                 throw ProcessorError.outputValidationFailed("解码器给出的最后一张画面不完整")
             }
+            QueueExecutionPolicy.observe?(.read, 1)
             return picture
         }
     }
@@ -712,6 +724,7 @@ final class DirectPipePair: @unchecked Sendable {
                         throw ProcessorError.outputValidationFailed("编码器提前结束")
                     }
                 }
+                QueueExecutionPolicy.observe?(.write, 1)
             }
         }
     }

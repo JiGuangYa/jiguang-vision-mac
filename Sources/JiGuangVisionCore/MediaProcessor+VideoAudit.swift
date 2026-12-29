@@ -668,7 +668,7 @@ extension MediaProcessor {
         // A long video normally opens up to five decoders at once. At 4K
         // and above keep just one reference-frame pool. Sample exactly the
         // same windows, including full-resolution luma on the first one.
-        if largeFrames && windows.count > 1 {
+        if (largeFrames || !QueueExecutionPolicy.current.allowsOverlap) && windows.count > 1 {
             var samples: [Double] = [], freezes: [Double] = []
             for (index, window) in windows.enumerated() {
                 try checkCancellation()

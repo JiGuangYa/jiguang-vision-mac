@@ -181,13 +181,14 @@ package struct VideoCoreMLStream: Sendable {
 
     private static func resize(_ image: CoreMLUpscaleImage, width: Int, height: Int) throws -> Data {
         var resized = Data(count: width * height * 4)
+        let scheduling = QueueExecutionPolicy.current.allowsOverlap ? 0 : kvImageDoNotTile
         let status = image.rgba.withUnsafeBytes { source in
             resized.withUnsafeMutableBytes { target in
                 var input = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: source.baseAddress!),
                     height: UInt(image.height), width: UInt(image.width), rowBytes: image.width * 4)
                 var output = vImage_Buffer(data: target.baseAddress!, height: UInt(height), width: UInt(width), rowBytes: width * 4)
                 // Channel-independent Lanczos resampling of four 8-bit planes.
-                return vImageScale_ARGB8888(&input, &output, nil, vImage_Flags(kvImageHighQualityResampling))
+                return vImageScale_ARGB8888(&input, &output, nil, vImage_Flags(kvImageHighQualityResampling | scheduling))
             }
         }
         guard status == kvImageNoError else { throw ProcessorError.outputValidationFailed("系统补帧前无法缩放到目标倍率") }
@@ -197,6 +198,7 @@ package struct VideoCoreMLStream: Sendable {
     /// A single writer overlaps the next inference. At 4K input and above,
     /// drain the previous canvas before constructing another one.
     func run(pipes: DirectPipePair, progress: @escaping @Sendable (Double) -> Void) async throws -> DirectInterpolationPipeline.Result {
+        let overlap = QueueExecutionPolicy.current.allowsOverlap
         var writing: Task<Void, Error>?
         var count = 0
         var seconds = 0.0
@@ -207,9 +209,10 @@ package struct VideoCoreMLStream: Sendable {
                 try await writing?.value
                 try pipes.check()
                 let rgba = frame.rgba
-                if rgba.count >= 96 * 1_024 * 1_024 {
+                if !overlap || rgba.count >= 96 * 1_024 * 1_024 {
                     try await pipes.write { _ in rgba }
                 } else {
+                    QueueExecutionPolicy.observe?(.asyncWrite, 1)
                     writing = Task { try await pipes.write { _ in rgba } }
                 }
                 seconds += frame.seconds

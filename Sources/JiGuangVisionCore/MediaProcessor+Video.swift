@@ -2011,12 +2011,13 @@ extension MediaProcessor {
         leadingSignature: InterpolationSceneSignature?
     ) async throws -> (pairStartPositions: [Int], trailingSignature: InterpolationSceneSignature) {
         guard frameCount > 0 else { throw ProcessorError.noFrames }
-        let workers = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount / 2))
+        let workers = QueueExecutionPolicy.current.concurrency(min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
         var previous = leadingSignature
         var cuts: [Int] = []
         // One small wave at a time also bounds retained 32x32 signatures.
         for first in stride(from: 0, to: frameCount, by: workers) {
             try checkCancellation()
+            QueueExecutionPolicy.observe?(.sceneWave, min(workers, frameCount - first))
             try await withThrowingTaskGroup(of: (Int, InterpolationSceneSignature).self) { group in
                 for index in first..<min(first + workers, frameCount) {
                     group.addTask { [self] in
