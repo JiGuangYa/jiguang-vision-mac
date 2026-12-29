@@ -10,12 +10,12 @@ package struct NDJSONArguments {
 
     // Keep the preliminary --preset / --model lookups on the same option
     // boundaries as the parser, including values which look like switches.
-    private static let switches: Set<String> = [
+    private static let switches: Set<String> = Set([
         "--protect-text", "--tta", "--preserve-folders", "--preserve-dates", "--resume",
         "--deblock", "--deband", "--dedupe", "--strip-metadata", "--keep-location",
         "--no-subtitles", "--replace", "--show", "--protect-faces",
         "--left-deblock", "--right-deblock", "--left-deband", "--right-deband"
-    ]
+    ]).union(VideoGeometryArguments.switches)
     private static let literalValues: Set<String> = ["--output", "--name-template", "--preset"]
 
     package static func optionIndex(_ flag: String, in options: [String]) -> Int? {

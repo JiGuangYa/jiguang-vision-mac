@@ -309,8 +309,10 @@ struct JiGuangVisionCLI {
             var expectedScale = 1
             var expectedFPS: Double?
             var expectedFrames: Int?
+            var geometry = VideoGeometryArguments()
             var index = 0
             while index < arguments.count {
+                if try parseGeometry(&geometry, arguments, index: &index) { continue }
                 guard index + 1 < arguments.count else { throw CLIError("\(arguments[index]) 缺少值") }
                 let flag = arguments[index]
                 let value = arguments[index + 1]
@@ -328,7 +330,7 @@ struct JiGuangVisionCLI {
                 output: output,
                 expectedScale: expectedScale,
                 expectedFPS: expectedFPS,
-                expectedFrameCount: expectedFrames
+                expectedFrameCount: expectedFrames, geometry: geometry.value
             )
             if let json {
                 return json.result(["passed": true, "scale": expectedScale, "expectedFPS": expectedFPS,
@@ -488,6 +490,7 @@ struct JiGuangVisionCLI {
         guard video || SupportedMedia.accepts(input, for: .imageUpscale) else { throw CLIError("不支持的对比素材格式") }
         var parent = input.deletingLastPathComponent().appendingPathComponent("JiGuang Vision Preview", isDirectory: true)
         var request = ComparisonVideoRequest()
+        var geometry = VideoGeometryArguments()
         var seen: Set<String> = []
         var index = 1
         while index < arguments.count {
@@ -495,6 +498,7 @@ struct JiGuangVisionCLI {
             if flag == "--strip-metadata" { throw imageMetadataError }
             guard seen.insert(flag).inserted else { throw CLIError("请勿重复指定 \(flag)") }
             guard video || flag == "--output" else { throw CLIError("图片 compare 仅支持 --output 目录，\(flag) 不可用") }
+            if try parseGeometry(&geometry, arguments, index: &index) { continue }
             index += 1
             switch flag {
             case "--left-deblock": request.left.deblock = true; continue
@@ -533,7 +537,7 @@ struct JiGuangVisionCLI {
         let comparison: PreviewComparison
         if video {
             comparison = try await PreviewComparisonGenerator.generateVideo(input: input, request: request,
-                processor: MediaProcessor(), parentDirectory: parent, progress: notify)
+                processor: MediaProcessor(), handling: .init(geometry: geometry.value), parentDirectory: parent, progress: notify)
         } else {
             let recommendation = await VisualContentAnalyzer.analyze(urls: [input], expectsImages: true, sampleLimit: 1)
             comparison = try await PreviewComparisonGenerator.generate(input: input, family: recommendation?.family ?? .photo,
@@ -552,6 +556,11 @@ struct JiGuangVisionCLI {
         print("原始局部：\(comparison.originalURL.path)")
         print("左侧 \(comparison.leftTitle)：\(comparison.leftURL.path)")
         print("右侧 \(comparison.rightTitle)：\(comparison.rightURL.path)")
+    }
+
+    private static func parseGeometry(_ geometry: inout VideoGeometryArguments, _ arguments: [String], index: inout Int) throws -> Bool {
+        do { return try geometry.consume(arguments, index: &index) }
+        catch { throw CLIError(error.localizedDescription) }
     }
 
     private static func parseOptions(_ arguments: [String], mode: TaskMode, input: URL?) throws -> ProcessingOptions {
@@ -593,6 +602,7 @@ struct JiGuangVisionCLI {
         var rangeStart: String?
         var rangeEnd: String?
         var ranges: [VideoRange] = []
+        var geometry = VideoGeometryArguments(options.videoInputHandling.geometry)
         var index = 0
         while index < optionArguments.count {
             let flag = optionArguments[index]
@@ -630,6 +640,11 @@ struct JiGuangVisionCLI {
                 guard !mode.expectsImages else { throw CLIError("--resume 仅用于视频") }
                 options.resumeVideoSegments = true
                 index += 1
+                continue
+            }
+            if try parseGeometry(&geometry, optionArguments, index: &index) {
+                guard !mode.expectsImages else { throw CLIError("\(flag) 仅用于视频") }
+                options.videoInputHandling.geometry = geometry.value
                 continue
             }
             if flag == "--deblock" || flag == "--deband" || flag == "--dedupe" {
@@ -952,6 +967,13 @@ struct JiGuangVisionCLI {
           --range 起点-终点（视频：可重复，按时间排序且不重叠，最多 \(VideoRangeSelection.maximumCount) 段，各自输出；不可混用 --start/--end）
             例如 --range 0-3 --range 00:05-00:10.5，含起点、不含终点，--resume 接续未完成区间
           --start 时间 --end 时间（视频：只处理这一段，从第一帧画面算起；写秒数或 [时:]分:秒，可只写一个）
+          视频画面选项也适用于视频 compare 和 audit-video。先定方向、再翻转、最后在推理前裁切。
+          --rotate auto|0|90|180|270（默认 auto 采用来源旋转和镜像。指定角度则从原始像素顺时针旋转）
+          --flip-horizontal  --flip-vertical（可同时使用，单独使用时按 0° 覆写，不能与 --rotate auto 混用）
+          --crop off|auto|上:右:下:左（默认 off。auto 全片多点检测黑边，不确定时保留画面）
+            边距为转正后以左上角为原点的非负整数像素，例如 --crop 12:0:12:0。奇数宽高从右、下收去 1 像素。
+          --crop-aspect 宽:高（如 16:9，按显示比例居中裁切，计入非方形像素，不能与 --crop 混用）
+            compare 的区域中心以裁切后的画面为准，audit-video 请传入处理时相同的画面选项。
           --deinterlace auto|off（隔行视频，默认 auto）
           --hdr sdr|keep|stop（HDR 视频转换为 SDR、保留 HDR 或停止，默认 sdr；keep 只用于系统补帧）
           --denoise off|light|medium|strong（素材清理，默认 off）
