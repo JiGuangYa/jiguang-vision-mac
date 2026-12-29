@@ -36,9 +36,18 @@ package final class DirectInterpolationPipeline: Sendable {
     /// Everything known about one source picture.
     private struct Source: Sendable {
         let picture: Data
-        let buffer: UncheckedBuffer
+        var buffer: UncheckedBuffer?
         let signature: InterpolationSceneSignature
         let inferenceSeconds: Double
+
+        // Only the interpolation loop mutates this value, after joining its
+        // reader. The same anchor serves as the right and then left reference.
+        mutating func reference(in pipeline: DirectInterpolationPipeline) throws -> UncheckedBuffer {
+            if let buffer { return buffer }
+            let made = try autoreleasepool { UncheckedBuffer(value: try pipeline.halfFloatBuffer(from: picture)) }
+            buffer = made
+            return made
+        }
     }
     private struct UncheckedBuffer: @unchecked Sendable { let value: CVPixelBuffer }
 
@@ -144,7 +153,7 @@ package final class DirectInterpolationPipeline: Sendable {
             var cutCount = 0
             var previousPair: Int?
             reading = read(1)
-            while let following = try await reading?.value {
+            while var following = try await reading?.value {
                 try processor.checkCancellation()
                 seconds += following.inferenceSeconds
                 reading = read(position - decodedFirst + 2)
@@ -171,7 +180,7 @@ package final class DirectInterpolationPipeline: Sendable {
                     }
                     if !between.isEmpty {
                         let made = try await convert(
-                            from: current, to: following, phases: between.map(\.phase),
+                            from: current.reference(in: self), to: following.reference(in: self), phases: between.map(\.phase),
                             times: (plan.sourceRate.time(ofFrame: position), plan.sourceRate.time(ofFrame: position + 1)),
                             destinationTimes: between.map { plan.targetRate.time(ofFrame: $0.index) },
                             submissionMode: previousPair == position ? .sequentialReferencesUnchanged
@@ -204,6 +213,7 @@ package final class DirectInterpolationPipeline: Sendable {
                 throw ProcessorError.outputValidationFailed("系统补帧分段输出帧数不完整")
             }
             try await pipes.finishEncoding()
+            progress(output - plan.outputStart, output - plan.outputStart)
             return Result(
                 sourceFrameCount: sourceFrameCount, outputFrameCount: output - plan.outputStart,
                 cutCount: cutCount, trailingSceneSignature: current.signature, inferenceSeconds: seconds
@@ -226,10 +236,9 @@ package final class DirectInterpolationPipeline: Sendable {
                 return Self.sceneSignature(grid: sceneGrid) { Float(bytes[$0]) / 255 }
             }
             let frame = try await upscaler.infer(pixels, pipes: pipes) { progress(Double(index) + $0) }
-            return try autoreleasepool {
-                Source(picture: frame.rgba, buffer: UncheckedBuffer(value: try halfFloatBuffer(from: frame.rgba)),
-                       signature: signature, inferenceSeconds: frame.seconds)
-            }
+            // Keep just the RGBX canvas during read-ahead. A spare 4K float16
+            // surface would cost another 63 MiB, even for a cut or last frame.
+            return Source(picture: frame.rgba, signature: signature, inferenceSeconds: frame.seconds)
         }
         guard let picture = try await pipes.read(byteCount: width * height * 8) else { return nil }
         return try autoreleasepool {
@@ -245,14 +254,14 @@ package final class DirectInterpolationPipeline: Sendable {
     /// Preserve the same references when a large pair spans multiple requests.
     @available(macOS 15.4, *)
     private func convert(
-        from current: Source, to following: Source, phases: [Float], times: (CMTime, CMTime), destinationTimes: [CMTime],
+        from current: UncheckedBuffer, to following: UncheckedBuffer, phases: [Float], times: (CMTime, CMTime), destinationTimes: [CMTime],
         submissionMode: VTFrameRateConversionParameters.SubmissionMode, session: VTFrameProcessor
     ) async throws -> [UncheckedBuffer] {
         let buffers = try destinationTimes.map { _ in UncheckedBuffer(value: try makeBuffer()) }
         let destinations = zip(buffers, destinationTimes).compactMap { VTFrameProcessorFrame(buffer: $0.value, presentationTimeStamp: $1) }
         guard destinations.count == buffers.count,
-              let source = VTFrameProcessorFrame(buffer: current.buffer.value, presentationTimeStamp: times.0),
-              let next = VTFrameProcessorFrame(buffer: following.buffer.value, presentationTimeStamp: times.1),
+              let source = VTFrameProcessorFrame(buffer: current.value, presentationTimeStamp: times.0),
+              let next = VTFrameProcessorFrame(buffer: following.value, presentationTimeStamp: times.1),
               let parameters = VTFrameRateConversionParameters(
                 sourceFrame: source, nextFrame: next, opticalFlow: nil, interpolationPhase: phases,
                 submissionMode: submissionMode, destinationFrames: destinations
