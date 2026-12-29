@@ -136,6 +136,17 @@ struct NativeReviewTests {
             try NSBitmapImageRep(cgImage: canvas.makeImage()!).representation(using: .png, properties: [:])!.write(to: ai)
             let decoded = try PhotoFidelityProcessor.orientedImage(at: original)
             guard let box = try PhotoFidelityProcessor.detectFaces(in: decoded).first else { continue }
+            let editor = try await ImageProtectionAnalysisService.shared.load(original, automatic: false, faces: true)
+            let fingerprint = try PhotoFidelityProcessor.sourceSHA256(original)
+            try need(!editor.detectionFailed && !editor.faces.isEmpty && editor.automatic.isEmpty &&
+                     editor.hash == fingerprint, "编辑器未获取人脸或原图指纹")
+            let cancelled = Task { try await ImageProtectionAnalysisService.shared.load(original, automatic: false, faces: true) }
+            cancelled.cancel()
+            do {
+                _ = try await cancelled.value
+                throw ProcessorError.invalidMedia("取消后仍返回过期的人脸框")
+            } catch is CancellationError {}
+            try need(ImageProtectionAnalysisService.shared.diagnostics.active == 0, "人脸请求未释放")
             let metrics = try PhotoFidelityProcessor.process(input: original, selectionInput: original, aiOutput: ai,
                 output: fused, options: .init(protectImageFaces: true, imageProtectionFeatherRadius: 8))
             let result = try PhotoFidelityProcessor.orientedImage(at: fused)
@@ -179,6 +190,13 @@ struct NativeReviewTests {
         try Data("bad".utf8).write(to: bad)
         model.options = ProcessingOptions(scale: 2, model: .photoFast, outputDirectory: root.appendingPathComponent("out"), imageAIStrength: 0)
         model.addURLs(Array(urls.prefix(4)) + [bad])
+        model.isEditingImageProtection = true
+        let selection = ImageProtectionSelection(input: urls[0], sourceSHA256: try PhotoFidelityProcessor.sourceSHA256(urls[0]),
+            rectangles: [.init(x: 0.1, y: 0.2, width: 0.4, height: 0.4)])
+        try need(model.saveImageProtection(selection, featherRadius: 12) &&
+                 model.options.imageProtectionSelections == [selection] && model.options.imageProtectionFeatherRadius == 12,
+                 "保存保护草稿未更新正式配方")
+        model.isEditingImageProtection = false
         let started = await model.beginProcessing(preservingCompletedOutputs: false)
         try need(started, "首批未开始")
         await model.processingTask?.value
@@ -277,6 +295,7 @@ struct NativeReviewTests {
         window.makeKeyAndOrderFront(nil)
         controller.attach(to: window)
         try await waitFor("审片窗口未获得键盘焦点") { window.isKeyWindow }
+        print("真实窗口已获得键盘焦点，背板倍率 \(window.backingScaleFactor)")
         try await Task.sleep(for: .milliseconds(300))
         for eventType in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             guard let event = NSEvent.mouseEvent(with: eventType, location: CGPoint(x: 220, y: 210),
@@ -356,9 +375,14 @@ struct NativeReviewTests {
         controller.detach()
         model.mode = .videoUpscale
         model.addURLs([video])
+        let loadedVideo = try await WorkspaceMediaLoader.shared.load(video)
+        model.workspacePreviewDidFinish(video, media: loadedVideo)
+        let timelineFrame = try await WorkspaceMediaLoader.shared.still(video, of: loadedVideo, at: 0.75)
+        try need(timelineFrame.time == 0.75 && timelineFrame.sourceRevision == loadedVideo.sourceRevision,
+                 "工作区视频解码器未返回选中帧")
         for _ in 0..<1400 where !model.canGeneratePreview { try await Task.sleep(for: .milliseconds(10)) }
         try need(model.canGeneratePreview, "没有视频预览入口")
-        model.browsingVideoTime = 0.75
+        model.browsingVideoTime = timelineFrame.time
         var config = model.defaultVideoComparison()
         config.left.model = .photoFast
         config.right.model = .photoFast
