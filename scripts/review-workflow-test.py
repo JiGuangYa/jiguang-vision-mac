@@ -115,6 +115,20 @@ class Workflow:
             results.append(image)
         differences = sum(x != y for x, y in zip(*results))
         require(differences > 0, "两侧真实结果像素相同")
+        # An accidental left/right swap, a changed crop or an ignored filter
+        # can still produce two different images. Rebuild each side separately.
+        for index, side in enumerate(("left", "right")):
+            model = choices[choices.index(f"--{side}-model") + 1]
+            chain = []
+            if f"--{side}-denoise" in choices:
+                chain += ["format=yuv420p10le", "hqdn3d=3:2:4:3", "deblock=filter=weak:block=8",
+                          "deband=1thr=0.02:2thr=0.02:3thr=0.02:4thr=0.02:range=16"]
+            chain += ["setparams=colorspace=smpte170m", rf"select=eq(n\,{n})", "format=rgb24", "crop=192:192:0:0"]
+            crop = self.work / f"{label}-{side}.png"
+            control = self.work / f"{label}-{side}"
+            self.media("-i", self.movie, "-vf", ",".join(chain), "-frames:v", "1", crop)
+            self.run(self.cli, "image", crop, "--scale", "2", "--model", model, "--output", control)
+            require(results[index] == self.pixels(next(control.glob("*.png"))), f"{label} {side} 与独立清理、裁切及模型输出不符")
         print(f"{label} 第 {n+1} 帧，原始像素 SHA256 {hashlib.sha256(source).hexdigest()[:16]}，两侧相异通道 {differences}")
         return source
 
@@ -143,6 +157,37 @@ class Workflow:
                  interrupt=cancel_dir, timeout=12)
         require(not list(cancel_dir.glob("*")), "取消后遗留预览目录")
         print(f"异常参数 {len(bad)} 项及真实 SIGINT 取消通过")
+
+    def video_timeline(self):
+        # Do not derive the expected image from the application's CFR grid.
+        # There is a source frame at 50 ms which the 10 Hz grid places at 100 ms.
+        raw = self.work / "variable.mp4"
+        rotated = self.work / "rotated.mp4"
+        times = [0, 1, 4, 7, 14, 22, 25, 35, 39]
+        select = "+".join(rf"eq(n\,{n})" for n in times)
+        self.media("-f", "lavfi", "-i", "testsrc2=size=384x192:rate=20:duration=2", "-vf", "select=" + select,
+                   "-fps_mode", "vfr", "-c:v", "libx264", "-bf", "0", "-video_track_timescale", "1000", raw)
+        self.media("-i", raw, "-c", "copy", "-metadata:s:v:0", "rotate=90", "-output_ts_offset", "2.75", rotated)
+        info = json.loads(self.run("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                   "frame=best_effort_timestamp_time:stream=duration:stream_side_data=rotation",
+                                   "-of", "json", rotated))
+        stamps = [float(frame["best_effort_timestamp_time"]) for frame in info["frames"]]
+        track = info["streams"][0]
+        require(stamps == [2.75 + n / 20 for n in times] and track["side_data_list"][0]["rotation"] == 90
+                and float(track["duration"]) == 2, f"变帧率测试片时间戳或旋转不符 {info}")
+        cases = [(rotated, "0.05", 1, 0, 192), (rotated, "0.349999", 2, 0, 192),
+                 (rotated, "1.999999", 8, 0, 192), (self.movie, "0.24999999", 2, 192, 0),
+                 (self.movie, "0", 0, 192, 0)]
+        for index, (movie, instant, frame, x, y) in enumerate(cases):
+            dest = self.work / f"timeline-{index}"
+            log = self.run(self.cli, "compare", movie, "--at", instant, "--left-model", "photo-fast",
+                           "--right-model", "realesr-animevideov3", "--center-x", 1, "--center-y", 1, "--output", dest)
+            expected = self.pixels(movie, rf"select=eq(n\,{frame}),format=rgb24,crop=192:192:{x}:{y}")
+            actual = self.pixels(next(dest.glob("jgv-preview-*/preview-source.png")))
+            require(actual == expected and f"第 {frame+1} 帧" in log and f"（{x}, {y}）" in log,
+                    f"{movie.name} {instant} 秒应取源帧 {frame+1}，像素或坐标不符\n{log}")
+            print(f"{movie.name} {instant} 秒，第 {frame+1} 帧，局部 {x},{y}，RGB 完全匹配")
+        self.run(self.cli, "compare", rotated, "--at", "2", "--output", self.work / "end", failure="参考帧时间")
 
     def protection(self):
         for radius in ["-1", "65", "1.5"]:
@@ -306,7 +351,7 @@ def main():
             return
         suite.fixture()
         failures = []
-        for check in [suite.video, suite.protection, suite.review, suite.memory]:
+        for check in [suite.video, suite.video_timeline, suite.protection, suite.review, suite.memory]:
             try:
                 check()
             except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:

@@ -87,6 +87,8 @@ struct ComparisonVideoControls: View {
     private func generate() {
         var draft = request
         draft.scale = max(2, model.options.scale)
+        draft.useTTA = model.options.useTTA
+        draft.tileSize = model.options.tileSize
         let text = timeText.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty {
             draft.seconds = model.browsingVideoTime

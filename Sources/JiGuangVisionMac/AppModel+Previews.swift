@@ -8,7 +8,8 @@ extension AppModel {
                                           deblock: cleanup.deblock, deband: cleanup.deband)
         var right = left
         right.model = left.model == .fidelity ? .general : .fidelity
-        return ComparisonVideoRequest(seconds: browsingVideoTime, scale: max(2, options.scale), left: left, right: right)
+        return ComparisonVideoRequest(seconds: browsingVideoTime, scale: max(2, options.scale),
+                                      useTTA: options.useTTA, tileSize: options.tileSize, left: left, right: right)
     }
 
     func generatePreview() {
@@ -17,6 +18,7 @@ extension AppModel {
 
     func launchComparison(video: ComparisonVideoRequest?) {
         guard canGeneratePreview, let input = browsingURL, mode.expectsImages == (video == nil) else { return }
+        let selectedMode = mode
         if let video {
             do { try video.validate() }
             catch { alertMessage = error.localizedDescription; return }
@@ -70,14 +72,14 @@ extension AppModel {
                 try Task.checkCancellation()
                 let currentRevision = await WorkspaceSourceRevision.read(input)
                 try Task.checkCancellation()
-                guard self.previewGeneration == generation, self.browsingURL == input else { return }
+                guard self.previewGeneration == generation, self.browsingURL == input, self.mode == selectedMode else { return }
                 guard currentRevision == revision else { throw WorkspaceMediaError.sourceChanged }
                 self.previewComparison = comparison
                 unpresentedDirectory = nil
                 self.live.previewStage = "局部对比已完成"
             } catch {
                 guard self.previewGeneration == generation else { return }
-                if error is CancellationError || Task.isCancelled || self.isCancellingPreview {
+                if Self.isPreviewCancellation(error) || self.isCancellingPreview {
                     self.live.previewStage = "预览已取消"
                     return
                 }
@@ -143,7 +145,7 @@ extension AppModel {
                 self.live.previewStage = "双引擎局部对比已完成"
             } catch {
                 guard self.previewGeneration == generation else { return }
-                if error is CancellationError || Task.isCancelled || self.isCancellingPreview {
+                if Self.isPreviewCancellation(error) || self.isCancellingPreview {
                     self.live.previewStage = "预览已取消"
                     return
                 }
@@ -151,6 +153,11 @@ extension AppModel {
                 self.alertMessage = "双引擎局部对比生成失败：\(error.localizedDescription)"
             }
         }
+    }
+
+    private static func isPreviewCancellation(_ error: Error) -> Bool {
+        if case ProcessorError.cancelled = error { return true }
+        return error is CancellationError || Task.isCancelled
     }
 
     func cancelPreview() {
@@ -177,6 +184,8 @@ extension AppModel {
         if let video = comparison.video {
             var selected = (left ? video.left : video.right).applying(to: options)
             selected.scale = video.scale
+            selected.useTTA = video.useTTA
+            selected.tileSize = video.tileSize
             options = selected
         } else {
             var selected = options

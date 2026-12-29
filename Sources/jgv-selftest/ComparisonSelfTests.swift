@@ -74,12 +74,28 @@ extension SelfTest {
         let frame = try? request.sample(in: probe)
         check(frame?.frame == 15 && frame?.x == 0 && frame?.y == 160 && frame?.side == 320,
               "视频对比按第一帧计时并裁切同一原生像素区域", into: &failures)
+        check((try? ComparisonVideoRequest(seconds: 0.24999999).sample(in: probe).frame) == 2
+              && (try? ComparisonVideoRequest(seconds: 0.25).sample(in: probe).frame) == 3,
+              "帧起点之前不可提前进入下一帧", into: &failures)
+        let timeline = VariableFrameTimeline(timestamps: [2.75, 2.8, 2.95, 3.1, 3.45, 3.85, 4, 4.5, 4.7], endTime: 4.75)
+        let vfr = MediaProbe(width: 192, height: 384, fps: 10, duration: 2, frameCount: 20,
+                             audioStreamCount: 0, videoStartTime: 2.75,
+                             source: VideoSourceTraits(orientation: .counterclockwise, timeline: timeline))
+        let moments = [0.0, 0.05, 0.349999, 0.35, 1.999999].map { seconds in
+            try? ComparisonVideoRequest(seconds: seconds).sample(in: vfr).frame
+        }
+        check(moments == [0, 1, 2, 3, 8], "变帧率按原始显示时间取帧，保留短帧和末帧", into: &failures)
         check([-1, .nan, .infinity, 2, 3].allSatisfy { seconds in
             (try? ComparisonVideoRequest(seconds: seconds).sample(in: probe)) == nil
         }, "视频参考帧拒绝越界和非有限秒数", into: &failures)
         request.right = request.left
         check((try? request.validate()) == nil, "对比拒绝完全相同的双侧设置", into: &failures)
         request.right.denoise = .strong
+        request.useTTA = true
+        request.tileSize = 128
+        let inference = request.options(for: request.right, directory: URL(fileURLWithPath: "/tmp"))
+        check(inference.useTTA && inference.tileSize == 128 && inference.model == request.right.model
+              && inference.scale == request.scale, "预览推理使用所选分块、增强与模型倍率", into: &failures)
         let configuration = request.right.applying(to: ProcessingOptions(customModelName: "old", protectImageText: true))
         check((try? request.validate()) != nil && configuration.customModelName == nil
               && configuration.videoInputHandling.denoise == .strong && configuration.protectImageText,

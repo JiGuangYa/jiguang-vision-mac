@@ -35,15 +35,20 @@ public struct ComparisonVideoVariant: Equatable, Sendable {
 public struct ComparisonVideoRequest: Equatable, Sendable {
     public var seconds: Double
     public var scale: Int
+    public var useTTA: Bool
+    public var tileSize: Int
     public var center: CGPoint
     public var left: ComparisonVideoVariant
     public var right: ComparisonVideoVariant
 
-    public init(seconds: Double = 0, scale: Int = 2, center: CGPoint = CGPoint(x: 0.5, y: 0.5),
+    public init(seconds: Double = 0, scale: Int = 2, useTTA: Bool = false, tileSize: Int = 0,
+                center: CGPoint = CGPoint(x: 0.5, y: 0.5),
                 left: ComparisonVideoVariant = .init(model: .general),
                 right: ComparisonVideoVariant = .init(model: .fidelity)) {
         self.seconds = seconds
         self.scale = scale
+        self.useTTA = useTTA
+        self.tileSize = tileSize
         self.center = center
         self.left = left
         self.right = right
@@ -59,16 +64,19 @@ public struct ComparisonVideoRequest: Equatable, Sendable {
         guard left != right else {
             throw ProcessorError.invalidOptions("请为两侧选择不同模型或不同的素材清理参数")
         }
+        guard tileSize == 0 || (32...32768).contains(tileSize) else {
+            throw ProcessorError.invalidOptions("预览分块大小必须为自动或 32–32768")
+        }
     }
 
-    /// Seconds are relative to the first displayed frame. Use the same
-    /// normalized frame grid as the video processor, including VFR sources.
-    package func sample(in probe: MediaProbe) throws -> (frame: Int, x: Int, y: Int, side: Int) {
+    /// Select the picture visible at this time on the original timeline.
+    /// Resampling to the encoder's CFR clock first can skip a short exposure.
+    package func sample(in probe: MediaProbe) throws -> (frame: Int, time: Double, x: Int, y: Int, side: Int) {
         try validate()
         guard probe.duration.isFinite, probe.duration > 0, seconds < probe.duration,
               MediaProcessor.videoFrameRateRange.contains(probe.fps),
               MediaProcessor.videoFrameCountRange.contains(probe.frameCount),
-              let frame = Int(exactly: floor(seconds * probe.fps + 0.000_001)) else {
+              let estimate = Int(exactly: floor(seconds * probe.fps)) else {
             throw ProcessorError.invalidOptions("参考帧时间超出视频范围，请指定小于片长的秒数")
         }
         guard (1...32_768).contains(probe.width), (1...32_768).contains(probe.height) else {
@@ -78,7 +86,63 @@ public struct ComparisonVideoRequest: Equatable, Sendable {
         func origin(_ center: CGFloat, _ length: Int) -> Int {
             min(length - side, max(0, Int((center * CGFloat(length) - CGFloat(side) / 2).rounded())))
         }
-        return (min(frame, probe.frameCount - 1), origin(center.x, probe.width), origin(center.y, probe.height), side)
+        let frame: Int
+        let time: Double
+        if let timestamps = probe.source.timeline?.timestamps, let first = timestamps.first {
+            var lo = 0, hi = timestamps.count
+            let target = first + seconds
+            while lo < hi {
+                let middle = (lo + hi) / 2
+                if timestamps[middle] <= target { lo = middle + 1 } else { hi = middle }
+            }
+            frame = max(0, lo - 1)
+            time = timestamps[frame] - first
+        } else {
+            // Compare in seconds to compensate for rounding in the product
+            // without moving an instant just before a boundary into the next frame.
+            var index = min(estimate, probe.frameCount - 1)
+            if index > 0 && Double(index) / probe.fps > seconds { index -= 1 }
+            if index + 1 < probe.frameCount && Double(index + 1) / probe.fps <= seconds { index += 1 }
+            frame = index
+            time = Double(index) / probe.fps
+        }
+        return (frame, time, origin(center.x, probe.width), origin(center.y, probe.height), side)
+    }
+
+    package func options(for variant: ComparisonVideoVariant, directory: URL) -> ProcessingOptions {
+        ProcessingOptions(scale: scale, model: variant.model, tileSize: tileSize,
+                          outputDirectory: directory, useTTA: useTTA, preserveMetadata: false)
+    }
+}
+
+extension MediaProcessor {
+    /// Keep the production deinterlacing, orientation, cleanup and color
+    /// chain. For VFR only, request the unresampled stream and select by
+    /// absolute PTS after the temporal filters have seen their preroll.
+    static func comparisonSource(input: URL, frame: Int, probe: MediaProbe,
+                                 fieldOrder: VideoFieldOrder?, handling: VideoInputHandling) -> (input: [String], filters: [String]) {
+        guard let timestamps = probe.source.timeline?.timestamps, timestamps.indices.contains(frame) else {
+            let chunk = VideoChunkFrameRange(index: 0, firstFrame: frame, frameCount: 1)
+            let source = videoExtractionSource(input: input, chunk: chunk, probe: probe,
+                fieldOrder: fieldOrder, handling: handling, allowHardwareDecoding: false)
+            return (source.input, source.filters)
+        }
+        var traits = probe.source
+        traits.timeline = nil
+        let native = MediaProbe(width: probe.width, height: probe.height, fps: probe.fps, duration: probe.duration,
+            frameCount: timestamps.count, audioStreamCount: probe.audioStreamCount, videoStartTime: timestamps[0],
+            containerStartTime: probe.containerStartTime, source: traits)
+        let chunk = VideoChunkFrameRange(index: 0, firstFrame: 0, frameCount: nil)
+        let source = videoExtractionSource(input: input, chunk: chunk, probe: native,
+            fieldOrder: fieldOrder, handling: handling, allowHardwareDecoding: false)
+        guard frame > 0 else { return (source.input, source.filters) }
+        // Start slightly before this picture and after its predecessor. This
+        // avoids ambiguity when FFprobe's six-decimal PTS is rounded up.
+        let threshold = timestamps[frame] - min(0.000_1, (timestamps[frame] - timestamps[frame - 1]) / 2)
+        let preroll = handling.cleanupSummary() == nil ? videoChunkSeekPreroll : videoCleanupSeekPreroll
+        let seek = min(threshold - preroll, timestamps[max(0, frame - 2)] - 0.001) - probe.containerStartTime
+        let start = seek > 0 ? ["-ss", decimalArgument(seek)] : []
+        return (start + source.input, source.filters + ["select=gte(t\\,\(decimalArgument(threshold)))"])
     }
 }
 
@@ -107,8 +171,7 @@ extension PreviewComparisonGenerator {
         }
         let order = handling.deinterlace == .automatic
             ? try await processor.detectedFieldOrder(input, probe: probe, ffmpeg: ffmpeg) : nil
-        let chunk = VideoChunkFrameRange(index: 0, firstFrame: sample.frame, frameCount: 1)
-        let description = "\(VideoRange.display(Double(sample.frame) / probe.fps)) · 第 \(sample.frame + 1) 帧"
+        let description = "\(VideoRange.display(sample.time)) · 第 \(sample.frame + 1) 帧"
             + " · \(sample.side)×\(sample.side) 局部（\(sample.x), \(sample.y)）"
         let parent = parentDirectory ?? FileManager.default.temporaryDirectory
         let root = parent.appendingPathComponent("jgv-preview-\(UUID().uuidString)", isDirectory: true)
@@ -120,8 +183,8 @@ extension PreviewComparisonGenerator {
             func extract(_ settings: VideoInputHandling, name: String) async throws -> URL {
                 try processor.checkCancellation()
                 let output = root.appendingPathComponent(name + ".png")
-                let source = MediaProcessor.videoExtractionSource(input: input, chunk: chunk, probe: probe,
-                    fieldOrder: order, handling: settings, allowHardwareDecoding: false)
+                let source = MediaProcessor.comparisonSource(input: input, frame: sample.frame, probe: probe,
+                    fieldOrder: order, handling: settings)
                 let filters = source.filters + ["format=rgb24", "crop=\(sample.side):\(sample.side):\(sample.x):\(sample.y)"]
                 let args = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"] + source.input
                     + ["-vf", filters.joined(separator: ","), "-frames:v", "1", "-fps_mode", "passthrough",
@@ -154,8 +217,7 @@ extension PreviewComparisonGenerator {
                 try processor.checkCancellation()
                 let directory = root.appendingPathComponent(name, isDirectory: true)
                 try manager.createDirectory(at: directory, withIntermediateDirectories: true)
-                let options = ProcessingOptions(scale: request.scale, model: variant.model, tileSize: 0,
-                                                outputDirectory: directory, useTTA: false, preserveMetadata: false)
+                let options = request.options(for: variant, directory: directory)
                 let results = try await processor.process(inputs: [inputCrop], mode: .imageUpscale, options: options) { _ in }
                 guard let result = results.first else { throw ProcessorError.invalidMedia("预览模型未生成图片") }
                 return result

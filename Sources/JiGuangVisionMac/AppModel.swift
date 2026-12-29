@@ -480,7 +480,7 @@ final class AppModel: ObservableObject {
         let ready = mode.expectsImages
             ? options.imageEngine == .faithful && environmentReady
             : mode.performsUpscale && toolStatus.videoUpscaleReady
-        return ready && browsingURL != nil && !selectedFiles.isEmpty && !isProcessing && !isGeneratingPreview &&
+        return ready && browsingURL != nil && !selectedFiles.isEmpty && !isWaitingForTermination && !isProcessing && !isGeneratingPreview &&
             !isEditingImageProtection && !isInstallingGenerativeModels && !isScanningFiles &&
             !isAnalyzingRecommendation && !isLoadingWorkspacePreview && !isTaskConfigurationFrozen
     }
