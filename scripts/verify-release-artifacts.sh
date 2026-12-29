@@ -3,6 +3,7 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 project_dir="$(cd "$script_dir/.." && pwd)"
+source "$script_dir/coreml-upscale-models.sh"
 expected_signature="ad-hoc"
 require_notarization=0
 minimum_sdk=""
@@ -148,6 +149,15 @@ verify_app() {
   [[ -x "$app/Contents/Resources/tools/ffmpeg" ]] || fail "$label 缺少 FFmpeg"
   [[ -x "$app/Contents/Resources/tools/ffprobe" ]] || fail "$label 缺少 FFprobe"
   [[ -x "$app/Contents/Resources/tools/realesrgan-ncnn-vulkan" ]] || fail "$label 缺少 Real-ESRGAN"
+  check_coreml_upscale_models "$app/Contents/Resources/models/coreml" || fail "$label 的 Core ML 超分模型不完整"
+  if [[ -d "$app/Contents/Resources/models/realesrgan" ]] &&
+     [[ -n "$(find "$app/Contents/Resources/models/realesrgan" \( -name '*.bin' -o -name '*.param' \) -print -quit)" ]]; then
+    fail "$label 重复打包了内置 ncnn 权重"
+  fi
+  if [[ -f "$project_dir/Resources/SPAN-CC-BY-4.0.txt" ]]; then
+    cmp -s "$project_dir/Resources/SPAN-CC-BY-4.0.txt" "$app/Contents/Resources/licenses/SPAN-CC-BY-4.0.txt" \
+      || fail "$label 的 SPAN 许可证缺失或与原文不一致"
+  fi
   [[ -x "$app/Contents/Resources/tools/rife-ncnn-vulkan" ]] || fail "$label 缺少 RIFE"
 
   [[ -f "$app/Contents/Resources/licenses/REAL-ESRGAN-BSD-3-CLAUSE.txt" ]] || fail "$label 缺少 Real-ESRGAN 权重完整许可证"

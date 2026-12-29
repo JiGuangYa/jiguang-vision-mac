@@ -172,8 +172,9 @@ extension AppModel {
         ----------------------------------------
         FFmpeg：\(toolStatus.ffmpeg?.path ?? "缺少")
         FFprobe：\(toolStatus.ffprobe?.path ?? "缺少")
-        Real-ESRGAN：\(toolStatus.realESRGAN?.path ?? "缺少")
-        Real-ESRGAN 模型：\(toolStatus.realESRGANModels?.path ?? "缺少")
+        Core ML 超分（神经引擎）：\(toolStatus.coreMLUpscaleReady ? "已就绪" : "未启用或缺少模型")
+        Real-ESRGAN（自定义模型）：\(toolStatus.realESRGAN?.path ?? "缺少")
+        Real-ESRGAN 回退模型：\(toolStatus.realESRGANModels?.path ?? "未安装（可选）")
         RIFE：\(toolStatus.rife?.path ?? "缺少")
         RIFE 模型：\(toolStatus.rifeModel?.path ?? "缺少")
         VOSR Core ML：\(toolStatus.generativeModels?.path ?? "缺少（可选模型包）")

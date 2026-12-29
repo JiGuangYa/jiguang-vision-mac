@@ -19,6 +19,7 @@ extension AppModel {
         let input = browsingURL
         let ffmpeg = toolStatus.ffmpeg
         let calibration = aiCalibration
+        let tools = toolStatus
         videoWorkloadTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             var workloads: [VideoWorkload] = []
@@ -32,7 +33,7 @@ extension AppModel {
             }
             guard !Task.isCancelled else { return }
             let estimate = await Task.detached(priority: .utility) { [workloads] in
-                VideoUpscaleEstimate.summary(for: workloads, options: options, measured: calibration.secondsPerInputMegapixel)
+                VideoUpscaleEstimate.summary(for: workloads, options: options, tools: tools, measured: calibration.secondsPerInputMegapixel)
             }.value
             guard !Task.isCancelled, let self else { return }
             if self.videoUpscaleEstimate != estimate { self.videoUpscaleEstimate = estimate }

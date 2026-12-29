@@ -28,7 +28,7 @@ package struct EnginePerformanceProfile: Sendable {
         guard case .builtin(let builtin) = model.source else { return [0, 128, 64, 32] }
         // The M4's 16 GiB can also fit 512px x2plus tiles. Keep extra
         // headroom on intermediate memory configurations for that graph.
-        let x2plus = builtin == .photoFast && inferenceScale == 2
+        let x2plus = builtin.engineModelName(forInferenceScale: inferenceScale) == "realesrgan-x2plus"
         let maximum = x2plus && physicalMemory < 16 * 1_024 * 1_024 * 1_024 ? 256 : 512
         // A tile bigger than the picture buys nothing. Keep one tile for
         // small inputs, rounded up to the next supported size.

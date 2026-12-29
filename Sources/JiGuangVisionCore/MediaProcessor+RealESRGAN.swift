@@ -28,6 +28,56 @@ extension MediaProcessor {
             .contains(where: normalized.contains)
     }
 
+    /// Returns true when the first PNG write already included final metadata.
+    /// Previews and animations use these same single-image and directory paths.
+    @discardableResult
+    package func runFaithfulUpscale(
+        tools: ToolchainStatus, input: URL, output: URL, outputIsDirectory: Bool = false,
+        options: ProcessingOptions, inferenceScale: Int, start: Double, end: Double, stage: String,
+        expectedItemCount: Int? = nil, inputMegapixels: Double?, longestEdge: Int?,
+        measureWholeBatch: Bool = false, finalPNG: ImageMetadata.Input? = nil,
+        progress: @escaping ProgressHandler
+    ) async throws -> Bool {
+        let model = tools.coreMLModelURL(for: options, inferenceScale: inferenceScale)
+        let key = AIUpscaleCostKey(currentModel: options.currentModel, requestedScale: inferenceScale,
+                                   usesTTA: options.useTTA, usesCoreML: model != nil)
+        guard let model else {
+            guard let executable = tools.realESRGAN, let models = tools.modelDirectory(for: options) else {
+                throw ProcessorError.missingTools("缺少所选倍率的 Core ML 超分模型或 Real-ESRGAN")
+            }
+            try await runRealESRGAN(
+                executable: executable, input: input, output: output, outputIsDirectory: outputIsDirectory,
+                models: models, options: options, inferenceScale: inferenceScale, start: start, end: end,
+                stage: stage, expectedItemCount: expectedItemCount, costKey: inputMegapixels == nil ? nil : key,
+                inputMegapixels: inputMegapixels, longestEdge: longestEdge, measureWholeBatch: measureWholeBatch,
+                progress: progress
+            )
+            return false
+        }
+        let name = model.deletingPathExtension().lastPathComponent
+        progress(ProgressUpdate(fraction: start, stage: stage, detail: "Core ML · \(name)", kind: .log))
+        do {
+            let timing = try await CoreMLUpscaleRunner.run(
+                modelURL: model, input: input, output: output, directory: outputIsDirectory,
+                scale: inferenceScale, useTTA: options.useTTA, finalPNG: finalPNG,
+                preserveLocation: options.preserveLocation, checkCancellation: { try self.checkCancellation() }
+            ) { fraction in
+                progress(ProgressUpdate(fraction: start + (end - start) * fraction, stage: stage,
+                                        detail: String(format: "Core ML · %.1f%%", fraction * 100)))
+            }
+            if timing.secondsPerMegapixel.isFinite, timing.secondsPerMegapixel > 0 {
+                let detail = String(format: "Core ML · 推理 %.2f 秒（%.3f 秒/MP）", timing.seconds, timing.secondsPerMegapixel)
+                let sample = AIUpscaleCostSample(key: key, secondsPerInputMegapixel: timing.secondsPerMegapixel)
+                progress(ProgressUpdate(fraction: end, stage: stage, detail: detail, aiCostSample: sample))
+            }
+            return finalPNG != nil
+        } catch {
+            try? FileManager.default.removeItem(at: output)
+            try rethrowIfCancelled(error)
+            throw error
+        }
+    }
+
     /// All outputs here belong exclusively to one inference attempt. A failed
     /// directory run is discarded as a group before retrying; validation and
     /// ordered atomic commits happen only after this method succeeds.

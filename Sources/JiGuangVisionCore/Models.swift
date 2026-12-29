@@ -92,7 +92,7 @@ public enum UpscaleModel: String, CaseIterable, Codable, Identifiable, Sendable 
         switch self {
         case .general: return "真实照片：强化纹理与锐度，观感更鲜明"
         case .fidelity: return "人像与写实照片：减少纹理臆造，结果更自然"
-        case .photoFast: return "速度最快、内存占用最低；2× 用专用 2× 模型，细节少于照片增强"
+        case .photoFast: return "快速放大照片，2× 使用 SPAN 轻量写真模型，3× 和 4× 使用轻量照片模型"
         case .anime: return "动画视频：速度最快，适合连续帧"
         case .animeDetailed: return "漫画、AI 插画首选：保留线稿、网点和边缘细节"
         }
@@ -104,16 +104,40 @@ public enum UpscaleModel: String, CaseIterable, Codable, Identifiable, Sendable 
     public func inferenceScale(for requestedScale: Int) -> Int {
         switch self {
         case .anime: return requestedScale
-        case .photoFast: return requestedScale == 2 ? 2 : 4
-        case .general, .fidelity, .animeDetailed: return 4
+        case .photoFast, .fidelity: return requestedScale == 2 ? 2 : 4
+        case .general, .animeDetailed: return 4
         }
     }
 
     public func engineModelName(forInferenceScale scale: Int) -> String {
         switch self {
         case .photoFast: return scale == 2 ? "realesrgan-x2plus" : "realesr-general-wdn-x4v3"
-        case .general, .fidelity, .anime, .animeDetailed: return rawValue
+        case .fidelity: return scale == 2 ? "realesrgan-x2plus" : rawValue
+        case .general, .anime, .animeDetailed: return rawValue
         }
+    }
+
+    public func coreMLModelName(forInferenceScale scale: Int) -> String {
+        switch self {
+        case .photoFast where scale == 2: return "span-photo-x2"
+        case .anime: return "\(rawValue)-x\(scale)"
+        default: return engineModelName(forInferenceScale: scale)
+        }
+    }
+
+    public var coreMLModelFilenames: [String] {
+        Set((2...4).map { inferenceScale(for: $0) }).sorted().map {
+            coreMLModelName(forInferenceScale: $0) + ".mlmodelc"
+        }
+    }
+
+    public func isCoreMLAvailable(in directory: URL) -> Bool {
+        coreMLModelFilenames.allSatisfy { Self.hasModelDirectory(directory.appendingPathComponent($0)) }
+    }
+
+    fileprivate static func hasModelDirectory(_ url: URL) -> Bool {
+        var directory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) && directory.boolValue
     }
 
     public var requiredModelFilenames: [String] {
@@ -125,7 +149,9 @@ public enum UpscaleModel: String, CaseIterable, Codable, Identifiable, Sendable 
             return [2, 3, 4].flatMap { scale in
                 ["realesr-animevideov3-x\(scale).param", "realesr-animevideov3-x\(scale).bin"]
             }
-        case .general, .fidelity, .animeDetailed:
+        case .fidelity:
+            return ["realesrgan-x2plus.param", "realesrgan-x2plus.bin", "\(rawValue).param", "\(rawValue).bin"]
+        case .general, .animeDetailed:
             return ["\(rawValue).param", "\(rawValue).bin"]
         }
     }
@@ -508,6 +534,7 @@ public struct ToolchainStatus: Sendable, Equatable {
     public let ffprobe: URL?
     public let realESRGAN: URL?
     public let realESRGANModels: URL?
+    public let coreMLUpscaleModels: URL?
     public let rife: URL?
     public let rifeModel: URL?
     public let generativeModels: URL?
@@ -523,6 +550,7 @@ public struct ToolchainStatus: Sendable, Equatable {
         realESRGANModels: URL?,
         rife: URL?,
         rifeModel: URL?,
+        coreMLUpscaleModels: URL? = nil,
         generativeModels: URL? = nil,
         customModels: [CustomModelRecord] = [],
         customModelFilesAvailable: [String: Bool] = [:]
@@ -531,6 +559,7 @@ public struct ToolchainStatus: Sendable, Equatable {
         self.ffprobe = ffprobe
         self.realESRGAN = realESRGAN
         self.realESRGANModels = realESRGANModels
+        self.coreMLUpscaleModels = coreMLUpscaleModels
         self.rife = rife
         self.rifeModel = rifeModel
         self.generativeModels = generativeModels
@@ -551,8 +580,34 @@ public struct ToolchainStatus: Sendable, Equatable {
         return realESRGANModels
     }
 
-    public var imageReady: Bool { ffmpeg != nil && realESRGAN != nil && realESRGANModels != nil }
-    public var videoUpscaleReady: Bool { ffmpeg != nil && ffprobe != nil && realESRGAN != nil && realESRGANModels != nil }
+    public func coreMLModelURL(for options: ProcessingOptions, inferenceScale: Int) -> URL? {
+        guard options.customModelName == nil, let coreMLUpscaleModels else { return nil }
+        let name = options.model.coreMLModelName(forInferenceScale: inferenceScale)
+        let url = coreMLUpscaleModels.appendingPathComponent(name + ".mlmodelc", isDirectory: true)
+        return UpscaleModel.hasModelDirectory(url) ? url : nil
+    }
+
+    public var coreMLUpscaleReady: Bool {
+        guard let coreMLUpscaleModels else { return false }
+        return UpscaleModel.allCases.contains { model in
+            model.coreMLModelFilenames.contains {
+                UpscaleModel.hasModelDirectory(coreMLUpscaleModels.appendingPathComponent($0))
+            }
+        }
+    }
+
+    private var upscaleReady: Bool {
+        coreMLUpscaleReady || (realESRGAN != nil && realESRGANModels != nil)
+    }
+
+    func upscaleReady(for options: ProcessingOptions) -> Bool {
+        let scale = options.model.inferenceScale(for: options.scale)
+        return coreMLModelURL(for: options, inferenceScale: scale) != nil
+            || (realESRGAN != nil && modelDirectory(for: options) != nil)
+    }
+
+    public var imageReady: Bool { ffmpeg != nil && upscaleReady }
+    public var videoUpscaleReady: Bool { imageReady && ffprobe != nil }
     public var interpolationReady: Bool { ffmpeg != nil && ffprobe != nil && rife != nil && rifeModel != nil }
     public var generativeImageReady: Bool { generativeModels != nil }
 
@@ -567,23 +622,13 @@ public struct ToolchainStatus: Sendable, Equatable {
 
     public func isReady(for mode: TaskMode, options: ProcessingOptions) -> Bool {
         if options.usesGenerativeImageEngine(for: mode) { return generativeImageReady }
-        if mode == .videoInterpolate {
-            if options.interpolationSettings.engine == .system { return ffmpeg != nil && ffprobe != nil && SystemInterpolationEngineAvailability.isSupported }
-            return ffmpeg != nil && ffprobe != nil && rife != nil && rifeModel != nil
+        guard ffmpeg != nil, mode.expectsImages || ffprobe != nil else { return false }
+        if mode.performsUpscale && !upscaleReady(for: options) { return false }
+        if mode.performsInterpolation {
+            return options.interpolationSettings.engine == .system
+                ? SystemInterpolationEngineAvailability.isSupported : rife != nil && rifeModel != nil
         }
-        if mode == .videoEnhance {
-            let base = ffmpeg != nil && ffprobe != nil && realESRGAN != nil
-                && modelDirectory(for: options) != nil
-            if !base { return false }
-            if options.interpolationSettings.engine == .system { return SystemInterpolationEngineAvailability.isSupported }
-            return rife != nil && rifeModel != nil
-        }
-        let modelReady = modelDirectory(for: options) != nil
-        switch mode {
-        case .imageUpscale: return ffmpeg != nil && realESRGAN != nil && modelReady
-        case .videoUpscale: return ffmpeg != nil && ffprobe != nil && realESRGAN != nil && modelReady
-        default: return isReady(for: mode)
-        }
+        return true
     }
 
     public func missingSummary(for mode: TaskMode, options: ProcessingOptions) -> String {
@@ -592,24 +637,15 @@ public struct ToolchainStatus: Sendable, Equatable {
         }
         var names: [String] = []
         if ffmpeg == nil { names.append("FFmpeg") }
-        if let customName = options.customModelName, !customName.isEmpty,
-           modelDirectory(for: options) == nil {
-            names.append("自定义模型“\(customName)”（缺失或文件不完整）")
+        if !mode.expectsImages && ffprobe == nil { names.append("FFprobe") }
+        if mode.performsUpscale && !upscaleReady(for: options) {
+            if let custom = options.customModelName, modelDirectory(for: options) == nil {
+                names.append("自定义模型“\(custom)”（缺失或文件不完整）")
+            } else {
+                names.append(options.customModelName == nil ? "Core ML 超分或 Real-ESRGAN" : "Real-ESRGAN")
+            }
         }
-        switch mode {
-        case .imageUpscale:
-            if realESRGAN == nil || modelDirectory(for: options) == nil { names.append("Real-ESRGAN") }
-        case .videoUpscale:
-            if ffprobe == nil { names.append("FFprobe") }
-            if realESRGAN == nil || modelDirectory(for: options) == nil { names.append("Real-ESRGAN") }
-        case .videoInterpolate:
-            if ffprobe == nil { names.append("FFprobe") }
-            if options.interpolationSettings.engine == .system {
-                if !SystemInterpolationEngineAvailability.isSupported { names.append(SystemInterpolationEngineAvailability.unavailableReason) }
-            } else if rife == nil || rifeModel == nil { names.append("RIFE") }
-        case .videoEnhance:
-            if ffprobe == nil { names.append("FFprobe") }
-            if realESRGAN == nil || modelDirectory(for: options) == nil { names.append("Real-ESRGAN") }
+        if mode.performsInterpolation {
             if options.interpolationSettings.engine == .system {
                 if !SystemInterpolationEngineAvailability.isSupported { names.append(SystemInterpolationEngineAvailability.unavailableReason) }
             } else if rife == nil || rifeModel == nil { names.append("RIFE") }
@@ -621,7 +657,7 @@ public struct ToolchainStatus: Sendable, Equatable {
         var names: [String] = []
         if ffmpeg == nil { names.append("FFmpeg") }
         if ffprobe == nil { names.append("FFprobe") }
-        if realESRGAN == nil || realESRGANModels == nil { names.append("Real-ESRGAN") }
+        if !upscaleReady { names.append("Core ML 超分或 Real-ESRGAN") }
         if rife == nil || rifeModel == nil { names.append("RIFE") }
         return names.isEmpty ? "环境已准备完成" : "缺少：" + names.joined(separator: "、")
     }

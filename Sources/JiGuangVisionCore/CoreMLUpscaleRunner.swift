@@ -1,0 +1,210 @@
+import CoreML
+import Foundation
+import os
+
+/// All processors (including preview, video chunks and parallel image groups)
+/// share a serial prediction lane. Only immutable decoded pixels and completed
+/// canvases cross the actor boundary. Core ML chooses ANE, GPU or CPU per op.
+package actor CoreMLUpscaleRunner {
+    private static let shared = CoreMLUpscaleRunner()
+    private var cache: [Network] = []
+    private let preparation = DispatchQueue(label: "JiGuangVision.CoreML.prepare", qos: .userInitiated)
+    private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical])
+
+    private init() {
+        pressure.setEventHandler {
+            Task { await Self.shared.purge() }
+        }
+        pressure.resume()
+    }
+
+    private func purge() { cache.removeAll() }
+
+    private struct Network {
+        let url: URL
+        let model: MLModel
+        let width: Int, height: Int, scale: Int
+        let outputShape: [NSNumber]
+        // The two mutable input arrays alternate between CPU preparation and
+        // synchronous prediction. A buffer never escapes its exclusive access.
+        let inputs: [OSAllocatedUnfairLock<MLMultiArray>]
+
+        init(url: URL) throws {
+            self.url = url
+            let config = MLModelConfiguration()
+            config.computeUnits = .all
+            config.allowLowPrecisionAccumulationOnGPU = true
+            let model = try MLModel(contentsOf: url, configuration: config)
+            self.model = model
+            let description = model.modelDescription
+            func shape(_ feature: MLFeatureDescription?) throws -> [NSNumber] {
+                guard let array = feature?.multiArrayConstraint, array.dataType == .float16,
+                      array.shape.count == 4, array.shape[0] == 1, array.shape[1] == 3,
+                      array.shape[2].intValue > 0, array.shape[3].intValue > 0 else {
+                    throw ProcessorError.missingTools("Core ML 超分模型需要 NCHW RGB FP16 张量：\(url.lastPathComponent)")
+                }
+                return array.shape
+            }
+            let inputShape = try shape(description.inputDescriptionsByName["input"])
+            outputShape = try shape(description.outputDescriptionsByName["output"])
+            width = inputShape[3].intValue
+            height = inputShape[2].intValue
+            let w = outputShape[3].intValue, h = outputShape[2].intValue
+            scale = w / width
+            guard (2...4).contains(scale), w % width == 0, h % height == 0, h / height == scale else {
+                throw ProcessorError.missingTools("Core ML 超分模型输出倍率无效：\(url.lastPathComponent)")
+            }
+            inputs = try (0..<2).map { _ in
+                OSAllocatedUnfairLock(uncheckedState: try MLMultiArray(shape: inputShape, dataType: .float16))
+            }
+        }
+    }
+
+    private func network(at url: URL) throws -> Network {
+        if let index = cache.firstIndex(where: { $0.url == url }) {
+            let network = cache.remove(at: index)
+            cache.append(network)
+            return network
+        }
+        if cache.count == 2 { cache.removeFirst() }
+        let network: Network
+        do { network = try Network(url: url) }
+        catch { throw ProcessorError.missingTools("无法加载 Core ML 超分模型 \(url.lastPathComponent)：\(error.localizedDescription)") }
+        cache.append(network)
+        return network
+    }
+
+    private func infer(
+        _ image: CoreMLUpscaleImage, modelURL: URL, expectedScale: Int, useTTA: Bool,
+        checkCancellation: @Sendable () throws -> Void, progress: @Sendable (Double) -> Void
+    ) throws -> (image: CoreMLUpscaleImage, seconds: Double) {
+        try checkCancellation()
+        let network = try network(at: modelURL)
+        let scale = network.scale
+        guard scale == expectedScale else {
+            throw ProcessorError.missingTools("Core ML 模型实际倍率 \(scale)× 与预期 \(expectedScale)× 不符")
+        }
+        try checkCancellation()
+        var canvas = try image.canvas(scale: scale)
+        // Transposed passes also need to fit a rectangular model's shorter axis.
+        let side = min(network.width, network.height)
+        let tiles = CoreMLTilePlan(width: image.width, height: image.height,
+                                   tileWidth: useTTA ? side : network.width,
+                                   tileHeight: useTTA ? side : network.height).tiles
+        let passes = useTTA ? 8 : 1
+        let count = tiles.count * passes
+        let inputs = network.inputs
+        @Sendable func prepare(_ index: Int) {
+            inputs[index % 2].withLockUnchecked { input in
+                CoreMLUpscalePixels.prepare(input, rgba: image.rgba, width: image.width, height: image.height,
+                                            tile: tiles[index / passes], transform: index % passes)
+            }
+        }
+
+        var seconds = 0.0
+        var sums: [Float] = []
+        let pending = DispatchGroup()
+        defer { pending.wait() }
+        prepare(0)
+        for index in 0..<count {
+            try checkCancellation()
+            pending.wait()
+            if index + 1 < count {
+                preparation.async(group: pending) { prepare(index + 1) }
+            }
+            let tile = tiles[index / passes], transform = index % passes
+            if useTTA && transform == 0 {
+                sums = [Float](repeating: 0, count: tile.x.count * tile.y.count * scale * scale * 3)
+            }
+            try autoreleasepool {
+                let result = try inputs[index % 2].withLockUnchecked { input in
+                    let features = try MLDictionaryFeatureProvider(dictionary: ["input": MLFeatureValue(multiArray: input)])
+                    let start = ProcessInfo.processInfo.systemUptime
+                    let prediction = try network.model.prediction(from: features)
+                    seconds += ProcessInfo.processInfo.systemUptime - start
+                    return prediction
+                }
+                try checkCancellation()
+                guard let output = result.featureValue(for: "output")?.multiArrayValue,
+                      output.dataType == .float16, output.shape == network.outputShape else {
+                    throw ProcessorError.outputValidationFailed("Core ML 超分模型返回的张量与模型描述不符")
+                }
+                CoreMLUpscalePixels.write(output, tile: tile, transform: transform, scale: scale,
+                                          width: canvas.width, rgba: &canvas.rgba, sums: &sums)
+            }
+            progress(Double(index + 1) / Double(count))
+        }
+        try checkCancellation()
+        return (canvas, seconds)
+    }
+
+    /// The caller owns the staging paths. Join both I/O tasks on every error
+    /// before it can remove the directory or retry individual files.
+    static func run(
+        modelURL: URL, input: URL, output: URL, directory: Bool, scale: Int, useTTA: Bool,
+        finalPNG: ImageMetadata.Input?, preserveLocation: Bool,
+        checkCancellation: @escaping @Sendable () throws -> Void,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> (seconds: Double, secondsPerMegapixel: Double) {
+        try checkCancellation()
+        let files: [URL]
+        if directory {
+            files = try FileManager.default.contentsOfDirectory(at: input, includingPropertiesForKeys: [.isDirectoryKey],
+                                                                 options: .skipsHiddenFiles)
+                .filter { try $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory != true }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        } else {
+            files = [input]
+        }
+        guard let first = files.first else { throw ProcessorError.noFrames }
+        func decode(_ file: URL) -> Task<CoreMLUpscaleImage, Error> {
+            Task.detached(priority: .userInitiated) {
+                try Task.checkCancellation()
+                return try autoreleasepool { try CoreMLUpscaleImage.decode(file, scale: scale) }
+            }
+        }
+
+        var next = decode(first)
+        var encoding: Task<Void, Error>?
+        var seconds = 0.0, megapixels = 0.0
+        do {
+            for (index, file) in files.enumerated() {
+                try checkCancellation()
+                let source = try await next.value
+                let hasNext = index + 1 < files.count
+                if hasNext { next = decode(files[index + 1]) }
+                let result = try await shared.infer(source, modelURL: modelURL, expectedScale: scale,
+                                                    useTTA: useTTA, checkCancellation: checkCancellation) { fraction in
+                    progress((Double(index) + fraction) / Double(files.count))
+                }
+                seconds += result.seconds
+                megapixels += Double(source.width) * Double(source.height) / 1_000_000
+                try await encoding?.value
+                try checkCancellation()
+                let destination = directory
+                    ? output.appendingPathComponent(file.deletingPathExtension().lastPathComponent).appendingPathExtension("png")
+                    : output
+                encoding = Task.detached(priority: .userInitiated) {
+                    try Task.checkCancellation()
+                    try autoreleasepool {
+                        try result.image.writePNG(to: destination, finalPNG: finalPNG, preserveLocation: preserveLocation)
+                    }
+                }
+                // For very large photos, never keep two output canvases alive.
+                if UInt64(result.image.rgba.count) > ProcessInfo.processInfo.physicalMemory / 16 {
+                    try await encoding?.value
+                    encoding = nil
+                }
+            }
+            try await encoding?.value
+            try checkCancellation()
+            return (seconds, seconds / megapixels)
+        } catch {
+            next.cancel()
+            encoding?.cancel()
+            _ = await next.result
+            _ = await encoding?.result
+            throw error
+        }
+    }
+}

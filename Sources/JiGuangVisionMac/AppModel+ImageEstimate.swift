@@ -19,12 +19,13 @@ extension AppModel {
         let files = selectedFiles
         let options = options
         let calibration = aiCalibration
+        let tools = toolStatus
         imageWorkloadTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             let workloads = await WorkspaceImageMetadata.shared.workloads(for: files)
             guard !Task.isCancelled else { return }
             let estimate = await Task.detached(priority: .utility) {
-                ImageUpscaleEstimate.summary(for: workloads, options: options, measured: calibration.secondsPerInputMegapixel)
+                ImageUpscaleEstimate.summary(for: workloads, options: options, tools: tools, measured: calibration.secondsPerInputMegapixel)
             }.value
             guard !Task.isCancelled, let self else { return }
             if self.imageUpscaleEstimate != estimate { self.imageUpscaleEstimate = estimate }

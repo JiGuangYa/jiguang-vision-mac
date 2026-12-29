@@ -993,7 +993,7 @@ extension SelfTest {
         try? FileManager.default.removeItem(at: diagnosticWriteRoot)
         check(UpscaleModel.general.inferenceScale(for: 2) == 4, "通用模型以原生 4x 推理", into: &failures)
         check(UpscaleModel.fidelity.inferenceScale(for: 3) == 4, "照片保真模型以原生 4x 推理", into: &failures)
-        check(UpscaleModel.fidelity.requiredModelFilenames == ["realesrnet-x4plus.param", "realesrnet-x4plus.bin"], "照片保真模型文件定义正确", into: &failures)
+        check(UpscaleModel.fidelity.requiredModelFilenames == ["realesrgan-x2plus.param", "realesrgan-x2plus.bin", "realesrnet-x4plus.param", "realesrnet-x4plus.bin"], "照片保真模型文件定义正确", into: &failures)
         check(UpscaleModel.animeDetailed.inferenceScale(for: 3) == 4, "动漫细节模型以原生 4x 推理", into: &failures)
         check(UpscaleModel.anime.inferenceScale(for: 2) == 2, "动漫视频模型使用原生 2x 权重", into: &failures)
         let illustrationSamples = [

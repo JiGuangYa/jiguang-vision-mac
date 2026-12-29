@@ -75,6 +75,8 @@ public enum ToolLocator {
             realESRGANModels: directory(at: modelRoot?.appendingPathComponent("realesrgan")),
             rife: executable(at: toolsRoot?.appendingPathComponent("rife-ncnn-vulkan")),
             rifeModel: directory(at: modelRoot?.appendingPathComponent("rife-v4.6")),
+            coreMLUpscaleModels: environment["JGV_DISABLE_COREML_UPSCALE"] == "1"
+                ? nil : directory(at: modelRoot?.appendingPathComponent("coreml")),
             generativeModels: candidates.first(where: generativeModelsAreComplete),
             customModels: customRecords,
             customModelFilesAvailable: customAvailability

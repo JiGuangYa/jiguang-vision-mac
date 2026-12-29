@@ -179,8 +179,8 @@ assert_equal "$(find "$test_dir/batch-output" -type f -name '*-AI-2x.png' | wc -
 [[ ! -e "$test_dir/batch-output/batch-broken-AI-2x.png" ]] || fail "批量失败项留下了无效输出"
 rg -q "批量汇总：尝试 3，成功 2，失败 1" "$test_dir/batch-partial.log" || fail "批量部分成功汇总不正确"
 rg -q "batch-broken.png" "$test_dir/batch-partial.log" || fail "批量失败明细缺少文件名"
-batch_engine_initializations="$(rg -c '\[[0-9]+ .+\].*queueC=' "$test_dir/batch-partial.log" || true)"
-assert_equal "$batch_engine_initializations" "1" "批量图片共享一次模型与设备初始化"
+batch_engine_initializations="$(rg -c '\[[0-9]+ .+\].*queueC=|Core ML · (realesr|span-)' "$test_dir/batch-partial.log" || true)"
+assert_equal "$batch_engine_initializations" "1" "批量图片共用一次目录推理"
 rg -q "批量生成目标倍率.*合并处理 2 张" "$test_dir/batch-partial.log" || fail "批量图片没有合并目标倍率缩放"
 rg -q "批量解码验收.*逐文件检查 2 张" "$test_dir/batch-partial.log" || fail "批量图片没有逐文件检查完整性"
 assert_equal "$(find "$test_dir/batch-output" -maxdepth 1 -type d -name '.jgv-image-batch-*' | wc -l | tr -d ' ')" "0" "批量部分成功后清理暂存目录"
@@ -210,9 +210,9 @@ assert_equal \
   "4" \
   "跨文件夹分组失败隔离后的成功输出数"
 assert_equal \
-  "$(rg -c '\[[0-9]+ .+\].*queueC=' "$test_dir/multi-folder.log" || true)" \
+  "$(rg -c '\[[0-9]+ .+\].*queueC=|Core ML · (realesr|span-)' "$test_dir/multi-folder.log" || true)" \
   "2" \
-  "跨文件夹图片每个相邻目录组只初始化一次模型"
+  "跨文件夹图片每个相邻目录组只启动一次推理"
 rg -q '批量图片分组 1/2.*3 张' "$test_dir/multi-folder.log" \
   || fail "跨文件夹首组没有保持三个输入"
 rg -q '批量图片分组 2/2.*2 张' "$test_dir/multi-folder.log" \
@@ -230,12 +230,25 @@ tool_check="$($cli check)"
 actual_ffmpeg="$(awk -F ': ' '$1 == "FFmpeg" { print $2 }' <<<"$tool_check")"
 actual_realesrgan="$(awk -F ': ' '$1 == "Real-ESRGAN" { print $2 }' <<<"$tool_check")"
 actual_realesrgan_models="$(awk -F ': ' '$1 == "Real-ESRGAN 模型" { print $2 }' <<<"$tool_check")"
-[[ -x "$actual_ffmpeg" && -x "$actual_realesrgan" && -d "$actual_realesrgan_models" ]] \
-  || fail "无法建立批量子进程回退夹具"
+actual_coreml_models="$(awk -F ': ' '$1 == "Core ML 超分" { print $2 }' <<<"$tool_check")"
+[[ -x "$actual_ffmpeg" && -x "$actual_realesrgan" ]] || fail "无法建立批量子进程回退夹具"
+link_upscale_models() {
+  if [[ -d "$actual_coreml_models" ]]; then
+    ln -s "$actual_coreml_models" "$1/models/coreml"
+  else
+    [[ -d "$actual_realesrgan_models" ]] || fail "缺少超分模型"
+    ln -s "$actual_realesrgan_models" "$1/models/realesrgan"
+  fi
+}
+# Fake engines below only check the paths. No bundled ncnn weights are needed.
+make_fake_model() {
+  mkdir -p "$1/models/realesrgan"
+  touch "$1/models/realesrgan/realesrgan-x4plus".{param,bin}
+}
 fallback_resources="$test_dir/fallback-resources"
 mkdir -p "$fallback_resources/tools" "$fallback_resources/models" "$test_dir/batch-fallback-output"
 ln -s "$actual_realesrgan" "$fallback_resources/tools/realesrgan-ncnn-vulkan"
-ln -s "$actual_realesrgan_models" "$fallback_resources/models/realesrgan"
+link_upscale_models "$fallback_resources"
 printf '%s\n' \
   '#!/bin/bash' \
   'input_count=0' \
@@ -262,7 +275,7 @@ rg -q "合并处理失败，正在逐文件定位并隔离问题" "$test_dir/bat
 decode_resources="$test_dir/decode-fallback-resources"
 mkdir -p "$decode_resources/tools" "$decode_resources/models" "$test_dir/batch-decode-fallback-output"
 ln -s "$actual_realesrgan" "$decode_resources/tools/realesrgan-ncnn-vulkan"
-ln -s "$actual_realesrgan_models" "$decode_resources/models/realesrgan"
+link_upscale_models "$decode_resources"
 printf '%s\n' \
   '#!/bin/bash' \
   'input_count=0' \
@@ -325,7 +338,7 @@ pixel_resources="$test_dir/pixel-budget-resources"
 mkdir -p "$pixel_resources/tools" "$pixel_resources/models" \
   "$test_dir/pixel-budget-input" "$test_dir/pixel-budget-output"
 ln -s "$actual_ffmpeg" "$pixel_resources/tools/ffmpeg"
-ln -s "$actual_realesrgan_models" "$pixel_resources/models/realesrgan"
+make_fake_model "$pixel_resources"
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i "testsrc2=size=1000x1000:rate=1" -frames:v 1 "$test_dir/pixel-budget-source.png"
 ffmpeg -hide_banner -loglevel error -y \
@@ -374,7 +387,7 @@ rg -q "并行结构质量闸门.*最多 4 路 / 96 MP · 2 波 · 共 6 张 · �
 quality_resources="$test_dir/parallel-quality-resources"
 mkdir -p "$quality_resources/tools" "$quality_resources/models" "$test_dir/parallel-quality-output"
 ln -s "$actual_ffmpeg" "$quality_resources/tools/ffmpeg"
-ln -s "$actual_realesrgan_models" "$quality_resources/models/realesrgan"
+make_fake_model "$quality_resources"
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i "color=c=black:size=112x80" -frames:v 1 "$test_dir/parallel-quality-blank.png"
 ffmpeg -hide_banner -loglevel error -y \
@@ -432,7 +445,7 @@ set -e
 assert_equal "$batch_all_failed_status" "1" "批量全部失败退出码"
 assert_equal "$(find "$test_dir/batch-all-failed-output" -type f | wc -l | tr -d ' ')" "0" "批量全部失败不产生输出"
 rg -q "批量汇总：尝试 2，成功 0，失败 2" "$test_dir/batch-all-failed.log" || fail "批量全部失败汇总不正确"
-if rg -q '\[[0-9]+ .+\].*queueC=' "$test_dir/batch-all-failed.log"; then
+if rg -q '\[[0-9]+ .+\].*queueC=|Core ML · (realesr|span-)' "$test_dir/batch-all-failed.log"; then
   fail "批量全部失败时不应启动 AI 推理引擎"
 fi
 assert_equal "$(find "$test_dir/batch-all-failed-output" -maxdepth 1 -type d -name '.jgv-image-batch-*' | wc -l | tr -d ' ')" "0" "批量全部失败后清理暂存目录"

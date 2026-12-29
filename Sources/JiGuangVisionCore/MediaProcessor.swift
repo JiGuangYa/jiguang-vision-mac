@@ -362,7 +362,8 @@ public final class MediaProcessor: @unchecked Sendable {
         guard tools.isReady(for: mode, options: options) else {
             throw ProcessorError.missingTools(tools.missingSummary(for: mode, options: options))
         }
-        if mode.performsUpscale, !options.usesGenerativeImageEngine(for: mode) {
+        if mode.performsUpscale, !options.usesGenerativeImageEngine(for: mode),
+           tools.coreMLModelURL(for: options, inferenceScale: options.model.inferenceScale(for: options.scale)) == nil {
             guard let modelDirectory = tools.modelDirectory(for: options) else {
                 if let customName = options.customModelName, !customName.isEmpty {
                     throw ProcessorError.missingTools("缺少自定义模型：\(customName)，请重新导入后再开始")

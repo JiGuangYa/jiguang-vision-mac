@@ -146,7 +146,8 @@ public struct ProcessingPresetStore {
         "A7B64A72-3E76-4F93-BF23-DA7EA7D76F03",
         "A7B64A72-3E76-4F93-BF23-DA7EA7D76F04",
         "A7B64A72-3E76-4F93-BF23-DA7EA7D76F05",
-        "A7B64A72-3E76-4F93-BF23-DA7EA7D76F06"
+        "A7B64A72-3E76-4F93-BF23-DA7EA7D76F06",
+        "A7B64A72-3E76-4F93-BF23-DA7EA7D76F07"
     ]
 
     public func builtInPresets() -> [ProcessingPreset] {
@@ -176,7 +177,10 @@ public struct ProcessingPresetStore {
                              options: smooth,
                              reason: SystemInterpolationEngineAvailability.isSupported
                                  ? "用系统引擎把任意帧率补到 60 fps（NTSC 片源为 59.94 fps），不改变像素尺寸。"
-                                 : "用 RIFE 把 30 或 15 fps 的素材补到 60 fps，不改变像素尺寸。")
+                                 : "用 RIFE 把 30 或 15 fps 的素材补到 60 fps，不改变像素尺寸。"),
+            ProcessingPreset(id: ids[6], name: "照片 2× 极速", mode: .imageUpscale,
+                             options: ProcessingOptions(scale: 2, model: .photoFast),
+                             reason: "使用原生 2× 轻量模型，适合快速放大相机照片和批量处理。")
         ]
     }
 
