@@ -19,14 +19,13 @@ extension MediaProcessor {
         input: URL, prepared: URL, model: URL, workRoot: URL, options: ProcessingOptions,
         features: ImageMetadata.Input, plan: ImageTargetPlan, ffmpeg: URL, progress: @escaping ProgressHandler
     ) async throws -> EncodedImageOutput {
-        let (encoded, quality) = try await writePhoto(
-            input: input, prepared: prepared, model: model, workRoot: workRoot, options: options,
-            features: features, plan: plan, progress: progress
-        )
+        let (encoded, quality) = try await writePhoto(input: input, prepared: prepared, model: model,
+            workRoot: workRoot, options: options, features: features, plan: plan, progress: progress)
         // End the render frame (and its CGDataProvider) before a lossy decoder
         // or transparency check allocates another full-resolution raster.
         try checkCancellation()
         let validation = PhotoPerformance.now
+        PhotoPerformance.record("beforeValidation", seconds: 0)
         try validateImageOutputMetadata(encoded.url, expectedWidth: plan.finalWidth, expectedHeight: plan.finalHeight)
         if encoded.format == .png {
             try await validateImageDecodability(encoded.url, ffmpeg: ffmpeg)
@@ -75,11 +74,11 @@ extension MediaProcessor {
         if fallback {
             progress(ProgressUpdate(fraction: 0.93, stage: "图片编码", detail: "含透明像素，JPEG 已改存 PNG", kind: .log, input: input))
         }
-        let image = try autoreleasepool { try result.image.cgImage(in: features.workingColorSpace) }
-        async let quality = auditPhoto(prepared, image: image)
+        async let quality = auditPhoto(prepared, frame: result.image, space: features.workingColorSpace)
         progress(ProgressUpdate(fraction: 0.95, stage: "图片编码", detail: format.title))
         try autoreleasepool {
             let encoding = PhotoPerformance.now
+            let image = try result.image.cgImage(in: features.workingColorSpace)
             if try format != .png || !PhotoPNG.writeIfSupported(
                 result.image, image: image, to: output, features: features,
                 preserveLocation: options.preserveLocation, check: { try self.checkCancellation() }
@@ -94,12 +93,12 @@ extension MediaProcessor {
         return try await (encoded, quality)
     }
 
-    private func auditPhoto(_ input: URL, image: CGImage) async throws -> ImageQualityMetrics {
+    private func auditPhoto(_ input: URL, frame: CoreMLUpscaleImage, space: CGColorSpace) async throws -> ImageQualityMetrics {
         try checkCancellation()
         let start = PhotoPerformance.now
         defer { PhotoPerformance.record("audit", since: start) }
         return try autoreleasepool {
-            try ImageQualityAuditor.audit(input: input, rendered: image, profile: .faithful)
+            try ImageQualityAuditor.audit(input: input, rendered: frame.cgImage(in: space), profile: .faithful)
         }
     }
 }

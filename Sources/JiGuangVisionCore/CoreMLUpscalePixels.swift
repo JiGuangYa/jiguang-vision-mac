@@ -1,6 +1,7 @@
 import Accelerate
 import CoreGraphics
 import CoreML
+import Darwin
 import Foundation
 import ImageIO
 
@@ -175,6 +176,16 @@ struct CoreMLUpscaleImage: Sendable {
     let hasAlpha: Bool
     var rgba: Data
 
+    /// Large malloc blocks can stay resident after free, overlapping the
+    /// final decoder's two full-size surfaces. Anonymous, zero-filled pages
+    /// return to the kernel on the last Data/CGDataProvider release.
+    private static func storage(bytes: Int) throws -> Data {
+        guard bytes >= 32 << 20 else { return Data(count: bytes) }
+        guard let base = mmap(nil, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0),
+              base != MAP_FAILED else { throw ProcessorError.invalidMedia("可用内存不足，无法创建超分画布") }
+        return Data(bytesNoCopy: base, count: bytes, deallocator: .unmap)
+    }
+
     static func decode(_ url: URL, scale: Int) throws -> Self {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
@@ -192,7 +203,7 @@ struct CoreMLUpscaleImage: Sendable {
             bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
             version: 0, decode: nil, renderingIntent: .defaultIntent
         )
-        var rgba = Data(count: width * height * 4)
+        var rgba = try storage(bytes: width * height * 4)
         let error = rgba.withUnsafeMutableBytes { storage in
             var buffer = vImage_Buffer(data: storage.baseAddress!, height: UInt(height), width: UInt(width), rowBytes: width * 4)
             return vImageBuffer_InitWithCGImage(&buffer, &format, nil, image, vImage_Flags(kvImageNoAllocate))
@@ -206,7 +217,7 @@ struct CoreMLUpscaleImage: Sendable {
 
     func canvas(scale: Int) throws -> Self {
         let w = width * scale, h = height * scale
-        var data = Data(count: w * h * 4)
+        var data = try Self.storage(bytes: w * h * 4)
         let alpha = hasAlpha ? try CoreMLUpscalePixels.scaledAlpha(rgba, width: width, height: height, scale: scale) : nil
         if let alpha {
             data.withUnsafeMutableBytes { raw in

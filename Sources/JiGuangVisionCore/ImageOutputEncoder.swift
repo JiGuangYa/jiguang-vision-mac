@@ -173,11 +173,12 @@ public enum ImageOutputEncoder {
         expectsAlpha: Bool
     ) throws {
         try autoreleasepool {
-            let (source, image) = try decodedImage(at: url)
+            let expectedFormat = ImageOutputFormat.allCases.first { $0.fileExtension == url.pathExtension.lowercased() }
+            let (source, image) = try decodedImage(at: url, nativeHEICSize: expectedFormat == .heic && !expectsAlpha
+                ? (expectedWidth, expectedHeight) : nil)
             guard image.width == expectedWidth, image.height == expectedHeight else {
                 throw ProcessorError.outputValidationFailed("编码后的图片尺寸不符")
             }
-            let expectedFormat = ImageOutputFormat.allCases.first { $0.fileExtension == url.pathExtension.lowercased() }
             guard let expectedFormat,
                   (CGImageSourceGetType(source) as String?) == expectedFormat.typeIdentifier else {
                 throw ProcessorError.outputValidationFailed("编码后的图片格式与扩展名不符")
@@ -311,7 +312,26 @@ public enum ImageOutputEncoder {
         return result
     }
 
-    private static func decodedImage(at url: URL) throws -> (CGImageSource, CGImage) {
+    private static func decodedImage(at url: URL, nativeHEICSize: (Int, Int)? = nil) throws -> (CGImageSource, CGImage) {
+        // ImageIO's grid decoder can produce a native-size surface directly.
+        // Always decode the primary image, never an embedded thumbnail. Check
+        // its actual stored dimensions first so an oversized file cannot pass
+        // by being scaled to fit the requested dimensions.
+        if let (width, height) = nativeHEICSize, width > 0, height > 0,
+           let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+           (CGImageSourceGetType(source) as String?) == ImageOutputFormat.heic.typeIdentifier,
+           let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           properties[kCGImagePropertyPixelWidth] as? Int == width,
+           properties[kCGImagePropertyPixelHeight] as? Int == height,
+           let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+               kCGImageSourceCreateThumbnailFromImageAlways: true,
+               kCGImageSourceThumbnailMaxPixelSize: max(width, height),
+               kCGImageSourceShouldCacheImmediately: true
+           ] as CFDictionary), image.width == width, image.height == height,
+           CGImageSourceGetStatus(source) == .statusComplete,
+           CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete {
+            return (source, image)
+        }
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, [
                 kCGImageSourceShouldCache: true,

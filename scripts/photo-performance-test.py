@@ -47,8 +47,12 @@ def check(root, cli, sample):
                         task.wait()
             stdout.seek(0)
             stderr.seek(0)
-            require(code == expected, f"预期退出码 {expected}，收到 {code}（{Path(args[0]).name}）")
-            return stdout.read(), stderr.read()
+            text = stderr.read()
+            if code != expected:
+                detail = [line for line in text.splitlines() if line.startswith(("错误", "JGV_PROFILE"))]
+                diagnostic = " / ".join(detail[-5:]).replace(str(root), "~").replace(str(sample), "样片")
+                raise RuntimeError(f"预期退出码 {expected}，收到 {code}（{Path(args[0]).name}） {diagnostic}")
+            return stdout.read(), text
 
     def profile(name, args, images, budget):
         stdout, stderr = run(["/usr/bin/time", "-l", cli] + args, timeout=360)
@@ -69,7 +73,9 @@ def check(root, cli, sample):
         require(all(value > 0 for value in after), "未取得物理内存数据")
         if images > 1 and max(after[1:]) - after[0] >= 180:
             memory_failures.append("连续处理后仍持有前一张大图")
+        physical = {k: [round(v[2] / MIB, 1) for v in values] for k, values in records.items()}
         print(json.dumps(dict(name=name, wall_ms=wall, peak_bytes=peak, rss_bytes=rss, end_MiB=after,
+                              footprint_MiB=physical,
                               ms={k: [v[0] for v in records[k]] for k in stages})), flush=True)
         files = list(out.iterdir())
         require(len(files) == images and all(path.is_file() for path in files), "文件数量异常或暂存目录残留")
@@ -95,8 +101,10 @@ def check(root, cli, sample):
         copy = root / f"burst-{index}.jpg"
         copy.symlink_to(sample)
         copies.append(copy)
-    for path in profile("burst", ["batch-image", *copies, "--"] + flags + ["jpeg"], 3, 1200):
-        path.unlink()
+    for fmt, count, budget in [("jpeg", 3, 1200), ("heic", 2, 1550), ("png", 2, 1100)]:
+        for path in profile("burst-" + fmt, ["batch-image", *copies[:count], "--"] + flags + [fmt],
+                            count, budget):
+            path.unlink()
     # Derive the larger input only in the temporary tree. No changes to EXIF or
     # pixel dimensions of the original fixture are made in place.
     large = root / "large.jpg"
