@@ -530,8 +530,8 @@ struct JiGuangVisionCLI {
                 continue
             }
             if flag == "--name-template" {
-                guard index + 1 < arguments.count else { throw CLIError("--name-template 缺少值") }
-                options.outputNaming.nameTemplate = arguments[index + 1]
+                guard index + 1 < optionArguments.count else { throw CLIError("--name-template 缺少值") }
+                options.outputNaming.nameTemplate = optionArguments[index + 1]
                 index += 2
                 continue
             }

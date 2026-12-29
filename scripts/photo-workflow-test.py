@@ -240,6 +240,22 @@ class Workflow:
         require("-cropfree0.5x0.4-center" in free.name and len(self.pixels(free)) == 324*154*3, "自由裁切或指定像素不符")
         print("323×193 右下焦点全部 7 种有向比例实测，自由居中后宽 324 高 154")
 
+    def preset_names(self):
+        second = self.work / "预设第二张.png"
+        shutil.copyfile(self.image, second)
+        flags = ["--preset", "照片 2× 极速", "--crop", "1:1", "--name-template", "{name}-{width}x{height}"]
+        for label, command, inputs in [("单图", "image", [self.image]), ("批量", "batch-image", [self.image, second])]:
+            destination = self.work / f"预设命名-{label}"
+            prefix = [self.cli, command, *inputs, *(["--"] if command == "batch-image" else [])]
+            log = self.run(*prefix, *flags, "--output", destination)
+            names = {path.name for path in destination.iterdir()}
+            expected = {f"{path.stem}-386x386-crop1x1-center.png" for path in inputs}
+            require(names == expected and "Core ML · 推理" in log, f"{label} 预设后模板错位 {names}")
+            missing = self.work / f"缺少模板-{label}"
+            self.run(*prefix, "--output", missing, *flags[:-1], failure="--name-template 缺少值")
+            require(not list(missing.glob("*")), "模板缺值后不应产出文件")
+        print("预设后裁切、命名模板单图及批量保留原名和 386×386，两个缺值请求均拒绝")
+
     def consistency(self):
         other = self.work / "第二张.png"
         shutil.copyfile(self.image, other)
@@ -608,7 +624,7 @@ def main():
             print("默认配置对照通过" if not suite.baseline else f"旧版本像素对照通过 {suite.baseline}")
             return
         failures = []
-        for test in [suite.defaults, suite.levels, suite.crop, suite.consistency, suite.deep_alpha, suite.fidelity,
+        for test in [suite.defaults, suite.levels, suite.crop, suite.preset_names, suite.consistency, suite.deep_alpha, suite.fidelity,
                      suite.edges, suite.previews, suite.patch_alignment, suite.target_preview, suite.invalid_and_cancel]:
             try:
                 test()
