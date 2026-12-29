@@ -53,13 +53,48 @@ private func sendKey(_ code: UInt16, to window: NSWindow, down: Bool = true,
 @main
 struct NativeReviewTests {
     @MainActor static func main() {
+        let launcher = CommandLine.arguments.contains("--launch-window")
+        guard let folder = ProcessInfo.processInfo.environment["JGV_UI_SMOKE_TEST_ROOT"] else { exit(1) }
+        let dir = URL(fileURLWithPath: folder, isDirectory: true)
+        let log = dir.appendingPathComponent("window.log")
+        let marker = dir.appendingPathComponent("window.passed")
+        if !launcher {
+            guard ProcessInfo.processInfo.environment["JGV_REVIEW_CHILD"] == "1" else { exit(1) }
+            let descriptor = open(log.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+            guard descriptor >= 0 else { exit(1) }
+            _ = dup2(descriptor, STDOUT_FILENO)
+            _ = dup2(descriptor, STDERR_FILENO)
+            close(descriptor)
+            alarm(120)
+        }
         let app = NSApplication.shared
-        _ = app.setActivationPolicy(.accessory)
+        _ = app.setActivationPolicy(launcher ? .accessory : .regular)
         Task { @MainActor in
             do {
-                guard let folder = ProcessInfo.processInfo.environment["JGV_UI_SMOKE_TEST_ROOT"] else { exit(1) }
-                let dir = URL(fileURLWithPath: folder, isDirectory: true)
+                if launcher {
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = true
+                    config.createsNewApplicationInstance = true
+                    config.addsToRecentItems = false
+                    var environment = ProcessInfo.processInfo.environment.filter {
+                        $0.key.hasPrefix("JGV_") || ["PATH", "HOME", "CFFIXED_USER_HOME", "TMPDIR"].contains($0.key)
+                    }
+                    environment["JGV_REVIEW_CHILD"] = "1"
+                    config.environment = environment
+                    let previous = NSWorkspace.shared.frontmostApplication
+                    let bundle = dir.appendingPathComponent("ReviewHarness.app", isDirectory: true)
+                    let child = try await NSWorkspace.shared.openApplication(at: bundle, configuration: config)
+                    try need(child.bundleURL?.standardizedFileURL == bundle.standardizedFileURL, "启动了非隔离测试实例")
+                    child.activate(options: [])
+                    for _ in 0..<1150 where !child.isTerminated { try await Task.sleep(for: .milliseconds(100)) }
+                    if !child.isTerminated { child.forceTerminate() }
+                    if child.isActive { previous?.activate(options: []) }
+                    if let data = try? Data(contentsOf: log) { FileHandle.standardOutput.write(data) }
+                    try need(child.isTerminated && FileManager.default.fileExists(atPath: marker.path), "独立窗口未完成")
+                    exit(0)
+                }
                 try await run(root: dir)
+                try Data("OK".utf8).write(to: marker, options: .atomic)
                 print("AppModel 原生审片验收通过")
                 exit(0)
             } catch {
@@ -227,14 +262,12 @@ struct NativeReviewTests {
         let content = ReviewHost(model: model, controller: controller)
         let view = NSHostingView(rootView: content)
         let rect = CGRect(x: 0, y: 0, width: 920, height: 646)
-        let previous = NSWorkspace.shared.frontmostApplication
         let window = NSWindow(contentRect: rect, styleMask: [.titled, .resizable, .closable],
                               backing: .buffered, defer: false)
         window.collectionBehavior = [.fullScreenPrimary]
         defer {
             controller.detach()
             window.orderOut(nil)
-            if NSApp.isActive { previous?.activate(options: []) }
         }
         window.contentView = view
         view.frame = rect
@@ -321,7 +354,6 @@ struct NativeReviewTests {
         print("原生全屏进出、方向键跨视图、按住空格与松键、换挡键平移 64 点、同图多模型切换通过")
         window.orderOut(nil)
         controller.detach()
-        if NSApp.isActive { previous?.activate(options: []) }
         model.mode = .videoUpscale
         model.addURLs([video])
         for _ in 0..<1400 where !model.canGeneratePreview { try await Task.sleep(for: .milliseconds(10)) }

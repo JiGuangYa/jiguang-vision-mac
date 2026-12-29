@@ -8,6 +8,7 @@ import json
 import os
 import re
 from pathlib import Path
+import plistlib
 import shutil
 import signal
 import struct
@@ -420,7 +421,17 @@ class Workflow:
                  "-I", debug, "-I", objects, "-Xfrontend", "-entry-point-function-name", "-Xfrontend", "ReviewMain",
                  "-Xlinker", "-e", "-Xlinker", "_ReviewMain", ROOT / "scripts/review-window-tests.swift",
                  debug / "JiGuangVisionCore.o", *sorted(objects.glob("*.o")), "-o", app, timeout=90)
-        print(self.run(app, timeout=120).strip())
+        # LaunchServices gives the real window keyboard focus, unlike a
+        # background command-line process. Give this run its own identity.
+        bundle = self.work / "ReviewHarness.app" / "Contents"
+        (bundle / "MacOS").mkdir(parents=True)
+        shutil.copy2(app, bundle / "MacOS" / app.name)
+        (bundle / "Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": f"local.jgv.review.harness-{uuid.uuid4()}",
+            "CFBundleExecutable": app.name, "CFBundleName": "审片验收",
+            "CFBundlePackageType": "APPL", "CFBundleVersion": "1", "NSHighResolutionCapable": True,
+        }))
+        print(self.run(app, "--launch-window", timeout=140).strip())
 
 
 def main():
