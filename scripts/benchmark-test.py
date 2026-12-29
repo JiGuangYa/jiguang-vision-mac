@@ -26,7 +26,13 @@ def test(root, cli):
 
     def run(args, code=0, cancel=None):
         with (root / "stdout").open("w+") as output, (root / "stderr").open("w+") as errors:
-            with subprocess.Popen([cli, *args], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+            launch = env
+            if cancel == "Core ML":
+                fresh = root / "cold"
+                fresh.mkdir()
+                launch = dict(env, HOME=str(fresh), CFFIXED_USER_HOME=str(fresh),
+                              CFPREFERENCES_AVOID_DAEMON="1", JGV_PHOTO_PROFILE="1")
+            with subprocess.Popen([cli, *args], cwd=ROOT, env=launch, stdin=subprocess.DEVNULL,
                                   stdout=output, stderr=errors, start_new_session=True) as task:
                 try:
                     if cancel:
@@ -34,10 +40,12 @@ def test(root, cli):
                         def started():
                             if cancel == "RIFE":
                                 return any(root.glob("jgv-benchmark-*/rife/*.png"))
-                            return "正在测速：" in (root / "stderr").read_text(errors="replace")
+                            return "JGV_PROFILE benchmarkLoadStart " in (root / "stderr").read_text(errors="replace")
                         while not started():
                             require(time.monotonic() < deadline and task.poll() is None, f"未进入 {cancel} 计算")
                             time.sleep(0.02)
+                        if cancel == "Core ML":
+                            time.sleep(0.05)
                         cancelled_at = time.monotonic()
                         task.send_signal(signal.SIGINT)
                     actual = task.wait(timeout=8 if cancel else 150)

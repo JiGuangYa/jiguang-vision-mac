@@ -74,7 +74,7 @@ package actor CoreMLUpscaleRunner {
 
     // Transfer a freshly created network exactly once to the prediction
     // actor. Loading another model must not block a foreground render.
-    private nonisolated static func loadForWarmup(_ url: URL) async throws -> sending Network {
+    private nonisolated static func loadOffActor(_ url: URL) async throws -> sending Network {
         try Task.checkCancellation()
         return try autoreleasepool { try Network(url: url) }
     }
@@ -101,7 +101,7 @@ package actor CoreMLUpscaleRunner {
         preparingModel = true
         defer { preparingModel = false }
         if cache.count == 2 { cache.removeFirst() }
-        let loaded = try await Self.loadForWarmup(url)
+        let loaded = try await Self.loadOffActor(url)
         try check()
         guard !cache.contains(where: { $0.url == url }) else { return }
         cache.append(loaded)
@@ -293,9 +293,59 @@ package actor CoreMLUpscaleRunner {
         try await $photoBatching.withValue(true) { try await shared.measure(url, scale: scale) }
     }
 
-    private func measure(_ url: URL, scale: Int) throws -> EngineBenchmarkReport.Measurement {
+    /// A first-ever system compilation can take seconds. Let a foreground
+    /// render take the other model slot immediately, even if the OS is still
+    /// completing a cancelled benchmark's synchronous initializer. The loader
+    /// retains its reservation until it returns and cannot publish after cancel.
+    private func prepareForBenchmark(_ url: URL) async throws {
+        while preparingModel && !cache.contains(where: { $0.url == url }) {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try Task.checkCancellation()
+        guard !cache.contains(where: { $0.url == url }) else { return }
+        let completion = OSAllocatedUnfairLock<CheckedContinuation<Void, Error>?>(initialState: nil)
+        @Sendable func takeWaiter() -> CheckedContinuation<Void, Error>? {
+            completion.withLock { pending in
+                defer { pending = nil }
+                return pending
+            }
+        }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Void, Error>) in
+                let registered = completion.withLock { pending in
+                    guard !Task.isCancelled else { return false }
+                    pending = waiter
+                    return true
+                }
+                guard registered else { return waiter.resume(throwing: CancellationError()) }
+                preparingModel = true
+                if cache.count == 2 { cache.removeFirst() }
+                Task(priority: .utility) {
+                    defer { preparingModel = false }
+                    guard completion.withLock({ $0 != nil }) else { return }
+                    do {
+                        PhotoPerformance.record("benchmarkLoadStart", seconds: 0)
+                        let loaded = try await Self.loadOffActor(url)
+                        guard let ready = takeWaiter() else { return }
+                        if !cache.contains(where: { $0.url == url }) { cache.append(loaded) }
+                        ready.resume()
+                    } catch {
+                        takeWaiter()?.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            takeWaiter()?.resume(throwing: CancellationError())
+        }
+    }
+
+    private func measure(_ url: URL, scale: Int) async throws -> EngineBenchmarkReport.Measurement {
         try Task.checkCancellation()
         defer { if Self.memory.withLock({ $0.constrained }) { purge() } }
+        while !cache.contains(where: { $0.url == url }) {
+            try await prepareForBenchmark(url)
+            try Task.checkCancellation()
+        }
         let network = try network(at: url)
         let width = network.width - 32, height = network.height - 32
         guard (1...1024).contains(width), (1...1024).contains(height) else {
