@@ -58,8 +58,8 @@ extension AppModel {
         await historyRecoveryTask?.value
         let inputs = retry?.inputs ?? selectedFiles
         guard isReadyForProcessing, !inputs.isEmpty else { return false }
-        let selectedMode = mode
-        let recipe = queueOptionsWithRoots
+        let selectedMode = watchFolder.run?.configuration.preset.mode ?? mode
+        let recipe = watchFolder.run?.configuration.options ?? queueOptionsWithRoots
         let locks = queuePresetLocks.keeping(inputs)
         var executionOptions = recipe
         executionOptions.resumeVideoSegments = !selectedMode.expectsImages
@@ -167,7 +167,7 @@ extension AppModel {
         recoveryRecordCleanupWarning = nil
         let history = QueueHistoryWriter(store: historyStore, ffprobe: toolStatus.ffprobe)
         let queue = RunningQueue(session: activeProcessingSession!, store: processingSessionStore,
-                                 onCommit: { history.submit($0) })
+                                 onCommit: { [store = watchFolder.store] in history.submit($0); store.committed(input: $0.input) })
         activeQueuePolicy = energySaving ? .energySaving : .standard
         runningQueue = queue
         startedInputs = []
@@ -381,6 +381,7 @@ extension AppModel {
             self.activeQueuePolicy = .standard
             self.startedInputs = []
             self.endProcessingActivity()
+            self.finishWatchFolderRun()
             // The choice belongs to this batch, however it ended.
             let completionAction = self.completionAction
             self.completionAction = .none
