@@ -160,6 +160,11 @@ final class AppModel: ObservableObject {
     var completionCounts = CompletionBadge(total: 0)
     let live = LiveProgress()
     @Published var imageResults: [ImageResult] = []
+    @Published var batchReview: BatchReviewReport?
+    @Published var reviewSelection: Set<Int> = []
+    @Published var preparingReviewRerun = false
+    var reviewGeneration: UUID?
+    var reviewTask: Task<Void, Never>?
     @Published var showsImageResults = false
     @Published var selectedImageResultID: UUID?
     var wallpaperSetter = WallpaperSetter()

@@ -183,6 +183,7 @@ extension AppModel {
 
         processingTask = Task { [weak self] in
             guard let self else { return }
+            let review = self.beginBatchReview()
             var finishedWithFailures: Bool?
             do {
                 let sourceSizes = selectedMode.expectsImages
@@ -203,6 +204,7 @@ extension AppModel {
                         try queue.record(change)
                     }
                 ) { [weak self] update in
+                    review.record(update)
                     let shouldScheduleDrain = progressMailbox.submit(update)
                     let requiresImmediateDrain: Bool
                     switch update.kind {
@@ -220,12 +222,14 @@ extension AppModel {
                     }
                 }
                 self.drainProgressUpdates(from: progressMailbox)
+                self.captureBatchReview(review.finish(report: report, session: queue.session))
                 self.completedOutputs = Array(Set(existingOutputs + self.completedOutputs + report.outputs)).sorted {
                     $0.path.localizedStandardCompare($1.path) == .orderedAscending
                 }
                 self.completedOutputPaths = Set(self.completedOutputs.map { $0.standardizedFileURL.path })
                 let hasDeferredInputs = self.activeRetryPlan?.coversQueue == false
                 if selectedMode.expectsImages {
+                    let modelTitle = Self.reviewModelTitle(executionOptions)
                     let results = await Task.detached {
                         report.completions.map { completion in
                             let source = sourceSizes[completion.input]
@@ -236,7 +240,8 @@ extension AppModel {
                             } ?? CGRect(x: 0, y: 0, width: 1, height: 1)
                             return ImageResult(input: completion.input, output: completion.output,
                                 sizing: executionSizing, sourceRegion: region, completedAt: Date(),
-                                sourceSize: source, outputSize: ComparisonImagePipeline.pixelSize(at: completion.output))
+                                sourceSize: source, outputSize: ComparisonImagePipeline.pixelSize(at: completion.output),
+                                reviewModelTitle: modelTitle)
                         }
                     }.value
                     self.imageResults.append(contentsOf: results)
@@ -332,6 +337,10 @@ extension AppModel {
                     terminalStage: "处理已暂停",
                     failureDetail: safeSummary
                 )
+            }
+            if finishedWithFailures == nil {
+                self.captureBatchReview(review.finish(report: nil, session: queue.session,
+                    interrupted: self.terminalDiagnosticFailure != nil || self.continuationSavePending))
             }
             self.isProcessing = false
             self.isPaused = false
