@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import platform
+import plistlib
 from pathlib import Path
 import random
 import re
@@ -594,6 +595,20 @@ class Workflow:
         os.replace(binary, NATIVE)
         print("已链接 Debug 原生状态验收程序")
 
+    def native(self):
+        require(NATIVE.is_file(), "请先运行 --build-native")
+        # LaunchServices grants keyboard focus to the temporary app. The
+        # command-line parent and child use the same isolated home.
+        bundle = self.work / "PhotoHarness.app" / "Contents"
+        (bundle / "MacOS").mkdir(parents=True)
+        shutil.copy2(NATIVE, bundle / "MacOS" / NATIVE.name)
+        (bundle / "Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": f"local.jgv.photo.harness-{uuid.uuid4()}",
+            "CFBundleExecutable": NATIVE.name, "CFBundleName": "照片验收",
+            "CFBundlePackageType": "APPL", "CFBundleVersion": "1", "NSHighResolutionCapable": True,
+        }))
+        print(self.run(NATIVE, self.image, self.rotated, timeout=200))
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -616,8 +631,7 @@ def main():
             suite.camera(args.camera_photo)
             return
         if args.native:
-            require(NATIVE.is_file(), "请先运行 --build-native")
-            print(suite.run(NATIVE, suite.image, suite.rotated, timeout=160))
+            suite.native()
             return
         if args.only_defaults:
             suite.defaults()

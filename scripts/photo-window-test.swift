@@ -21,11 +21,48 @@ struct PhotoWindowTests {
         let inputs = CommandLine.arguments.dropFirst().map { URL(fileURLWithPath: $0).standardizedFileURL }
         guard root.lastPathComponent.hasPrefix("photo-tests-"),
               inputs.allSatisfy({ $0.deletingLastPathComponent() == root }) else { exit(2) }
+        let child = env["JGV_PHOTO_WINDOW_CHILD"] == "1"
+        let bundle = root.appendingPathComponent("PhotoHarness.app", isDirectory: true)
+        let log = root.appendingPathComponent("window.log")
+        let marker = root.appendingPathComponent("window.passed")
+        if child {
+            guard Bundle.main.bundleURL.standardizedFileURL == bundle else { exit(2) }
+            let fd = open(log.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+            guard fd >= 0 else { exit(2) }
+            _ = dup2(fd, STDOUT_FILENO)
+            _ = dup2(fd, STDERR_FILENO)
+            close(fd)
+            alarm(170)
+        }
         let app = NSApplication.shared
-        _ = app.setActivationPolicy(.accessory)
+        _ = app.setActivationPolicy(child ? .regular : .accessory)
         Task { @MainActor in
             do {
+                if !child {
+                    let configuration = NSWorkspace.OpenConfiguration()
+                    configuration.activates = true
+                    configuration.createsNewApplicationInstance = true
+                    configuration.addsToRecentItems = false
+                    configuration.arguments = inputs.map(\.path)
+                    var environment = env.filter {
+                        $0.key.hasPrefix("JGV_") || ["PATH", "HOME", "CFFIXED_USER_HOME", "TMPDIR"].contains($0.key)
+                    }
+                    environment["JGV_PHOTO_WINDOW_CHILD"] = "1"
+                    configuration.environment = environment
+                    let previous = NSWorkspace.shared.frontmostApplication
+                    let instance = try await NSWorkspace.shared.openApplication(at: bundle, configuration: configuration)
+                    try require(instance.bundleURL?.standardizedFileURL == bundle, "未能启动隔离测试应用")
+                    instance.activate(options: [])
+                    for _ in 0..<1800 where !instance.isTerminated { try await Task.sleep(for: .milliseconds(100)) }
+                    if !instance.isTerminated { instance.forceTerminate() }
+                    if instance.isActive { previous?.activate(options: []) }
+                    if let data = try? Data(contentsOf: log) { FileHandle.standardOutput.write(data) }
+                    try require(instance.isTerminated && FileManager.default.fileExists(atPath: marker.path),
+                                "隔离照片窗口验收未完成")
+                    exit(0)
+                }
                 try await run(root: root, normal: inputs[0], rotated: inputs[1])
+                try Data("OK".utf8).write(to: marker, options: .atomic)
                 print("原生照片状态验收通过")
                 exit(0)
             } catch {
@@ -60,18 +97,30 @@ struct PhotoWindowTests {
         window.contentView?.layoutSubtreeIfNeeded()
         try require((window.contentView?.fittingSize.width ?? 0) > 0 && model.canPointPhotoFocus(for: normal), "检查器或点选不可用")
         try await checkFocusCanvas(model, input: normal)
-        await model.imageWorkloadTask?.value
-        let firstEstimate = model.imageUpscaleEstimate
+        // LocalPerformance observes objectWillChange and can schedule a
+        // replacement for the first, debounced estimate after this turn.
+        func settledEstimate() async throws -> ImageUpscaleEstimateSummary {
+            for _ in 0..<480 {
+                try await Task.sleep(for: .milliseconds(25))
+                if model.imageWorkloadTask == nil, let estimate = model.imageUpscaleEstimate,
+                   model.imageQueueTimeEstimate?.seconds(selected: model.selectedFiles, queued: model.selectedFiles,
+                       mode: model.mode, options: model.options, tools: model.toolStatus, computing: false,
+                       retrying: false) == estimate.seconds { return estimate }
+            }
+            throw ProcessorError.invalidMedia("等待当前配方的整批估时超时，\(model.options.photoAdjustments.summary)")
+        }
+        let firstEstimate = try await settledEstimate()
         let pixels = 108*192 + 144*256
-        try require(firstEstimate?.imageCount == 2 && firstEstimate?.inputMegapixels == Double(pixels) / 1e6 &&
+        try require(firstEstimate.imageCount == 2 && firstEstimate.inputMegapixels == Double(pixels) / 1e6 &&
                     model.imageQueueTimeEstimate != nil, "估时没有按定向后的保留像素计算")
         model.options.photoAdjustments.crop.ratio = .square
-        await model.imageWorkloadTask?.value
-        try require(model.imageUpscaleEstimate?.inputMegapixels == 2 * 193 * 193 / 1e6 &&
-                    model.imageUpscaleEstimate?.seconds != firstEstimate?.seconds, "切换画幅没有刷新估时")
+        let square = try await settledEstimate()
+        try require(square.imageCount == 2 && square.inputMegapixels == 2 * 193 * 193 / 1e6 &&
+                    square.seconds != firstEstimate.seconds, "切换画幅没有刷新估时 \(firstEstimate) → \(square)")
         model.options.photoAdjustments = shared.photoAdjustments
         model.options.photoAdjustments.grainSeed = 101
-        await model.imageWorkloadTask?.value
+        let changedSeed = try await settledEstimate()
+        try require(changedSeed == firstEstimate, "仅改变种子不应改变推理时间")
         try require(model.imageQueueTimeEstimate?.seconds(selected: model.selectedFiles, queued: model.selectedFiles,
             mode: model.mode, options: model.options, tools: model.toolStatus, computing: false, retrying: false) != nil,
             "仅改变照片参数后，整批估时未绑定新配方")
