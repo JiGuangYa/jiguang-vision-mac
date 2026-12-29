@@ -262,7 +262,13 @@ extension MediaProcessor {
                             input: firstInput
                         ))
                         let report: BatchProcessingReport
-                        if groupInputs.count > 1 {
+                        // Native Core ML photos reuse the in-process LRU
+                        // across individual commits. A directory here would
+                        // force every JPEG/HEIC through an intermediate PNG.
+                        let direct = groupInputs.allSatisfy {
+                            Self.directPhotoModel(for: $0, options: options, tools: tools) != nil
+                        }
+                        if groupInputs.count > 1 && !direct {
                             report = try await child.processFaithfulImageBatch(
                                 inputs: groupInputs,
                                 options: options,

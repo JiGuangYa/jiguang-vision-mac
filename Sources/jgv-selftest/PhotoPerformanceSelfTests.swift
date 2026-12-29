@@ -28,6 +28,11 @@ extension SelfTest {
                 check(MediaProcessor.directPhotoModel(for: input, options: protected, tools: tools) == nil,
                       "强度与保护操作不被直写绕过", into: &failures)
             }
+            var masked = options
+            masked.imageProtectionSelections = [ImageProtectionSelection(input: input, sourceSHA256: "",
+                rectangles: [ImageProtectionRectangle(x: 0.1, y: 0.2, width: 0.3, height: 0.4)])]
+            check(MediaProcessor.directPhotoModel(for: input, options: masked, tools: tools) == nil,
+                  "手动框选保护时不直写", into: &failures)
             for format in [ImageOutputFormat.tiff, .jpegXL] {
                 var recipe = options
                 recipe.imageOutputFormat = format
@@ -37,6 +42,7 @@ extension SelfTest {
             try await verifyWarmup(span, tools: tools, into: &failures)
             if tools.ffmpeg != nil {
                 try await verifyDirectOutput(input, tools: tools, into: &failures)
+                try await verifyPhotoAlpha(root, into: &failures)
             }
             await CoreMLUpscaleRunner.releaseModels()
         } catch {
@@ -191,5 +197,38 @@ extension SelfTest {
         try ImageOutputEncoder.validateEncoded(output, expectedWidth: width * 2, expectedHeight: height * 2, expectsAlpha: false)
         let metrics = try ImageQualityAuditor.audit(input: input, output: output, profile: .faithful)
         check(metrics.lumaCorrelation > 0.95, "直写落盘结果可完整解码并通过质量审计", into: &failures)
+    }
+
+    private static func verifyPhotoAlpha(_ root: URL, into failures: inout [String]) async throws {
+        let input = root.appendingPathComponent("alpha.png")
+        let context = CGContext(data: nil, width: 160, height: 80, bitsPerComponent: 8, bytesPerRow: 640,
+                                space: CGColorSpace(name: CGColorSpace.displayP3)!,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.clear(CGRect(x: 0, y: 0, width: 160, height: 80))
+        context.setFillColor(red: 0.8, green: 0.2, blue: 0.25, alpha: 1)
+        context.fill(CGRect(x: 30, y: 5, width: 100, height: 70))
+        let destination = CGImageDestinationCreateWithURL(input as CFURL, "public.png" as CFString, 1, nil)!
+        CGImageDestinationAddImage(destination, context.makeImage()!, nil)
+        guard CGImageDestinationFinalize(destination) else { throw ProcessorError.noFrames }
+        var options = ProcessingOptions(imageOutputFormat: .jpeg, scale: 2, model: .photoFast)
+        options.imageColorSpace = .source
+        options.outputDirectory = root.appendingPathComponent("alpha-out")
+        let processor = MediaProcessor()
+        let results = try await processor.process(inputs: [input], mode: .imageUpscale, options: options) { _ in }
+        guard let file = results.first else { throw ProcessorError.noFrames }
+        try ImageOutputEncoder.validateEncoded(file, expectedWidth: 320, expectedHeight: 160, expectsAlpha: true)
+        check(file.pathExtension == "png" && ImageMetadata.workingColorSpace(at: file, preference: .source).isWideGamutRGB,
+              "实际直写保留 P3 与透明像素，JPEG 回退 PNG", into: &failures)
+        let cancelled = root.appendingPathComponent("cancelled")
+        options.outputDirectory = cancelled
+        do {
+            _ = try await processor.process(inputs: [input], mode: .imageUpscale, options: options) { update in
+                if update.stage == "质量闸门" && update.fraction >= 0.99 { processor.cancel() }
+            }
+            check(false, "质量审计后取消必须阻止发布", into: &failures)
+        } catch ProcessorError.cancelled {
+            check(try FileManager.default.contentsOfDirectory(atPath: cancelled.path).isEmpty,
+                  "最终质量审计后取消仍不发布且无暂存残留", into: &failures)
+        }
     }
 }

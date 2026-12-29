@@ -20,7 +20,18 @@ struct LocalPerformanceRow: View {
         guard idle, operation == nil, model.mode.performsUpscale,
               !model.mode.expectsImages || (options.imageEngine == .faithful && options.imageAIStrength > 0)
         else { return nil }
-        let scale = options.currentModel.inferenceScale(for: options.scale)
+        var requested = options.scale
+        if model.mode.expectsImages, options.imageOutputSizing != .scale,
+           let size = model.workspacePreviewPixelSize, let width = Int(exactly: size.width),
+           let height = Int(exactly: size.height), width > 0, height > 0 {
+            if let pixels = options.imageOutputSizing.customPixels, !(1...32768).contains(pixels) { return nil }
+            if case .display(let target, _) = options.imageOutputSizing, !target.isValid { return nil }
+            let plan = ImageTargetPlan.plan(sourceWidth: width, sourceHeight: height,
+                                            sizing: options.imageOutputSizing, scale: options.scale)
+            guard !plan.outputLimitExceeded, let scale = plan.requestedScale else { return nil }
+            requested = scale
+        }
+        let scale = options.currentModel.inferenceScale(for: requested)
         return model.toolStatus.coreMLModelURL(for: options, inferenceScale: scale)
     }
 
