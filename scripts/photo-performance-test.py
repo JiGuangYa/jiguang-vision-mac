@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -107,9 +108,15 @@ def check(root, cli, sample):
             path.unlink()
     # Derive the larger input only in the temporary tree. No changes to EXIF or
     # pixel dimensions of the original fixture are made in place.
+    # Use a native ImageIO JPEG. Some FFmpeg MJPEG builds produce a file
+    # ImageIO flags as incomplete despite returning a successful pixel draw.
+    source = root / "camera-copy.jpg"
+    shutil.copyfile(sample, source)
     large = root / "large.jpg"
-    run(["ffmpeg", "-nostdin", "-v", "error", "-noautorotate", "-i", sample, "-frames:v", "1",
-         "-vf", "scale=9568:6384:flags=lanczos", "-q:v", "2", "-update", "1", large])
+    run(["/usr/bin/sips", "--resampleHeightWidth", "6384", "9568",
+         "--setProperty", "formatOptions", "95", source, "--out", large])
+    dims, _ = run(["/usr/bin/sips", "-g", "pixelWidth", "-g", "pixelHeight", large])
+    require("pixelWidth: 9568" in dims and "pixelHeight: 6384" in dims, "未能创建 61 MP 压力样片")
     output, = profile("61MP", ["image", large] + flags + ["jpeg"], 1, 2300)
     audit, _ = run([cli, "audit-image", large, output, "--scale", "2"])
     require("19136x12768" in audit, "大图被降采样")
