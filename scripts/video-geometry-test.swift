@@ -91,6 +91,7 @@ enum GeometryAcceptance {
                     model.browsingVideoDuration != nil && model.videoWorkloadTask == nil && model.videoUpscaleEstimate?.frameCount == 48
                 }
                 print("实测控件、切换素材、预览及估时 \(reduced) → \(model.videoUpscaleEstimate?.seconds ?? 0)")
+                model.sampleComparison.player.isMuted = true
                 for seconds in [3, 5, 10] {
                     if seconds == 5 {
                         // A locked row overrides global geometry.
@@ -119,11 +120,22 @@ enum GeometryAcceptance {
                     generator.videoComposition = item.videoComposition
                     generator.requestedTimeToleranceBefore = .zero
                     generator.requestedTimeToleranceAfter = .zero
-                    let frame = try await generator.image(at: CMTime(value: 1, timescale: 2)).image
-                    guard let png = NSBitmapImageRep(cgImage: frame).representation(using: .png, properties: [:]) else {
+                    let clips = try await item.asset.loadTracks(withMediaType: .video)
+                    if let original = clips.first as? AVCompositionTrack,
+                       let segment = try await original.load(.segments).first as? AVCompositionTrackSegment,
+                       let proxy = segment.sourceURL {
+                        try FileManager.default.copyItem(at: proxy, to: root.appendingPathComponent("proxy-\(seconds).mp4"))
+                    } else {
                         throw ProcessorError.noFrames
                     }
-                    try png.write(to: root.appendingPathComponent("player-\(seconds).png"))
+                    for n in 0..<4 {
+                        let sample = try await generator.image(at: CMTime(value: Int64(n), timescale: 4))
+                        let bitmap = NSBitmapImageRep(cgImage: sample.image)
+                        guard let png = bitmap.representation(using: .png, properties: [:]) else { throw ProcessorError.noFrames }
+                        let centers = [1, 3].map { bitmap.colorAt(x: bitmap.pixelsWide * $0 / 4, y: bitmap.pixelsHigh / 2) }
+                        print("实测 \(seconds) 秒原片起点 \(resolved.width)×\(resolved.height) · \(player.plan?.sourceStart ?? -1) · 帧 \(n) · \(sample.actualTime.seconds) · \(centers)")
+                        try png.write(to: root.appendingPathComponent("player-\(seconds)-\(n).png"))
+                    }
                     player.close()
                     try require(model.options == saved && model.runningQueue == nil && model.completedOutputs.isEmpty,
                                 "试做改写队列或持久选项")

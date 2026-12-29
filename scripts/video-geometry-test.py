@@ -154,8 +154,9 @@ def write_source(path, count=48, rate=4, *, width=128, height=80, border=(16, 12
     codec = ["-c:v", "libx264", "-crf", "9", "-g", str(rate), "-pix_fmt", "yuv444p" if odd else "yuv420p",
              "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
     if hdr:
-        codec = ["-c:v", "ffv1", "-pix_fmt", "yuv420p10le",
-                 "-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", "arib-std-b67"]
+        codec = ["-c:v", "libx265", "-tag:v", "hvc1", "-crf", "4", "-pix_fmt", "yuv420p10le",
+                 "-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", "arib-std-b67",
+                 "-x265-params", "pools=1:log-level=none:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:range=limited"]
     ff("-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-framerate", rate, "-i", raw, *extra,
        "-vf", f"setsar={sar},scale=out_color_matrix={'bt2020' if hdr else 'bt709'}:out_range=tv",
        "-t", count / rate, *codec, "-threads:v", "2", path)
@@ -205,7 +206,8 @@ def pixels(path, size, count, corners, *, fps=None, sar=None, audio=False, hdr=F
         if hdr:
             need("10" in stream["pix_fmt"], "没有保留 10 位")
         if audio:
-            need({"audio", "subtitle"} <= {s["codec_type"] for s in meta}, "字幕或音轨缺失")
+            tracks = {s["codec_type"] for s in meta}
+            need({"audio", "subtitle"} <= tracks, f"{path.name} 字幕或音轨缺失 {tracks}")
         frames = json.loads(run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
                                  "frame=best_effort_timestamp_time", "-of", "json", path]))["frames"]
         times = [float(f["best_effort_timestamp_time"]) for f in frames]
@@ -236,7 +238,7 @@ def pixels(path, size, count, corners, *, fps=None, sar=None, audio=False, hdr=F
                 if first is not None and frame not in dark:
                     center = sample(int((cell + 0.5) * w / cells), h // 2)
                     need((sum(center) > 3 * 128) == bool((first + frame) % 2),
-                         f"{path.name} 第 {frame} 帧选帧错误，中心 {center}，期望源帧 {first + frame}")
+                         f"{path.name} 第 {frame} 帧单元 {cell} 选帧错误，中心 {center}，期望源帧 {first + frame}")
     raw.unlink()
 
 
@@ -354,7 +356,10 @@ def routes(plain, movie, wrapper):
                            "--interpolation-engine", engine, "--fps-factor", "2", command="enhance")
         need(("Core ML 直连" in log) == (engine == "system"), "补帧路径选择错误")
         pixels(out, (160, 256), 16, CW, fps=8)
-    hdr = write_source(root / "hlg.mkv", 8, rate=8, hdr=True)
+    hdr = write_source(root / "hlg.mp4", 8, rate=8, hdr=True)
+    source_tags = streams(hdr)[0]
+    need(source_tags.get("color_transfer") == "arib-std-b67" and source_tags.get("pix_fmt") == "yuv420p10le",
+         f"HLG 源样本标记错误 {source_tags}")
     out, _ = process("系统直连保留 HDR", hdr, "--crop", "12:16:12:16", "--flip-vertical",
                      "--interpolation-engine", "system", "--fps-factor", "2", "--codec", "hevc10",
                      "--hdr", "keep", command="interpolate")
@@ -381,17 +386,23 @@ def resume(wrapper):
     saved = list(folder.glob(".jgv-video-*/segments/segment_00000.mp4"))
     need(len(saved) == 1, "中断后缺少已提交首段")
     pixels(saved[0], (128, 128), 600, CW, fps=24, first=0)
-    stamp = saved[0].stat()
-    changed, log = process("改变参数拒绝复用", path, *flags, "--flip-horizontal", environment=wrapper, out=folder)
-    need("接着上次的进度" not in log and saved[0].stat().st_ino == stamp.st_ino and
-         saved[0].stat().st_mtime_ns == stamp.st_mtime_ns, "复用或覆盖了其他几何缓存")
-    pixels(changed, (128, 128), 612, "rbgy", fps=24, first=0)
+    # A standalone CLI run removes incompatible work for this source.
+    # Stop again at the same point and inspect the replacement itself.
+    marker.unlink()
     trace = root / "trace"
     trace.write_text("")
-    finished, log = process("重启复用首段", path, *flags, environment=wrapper, out=folder)
+    changed = (*flags, "--flip-horizontal")
+    events = cli("video-upscale", path, *UPSCALE, *changed, "--output", folder, status=130, timeout=210,
+                 environment=dict(wrapper, INJECT="wait"), interrupt=marker)
+    replacement = list(folder.glob(".jgv-video-*/segments/segment_00000.mp4"))
+    need(len(replacement) == 1 and not saved[0].exists() and trace.read_text().count("rawvideo pipe:1") == 2
+         and not any(e.get("stage") == "接着上次的进度" for e in events), "改变翻转后沿用了旧几何缓存")
+    pixels(replacement[0], (128, 128), 600, "rbgy", fps=24, first=0)
+    trace.write_text("")
+    finished, log = process("重启复用首段", path, *changed, environment=wrapper, out=folder)
     need("接着上次的进度" in log and trace.read_text().count("rawvideo pipe:1") == 1,
          "重启时没有只解码第二段")
-    pixels(finished, (128, 128), 612, CW, fps=24, first=0)
+    pixels(finished, (128, 128), 612, "rbgy", fps=24, first=0)
     need(not list(folder.glob(".jgv-video-*")), "续做后仍有分段目录")
     print("第 600 帧后取消，拒绝同尺寸翻转缓存，重启只重算后 12 帧", flush=True)
 
@@ -410,7 +421,9 @@ def gui(executable):
         files = list((home / "out").glob(f"*-试做{seconds}秒.mp4"))
         need(len(files) == 1, f"{seconds} 秒成品缺失")
         pixels(files[0], (w, h), seconds * 4, colors, fps=4, first=4)
-        pixels(home / f"player-{seconds}.png", (2 * w, h), 1, colors, first=6, cells=2)
+        pixels(home / f"proxy-{seconds}.mp4", (w // 2, h // 2), seconds * 4, colors, first=4)
+        for n in range(4):
+            pixels(home / f"player-{seconds}-{n}.png", (2 * w, h), 1, colors, first=4 + n, cells=2)
     need(not list(home.glob("jgv-sample-*")) and not list(home.glob("jgv-geometry-*")), "试做或缩略图未清理")
 
 
@@ -440,7 +453,8 @@ def main():
         plain = write_source(root / "plain.mp4", 8, border=(0, 0))
         movie = write_source(root / "movie.mp4", sound=True)
         turned = root / "turned.mp4"
-        ff("-display_rotation", "90", "-i", movie, "-c", "copy", turned)
+        ff("-display_rotation", "90", "-i", movie, "-map", "0", "-c", "copy", turned)
+        need({"audio", "subtitle", "video"} <= {s["codec_type"] for s in streams(turned)}, "旋转源未带字幕或音轨")
         wrapper = instrument()
         failures = []
         for test, args in [(validation, [movie]), (geometry, [plain, movie, turned, wrapper]), (comparison, [movie]),
