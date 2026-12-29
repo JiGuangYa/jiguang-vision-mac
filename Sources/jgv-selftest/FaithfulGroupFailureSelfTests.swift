@@ -30,8 +30,10 @@ private final class FaithfulProgressRecorder: @unchecked Sendable {
     private var values: [String] = []
     private var workRoots: [URL] = []
     private var failedInputs: [URL] = []
+    private var measurements: [AIUpscaleCostSample] = []
 
     func record(_ update: ProgressUpdate) {
+        if let sample = update.aiCostSample { lock.withLock { measurements.append(sample) } }
         switch update.kind {
         case .completedFile:
             lock.withLock { values.append(URL(fileURLWithPath: update.detail).standardizedFileURL.path) }
@@ -46,6 +48,7 @@ private final class FaithfulProgressRecorder: @unchecked Sendable {
     var outputs: [String] { lock.withLock { values } }
     var directories: [URL] { lock.withLock { workRoots } }
     var failures: [URL] { lock.withLock { failedInputs } }
+    var samples: [AIUpscaleCostSample] { lock.withLock { measurements } }
 }
 
 /// Regression checks B1, R2, B3, B4, R1-07 and R1-08. Run the real
@@ -72,6 +75,7 @@ extension SelfTest {
         }
         let executable = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).standardizedFileURL.path
         let scenarios = [
+            ("ai-samples", "单图与同尺寸组按原生倍率校准，混合尺寸组不污染测速"),
             ("unwritable-folder", "B1 只读输出目录只让该目录组逐文件失败，其他目录组照常完成"),
             ("parallel-checkpoint", "R2 两路并行目录组同时检查点失败时，每个已发布输出都回报给续跑点"),
             ("group-split", "B3 同一输出目录的忠实图片按最多 32 张 / 96 MP 分组推理"),
@@ -186,6 +190,21 @@ extension SelfTest {
             options.imageAIStrength = 1
             options.imageOutputFormat = .png
             switch scenario {
+            case "ai-samples":
+                let inputs = try makeFolders(["A"], in: scenarioRoot)
+                let key = AIUpscaleCostKey(currentModel: options.currentModel, requestedScale: 2, usesTTA: false)
+                for fixture in ["single", "mixed", "uniform"] {
+                    if fixture == "uniform" { try writeGradientPNG(inputs[1], width: 48, height: 32) }
+                    let recorder = FaithfulProgressRecorder()
+                    let report = try await MediaProcessor().processBatch(
+                        inputs: fixture == "single" ? [inputs[0]] : inputs, mode: .imageUpscale,
+                        options: options, progress: recorder.record
+                    )
+                    guard report.isCompleteSuccess, recorder.samples.count == (fixture == "mixed" ? 0 : 1),
+                          recorder.samples.allSatisfy({ $0.key == key && $0.secondsPerInputMegapixel > 0 }) else {
+                        throw ProcessorError.invalidMedia("测速样本不符：\(fixture)，\(recorder.samples)")
+                    }
+                }
             case "unwritable-folder":
                 let inputs = try makeFolders(["A", "B", "C"], in: scenarioRoot)
                 let lockedFolder = scenarioRoot.appendingPathComponent("B", isDirectory: true)

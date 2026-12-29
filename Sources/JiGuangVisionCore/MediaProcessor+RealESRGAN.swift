@@ -21,11 +21,6 @@ private final class RealESRGANMemoryFailure: @unchecked Sendable {
 }
 
 extension MediaProcessor {
-    package static func realESRGANTileSizes(requested: Int, physicalMemory: UInt64) -> [Int] {
-        guard requested == 0 else { return [requested] }
-        return physicalMemory <= 8 * 1_024 * 1_024 * 1_024 ? [128, 64, 32] : [0, 128, 64, 32]
-    }
-
     package static func isRealESRGANMemoryFailure(_ text: String) -> Bool {
         let normalized = text.lowercased()
         return ["vkallocatememory failed", "out of memory", "outofmem", "cannot allocate memory",
@@ -50,10 +45,18 @@ extension MediaProcessor {
         expectedItemCount: Int? = nil,
         costKey: AIUpscaleCostKey? = nil,
         inputMegapixels: Double? = nil,
+        longestEdge: Int? = nil,
+        measureWholeBatch: Bool = false,
         physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory,
         progress: @escaping ProgressHandler
     ) async throws {
-        let tiles = Self.realESRGANTileSizes(requested: options.tileSize, physicalMemory: physicalMemory)
+        let profile = EnginePerformanceProfile(
+            physicalMemory: physicalMemory, activeProcessorCount: ProcessInfo.processInfo.activeProcessorCount
+        )
+        let tiles = profile.realESRGANTileSizes(
+            requested: options.tileSize, model: options.currentModel,
+            inferenceScale: inferenceScale, longestEdge: longestEdge
+        )
         var succeeded = false
         defer {
             if !succeeded { try? FileManager.default.removeItem(at: output) }
@@ -73,13 +76,15 @@ extension MediaProcessor {
             let memoryFailure = RealESRGANMemoryFailure()
             let forward = realESRGANProgressForwarder(
                 start: start, end: end, stage: stage, expectedItemCount: expectedItemCount,
-                costKey: costKey, inputMegapixels: inputMegapixels, progress: progress
+                costKey: measureWholeBatch ? nil : costKey, inputMegapixels: inputMegapixels, progress: progress
             )
             do {
+                let started = ProcessInfo.processInfo.systemUptime
                 let engineOutput = try await runner.run(
                     executable: executable,
                     arguments: realESRGANArguments(input: input, output: output, models: models,
-                        options: attemptOptions, inferenceScale: inferenceScale),
+                        options: attemptOptions, inferenceScale: inferenceScale,
+                        outputIsDirectory: outputIsDirectory, profile: profile),
                     maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
                     onOutput: { text in
                         memoryFailure.consume(text)
@@ -94,6 +99,23 @@ extension MediaProcessor {
                 if memoryFailure.wasDetected {
                     throw ProcessorError.processFailed(command: executable.lastPathComponent, code: 0,
                         output: "Real-ESRGAN memory allocation failed")
+                }
+                // The streaming reporter measures intervals between saves.
+                // A single file never has a second save. For small photo
+                // batches parallel PNG saves may also finish almost together.
+                // Time only the successful attempt, including startup and I/O.
+                let count = expectedItemCount ?? 1
+                if (count == 1 || measureWholeBatch), count > 0,
+                   let costKey, let inputMegapixels, inputMegapixels > 0 {
+                    let elapsed = ProcessInfo.processInfo.systemUptime - started
+                    if elapsed > 0 {
+                        progress(ProgressUpdate(
+                            fraction: end, stage: stage, detail: "100.0%",
+                            aiCostSample: AIUpscaleCostSample(
+                                key: costKey, secondsPerInputMegapixel: elapsed / (inputMegapixels * Double(count))
+                            )
+                        ))
+                    }
                 }
                 succeeded = true
                 return

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 extension MediaProcessor {
@@ -13,7 +14,7 @@ extension MediaProcessor {
     }
 
     func applyPhotoFidelity(input: URL, selectionInput: URL, stagedOutput: URL,
-                           options: ProcessingOptions, fraction: Double = 0.94,
+                           options: ProcessingOptions, colorSpace: CGColorSpace, fraction: Double = 0.94,
                            progress: @escaping ProgressHandler) async throws {
         guard options.requiresPhotoFidelityProcessing(for: selectionInput) else { return }
         try checkCancellation()
@@ -29,7 +30,7 @@ extension MediaProcessor {
         let report = try await Task.detached(priority: .userInitiated) {
             try autoreleasepool {
                 try PhotoFidelityProcessor.process(input: input, selectionInput: selectionInput,
-                    aiOutput: stagedOutput, output: fused, options: options,
+                    aiOutput: stagedOutput, output: fused, options: options, colorSpace: colorSpace,
                     checkCancellation: { try self.checkCancellation() })
             }
         }.value

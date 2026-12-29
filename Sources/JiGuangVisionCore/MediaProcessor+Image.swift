@@ -12,11 +12,11 @@ extension MediaProcessor {
     public static func requiresNormalizedImageInput(
         _ input: URL, orientation: Int, colorSpace: ImageColorSpace = .sRGB
     ) -> Bool {
-        let sourceWide = ImageMetadata.workingColorSpace(at: input, preference: .source).name != CGColorSpace.sRGB
-        return orientation != 1 || !SupportedMedia.nativeUpscaleExtensions.contains(input.pathExtension.lowercased())
-            || (colorSpace == .sRGB
-                ? ImageQualityAuditor.hasNonSRGBColorProfile(at: input)
-                : sourceWide || ImageQualityAuditor.hasNonSRGBColorProfile(at: input))
+        if orientation != 1 || !SupportedMedia.nativeUpscaleExtensions.contains(input.pathExtension.lowercased()) {
+            return true
+        }
+        let info = ImageMetadata.colorInfo(at: input)
+        return info.nonSRGB || (colorSpace == .source && info.space.name != CGColorSpace.sRGB)
     }
 
     /// Real-ESRGAN can consume a directory, so images that share an output
@@ -37,14 +37,21 @@ extension MediaProcessor {
               let ffmpeg = tools.ffmpeg else {
             throw ProcessorError.missingTools(tools.missingSummary(for: .imageUpscale, options: options))
         }
+        var inspected: [Result<ImageMetadata.Input, Error>] = []
+        inspected.reserveCapacity(inputs.count)
         // A folder that cannot be written (locked card, read-only share) is a
         // per-file failure on the single-image path. Keep it one here too, so
         // one bad output folder cannot pause the batch and block every later
         // folder on each resume.
         do {
             try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
-            let preflightInputs = inputs.filter { input in
-                guard let size = try? ImageQualityAuditor.orientedPixelSize(at: input), size.width > 0, size.height > 0 else { return true }
+            for input in inputs {
+                try checkCancellation()
+                inspected.append(Result { try ImageMetadata.Input(at: input, options: options) })
+            }
+            let preflightInputs = inspected.compactMap { try? $0.get() }.filter { features in
+                let size = features.orientedSize
+                guard size.width > 0, size.height > 0 else { return false }
                 let plan = ImageTargetPlan.plan(sourceWidth: size.width, sourceHeight: size.height, sizing: options.imageOutputSizing, scale: options.scale)
                 return !plan.outputLimitExceeded
             }
@@ -91,7 +98,8 @@ extension MediaProcessor {
                     throw ProcessorError.unsupportedInput(input)
                 }
                 let sourceInput = try frozenFidelitySource(input, in: workRoot, options: options)
-                let orientedSize = try ImageQualityAuditor.orientedPixelSize(at: sourceInput)
+                let features = try inspected[index].get()
+                let orientedSize = features.orientedSize
                 guard orientedSize.width > 0, orientedSize.height > 0 else {
                     throw ProcessorError.invalidMedia("无法读取图片尺寸：\(input.lastPathComponent)")
                 }
@@ -106,9 +114,9 @@ extension MediaProcessor {
                 let identifier = String(format: "%08d", index)
                 let isolated = FaithfulEngineFailureMemory.shared.contains(input)
                 let itemDirectory = isolated ? isolatedDirectory : preparedDirectory
-                let orientation = ImageQualityAuditor.orientation(at: sourceInput)
+                let orientation = features.orientation
                 let preparedInput: URL
-                if Self.requiresNormalizedImageInput(sourceInput, orientation: orientation, colorSpace: options.imageColorSpace) {
+                if features.requiresNormalization {
                     progress(ProgressUpdate(
                         fraction: fraction,
                         stage: "准备批量图片 · \(index + 1)/\(inputs.count)",
@@ -119,7 +127,7 @@ extension MediaProcessor {
                     ))
                     preparedInput = itemDirectory.appendingPathComponent(identifier).appendingPathExtension("png")
                     try await Task.detached(priority: .userInitiated) {
-                        try ImageQualityAuditor.writeOrientationNormalizedPNG(from: sourceInput, to: preparedInput, colorSpace: ImageMetadata.workingColorSpace(at: sourceInput, preference: options.imageColorSpace))
+                        try ImageQualityAuditor.writeOrientationNormalizedPNG(from: sourceInput, to: preparedInput, colorSpace: features.workingColorSpace)
                     }.value
                 } else {
                     preparedInput = itemDirectory.appendingPathComponent(identifier)
@@ -142,8 +150,7 @@ extension MediaProcessor {
                     input: input,
                     isolated: isolated,
                     preparedInput: preparedInput,
-                    inputWidth: orientedSize.width,
-                    inputHeight: orientedSize.height,
+                    features: features,
                     preferredOutput: preferredOutput,
                     inferenceOutput: inferenceOutput,
                     stagedOutput: stagedOutput
@@ -183,7 +190,11 @@ extension MediaProcessor {
             try checkCancellation()
             let groupedItems = items.filter { !$0.isolated }
             var singleItems = items.filter(\.isolated)
-            if !groupedItems.isEmpty {
+            let costKey = AIUpscaleCostKey(currentModel: options.currentModel, requestedScale: options.scale, usesTTA: options.useTTA)
+            if let first = groupedItems.first {
+                let uniform = groupedItems.allSatisfy {
+                    $0.inputWidth == first.inputWidth && $0.inputHeight == first.inputHeight
+                }
                 progress(ProgressUpdate(
                     fraction: 0.1,
                     stage: "AI 批量图片超分",
@@ -202,6 +213,10 @@ extension MediaProcessor {
                         end: 0.78,
                         stage: "AI 批量图片超分",
                         expectedItemCount: groupedItems.count,
+                        costKey: uniform ? costKey : nil,
+                        inputMegapixels: uniform ? first.features.megapixels : nil,
+                        longestEdge: groupedItems.map { $0.features.longestEdge }.max(),
+                        measureWholeBatch: true,
                         progress: progress
                     )
                 } catch {
@@ -248,6 +263,8 @@ extension MediaProcessor {
                             start: 0.1 + 0.68 * Double(offset) / Double(singleItems.count),
                             end: 0.1 + 0.68 * Double(offset + 1) / Double(singleItems.count),
                             stage: stage,
+                            costKey: costKey, inputMegapixels: item.features.megapixels,
+                            longestEdge: item.features.longestEdge,
                             progress: progress
                         )
                     } catch {
@@ -277,6 +294,17 @@ extension MediaProcessor {
                 ))
                 continue
             }
+            // An explicit resize target must never hide a wrong-sized
+            // engine result. The old relative FFmpeg scale exposed this.
+            if inferenceScale != options.scale {
+                do {
+                    try validateImageOutputMetadata(item.inferenceOutput,
+                        expectedWidth: item.inputWidth * inferenceScale, expectedHeight: item.inputHeight * inferenceScale)
+                } catch {
+                    markInferenceFailed(item, error)
+                    continue
+                }
+            }
             inferenceReadyItems.append(item)
         }
 
@@ -285,8 +313,7 @@ extension MediaProcessor {
                 items: inferenceReadyItems,
                 inferenceScale: inferenceScale,
                 requestedScale: options.scale,
-                colorSpacePreference: options.imageColorSpace,
-                bitsPerComponent: options.imageOutputFormat == .tiff ? 16 : 8,
+                options: options,
                 ffmpeg: ffmpeg,
                 progress: progress
             )
@@ -303,18 +330,20 @@ extension MediaProcessor {
             }
         }
 
-        var validationItems: [FaithfulImageBatchItem] = []
+        var qualityItems: [FaithfulImageBatchItem] = []
         for item in inferenceReadyItems where failuresByIndex[item.index] == nil {
             try checkCancellation()
             do {
-                try await applyPhotoFidelity(input: item.preparedInput, selectionInput: item.input,
-                                             stagedOutput: item.stagedOutput, options: options, fraction: 0.89, progress: progress)
+                try await applyPhotoFidelity(
+                    input: item.preparedInput, selectionInput: item.input, stagedOutput: item.stagedOutput,
+                    options: options, colorSpace: item.features.workingColorSpace, fraction: 0.89, progress: progress
+                )
                 try validateImageOutputMetadata(
                     item.stagedOutput,
                     expectedWidth: item.inputWidth * options.scale,
                     expectedHeight: item.inputHeight * options.scale
                 )
-                validationItems.append(item)
+                qualityItems.append(item)
             } catch {
                 try rethrowIfCancelled(error)
                 failuresByIndex[item.index] = error.localizedDescription
@@ -328,28 +357,11 @@ extension MediaProcessor {
             }
         }
 
-        if !validationItems.isEmpty {
-            let decodeFailures = try await batchImageDecodeFailures(
-                items: validationItems,
-                requestedScale: options.scale,
-                ffmpeg: ffmpeg,
-                progress: progress
-            )
-            for item in validationItems {
-                guard let message = decodeFailures[item.index] else { continue }
-                failuresByIndex[item.index] = message
-                progress(ProgressUpdate(
-                    fraction: 0.92,
-                    stage: "文件处理失败",
-                    detail: "\(item.input.lastPathComponent)：\(message)",
-                    kind: .failedFile,
-                    input: item.input
-                ))
-            }
-        }
-
-        let qualityItems = validationItems.filter { failuresByIndex[$0.index] == nil }
         if !qualityItems.isEmpty {
+            progress(ProgressUpdate(
+                fraction: 0.9, stage: "批量解码验收",
+                detail: "逐文件检查 \(qualityItems.count) 张输出的完整性"
+            ))
             let processorConcurrency = min(
                 qualityItems.count,
                 Self.imageQualityAuditConcurrency(
@@ -379,31 +391,32 @@ extension MediaProcessor {
                 try checkCancellation()
                 try await withThrowingTaskGroup(of: FaithfulImageAuditOutcome.self) { group in
                     for position in wave {
-                    let item = qualityItems[position]
-                    group.addTask(priority: .utility) {
-                        do {
-                            try Task.checkCancellation()
-                            let metrics = try ImageQualityAuditor.audit(
-                                input: item.preparedInput,
-                                output: item.stagedOutput,
-                                profile: .faithful
-                            )
-                            try Task.checkCancellation()
-                            return FaithfulImageAuditOutcome(
-                                position: position,
-                                metrics: metrics,
-                                failure: nil
-                            )
-                        } catch is CancellationError {
-                            throw CancellationError()
-                        } catch {
-                            return FaithfulImageAuditOutcome(
-                                position: position,
-                                metrics: nil,
-                                failure: error.localizedDescription
-                            )
+                        let item = qualityItems[position]
+                        group.addTask(priority: .utility) { [self] in
+                            do {
+                                try checkCancellation()
+                                let validated = try StagedPNG.validate(item.stagedOutput, checkCancellation: checkCancellation)
+                                let metrics = try ImageQualityAuditor.audit(
+                                    input: item.preparedInput,
+                                    output: item.stagedOutput,
+                                    profile: .faithful
+                                )
+                                try Task.checkCancellation()
+                                return FaithfulImageAuditOutcome(
+                                    position: position,
+                                    metrics: metrics,
+                                    failure: nil,
+                                    needsDecoderFallback: !validated
+                                )
+                            } catch {
+                                try rethrowIfCancelled(error)
+                                return FaithfulImageAuditOutcome(
+                                    position: position,
+                                    metrics: nil,
+                                    failure: error.localizedDescription
+                                )
+                            }
                         }
-                    }
                     }
 
                     while let outcome = try await group.next() {
@@ -418,6 +431,11 @@ extension MediaProcessor {
 
                             if let quality = ready.metrics {
                                 do {
+                                    // One ProcessRunner owns one child. Keep rare
+                                    // unsupported layouts on the ordered path.
+                                    if ready.needsDecoderFallback {
+                                        try await validateWithFFmpeg(item.stagedOutput, ffmpeg: ffmpeg)
+                                    }
                                     progress(ProgressUpdate(
                                         fraction: max(base, end - 0.005),
                                         stage: "结构质量闸门 · \(nextToCommit + 1)/\(qualityItems.count)",
@@ -429,7 +447,9 @@ extension MediaProcessor {
                                         item.stagedOutput, in: workRoot, options: options,
                                         expectedWidth: item.inputWidth * options.scale,
                                         expectedHeight: item.inputHeight * options.scale,
-                                        input: item.input, ffmpeg: ffmpeg, progress: progress
+                                        input: item.input, ffmpeg: ffmpeg, features: item.features,
+                                        finalizedPNG: inferenceScale != options.scale && item.features.finalizeDuringResize(options: options),
+                                        progress: progress
                                     )
                                     let output = try commitValidatedOutput(
                                         stagedOutput: encoded.url,
@@ -604,9 +624,8 @@ extension MediaProcessor {
         }
         let processingDate = Date()
         let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory, options: options)
-        try preflightFaithfulImageSpace(inputs: [input], options: options, outputDirectory: outputDirectory)
-        var output = outputDirectory.appendingPathComponent(outputBaseName(for: input, mode: .imageUpscale, options: options, width: nil, height: nil, date: processingDate))
-            .appendingPathExtension(options.imageOutputFormat.fileExtension)
+        let features = try ImageMetadata.Input(at: input, options: options)
+        try preflightFaithfulImageSpace(inputs: [features], options: options, outputDirectory: outputDirectory)
         let workRoot = outputDirectory.appendingPathComponent(".jgv-image-\(UUID().uuidString)", isDirectory: true)
         try checkpointWorkingDirectory(
             workRoot,
@@ -620,18 +639,18 @@ extension MediaProcessor {
 
         let sourceInput = try frozenFidelitySource(input, in: workRoot, options: options)
         if options.requiresPhotoFidelityProcessing(for: input) {
-            let sourceSize = try ImageQualityAuditor.orientedPixelSize(at: sourceInput)
+            let sourceSize = features.orientedSize
             try PhotoFidelityProcessor.validateScaledSize(width: sourceSize.width, height: sourceSize.height, scale: options.scale)
         }
         let normalizedInput: URL
-        let orientation = ImageQualityAuditor.orientation(at: sourceInput)
-        if Self.requiresNormalizedImageInput(sourceInput, orientation: orientation, colorSpace: options.imageColorSpace) {
+        let orientation = features.orientation
+        if features.requiresNormalization {
             progress(orientation != 1
                 ? ProgressUpdate(fraction: 0.04, stage: "规范图片方向", detail: "应用 EXIF 方向 \(orientation)，避免竖拍图片旋转")
                 : ProgressUpdate(fraction: 0.05, stage: "转换图片格式", detail: input.lastPathComponent))
             normalizedInput = workRoot.appendingPathComponent("oriented-input.png")
             try await Task.detached(priority: .userInitiated) {
-                try ImageQualityAuditor.writeOrientationNormalizedPNG(from: sourceInput, to: normalizedInput, colorSpace: ImageMetadata.workingColorSpace(at: sourceInput, preference: options.imageColorSpace))
+                try ImageQualityAuditor.writeOrientationNormalizedPNG(from: sourceInput, to: normalizedInput, colorSpace: features.workingColorSpace)
             }.value
         } else if options.requiresPhotoFidelityProcessing(for: input) {
             normalizedInput = workRoot.appendingPathComponent("frozen-input").appendingPathExtension(input.pathExtension)
@@ -639,7 +658,7 @@ extension MediaProcessor {
         } else {
             normalizedInput = input
         }
-        let inputSize = try ImageQualityAuditor.orientedPixelSize(at: normalizedInput)
+        let inputSize = features.orientedSize
         guard inputSize.width > 0, inputSize.height > 0 else {
             throw ProcessorError.invalidMedia("无法读取图片尺寸：\(input.lastPathComponent)")
         }
@@ -649,7 +668,7 @@ extension MediaProcessor {
         guard !plan.outputLimitExceeded else {
             throw ProcessorError.invalidMedia("目标图片尺寸超出限制（\(ImageTargetPlan.outputLimitText)）")
         }
-        output = outputDirectory.appendingPathComponent(outputBaseName(for: input, mode: .imageUpscale, options: options, width: plan.finalWidth, height: plan.finalHeight, date: processingDate))
+        let output = outputDirectory.appendingPathComponent(outputBaseName(for: input, mode: .imageUpscale, options: options, width: plan.finalWidth, height: plan.finalHeight, date: processingDate))
             .appendingPathExtension(options.imageOutputFormat.fileExtension)
         let preparedInput: URL
         if plan.sourceCrop != nil {
@@ -666,6 +685,10 @@ extension MediaProcessor {
             progress(ProgressUpdate(fraction: 0.08, stage: "输出尺寸",
                 detail: "目标超过 4×，AI 放大 4× 后继续用 Lanczos 放大", kind: .log))
         }
+        let width = plan.sourceCrop?.width ?? inputSize.width
+        let height = plan.sourceCrop?.height ?? inputSize.height
+        let inputMegapixels = Double(width) * Double(height) / 1_000_000
+        var finalizedPNG = false
         if options.imageOutputSizing != .scale {
             let resizeInput: URL
             if let requestedScale = plan.requestedScale {
@@ -675,7 +698,9 @@ extension MediaProcessor {
                     detail: "\(options.currentModel.title) · 推理倍率 \(inferenceScale)x", kind: .log))
                 try await runRealESRGAN(executable: realESRGAN, input: preparedInput, output: inferenceOutput,
                     models: realESRGANModels, options: options, inferenceScale: inferenceScale,
-                    start: 0.1, end: 0.9, stage: "AI 图片超分", progress: progress)
+                    start: 0.1, end: 0.9, stage: "AI 图片超分",
+                    costKey: AIUpscaleCostKey(currentModel: options.currentModel, requestedScale: requestedScale, usesTTA: options.useTTA),
+                    inputMegapixels: inputMegapixels, longestEdge: max(width, height), progress: progress)
                 resizeInput = inferenceOutput
             } else {
                 progress(ProgressUpdate(fraction: 0.1, stage: "输出尺寸",
@@ -687,12 +712,9 @@ extension MediaProcessor {
             if plan.requestedScale != nil && actualSize.width == plan.finalWidth && actualSize.height == plan.finalHeight {
                 try FileManager.default.moveItem(at: resizeInput, to: stagedOutput)
             } else {
-                try await resizeDisplayImage(
-                    resizeInput, to: stagedOutput, plan: plan,
-                    colorSpace: ImageMetadata.workingColorSpace(at: input, preference: options.imageColorSpace),
-                    bitsPerComponent: options.imageOutputFormat == .tiff ? 16 : 8,
-                    ffmpeg: ffmpeg,
-                    progress: progress
+                finalizedPNG = try await resizeDisplayImage(
+                    resizeInput, to: stagedOutput, plan: plan, features: features,
+                    options: options, ffmpeg: ffmpeg, progress: progress
                 )
             }
         } else {
@@ -705,11 +727,10 @@ extension MediaProcessor {
                 try await Task.detached(priority: .userInitiated) {
                     try PhotoFidelityProcessor.writeInterpolatedPNG(from: preparedInput, to: stagedOutput, scale: options.scale,
                         bitsPerComponent: options.imageOutputFormat == .tiff ? 16 : 8,
-                        colorSpace: ImageMetadata.workingColorSpace(at: input, preference: options.imageColorSpace),
+                        colorSpace: features.workingColorSpace,
                         checkCancellation: { try self.checkCancellation() })
                 }.value
             } else {
-              do {
                 try await runRealESRGAN(
                     executable: realESRGAN,
                     input: preparedInput,
@@ -720,6 +741,8 @@ extension MediaProcessor {
                     start: 0.1,
                     end: inferenceScale == options.scale ? (options.requiresPhotoFidelityProcessing(for: input) ? 0.93 : 0.96) : 0.9,
                     stage: "AI 图片超分",
+                    costKey: AIUpscaleCostKey(currentModel: options.currentModel, requestedScale: options.scale, usesTTA: options.useTTA),
+                    inputMegapixels: inputMegapixels, longestEdge: max(width, height),
                     progress: progress
                 )
 
@@ -730,16 +753,11 @@ extension MediaProcessor {
                         stage: "生成目标倍率",
                         detail: "原生 \(inferenceScale)x 推理 → 高质量 \(options.scale)x"
                     ))
-                    try await resizeDisplayImage(
-                        inferenceOutput, to: stagedOutput, plan: plan,
-                        colorSpace: ImageMetadata.workingColorSpace(at: input, preference: options.imageColorSpace),
-                        bitsPerComponent: options.imageOutputFormat == .tiff ? 16 : 8,
-                        ffmpeg: ffmpeg, progress: progress
+                    finalizedPNG = try await resizeDisplayImage(
+                        inferenceOutput, to: stagedOutput, plan: plan, features: features,
+                        options: options, ffmpeg: ffmpeg, progress: progress
                     )
                 }
-              } catch {
-                throw error
-              }
             }
         }
         try checkCancellation()
@@ -747,49 +765,46 @@ extension MediaProcessor {
             throw ProcessorError.invalidMedia("超分工具没有生成输出文件")
         }
         try await applyPhotoFidelity(input: preparedInput, selectionInput: input,
-                                     stagedOutput: stagedOutput, options: options, progress: progress)
+                                     stagedOutput: stagedOutput, options: options, colorSpace: features.workingColorSpace, progress: progress)
         progress(ProgressUpdate(
             fraction: 0.97,
             stage: "质量闸门",
             detail: "检查尺寸、解码、空白、透明、结构失配与重复拼块"
         ))
-        do {
-            let auditOutput: URL
-            if options.imageOutputFormat == .tiff {
-                // Keep the 16-bit staged pixels for encoding, while auditing a
-                // lossless 8-bit view so the existing structural metrics do
-                // not interpret TIFF sample bytes as a different channel order.
-                auditOutput = workRoot.appendingPathComponent("quality-audit.png")
+        let auditOutput: URL
+        if options.imageOutputFormat == .tiff {
+            // Keep the 16-bit staged pixels for encoding, while auditing a
+            // lossless 8-bit view so the existing structural metrics do
+            // not interpret TIFF sample bytes as a different channel order.
+            auditOutput = workRoot.appendingPathComponent("quality-audit.png")
+            try await Task.detached(priority: .userInitiated) {
                 try ImageMetadata.resizePNG(
                     from: stagedOutput, to: auditOutput,
                     width: plan.finalWidth, height: plan.finalHeight,
-                    colorSpace: ImageMetadata.workingColorSpace(at: input, preference: options.imageColorSpace),
-                    bitsPerComponent: 8
+                    colorSpace: features.workingColorSpace, bitsPerComponent: 8
                 )
-            } else {
-                auditOutput = stagedOutput
-            }
-            let quality = try await validateImageOutput(
-                auditOutput,
-                input: preparedInput,
-                expectedWidth: plan.finalWidth,
-                expectedHeight: plan.finalHeight,
-                profile: .faithful,
-                ffmpeg: ffmpeg
-            )
-            progress(ProgressUpdate(
-                fraction: 0.99,
-                stage: "质量闸门",
-                detail: quality.summary,
-                kind: .log
-            ))
-        } catch {
-            throw error
+            }.value
+        } else {
+            auditOutput = stagedOutput
         }
+        let quality = try await validateImageOutput(
+            auditOutput,
+            input: preparedInput,
+            expectedWidth: plan.finalWidth,
+            expectedHeight: plan.finalHeight,
+            profile: .faithful,
+            ffmpeg: ffmpeg
+        )
+        progress(ProgressUpdate(
+            fraction: 0.99,
+            stage: "质量闸门",
+            detail: quality.summary,
+            kind: .log
+        ))
         let encoded = try await encodeImageOutput(
             stagedOutput, in: workRoot, options: options,
             expectedWidth: plan.finalWidth, expectedHeight: plan.finalHeight,
-            input: input, ffmpeg: ffmpeg, progress: progress
+            input: input, ffmpeg: ffmpeg, features: features, finalizedPNG: finalizedPNG, progress: progress
         )
         let committedOutput = try commitValidatedOutput(
             stagedOutput: encoded.url,
@@ -810,22 +825,28 @@ extension MediaProcessor {
 
     /// FFmpeg scales ordinary 8-bit sRGB pictures. Wide-gamut and 16-bit ones
     /// stay in their working space, which its scaler would not keep.
-    package func resizeDisplayImage(
-        _ input: URL, to output: URL, plan: ImageTargetPlan,
-        colorSpace: CGColorSpace, bitsPerComponent: Int,
-        ffmpeg: URL, progress: @escaping ProgressHandler
-    ) async throws {
-        guard bitsPerComponent == 16 || colorSpace.name != CGColorSpace.sRGB else {
-            return try await resizeDisplayImage(input, to: output, plan: plan, ffmpeg: ffmpeg, progress: progress)
+    private func resizeDisplayImage(
+        _ input: URL, to output: URL, plan: ImageTargetPlan, features: ImageMetadata.Input,
+        options: ProcessingOptions, ffmpeg: URL, progress: @escaping ProgressHandler
+    ) async throws -> Bool {
+        try checkCancellation()
+        let lanczos = options.imageOutputFormat != .tiff && features.workingColorSpace.name == CGColorSpace.sRGB
+        let job = FaithfulImageResize(
+            source: input, output: output, width: plan.finalWidth, height: plan.finalHeight, features: features,
+            options: options, useLanczos: lanczos,
+            finalizePNG: plan.requestedScale != nil && features.finalizeDuringResize(options: options)
+        )
+        if lanczos {
+            _ = try await runner.run(
+                executable: ffmpeg, arguments: FaithfulImageResize.arguments(for: [job]),
+                maximumCapturedOutputBytes: ProcessRunner.maximumDiagnosticOutputBytes,
+                onOutput: logForwarder(stage: "生成目标尺寸", progress: progress)
+            )
         }
         try checkCancellation()
-        try await Task.detached(priority: .userInitiated) {
-            try ImageMetadata.resizePNG(
-                from: input, to: output, width: plan.finalWidth, height: plan.finalHeight,
-                colorSpace: colorSpace, bitsPerComponent: bitsPerComponent
-            )
-        }.value
+        try await job.finish()
         try checkCancellation()
+        return job.finalizePNG
     }
 
     package func resizeDisplayImage(
@@ -849,52 +870,52 @@ extension MediaProcessor {
         expectedHeight: Int,
         input: URL,
         ffmpeg: URL?,
+        features cached: ImageMetadata.Input? = nil,
+        finalizedPNG: Bool = false,
         progress: ProgressHandler
     ) async throws -> EncodedImageOutput {
         try checkCancellation()
-        let selectedSpace = ImageMetadata.workingColorSpace(at: input, preference: options.imageColorSpace)
-        let srgbName = CGColorSpace.sRGB
-        if options.preserveMetadata && !options.preserveLocation,
-           ImageMetadata.hasLocationData(at: input) {
+        let features = cached ?? (try? ImageMetadata.Input(at: input, options: options))
+        if options.preserveMetadata && !options.preserveLocation, features?.hasLocationData == true {
             progress(ProgressUpdate(fraction: 0.994, stage: "拍摄信息", detail: "原图包含位置，但未写入位置字段；可开启“包含位置”。", kind: .log, input: input))
         }
-        let outputSpace: CGColorSpace? = options.imageColorSpace == .sRGB || selectedSpace.name != srgbName ? selectedSpace : nil
-        if options.imageOutputFormat == .png {
-            // The lossless staging output has already passed the quality gate.
-            // Preserve the original PNG path without decoding or scanning again.
-            return try ImageOutputEncoder.encode(
-                stagedPNG: stagedPNG, into: workDirectory, format: .png, quality: options.imageOutputQuality,
-                metadataSource: input, preserveMetadata: options.preserveMetadata,
-                preserveLocation: options.preserveLocation,
-                colorSpace: outputSpace
-            )
+        if finalizedPNG {
+            return EncodedImageOutput(url: stagedPNG, format: .png, fellBackToPNGForTransparency: false,
+                                      sourceHasTransparentPixels: nil)
         }
-        // VOSR keeps its source RGB space. Wide spaces stay as they are; pixels
-        // in any other one are converted before the encoder tags them as sRGB.
-        var encodingInput = stagedPNG
-        if options.imageOutputFormat.isLossy, options.imageEngine == .generative, outputSpace == nil,
-           ImageQualityAuditor.hasNonSRGBColorProfile(at: stagedPNG) {
-            encodingInput = workDirectory.appendingPathComponent("srgb-generated.png")
-            try ImageQualityAuditor.writeOrientationNormalizedPNG(from: stagedPNG, to: encodingInput)
-        }
-        try checkCancellation()
+        let selected = features?.workingColorSpace ?? ImageMetadata.workingColorSpace(at: input, preference: options.imageColorSpace)
+        let outputSpace = options.imageColorSpace == .sRGB || selected.name != CGColorSpace.sRGB ? selected : nil
         if options.imageOutputFormat == .jpegXL && options.preserveMetadata {
             progress(ProgressUpdate(fraction: 0.994, stage: "拍摄信息", detail: "JPEG XL 格式暂不写入拍摄信息，需要保留时请改选 HEIC、JPEG 或 TIFF。", kind: .log, input: input))
         }
-        let encoded = options.imageOutputFormat == .jpegXL
-            ? try await encodeJPEGXL(encodingInput, into: workDirectory, quality: options.imageOutputQuality, ffmpeg: ffmpeg)
-            : try ImageOutputEncoder.encode(
-                stagedPNG: encodingInput, into: workDirectory,
-                format: options.imageOutputFormat, quality: options.imageOutputQuality,
-                metadataSource: input, preserveMetadata: options.preserveMetadata,
-                preserveLocation: options.preserveLocation,
-                colorSpace: outputSpace
-            )
+
+        let encoded = try await Task.detached(priority: .userInitiated) { [self] in
+            // VOSR keeps its source RGB space. Convert narrow non-sRGB images
+            // before the lossy encoder attaches an sRGB tag.
+            var encodingInput = stagedPNG
+            if options.imageOutputFormat.isLossy, options.imageEngine == .generative, outputSpace == nil,
+               ImageQualityAuditor.hasNonSRGBColorProfile(at: stagedPNG) {
+                encodingInput = workDirectory.appendingPathComponent("srgb-generated.png")
+                try ImageQualityAuditor.writeOrientationNormalizedPNG(from: stagedPNG, to: encodingInput)
+            }
+            try checkCancellation()
+            let result = options.imageOutputFormat == .jpegXL
+                ? try await encodeJPEGXL(encodingInput, into: workDirectory, quality: options.imageOutputQuality, ffmpeg: ffmpeg)
+                : try ImageOutputEncoder.encode(
+                    stagedPNG: encodingInput, into: workDirectory,
+                    format: options.imageOutputFormat, quality: options.imageOutputQuality,
+                    capture: features?.capture, preserveLocation: options.preserveLocation, colorSpace: outputSpace
+                )
+            try checkCancellation()
+            if options.imageOutputFormat != .png {
+                try ImageOutputEncoder.validateEncoded(
+                    result.url, expectedWidth: expectedWidth, expectedHeight: expectedHeight,
+                    expectsAlpha: result.sourceHasTransparentPixels == true
+                )
+            }
+            return result
+        }.value
         try checkCancellation()
-        try ImageOutputEncoder.validateEncoded(
-            encoded.url, expectedWidth: expectedWidth, expectedHeight: expectedHeight,
-            expectsAlpha: encoded.sourceHasTransparentPixels == true
-        )
         if encoded.fellBackToPNGForTransparency {
             progress(ProgressUpdate(fraction: 0.995, stage: "图片编码",
                 detail: "含透明像素，JPEG 已改存 PNG", kind: .log, input: input))

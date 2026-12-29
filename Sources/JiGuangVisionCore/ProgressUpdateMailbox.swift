@@ -17,8 +17,12 @@ public final class ProgressUpdateMailbox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
+        // A resize or quality stage can arrive before the UI drains the only
+        // cost sample for an image. Only a newer sample for the same model
+        // can replace one already queued.
         if update.kind.isReplaceableStage,
-           pendingUpdates.last?.kind.isReplaceableStage == true {
+           let previous = pendingUpdates.last, previous.kind.isReplaceableStage,
+           previous.aiCostSample == nil || previous.aiCostSample?.key == update.aiCostSample?.key {
             pendingUpdates[pendingUpdates.count - 1] = update
         } else {
             pendingUpdates.append(update)
