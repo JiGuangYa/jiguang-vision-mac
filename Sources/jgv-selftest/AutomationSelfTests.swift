@@ -1,0 +1,134 @@
+import Darwin
+import Foundation
+import ImageIO
+import JiGuangVisionCore
+
+extension SelfTest {
+    static func runAutomationTests(into failures: inout [String]) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("jgv-watch-\(UUID())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        do {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try testNDJSON(root: root, into: &failures)
+            try testWatchFolder(root: root.resolvingSymlinksInPath(), into: &failures)
+        } catch {
+            failures.append("自动化工作流自检失败，\(error)")
+        }
+    }
+
+    private static func testNDJSON(root: URL, into failures: inout [String]) throws {
+        let batch = ["batch-image", "--素材.png", "两个 字.png", "--", "--name-template", "--json", "--tta"]
+        check(!NDJSONArguments(batch).enabled && NDJSONArguments(batch).arguments == batch,
+              "机器输出标记作为模板值时保留普通输出", into: &failures)
+        for tokens in [["--json"] + batch, batch + ["--json"], Array(batch.prefix(4)) + ["--json"] + batch.dropFirst(4)] {
+            let parsed = NDJSONArguments(Array(tokens))
+            check(parsed.enabled && parsed.arguments == batch, "机器输出保留批量路径、分隔符和选项值", into: &failures)
+        }
+        let raw = ["image", "--原图.png", "--output", "--json"]
+        check(!NDJSONArguments(raw).enabled && NDJSONArguments(["--json"] + raw).arguments == raw,
+              "以双短横开头的源文件和输出目录保持原样", into: &failures)
+
+        let log = root.appendingPathComponent("events.ndjson")
+        try Data().write(to: log)
+        let handle = try FileHandle(forWritingTo: log)
+        let stream = NDJSONStream(command: "batch-image", destination: handle)
+        let special = root.appendingPathComponent("原图\t\"换行\n反斜杠\\.png")
+        stream.beginProcessing([special, special])
+        check(try Data(contentsOf: log).last == 10, "机器输出首事件无需等待命令退出", into: &failures)
+        DispatchQueue.concurrentPerform(iterations: 48) { index in
+            stream.progress(.init(fraction: Double(index) / 48, stage: "并发", detail: "行\n\(index)", input: special))
+        }
+        stream.progress(.init(fraction: 1, stage: "已完成", detail: special.path, kind: .completedFile, input: special))
+        stream.progress(.init(fraction: 1, stage: "失败", detail: "失败\n原因", kind: .failedFile, input: special))
+        stream.finish(exitCode: 2, code: "batch_failed", message: "部分失败")
+        stream.progress(.init(fraction: 0, stage: "迟到"))
+        try handle.close()
+        let rows = try Data(contentsOf: log).split(separator: 10).compactMap {
+            try JSONSerialization.jsonObject(with: Data($0)) as? [String: Any]
+        }
+        let fractions = rows.compactMap { $0["fraction"] as? Double }
+        check(rows.count == 53 && rows.enumerated().allSatisfy { $0.element["sequence"] as? Int == $0.offset + 1 }
+              && fractions == fractions.sorted() && rows[49]["output"] as? String == special.path,
+              "并发逐行事件顺序、转义、终态后禁止迟到进度", into: &failures)
+        check(rows.last?["exitCode"] as? Int == 2 && rows.last?["attempted"] as? Int == 2
+              && rows.last?["succeeded"] as? Int == 1 && rows.last?["failed"] as? Int == 1,
+              "机器输出独立统计重复路径与部分失败", into: &failures)
+    }
+
+    private static func testWatchFolder(root: URL, into failures: inout [String]) throws {
+        let manager = FileManager.default
+        let input = root.appendingPathComponent("输入", isDirectory: true)
+        let output = input.appendingPathComponent("输出", isDirectory: true)
+        let state = root.appendingPathComponent("记录", isDirectory: true)
+        let store = WatchFolderStore(directory: state)
+        try manager.createDirectory(at: output, withIntermediateDirectories: true)
+        let preset = ProcessingPreset(name: "监视", mode: .imageUpscale, options: ProcessingOptions(model: .photoFast))
+        let config = try WatchFolderConfiguration(input: input, output: output, preset: preset, enabled: true)
+        check(try store.loadConfiguration() == nil, "未配置监视时默认关闭", into: &failures)
+        try store.saveConfiguration(config)
+        check(try store.loadConfiguration() == config && config.options.outputDirectory == output,
+              "监视配置含授权目录与独立预设快照", into: &failures)
+        check((try? WatchFolderConfiguration(input: input, output: input, preset: preset, enabled: true)) == nil
+              && (try? WatchFolderConfiguration(input: output, output: input, preset: preset, enabled: true)) == nil,
+              "监视拒绝同目录与输出内的输入目录", into: &failures)
+
+        let example = root.appendingPathComponent("样本.png")
+        guard let context = CGContext(data: nil, width: 32, height: 24, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+              let picture = context.makeImage(),
+              let writer = CGImageDestinationCreateWithURL(example as CFURL, "public.png" as CFString, 1, nil)
+        else { throw WatchFolderIssue("无法构造监视测试图像") }
+        CGImageDestinationAddImage(writer, picture, nil)
+        guard CGImageDestinationFinalize(writer) else { throw WatchFolderIssue("无法写入监视测试图像") }
+        for name in ["输出", "SnowLeopard Output", "JiGuang Vision Output", "JiGuang Vision Preview", ".隐藏"] {
+            let folder = input.appendingPathComponent(name, isDirectory: true)
+            try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+            try manager.copyItem(at: example, to: folder.appendingPathComponent("成品.png"))
+        }
+        for name in [".隐藏.png", "未完成.part.png", "未完成.tmp.png", "~临时.png", "不支持.txt"] {
+            try manager.copyItem(at: example, to: input.appendingPathComponent(name))
+        }
+        try manager.createSymbolicLink(at: input.appendingPathComponent("链接.png"), withDestinationURL: example)
+        try manager.createSymbolicLink(at: input.appendingPathComponent("循环"), withDestinationURL: root)
+        let target = input.appendingPathComponent("正式.png")
+        var scanner = WatchFolderScanner()
+        func scan() throws -> WatchFolderFile? { try scanner.scan(config, store: store) }
+        check(try scan() == nil && scan() == nil && scan() == nil, "过滤隐藏、临时、生成目录、符号链接与循环", into: &failures)
+        try Data([1]).write(to: target)
+        check(try scan() == nil && scan() == nil, "监视不接收仅两次观测的半写文件", into: &failures)
+        try manager.removeItem(at: target)
+        try manager.moveItem(at: input.appendingPathComponent("未完成.part.png"), to: target)
+        check(try scan() == nil && scan() == nil, "重命名发布从首次稳定观测开始", into: &failures)
+        let timestamp = Date(timeIntervalSince1970: 1_600_000_000)
+        try manager.setAttributes([.modificationDate: timestamp], ofItemAtPath: target.path)
+        check(try scan() == nil && scan() == nil, "仅修改时间变化也重置稳定计数", into: &failures)
+        guard let first = try scan() else { throw WatchFolderIssue("稳定文件未被发现") }
+        check(try first.url == target && store.reserve(first) && !store.reserve(first) && scan() == nil,
+              "同一稳定素材只准入一次", into: &failures)
+        let restart = WatchFolderStore(directory: state)
+        check(try !restart.reserve(first) && restart.heldCount == 1, "取消与异常退出后不热循环", into: &failures)
+        try restart.release()
+        check(try restart.reserve(first), "显式重试可重新提交未完成素材", into: &failures)
+        restart.committed(input: target)
+        let completed = WatchFolderStore(directory: state)
+        let renamed = input.appendingPathComponent("改名.png")
+        try manager.moveItem(at: target, to: renamed)
+        func rescan() throws -> WatchFolderFile? { try scanner.scan(config, store: completed) }
+        check(try rescan() == nil && rescan() == nil && rescan() == nil && completed.heldCount == 0,
+              "成品离线记录跨重启与源文件改名去重", into: &failures)
+        try manager.copyItem(at: example, to: target)
+        try manager.setAttributes([.modificationDate: timestamp], ofItemAtPath: target.path)
+        let fd = open(target.path, O_WRONLY | O_EXLOCK | O_NONBLOCK)
+        guard fd >= 0 else { throw WatchFolderIssue("无法独占测试图片") }
+        let locked = try rescan() == nil && rescan() == nil && rescan() == nil
+        close(fd)
+        check(try locked && rescan() == nil && rescan() == nil && rescan()?.url == target,
+              "写入占用解除后可识别同路径、同尺寸、同修改时间的替换文件", into: &failures)
+        try manager.moveItem(at: output, to: root.appendingPathComponent("移走"))
+        try manager.createSymbolicLink(at: output, withDestinationURL: input)
+        do {
+            _ = try rescan()
+            failures.append("输出目录被符号链接替换后不应继续扫描")
+        } catch { check(true, "输出目录失效或被替换时停止提交", into: &failures) }
+    }
+}
