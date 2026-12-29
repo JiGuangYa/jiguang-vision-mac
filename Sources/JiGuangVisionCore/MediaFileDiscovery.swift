@@ -39,6 +39,16 @@ public enum MediaFileDiscovery {
         mode: TaskMode,
         excludingSubtrees excludedSubtrees: [URL] = []
     ) throws -> MediaFileDiscoveryResult {
+        try discover(in: directories, mode: mode, excludingSubtrees: excludedSubtrees,
+                     descendingInto: { _ in true }, unreadable: { _ in })
+    }
+
+    /// Automatic discovery must check volume and directory identity before
+    /// descent and expose unreadable entries without blocking other inputs.
+    package static func discover(
+        in directories: [URL], mode: TaskMode, excludingSubtrees excludedSubtrees: [URL],
+        descendingInto: (URL) -> Bool, unreadable: @escaping (URL) -> Void
+    ) throws -> MediaFileDiscoveryResult {
         let fileManager = FileManager.default
         let resourceKeys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
         let excludedRoots = excludedSubtrees.map { canonicalDirectoryURL($0) }
@@ -56,6 +66,7 @@ public enum MediaFileDiscovery {
             var isDirectory: ObjCBool = false
             guard fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory),
                   isDirectory.boolValue else {
+                unreadable(directory)
                 skippedEntryCount += 1
                 continue
             }
@@ -68,11 +79,13 @@ public enum MediaFileDiscovery {
                 at: directory,
                 includingPropertiesForKeys: resourceKeys,
                 options: [.skipsHiddenFiles, .skipsPackageDescendants],
-                errorHandler: { _, _ in
+                errorHandler: { url, _ in
+                    unreadable(url)
                     skippedEntryCount += 1
                     return true
                 }
             ) else {
+                unreadable(directory)
                 skippedEntryCount += 1
                 continue
             }
@@ -82,12 +95,14 @@ public enum MediaFileDiscovery {
                 examinedEntryCount += 1
                 let standardized = url.standardizedFileURL
                 guard let values = try? standardized.resourceValues(forKeys: Set(resourceKeys)) else {
+                    unreadable(standardized)
+                    enumerator.skipDescendants()
                     skippedEntryCount += 1
                     continue
                 }
 
                 if values.isDirectory == true,
-                   shouldSkipDirectory(standardized, excludedRoots: excludedRoots) {
+                   (!descendingInto(standardized) || shouldSkipDirectory(standardized, excludedRoots: excludedRoots)) {
                     enumerator.skipDescendants()
                     skippedEntryCount += 1
                     continue

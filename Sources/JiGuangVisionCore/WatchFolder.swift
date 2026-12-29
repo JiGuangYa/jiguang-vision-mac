@@ -18,7 +18,8 @@ package struct WatchFolderConfiguration: Codable, Equatable, Sendable {
         let physicalPath: String
 
         init(_ selected: URL) throws {
-            guard selected.isFileURL, (try selected.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink != true
+            guard selected.isFileURL, selected.host == nil || selected.host == "" || selected.host == "localhost",
+                  (try selected.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink != true
             else { throw WatchFolderIssue("请选择本机文件夹，不能使用符号链接。") }
             let url = selected.standardizedFileURL.resolvingSymlinksInPath().standardizedFileURL
             let values = try url.resourceValues(forKeys: [.volumeIsLocalKey, .volumeUUIDStringKey, .isUbiquitousItemKey])
@@ -53,14 +54,29 @@ package struct WatchFolderConfiguration: Codable, Equatable, Sendable {
             var stale = false
             let resolved = try URL(resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting],
                                    relativeTo: nil, bookmarkDataIsStale: &stale)
-            let values = try resolved.resourceValues(forKeys: [.volumeIsLocalKey, .volumeUUIDStringKey])
+            let values = try resolved.resourceValues(forKeys: [.volumeIsLocalKey, .volumeUUIDStringKey, .isUbiquitousItemKey])
             guard !stale, url.isFileURL, resolved.isFileURL,
                   try Self.physical(resolved) == physicalPath, try Self.physical(url) == physicalPath,
-                  values.volumeIsLocal == true, values.volumeUUIDString == volume
+                  values.volumeIsLocal == true, values.volumeUUIDString == volume, values.isUbiquitousItem != true
             else { throw WatchFolderIssue("文件夹位置或权限已改变，请重新选择目录以授权。") }
             let info = try Self.info(physicalPath, name: url.lastPathComponent)
             guard info.st_ino == inode else { throw WatchFolderIssue("文件夹已被替换，请重新选择目录以授权。") }
             return info.st_dev
+        }
+
+        // Path spelling is insufficient on case-insensitive volumes, and
+        // /var and /private/var may both name an authorized directory.
+        func isWithin(_ other: Directory, on device: dev_t) throws -> Bool {
+            guard volume == other.volume else { return false }
+            var ancestor = physicalPath
+            while !ancestor.isEmpty {
+                var info = stat()
+                guard lstat(ancestor, &info) == 0 else { throw WatchFolderIssue("无法核实目录位置，请重新授权。") }
+                if info.st_dev == device && info.st_ino == other.inode { return true }
+                if ancestor == "/" { break }
+                ancestor = (ancestor as NSString).deletingLastPathComponent
+            }
+            return false
         }
     }
 
@@ -72,6 +88,23 @@ package struct WatchFolderConfiguration: Codable, Equatable, Sendable {
     package var input: URL { source.url }
     package var output: URL { destination.url }
     fileprivate var sourceVolume: String { source.volume }
+    fileprivate var outputVolume: String { destination.volume }
+    fileprivate func outputDevice() throws -> dev_t { try destination.validate() }
+    func sharesInput(with other: Self) -> Bool {
+        source.volume == other.source.volume && source.inode == other.source.inode
+    }
+    func contains(_ url: URL) -> Bool { physicalInputPath(url) != nil }
+
+    fileprivate func allowsDescent(_ url: URL, device: dev_t) throws -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { throw DurableFileSystem.posixError(errno) }
+        guard info.st_dev == device, info.st_mode & S_IFMT == S_IFDIR,
+              info.st_flags & UInt32(SF_DATALESS | UF_HIDDEN) == 0,
+              source.volume != destination.volume || info.st_ino != destination.inode,
+              !WatchFolderScanner.generatedDirectory(url.lastPathComponent) else { return false }
+        let values = try url.resourceValues(forKeys: [.isUbiquitousItemKey, .isHiddenKey, .isAliasFileKey])
+        return values.isUbiquitousItem != true && values.isHidden != true && values.isAliasFile != true
+    }
     fileprivate func physicalInputPath(_ file: URL) -> String? {
         let components = file.pathComponents
         let root = input.pathComponents
@@ -94,11 +127,11 @@ package struct WatchFolderConfiguration: Codable, Equatable, Sendable {
         _ = try validate()
     }
 
-    fileprivate func validate() throws -> dev_t {
+    func validate() throws -> dev_t {
         guard version == 1, preset.validationIssue == nil else { throw WatchFolderIssue("监视预设或配置已失效，请重新设置。") }
         let device = try source.validate()
-        _ = try destination.validate()
-        guard (source.inode != destination.inode || source.volume != destination.volume),
+        let outputDevice = try destination.validate()
+        guard try !source.isWithin(destination, on: outputDevice),
               !MediaFileDiscovery.isInsideExcludedSubtree(input, excludedSubtrees: [output]),
               !input.pathComponents.contains(where: WatchFolderScanner.generatedDirectory)
         else { throw WatchFolderIssue("监视目录不能与输出目录相同、位于输出目录内或使用默认成品目录。可以将输出放在监视目录的子目录中。") }
@@ -160,7 +193,21 @@ package struct WatchFolderFile: Codable, Hashable, Sendable {
 
     package func stillReady(in configuration: WatchFolderConfiguration) throws -> Bool {
         let device = try configuration.validate()
-        return fingerprint.volume == configuration.sourceVolume && readable(device: device, in: configuration)
+        guard fingerprint.volume == configuration.sourceVolume, readable(device: device, in: configuration) else { return false }
+        // A parent may have been renamed into the output tree or replaced
+        // by a hidden directory since the enumeration, including on resume.
+        var ancestor = url.deletingLastPathComponent()
+        while ancestor.path != configuration.input.path {
+            guard ancestor.path != "/", try configuration.allowsDescent(ancestor, device: device) else { return false }
+            ancestor.deleteLastPathComponent()
+        }
+        return true
+    }
+
+    static func outputIdentity(_ output: URL, in configuration: WatchFolderConfiguration) -> Fingerprint? {
+        guard output.deletingLastPathComponent().standardizedFileURL.path == configuration.output.path,
+              let device = try? configuration.outputDevice() else { return nil }
+        return Self(output, device: device, volume: configuration.outputVolume)?.fingerprint
     }
 }
 
@@ -168,6 +215,7 @@ package struct WatchFolderFile: Codable, Hashable, Sendable {
 /// directory, preset, enablement or authorization change.
 package struct WatchFolderScanner {
     private var observations: [URL: (file: WatchFolderFile, count: Int)] = [:]
+    package private(set) var warning: String?
     package init() {}
 
     fileprivate static func generatedDirectory(_ name: String) -> Bool {
@@ -177,16 +225,23 @@ package struct WatchFolderScanner {
 
     private func temporary(_ url: URL) -> Bool {
         let name = url.deletingPathExtension().lastPathComponent.lowercased()
-        let parts = name.split(whereSeparator: { ".-_ ".contains($0) })
         return name.hasPrefix("~") || name.hasSuffix("~")
-            || parts.contains { ["part", "partial", "tmp", "temp", "crdownload", "download", "filepart"].contains($0) }
+            || ["part", "partial", "tmp", "temp", "crdownload", "download", "filepart"].contains {
+                name.split(separator: ".").contains(Substring($0)) || name.hasSuffix("-" + $0) || name.hasSuffix("_" + $0)
+            }
     }
 
     package mutating func scan(_ configuration: WatchFolderConfiguration, store: WatchFolderStore) throws -> WatchFolderFile? {
+        warning = nil
         guard configuration.enabled else { observations.removeAll(); return nil }
         let device = try configuration.validate()
+        var unreadable: URL?
+        func note(_ url: URL) { if unreadable == nil { unreadable = url } }
         let found = try MediaFileDiscovery.discover(in: [configuration.input], mode: configuration.preset.mode,
-                                                    excludingSubtrees: [configuration.output])
+            excludingSubtrees: [configuration.output], descendingInto: { url in
+                do { return try configuration.allowsDescent(url, device: device) }
+                catch { note(url); return false }
+            }, unreadable: note)
         let excluded = try store.exclusions()
         var next: [URL: (file: WatchFolderFile, count: Int)] = [:]
         var candidate: WatchFolderFile?
@@ -194,16 +249,20 @@ package struct WatchFolderScanner {
             try Task.checkCancellation()
             guard !temporary(url), !url.pathComponents.dropLast().contains(where: Self.generatedDirectory),
                   let file = WatchFolderFile(url, device: device, volume: configuration.sourceVolume),
-                  !excluded.contains(file.fingerprint),
-                  let values = try? url.resourceValues(forKeys: [.isUbiquitousItemKey, .isHiddenKey]),
-                  values.isUbiquitousItem != true, values.isHidden != true,
-                  file.readable(device: device, in: configuration) else { continue }
+                  !excluded.contains(file.fingerprint) else { continue }
+            guard let values = try? url.resourceValues(forKeys: [.isUbiquitousItemKey, .isHiddenKey, .isAliasFileKey])
+            else { note(url); continue }
+            guard values.isUbiquitousItem != true, values.isHidden != true, values.isAliasFile != true else { continue }
+            guard file.readable(device: device, in: configuration) else { note(url); continue }
             let previous = observations[url]
             let count = previous?.file == file ? min(3, (previous?.count ?? 0) + 1) : 1
             next[url] = (file, count)
             if count == 3, candidate == nil { candidate = file }
         }
         observations = next
+        if let unreadable {
+            warning = "暂时无法读取“\(unreadable.lastPathComponent)”，请检查文件占用和读取权限。其他素材会继续检查。"
+        }
         // A single admission per poll keeps a waiting file from changing
         // for minutes behind a long video without another stability check.
         guard let candidate, try candidate.stillReady(in: configuration) else { return nil }

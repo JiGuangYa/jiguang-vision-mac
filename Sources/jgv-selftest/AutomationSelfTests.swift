@@ -143,16 +143,33 @@ extension SelfTest {
         try manager.setAttributes([.modificationDate: timestamp], ofItemAtPath: target.path)
         check(try scan() == nil && scan() == nil, "仅修改时间变化也重置稳定计数", into: &failures)
         guard let first = try scan() else { throw WatchFolderIssue("稳定文件未被发现") }
-        check(try first.url == target && store.reserve(first) && !store.reserve(first) && scan() == nil,
+        let initial = WatchFolderClaim(file: first, configuration: config)
+        check(try first.url == target && store.reserve(initial) && !store.reserve(initial) && scan() == nil,
               "同一稳定素材只准入一次", into: &failures)
         let restart = WatchFolderStore(directory: state)
-        check(try !restart.reserve(first) && restart.heldCount == 1, "取消与异常退出后不热循环", into: &failures)
-        try restart.release()
-        check(try restart.reserve(first), "显式重试可重新提交未完成素材", into: &failures)
-        restart.committed(input: target)
+        check(try !restart.reserve(initial) && restart.heldCount == 1 && restart.claim(for: initial.identifier) == initial,
+              "取消与异常退出后不热循环，跨重启认领归属不变", into: &failures)
+        try restart.retry(in: config)
+        let retried = WatchFolderClaim(file: first, configuration: config)
+        check(try restart.reserve(retried), "显式重试可重新提交未完成素材", into: &failures)
+        let product = output.appendingPathComponent("已生成.png")
+        try manager.copyItem(at: example, to: product)
+        restart.committed(initial, input: target, output: product)
+        check(try restart.heldCount == 1 && restart.claim(for: retried.identifier) == retried,
+              "同路径同指纹重试后，旧会话不能结算新认领", into: &failures)
+        var locks = QueuePresetLocks()
+        locks.assign(preset, to: [target])
+        func session(_ id: UUID) -> PendingProcessingSession {
+            PendingProcessingSession(identifier: id, mode: preset.mode, options: config.options,
+                                     remainingInputs: [target], presetLocks: locks)
+        }
+        check(retried.matches(session(retried.identifier)) && !retried.matches(session(UUID())),
+              "仅相同恢复会话和锁定配方可接管监视认领", into: &failures)
+        restart.committed(retried, input: target, output: product)
         let completed = WatchFolderStore(directory: state)
         let renamed = input.appendingPathComponent("改名.png")
         try manager.moveItem(at: target, to: renamed)
+        try manager.moveItem(at: product, to: input.appendingPathComponent("移出的成品.png"))
         func rescan() throws -> WatchFolderFile? { try scanner.scan(config, store: completed) }
         check(try rescan() == nil && rescan() == nil && rescan() == nil && completed.heldCount == 0,
               "成品离线记录跨重启与源文件改名去重", into: &failures)
@@ -160,10 +177,49 @@ extension SelfTest {
         try manager.setAttributes([.modificationDate: timestamp], ofItemAtPath: target.path)
         let fd = open(target.path, O_WRONLY | O_EXLOCK | O_NONBLOCK)
         guard fd >= 0 else { throw WatchFolderIssue("无法独占测试图片") }
-        let locked = try rescan() == nil && rescan() == nil && rescan() == nil
+        let locked = try rescan() == nil && rescan() == nil && rescan() == nil && scanner.warning != nil
         close(fd)
         check(try locked && rescan() == nil && rescan() == nil && rescan()?.url == target,
               "写入占用解除后可识别同路径、同尺寸、同修改时间的替换文件", into: &failures)
+        guard let second = try rescan() else { throw WatchFolderIssue("未发现第二份稳定素材") }
+        let older = WatchFolderClaim(file: second, configuration: config)
+        check(try completed.reserve(older), "可认领同路径的替换版本", into: &failures)
+        try manager.removeItem(at: target)
+        try manager.copyItem(at: example, to: target)
+        try manager.setAttributes([.modificationDate: timestamp], ofItemAtPath: target.path)
+        try manager.copyItem(at: example, to: product)
+        completed.committed(older, input: target, output: product)
+        check(try completed.claim(for: older.identifier) == older && rescan() == nil && rescan() == nil,
+              "输出提交时输入已替换，旧版本待核实且新版本重新检查稳定性", into: &failures)
+        guard let third = try rescan() else { throw WatchFolderIssue("替换文件被错误结算") }
+        let newer = WatchFolderClaim(file: third, configuration: config)
+        check(try completed.reserve(newer) && completed.heldCount == 2, "同名不同指纹可以分别认领", into: &failures)
+        completed.committed(newer, input: target, output: product)
+        check(try completed.heldCount == 1 && completed.claim(for: older.identifier) == older &&
+              completed.claim(for: newer.identifier) == nil && rescan() == nil,
+              "同名文件仅结算当前认领，保留旧版待核实记录", into: &failures)
+        let blocked = input.appendingPathComponent("不可读.png")
+        try manager.copyItem(at: example, to: blocked)
+        try manager.setAttributes([.posixPermissions: 0], ofItemAtPath: blocked.path)
+        check(try rescan() == nil && rescan() == nil && rescan() == nil && scanner.warning != nil,
+              "不可读素材显示原因且不提交", into: &failures)
+        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: blocked.path)
+        check(try rescan() == nil && rescan() == nil && rescan()?.url == blocked && scanner.warning == nil,
+              "恢复权限后等待完整观测窗口", into: &failures)
+        try manager.removeItem(at: blocked)
+        let aliasOutput = input.appendingPathComponent("Rendered", isDirectory: true)
+        try manager.createDirectory(at: aliasOutput, withIntermediateDirectories: false)
+        try manager.copyItem(at: example, to: aliasOutput.appendingPathComponent("别名成品.png"))
+        let alias = input.appendingPathComponent("RENDERED", isDirectory: true)
+        if manager.fileExists(atPath: alias.path) {
+            let alternate = try WatchFolderConfiguration(input: input, output: alias, preset: preset, enabled: true)
+            var boundary = WatchFolderScanner()
+            try manager.moveItem(at: output, to: root.appendingPathComponent("原输出", isDirectory: true))
+            for _ in 0..<3 {
+                check(try boundary.scan(alternate, store: completed) == nil, "大小写别名仍排除整个成品子树", into: &failures)
+            }
+            try manager.moveItem(at: root.appendingPathComponent("原输出", isDirectory: true), to: output)
+        }
         try manager.moveItem(at: output, to: root.appendingPathComponent("移走"))
         try manager.createSymbolicLink(at: output, withDestinationURL: input)
         do {
