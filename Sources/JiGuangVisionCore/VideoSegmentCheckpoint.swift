@@ -261,7 +261,7 @@ public struct VideoSegmentCheckpoint: Codable, Equatable, Sendable {
     /// Drops the first invalid record and every later record. Files are removed
     /// by the caller while holding the work-directory lock.
     public mutating func truncate(after index: Int) {
-        records.removeAll { $0.index >= index }
+        records = Array(records.prefix(max(0, index)))
     }
 }
 

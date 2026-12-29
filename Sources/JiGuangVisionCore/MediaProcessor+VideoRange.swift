@@ -53,7 +53,6 @@ package struct VideoChapter: Sendable, Equatable {
     }
 }
 
-
 extension MediaProcessor {
     /// Resolve the whole selection on the same picture grid before the first
     /// output. Each pass below is the unmodified single-range media pipeline.
@@ -72,6 +71,7 @@ extension MediaProcessor {
             return
         }
         guard let ffprobe = tools.ffprobe else { throw ProcessorError.missingTools(tools.missingSummary) }
+        let fingerprint = try VideoSegmentTaskSignature.fingerprint(of: input)
         let source = try await probe(input, ffprobe: ffprobe)
         if let issue = VideoRangeSelection.issue(ranges, duration: source.duration) { throw ProcessorError.invalidOptions(issue) }
         for range in ranges { _ = try range.window(in: source) }
@@ -89,6 +89,9 @@ extension MediaProcessor {
         let offset = session?.publishedRanges(for: input).count ?? 0
         for index in ranges.indices.dropFirst(offset) {
             try checkCancellation()
+            guard try VideoSegmentTaskSignature.fingerprint(of: input) == fingerprint else {
+                throw ProcessorError.invalidMedia("源视频在处理期间发生变化，已停止后续区间")
+            }
             var pass = options
             pass.setVideoRange(ranges[index], for: input)
             let position = VideoRangePosition(range: ranges[index], index: index, count: ranges.count)

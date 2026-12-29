@@ -133,7 +133,7 @@ enum VideoWorkflow {
                         && card.presetLocks[long]?.name == "已锁视频" && model.videoSegmentRecoverySummary?.contains("1/2 段") == true,
                         "中断边界错误 \(model.videoSegmentRecoverySummary ?? "")")
             print("实测 \(scenario) · \(status) · \(model.videoSegmentRecoverySummary ?? "")")
-        case "crash", "journal", "failure":
+        case "crash", "journal", "failure", "renamed":
             let crash = scenario == "crash"
             try await configure(model, input: crash ? long : sample, output: output, ranges: crash ? [] : shortRanges)
             let journal = model.processingSessionStore.journalFileURL.path
@@ -146,6 +146,11 @@ enum VideoWorkflow {
                           checkpoint.completedCount == 2 else { return nil }
                     // Exactly after the last checkpoint rename, before mux.
                     _exit(83)
+                case .synchronize(let path, .full) where scenario == "renamed" && path == output.path:
+                    if (try? FileManager.default.contentsOfDirectory(atPath: path).contains(where: { $0.hasSuffix(".mp4") })) == true {
+                        // The destination exists but no journal append has begun.
+                        _exit(84)
+                    }
                 case .synchronize(let path, .full) where scenario == "journal" && path == journal:
                     if (try? FileManager.default.contentsOfDirectory(atPath: output.path).contains(where: { $0.hasSuffix(".mp4") })) == true {
                         return ENOSPC
@@ -228,6 +233,7 @@ enum VideoWorkflow {
         try bytes.write(to: file)
         var json = try JSONSerialization.jsonObject(with: original) as? [String: Any] ?? [:]
         var records = json["records"] as? [[String: Any]] ?? []
+        guard !records.isEmpty else { throw TestFailure("检查点没有分段记录") }
         records[0]["frameCount"] = 601
         json["records"] = records
         try JSONSerialization.data(withJSONObject: json).write(to: checkpoint)

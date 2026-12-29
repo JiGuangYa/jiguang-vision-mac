@@ -10,6 +10,7 @@ final class VideoRangePublication {
     private struct Identity: Encodable {
         let source: VideoSegmentTaskSignature.FileFingerprint
         let mode: TaskMode
+        let model: String
         let recipe: ProcessingOptions
     }
 
@@ -32,7 +33,7 @@ final class VideoRangePublication {
         var recipe = options.scopedToQueueInputs([input])
         recipe.imageProtectionSelections = []
         let data = try encoder.encode(Identity(source: VideoSegmentTaskSignature.fingerprint(of: input),
-                                               mode: mode, recipe: recipe))
+                                               mode: mode, model: recipe.currentModel.taskIdentifier, recipe: recipe))
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -40,6 +41,17 @@ final class VideoRangePublication {
          session: PendingProcessingSession?, record: (URL) throws -> Void) throws {
         let key = try Self.identity(input: input, mode: mode, options: options)
         job = key
+        if let session, !session.publishedRanges(for: input).isEmpty {
+            // A locked partial run must never splice two versions of a source
+            // or silently switch a modified custom model halfway through.
+            for root in session.workDirectories {
+                guard let owner = VideoWorkDirectory.owner(root), owner.session == session.identifier, owner.ledger,
+                      owner.input == input.standardizedFileURL.path else { continue }
+                guard owner.rangeJob == key else {
+                    throw ProcessorError.invalidOptions("素材或配方已改变，无法接续已发布的区间。请恢复原文件或放弃剩余任务后重新标记")
+                }
+            }
+        }
         for candidate in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         where VideoWorkDirectory.belongs(candidate, to: session, input: input, job: key, ledger: true) {
             guard let acquired = try? VideoWorkDirectory.acquire(candidate) else {

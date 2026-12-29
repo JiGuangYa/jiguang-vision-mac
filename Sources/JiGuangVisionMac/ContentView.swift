@@ -726,7 +726,7 @@ struct ContentView: View {
                     .accessibilityIdentifier("processing.sampleSeconds")
                     Button("试做", action: model.startSample)
                         .buttonStyle(.bordered)
-                        .keyboardShortcut("t", modifiers: [.command, .option])
+                        .keyboardShortcut("t", modifiers: [.command, .shift])
                         .disabled(!model.canStartSample)
                         .help("用当前素材的实际配方试做 \(model.sampleSeconds) 秒，自动同步对比原片与成品")
                         .accessibilityLabel("试做 \(model.sampleSeconds) 秒")

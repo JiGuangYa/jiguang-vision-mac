@@ -233,6 +233,18 @@ extension MediaProcessor {
         } else {
             scaleText = String(mode.performsUpscale ? options.scale : 1)
         }
+        // The inspector passes the entire selection. Each real pass carries
+        // only its own range, with its ordinal supplied by the range runner.
+        if !mode.expectsImages {
+            let ranges = options.videoRanges(for: input)
+            if let first = ranges.first, ranges.count > 1 {
+                var single = options
+                single.setVideoRange(first, for: input)
+                let base = outputBaseName(for: input, mode: mode, options: single, width: width, height: height,
+                                          fps: fps, date: date, interpolationSuffix: interpolationSuffix)
+                return options.outputNaming.videoBase(base, position: .init(range: first, index: 0, count: ranges.count))
+            }
+        }
         if let custom = options.outputNaming.renderedBaseName(
             input: input, mode: mode, model: options.model, scale: options.scale,
             width: width, height: height, fps: fps, date: date ?? Date(), scaleText: scaleText, modelText: modelText

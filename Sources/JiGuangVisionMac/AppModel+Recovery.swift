@@ -10,11 +10,14 @@ extension AppModel {
     }
 
     func refreshVideoRecoverySummary(for session: PendingProcessingSession) {
-        videoRecoveryCheck?.cancel()
+        let previous = videoRecoveryCheck
+        previous?.cancel()
         videoSegmentRecoverySummary = nil
         guard !session.mode.expectsImages, !session.remainingInputs.isEmpty else { return }
         videoSegmentRecoverySummary = "正在核对素材、参数和分段…"
         videoRecoveryCheck = Task(priority: .utility) { [weak self, tools = toolStatus] in
+            await previous?.value
+            guard !Task.isCancelled else { return }
             let summary = await MediaProcessor().videoRecoverySummary(for: session, tools: tools)
             guard !Task.isCancelled, let self, self.interruptedSession?.identifier == session.identifier else { return }
             self.videoSegmentRecoverySummary = summary

@@ -86,6 +86,11 @@ extension MediaProcessor {
         if !s.mode.performsInterpolation { return record.frameCount == count }
         let rate = settings.isSlowMotion ? probe.fps * Double(settings.slowMotionFactor)
             : settings.effectiveTargetFPS(sourceFPS: probe.fps, interpolationFactor: s.interpolationFactor)
+        if settings.engine == .rife {
+            guard record.animationKey == nil, let factor = Int(exactly: (rate / probe.fps).rounded()) else { return false }
+            return interpolationChunkFramePlan(sourceFrameCount: count, interpolationFactor: factor,
+                hasLeadingContext: index > 0, hasFollowingChunk: !last)?.retainedFrameCount == record.frameCount
+        }
         if let key = record.animationKey {
             guard settings.engine == .system, settings.deduplicateAnimationFrames, !last,
                   (start..<(start + count)).contains(key.frame), (0...key.frame).contains(key.runStart) else { return false }

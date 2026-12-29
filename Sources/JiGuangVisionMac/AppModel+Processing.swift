@@ -565,7 +565,7 @@ extension AppModel {
                 activeVideoSegmentSummary = "《\(input.lastPathComponent)》\(position)\(segment.activeSummary)"
                 if update.fraction > live.progress { live.progress = update.fraction }
             }
-            if update.finishesInput { activeVideoSegmentSummary = nil }
+            if update.kind == .completedFile || update.kind == .failedFile { activeVideoSegmentSummary = nil }
             switch update.kind {
             case .stage:
                 if let sample = update.aiCostSample { aiCalibration.record(sample) }

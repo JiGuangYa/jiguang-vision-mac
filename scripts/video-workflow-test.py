@@ -14,7 +14,6 @@ from pathlib import Path
 import platform
 import plistlib
 import re
-import shutil
 import signal
 import subprocess
 import tempfile
@@ -247,6 +246,12 @@ def exercise(build, root):
     gui("crash", "crash", 83)
     gui("crash", "mux")
     numbers(next((root / "crash/out").glob("*.mp4")), range(720))
+    gui("boundary", "renamed", 84)
+    renamed, = (root / "boundary/out").glob("*.mp4")
+    stamp = renamed.stat()
+    gui("boundary", "retry")
+    need(renamed.stat().st_ino == stamp.st_ino and renamed.stat().st_mtime_ns == stamp.st_mtime_ns,
+         "改名与日志之间退出后首个成品发生变化")
     gui("disk", "journal")
     gui("disk", "retry")
     gui("media", "failure")

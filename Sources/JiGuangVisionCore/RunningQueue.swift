@@ -61,7 +61,9 @@ public final class RunningQueue: @unchecked Sendable {
 
     public func isEditable(_ input: URL) -> Bool {
         let path = input.standardizedFileURL.path
-        return stateLock.withLock { !sealed && unstartedPaths.contains(path) }
+        return stateLock.withLock {
+            !sealed && unstartedPaths.contains(path) && currentSession.publishedRanges(for: input).isEmpty
+        }
     }
 
     // MARK: Edits
@@ -171,6 +173,7 @@ public final class RunningQueue: @unchecked Sendable {
             guard !sealed else { throw RunningQueueError.sealed }
             guard !active.contains(where: { $0.path == item.path }) else { throw RunningQueueError.alreadyStarted }
             guard unstartedPaths.contains(item.path) else { throw RunningQueueError.notInQueue }
+            guard currentSession.publishedRanges(for: item).isEmpty else { throw RunningQueueError.alreadyStarted }
             return (item, unstarted)
         }
     }
