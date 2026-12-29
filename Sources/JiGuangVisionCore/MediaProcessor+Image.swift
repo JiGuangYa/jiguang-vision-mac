@@ -751,14 +751,15 @@ extension MediaProcessor {
                 ? stagedOutput
                 : workRoot.appendingPathComponent("native-\(inferenceScale)x.png")
             if options.imageAIStrength == 0 {
-                try await Task.detached(priority: .userInitiated) {
+                let interpolation = Task.detached(priority: QueueExecutionPolicy.current.priority) {
                     try PhotoFidelityProcessor.writeInterpolatedPNG(
                         from: options.imageOutputFormat == .tiff && !photo.isActive ? sourceInput : preparedInput,
                         to: stagedOutput, scale: options.scale,
                         bitsPerComponent: options.imageOutputFormat == .tiff ? 16 : 8,
                         colorSpace: features.workingColorSpace,
                         checkCancellation: { try self.checkCancellation() })
-                }.value
+                }
+                try await withTaskCancellationHandler { try await interpolation.value } onCancel: { interpolation.cancel() }
             } else {
                 let finishPNG = options.imageOutputFormat == .png && inferenceScale == options.scale
                     && !options.requiresPhotoFidelityProcessing(for: input)

@@ -18,7 +18,7 @@ package enum PhotoFilters {
 
     private typealias Row<Sample> = UnsafePointer<Sample>
 
-    private static func scan<Sample>(
+    private static func scan<Sample: FixedWidthInteger>(
         pixels: UnsafeMutablePointer<Sample>, width: Int, height: Int, checkCancellation: () throws -> Void,
         apply: (Int, Row<Sample>, Row<Sample>, Row<Sample>, UnsafeMutablePointer<Sample>) -> Void
     ) throws {
@@ -28,7 +28,11 @@ package enum PhotoFilters {
         }
         let stride = width * 4
         let rows = UnsafeMutablePointer<Sample>.allocate(capacity: stride * 3)
-        defer { rows.deallocate() }
+        rows.initialize(repeating: .zero, count: stride * 3)
+        defer {
+            rows.deinitialize(count: stride * 3)
+            rows.deallocate()
+        }
         var upper = rows, row = rows + stride, lower = rows + 2 * stride
         upper.update(from: pixels, count: stride)
         row.update(from: pixels, count: stride)

@@ -91,6 +91,10 @@ struct PhotoWindowTests {
         for _ in 0..<1000 where !model.canGeneratePreview { try await Task.sleep(for: .milliseconds(15)) }
         try require(model.canGeneratePreview, "局部比较入口不可用")
         model.generatePreview()
+        model.cancelPreview()
+        await model.previewTask?.value
+        try require(model.previewComparison == nil && model.canGeneratePreview, "取消预览后未释放处理器")
+        model.generatePreview()
         await model.previewTask?.value
         guard let preview = model.previewComparison else {
             throw ProcessorError.invalidMedia("局部比较失败 \(model.alertMessage ?? "")")

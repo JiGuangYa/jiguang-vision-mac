@@ -25,8 +25,9 @@ struct PhotoPreview: Sendable {
 
     static func make(input: URL, directory: URL, processor: MediaProcessor, options: ProcessingOptions?,
                      limit: Int = 320, engineComparison: Bool = false) async throws -> Self {
-        // Use a structured task so cancellation reaches source hashing and the
-        // full-resolution crop before the enclosing preview directory closes.
+        // Preparation now uses this processor before process() resets it.
+        // A cancelled previous preview must not poison the next snapshot.
+        processor.resetCancellation()
         try Task.checkCancellation()
         guard var options, options.requiresPhotoFidelityProcessing(for: input) else {
             let crop = try SmartPreviewCropper.makeCrop(from: input, in: directory, targetSize: limit)
@@ -36,6 +37,7 @@ struct PhotoPreview: Sendable {
             throw ProcessorError.invalidOptions(issue)
         }
         let snapshot = try processor.frozenFidelitySource(input, in: directory, options: options)
+        try Task.checkCancellation()
         if let animation = try AnimatedImage.read(snapshot), animation.frameCount > 1 {
             throw ProcessorError.invalidMedia("照片局部调整仅支持静态图片，请先选择一张照片。")
         }

@@ -72,6 +72,7 @@ class Workflow:
     def __init__(self, args, work):
         self.work = work
         self.cli, self.tests = args.cli.resolve(), args.selftest.resolve()
+        self.baseline = args.baseline.resolve() if args.baseline else None
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("JGV_")}
         self.env.update(HOME=str(work), TMPDIR=str(work), CFFIXED_USER_HOME=str(work),
                         JGV_RESOURCES_DIR=str(ROOT / "vendor"), JGV_ISOLATED_TOOL_DISCOVERY="1",
@@ -142,6 +143,10 @@ class Workflow:
         folder = self.work / name
         command = ["batch-image", *batch, "--"] if batch else ["image", source or self.image]
         log = self.run(self.cli, *command, "--model", "photo-fast", "--output", folder, *flags)
+        if "--ai-strength" in flags and flags[flags.index("--ai-strength") + 1] == "0":
+            require("Core ML · 推理" not in log, "原图插值误用网络")
+        else:
+            require("Core ML · 推理" in log, f"未命中真实 Core ML 推理 {log[-600:]}")
         outputs = [Path(line.split("：", 1)[1]) for line in log.splitlines() if line.startswith("输出：")]
         require(len(outputs) == (len(batch) if batch else 1) and all(p.is_file() for p in outputs), log[-1200:])
         require(not list(folder.glob(".jgv-*")), f"{name} 遗留工作目录")
@@ -322,6 +327,11 @@ class Workflow:
             b = self.job(f"关闭-{fmt}", "--format", fmt, "--pre-denoise", "off", "--sharpen", "off", "--grain", "0",
                          "--crop", "off", "--grain-seed", "333")
             require(self.pixels(a) == self.pixels(b) and a.name == b.name, f"{fmt} 全关与默认不符")
+            if self.baseline:
+                previous = self.work / f"旧版-{fmt}"
+                self.run(self.baseline, "image", self.image, "--model", "photo-fast", "--format", fmt,
+                         "--output", previous)
+                require(self.pixels(a) == self.pixels(previous / a.name), f"{fmt} 默认输出与旧版像素不一致")
             require(len(self.pixels(a)) == 646*386*3, f"{fmt} 默认尺寸不符")
             print(f"默认和显式关闭 {fmt} 名称与像素一致，646×386，{a.stat().st_size} 字节")
         self.env.pop("JGV_PHOTO_PROFILE")
@@ -350,6 +360,11 @@ class Workflow:
         self.run(self.cli, "video-upscale", self.image, "--crop", "1:1", "--output", out, failure="静态图片")
         require(not list(out.glob("*")), "非法配方留下文件")
         print(f"异常参数 {len(cases)+2} 例均被拒绝")
+        animation = self.work / "动图.gif"
+        self.run("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=4:duration=1",
+                 animation)
+        self.run(self.cli, "image", animation, "--grain", "26", "--output", out, failure="动图不支持照片调整")
+        require(not list(out.glob("*")), "动图错误套用了静态照片调整")
         large = self.work / "cancel.png"
         self.run("ffmpeg", "-nostdin", "-v", "error", "-i", self.image, "-vf", "scale=3000:2100", "-frames:v", 1, large)
         dest = self.work / "取消"
@@ -378,9 +393,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", type=Path, default=ROOT / ".build/release/jgv-cli")
     parser.add_argument("--selftest", type=Path, default=ROOT / ".build/release/jgv-selftest")
+    parser.add_argument("--baseline", type=Path, help="额外逐像素比对旧版 Core ML 的 PNG、JPEG、AVIF 默认结果")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--native", action="store_true")
     group.add_argument("--build-native", action="store_true")
+    group.add_argument("--only-defaults", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="photo-tests-", dir=ROOT / ".build") as temporary:
         suite = Workflow(args, Path(temporary).resolve())
@@ -391,6 +408,10 @@ def main():
         if args.native:
             require(NATIVE.is_file(), "请先运行 --build-native")
             print(suite.run(NATIVE, suite.image, suite.rotated, timeout=160))
+            return
+        if args.only_defaults:
+            suite.defaults()
+            print("默认配置对照通过" if not suite.baseline else f"旧版本像素对照通过 {suite.baseline}")
             return
         failures = []
         for test in [suite.defaults, suite.levels, suite.crop, suite.consistency,

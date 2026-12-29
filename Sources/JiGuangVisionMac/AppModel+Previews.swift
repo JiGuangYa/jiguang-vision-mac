@@ -19,6 +19,11 @@ extension AppModel {
     func launchComparison(video: ComparisonVideoRequest?) {
         guard canGeneratePreview, let input = browsingURL, mode.expectsImages == (video == nil) else { return }
         let selectedMode = mode
+        let execution = queuePresetLocks.recipe(for: input, mode: mode, options: options).options
+        if video == nil && execution.imageEngine != .faithful {
+            alertMessage = "当前素材锁定了生成式重绘。请先解除锁定或选择忠实超分预设。"
+            return
+        }
         if let video {
             do { try video.validate() }
             catch { alertMessage = error.localizedDescription; return }
@@ -31,7 +36,6 @@ extension AppModel {
         live.previewStage = video == nil ? "准备智能裁切" : "准备提取参考帧"
         let handling = options.videoInputHandling
         let expectedRevision = workspacePreviewInput == input ? workspacePreviewSourceRevision : nil
-        let execution = queuePresetLocks.recipe(for: input, mode: mode, options: options).options
         let fallbackFamily = execution.model.contentFamily
         previewTask = Task { [weak self] in
             guard let self else { return }
