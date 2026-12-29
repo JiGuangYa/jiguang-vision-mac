@@ -2,19 +2,35 @@ import Foundation
 import JiGuangVisionCore
 
 extension AppModel {
+    var initialProcessingEstimateSeconds: Double? {
+        guard queuePresetLocks.isEmpty else { return nil }
+        let estimate = mode.expectsImages ? imageQueueTimeEstimate : videoQueueTimeEstimate
+        let computing = mode.expectsImages ? imageWorkloadTask != nil : videoWorkloadTask != nil
+        return estimate?.seconds(
+            selected: selectedFiles, queued: runningQueue?.unstartedInputs, mode: mode,
+            options: options, tools: toolStatus, computing: computing, retrying: activeRetryPlan != nil
+        )
+    }
+
     /// Recomputes the AI upscaling estimate for the queued videos. Metadata is
     /// read once per file with ffprobe; speeds come from this Mac's
     /// measurements when present, otherwise from the reference table.
     func refreshVideoUpscaleEstimate() {
         videoWorkloadTask?.cancel()
         videoWorkloadTask = nil
-        guard !isProcessing else { return }
-        guard !mode.expectsImages, mode.performsUpscale, !selectedFiles.isEmpty,
+        videoQueueTimeEstimate = nil
+        guard !isProcessing || !queuePresetLocks.isEmpty else { return }
+        guard !mode.expectsImages, queuePresetLocks.isEmpty, !selectedFiles.isEmpty,
               let ffprobe = toolStatus.ffprobe else {
             if videoUpscaleEstimate != nil { videoUpscaleEstimate = nil }
+            if interpolationEstimateSeconds != nil { interpolationEstimateSeconds = nil }
             return
         }
-        let files = selectedFiles.prefix(500)
+        let mode = mode
+        if !mode.performsUpscale, videoUpscaleEstimate != nil { videoUpscaleEstimate = nil }
+        if !mode.performsInterpolation, interpolationEstimateSeconds != nil { interpolationEstimateSeconds = nil }
+        let files = Array(selectedFiles.prefix(QueueTimeEstimate.limit))
+        let completeQueue = files.count == selectedFiles.count
         let options = options
         let input = browsingURL
         let ffmpeg = toolStatus.ffmpeg
@@ -28,15 +44,31 @@ extension AppModel {
                 if let workload = await WorkspaceVideoMetadata.shared.workload(
                     for: url, ffprobe: ffprobe, inspectingWith: url == input ? ffmpeg : nil
                 ) {
-                    workloads.append(workload.limited(to: options.videoRange(for: url)))
+                    let range = options.videoRange(for: url)
+                    if let range, workload.duration <= 0 || range.issue(forDuration: workload.duration) != nil { continue }
+                    workloads.append(workload.limited(to: range))
                 }
             }
             guard !Task.isCancelled else { return }
-            let estimate = await Task.detached(priority: .utility) { [workloads] in
-                VideoUpscaleEstimate.summary(for: workloads, options: options, tools: tools, measured: calibration.secondsPerInputMegapixel)
+            let (estimate, interpolation) = await Task.detached(priority: .utility) { [workloads] in
+                let upscale = mode.performsUpscale ? VideoUpscaleEstimate.summary(
+                    for: workloads, options: options, tools: tools, measured: calibration.secondsPerInputMegapixel
+                ) : nil
+                return (upscale, VideoUpscaleEstimate.interpolationSeconds(
+                    for: workloads, mode: mode, options: options, report: calibration.benchmarkReport
+                ))
             }.value
             guard !Task.isCancelled, let self else { return }
+            let complete = completeQueue && workloads.count == files.count
+            if complete {
+                self.videoQueueTimeEstimate = QueueTimeEstimate(
+                    inputs: files, mode: mode, options: options, tools: tools,
+                    workloads: workloads, upscale: estimate, interpolation: interpolation
+                )
+            }
             if self.videoUpscaleEstimate != estimate { self.videoUpscaleEstimate = estimate }
+            let displayed = complete ? interpolation : nil
+            if self.interpolationEstimateSeconds != displayed { self.interpolationEstimateSeconds = displayed }
             self.videoWorkloadTask = nil
         }
     }

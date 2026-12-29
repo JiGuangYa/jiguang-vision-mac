@@ -1,6 +1,7 @@
 import Accelerate
 import CoreGraphics
 import CoreML
+import Darwin
 import Foundation
 import ImageIO
 
@@ -17,6 +18,10 @@ package struct CoreMLTilePlan: Sendable {
     package let tiles: [Tile]
 
     package init(width: Int, height: Int, tileWidth: Int, tileHeight: Int, overlap: Int = 16) {
+        guard width > 0, height > 0, tileWidth > 0, tileHeight > 0, overlap >= 0 else {
+            tiles = []
+            return
+        }
         func axis(_ length: Int, _ size: Int) -> [(Range<Int>, Int)] {
             if length <= size { return [(0..<length, (size - length) / 2)] }
             let margin = min(overlap, (size - 1) / 2)
@@ -175,13 +180,23 @@ struct CoreMLUpscaleImage: Sendable {
     let hasAlpha: Bool
     var rgba: Data
 
+    /// Large malloc blocks can stay resident after free, overlapping the
+    /// final decoder's two full-size surfaces. Anonymous, zero-filled pages
+    /// return to the kernel on the last Data/CGDataProvider release.
+    private static func storage(bytes: Int) throws -> Data {
+        guard bytes >= 32 << 20 else { return Data(count: bytes) }
+        guard let base = mmap(nil, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0),
+              base != MAP_FAILED else { throw ProcessorError.invalidMedia("可用内存不足，无法创建超分画布") }
+        return Data(bytesNoCopy: base, count: bytes, deallocator: .unmap)
+    }
+
     static func decode(_ url: URL, scale: Int) throws -> Self {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw ProcessorError.invalidMedia("无法解码图片：\(url.lastPathComponent)")
         }
         let width = image.width, height = image.height
-        guard width > 0, height > 0, width <= Int.max / 4 / scale / scale / height else {
+        guard (1...4).contains(scale), width > 0, height > 0, width <= Int.max / 4 / scale / scale / height else {
             throw ProcessorError.invalidMedia("Core ML 图片尺寸无效")
         }
         // Preserve the working RGB space and request straight RGBA, including
@@ -192,7 +207,7 @@ struct CoreMLUpscaleImage: Sendable {
             bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
             version: 0, decode: nil, renderingIntent: .defaultIntent
         )
-        var rgba = Data(count: width * height * 4)
+        var rgba = try storage(bytes: width * height * 4)
         let error = rgba.withUnsafeMutableBytes { storage in
             var buffer = vImage_Buffer(data: storage.baseAddress!, height: UInt(height), width: UInt(width), rowBytes: width * 4)
             return vImageBuffer_InitWithCGImage(&buffer, &format, nil, image, vImage_Flags(kvImageNoAllocate))
@@ -205,8 +220,12 @@ struct CoreMLUpscaleImage: Sendable {
     }
 
     func canvas(scale: Int) throws -> Self {
+        guard (1...4).contains(scale), width > 0, height > 0, width <= Int.max / 4 / scale / scale / height,
+              rgba.count == width * height * 4 else {
+            throw ProcessorError.invalidMedia("超分源图像素或尺寸不完整")
+        }
         let w = width * scale, h = height * scale
-        var data = Data(count: w * h * 4)
+        var data = try Self.storage(bytes: w * h * 4)
         let alpha = hasAlpha ? try CoreMLUpscalePixels.scaledAlpha(rgba, width: width, height: height, scale: scale) : nil
         if let alpha {
             data.withUnsafeMutableBytes { raw in
@@ -217,16 +236,20 @@ struct CoreMLUpscaleImage: Sendable {
         return Self(width: w, height: h, space: space, hasAlpha: alpha != nil, rgba: data)
     }
 
-    func writePNG(to url: URL, finalPNG: ImageMetadata.Input?, preserveLocation: Bool) throws {
+    func cgImage(in workingSpace: CGColorSpace? = nil) throws -> CGImage {
         let alpha: CGImageAlphaInfo = hasAlpha ? .last : .noneSkipLast
         guard let provider = CGDataProvider(data: rgba as CFData),
               let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
-                                  bytesPerRow: width * 4, space: finalPNG?.workingColorSpace ?? space,
+                                  bytesPerRow: width * 4, space: workingSpace ?? space,
                                   bitmapInfo: CGBitmapInfo(rawValue: alpha.rawValue),
                                   provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else {
             throw ProcessorError.outputValidationFailed("Core ML 无法创建输出图片")
         }
-        try ImageOutputEncoder.write(image, to: url, format: .png, quality: .high,
+        return image
+    }
+
+    func writePNG(to url: URL, finalPNG: ImageMetadata.Input?, preserveLocation: Bool) throws {
+        try ImageOutputEncoder.write(cgImage(in: finalPNG?.workingColorSpace), to: url, format: .png, quality: .high,
                                      capture: finalPNG?.capture, preserveLocation: preserveLocation)
     }
 }

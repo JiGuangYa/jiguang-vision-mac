@@ -202,6 +202,8 @@ enum QueueFixture {
         try require(model.selectedFiles == Array(photos.prefix(3)) + [bad, reset], "多选移除改变其他行")
         model.selectQueueItems([photos[0], photos[1], bad, reset])
         model.lockQueueSelection(to: alternate)
+        try require(model.imageWorkloadTask == nil && model.imageUpscaleEstimate == nil
+                    && model.initialProcessingEstimateSeconds == nil, "混合预设误用了全局参数的整批估时")
         model.options.scale = 99
         try require(!model.canStart, "无效的未锁定项未阻止开始")
         model.selectQueueItems([photos[2]])

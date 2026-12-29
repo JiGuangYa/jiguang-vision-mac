@@ -89,6 +89,24 @@ public enum ImageQualityAuditor {
         output: URL,
         profile: ImageQualityProfile
     ) throws -> ImageQualityMetrics {
+        // Standalone audits must not pass a decodable preview of a broken
+        // file. Staged production callers already perform their own full decode.
+        try autoreleasepool {
+            let ext = output.pathExtension.lowercased()
+            if ext == "png", try StagedPNG.validate(output, checkCancellation: { try Task.checkCancellation() }) { return }
+            if ["png", "jpg", "jpeg", "heic"].contains(ext) {
+                guard let properties = ImageMetadata.sourceProperties(at: output),
+                      let width = properties[kCGImagePropertyPixelWidth] as? Int,
+                      let height = properties[kCGImagePropertyPixelHeight] as? Int else {
+                    throw ImageQualityAuditError.cannotDecode(output.lastPathComponent)
+                }
+                try ImageOutputEncoder.validateEncoded(output, expectedWidth: width, expectedHeight: height, expectsAlpha: false)
+            }
+        }
+        return try auditDecoded(input: input, output: output, profile: profile)
+    }
+
+    static func auditDecoded(input: URL, output: URL, profile: ImageQualityProfile) throws -> ImageQualityMetrics {
         let metrics = try analyze(input: input, output: output)
         if let issue = validationIssue(for: metrics, profile: profile) {
             throw ProcessorError.outputValidationFailed(issue)
@@ -97,8 +115,20 @@ public enum ImageQualityAuditor {
     }
 
     public static func analyze(input: URL, output: URL) throws -> ImageQualityMetrics {
-        let inputImage = try orientedThumbnail(at: input)
-        let outputImage = try orientedThumbnail(at: output)
+        try autoreleasepool {
+            try analyze(inputImage: orientedThumbnail(at: input), outputImage: orientedThumbnail(at: output))
+        }
+    }
+
+    static func audit(input: URL, rendered: CGImage, profile: ImageQualityProfile) throws -> ImageQualityMetrics {
+        let metrics = try analyze(inputImage: orientedThumbnail(at: input), outputImage: rendered)
+        if let issue = validationIssue(for: metrics, profile: profile) {
+            throw ProcessorError.outputValidationFailed(issue)
+        }
+        return metrics
+    }
+
+    private static func analyze(inputImage: CGImage, outputImage: CGImage) throws -> ImageQualityMetrics {
         // Compare both images in the source's working RGB space. Drawing a P3
         // source and an untagged engine output into separate implicit spaces
         // makes the audit report a false colour shift.
@@ -294,6 +324,8 @@ public enum ImageQualityAuditor {
             kCGImageSourceShouldCacheImmediately: true,
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              CGImageSourceGetStatus(source) == .statusComplete,
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
               let destination = CGImageDestinationCreateWithURL(
                 destinationURL as CFURL,
                 "public.png" as CFString,
@@ -348,23 +380,18 @@ public enum ImageQualityAuditor {
     private static func sampledPixels(from image: CGImage, width: Int, height: Int, colorSpace: CGColorSpace? = nil) throws -> [UInt8] {
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         let colorSpace = colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)
-        guard let colorSpace,
-              let context = CGContext(
-                data: &pixels,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: width * 4,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              ) else {
-            throw ImageQualityAuditError.cannotCreateSample
+        try pixels.withUnsafeMutableBytes { bytes in
+            guard let colorSpace,
+                  let context = CGContext(data: bytes.baseAddress, width: width, height: height,
+                                          bitsPerComponent: 8, bytesPerRow: width * 4, space: colorSpace,
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { throw ImageQualityAuditError.cannotCreateSample }
+            context.interpolationQuality = .high
+            let drawable = image.bitsPerComponent == 8
+                ? ImageMetadata.retaggedImage(image, as: colorSpace)
+                : (image.copy(colorSpace: colorSpace) ?? image)
+            context.draw(drawable, in: CGRect(x: 0, y: 0, width: width, height: height))
         }
-        context.interpolationQuality = .high
-        let drawable = image.bitsPerComponent == 8
-            ? ImageMetadata.retaggedImage(image, as: colorSpace)
-            : (image.copy(colorSpace: colorSpace) ?? image)
-        context.draw(drawable, in: CGRect(x: 0, y: 0, width: width, height: height))
         return pixels
     }
 

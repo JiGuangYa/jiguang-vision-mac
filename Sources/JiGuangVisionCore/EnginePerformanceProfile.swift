@@ -18,6 +18,12 @@ package struct EnginePerformanceProfile: Sendable {
 
     private var lowMemory: Bool { physicalMemory <= 8 * 1_024 * 1_024 * 1_024 }
 
+    /// Limit queue overlap independently of the model cache. Leave room for
+    /// the source, codec scratch space and the subsequent full decode.
+    package func mayOverlapImageEncoding(bytes: Int) -> Bool {
+        bytes > 0 && UInt64(bytes) <= min(128 << 20, physicalMemory / 128)
+    }
+
     package func realESRGANTileSizes(
         requested: Int, model: CurrentUpscaleModel, inferenceScale: Int, longestEdge: Int?
     ) -> [Int] {

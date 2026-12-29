@@ -116,7 +116,7 @@ final class AppModel: ObservableObject {
             guard oldValue != isProcessing else { return }
             if isProcessing {
                 // Do not seed a retry or a newly edited recipe with a stale whole-queue estimate.
-                let estimate = imageWorkloadTask == nil && activeRetryPlan == nil && queuePresetLocks.isEmpty ? imageUpscaleEstimate?.seconds : nil
+                let estimate = initialProcessingEstimateSeconds
                 videoWorkloadTask?.cancel()
                 imageWorkloadTask?.cancel()
                 if runningQueue != nil { invalidateModelRecommendation() }
@@ -157,6 +157,10 @@ final class AppModel: ObservableObject {
     @Published var imageUpscaleEstimate: ImageUpscaleEstimateSummary?
     var imageWorkloadTask: Task<Void, Never>?
     let aiCalibration: AIUpscaleCalibrationStore
+    var imageQueueTimeEstimate: QueueTimeEstimate?
+    var videoQueueTimeEstimate: QueueTimeEstimate?
+    let localPerformance = LocalPerformance()
+    @Published var interpolationEstimateSeconds: Double?
     let completionNotifier = CompletionNotifier()
     var completionCounts = CompletionBadge(total: 0)
     let live = LiveProgress()
@@ -244,7 +248,12 @@ final class AppModel: ObservableObject {
     var activeQueuePolicy: QueueExecutionPolicy = .standard
     @Published var queueSelection = Set<URL>()
     @Published var queuePresetLocks = QueuePresetLocks() {
-        didSet { cachedOptionsValid = nil }
+        didSet {
+            cachedOptionsValid = nil
+            // A whole-queue estimate uses a single recipe. Withdraw it when
+            // the first override is added and recompute after the last clears.
+            if !isSwappingQueues && oldValue.isEmpty != queuePresetLocks.isEmpty { refreshUpscaleEstimates() }
+        }
     }
     var parkedFailures: [BatchProcessingFailure] = []
     let historyStore: ProcessingHistoryStore
@@ -407,6 +416,7 @@ final class AppModel: ObservableObject {
             presetLoadIssueReported = true
         }
         selectMatchingPreset()
+        localPerformance.start(observing: self)
     }
 
     @Published var isWaitingForTermination = false

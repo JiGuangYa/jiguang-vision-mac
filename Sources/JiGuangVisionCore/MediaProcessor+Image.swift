@@ -396,7 +396,7 @@ extension MediaProcessor {
                             do {
                                 try checkCancellation()
                                 let validated = try StagedPNG.validate(item.stagedOutput, checkCancellation: checkCancellation)
-                                let metrics = try ImageQualityAuditor.audit(
+                                let metrics = try ImageQualityAuditor.auditDecoded(
                                     input: item.preparedInput,
                                     output: item.stagedOutput,
                                     profile: .faithful
@@ -620,6 +620,8 @@ extension MediaProcessor {
         guard let ffmpeg = tools.ffmpeg, tools.upscaleReady(for: options) else {
             throw ProcessorError.missingTools(tools.missingSummary(for: .imageUpscale, options: options))
         }
+        let started = PhotoPerformance.now
+        defer { PhotoPerformance.record("total", since: started) }
         let processingDate = Date()
         let outputDirectory = try prepareOutputDirectory(for: input, override: options.outputDirectory, options: options)
         let features = try ImageMetadata.Input(at: input, options: options)
@@ -686,6 +688,14 @@ extension MediaProcessor {
         let width = plan.sourceCrop?.width ?? inputSize.width
         let height = plan.sourceCrop?.height ?? inputSize.height
         let inputMegapixels = Double(width) * Double(height) / 1_000_000
+        if let model = Self.directPhotoModel(for: input, options: options, tools: tools) {
+            let result = try await encodeCoreMLPhoto(
+                input: input, prepared: preparedInput, model: model, workRoot: workRoot,
+                options: options, features: features, plan: plan, ffmpeg: ffmpeg, progress: progress
+            )
+            return try publishImage(result, input: input, output: output, options: options,
+                                    recoveryCheckpointHandler: recoveryCheckpointHandler, progress: progress)
+        }
         var finalizedPNG = false
         if options.imageOutputSizing != .scale {
             let resizeInput: URL
@@ -784,6 +794,7 @@ extension MediaProcessor {
         } else {
             auditOutput = stagedOutput
         }
+        let auditStart = PhotoPerformance.now
         let quality = try await validateImageOutput(
             auditOutput,
             input: preparedInput,
@@ -798,11 +809,20 @@ extension MediaProcessor {
             detail: quality.summary,
             kind: .log
         ))
+        PhotoPerformance.record("audit", since: auditStart)
         let encoded = try await encodeImageOutput(
             stagedOutput, in: workRoot, options: options,
             expectedWidth: plan.finalWidth, expectedHeight: plan.finalHeight,
             input: input, ffmpeg: ffmpeg, features: features, finalizedPNG: finalizedPNG, progress: progress
         )
+        return try publishImage(encoded, input: input, output: output, options: options,
+                                recoveryCheckpointHandler: recoveryCheckpointHandler, progress: progress)
+    }
+
+    private func publishImage(
+        _ encoded: EncodedImageOutput, input: URL, output: URL, options: ProcessingOptions,
+        recoveryCheckpointHandler: RecoveryCheckpointHandler?, progress: @escaping ProgressHandler
+    ) throws -> URL {
         let committedOutput = try commitValidatedOutput(
             stagedOutput: encoded.url,
             preferredDestination: output.deletingPathExtension().appendingPathExtension(encoded.format.fileExtension),
@@ -887,6 +907,7 @@ extension MediaProcessor {
         }
 
         let encoded = try await Task.detached(priority: .userInitiated) { [self] in
+            let encodeStart = PhotoPerformance.now
             // VOSR keeps its source RGB space. Convert narrow non-sRGB images
             // before the lossy encoder attaches an sRGB tag.
             var encodingInput = stagedPNG
@@ -903,12 +924,15 @@ extension MediaProcessor {
                     format: options.imageOutputFormat, quality: options.imageOutputQuality,
                     capture: features?.capture, preserveLocation: options.preserveLocation, colorSpace: outputSpace
                 )
+            PhotoPerformance.record("encode", since: encodeStart)
             try checkCancellation()
             if options.imageOutputFormat != .png {
+                let validateStart = PhotoPerformance.now
                 try ImageOutputEncoder.validateEncoded(
                     result.url, expectedWidth: expectedWidth, expectedHeight: expectedHeight,
                     expectsAlpha: result.sourceHasTransparentPixels == true
                 )
+                PhotoPerformance.record("validate", since: validateStart)
             }
             return result
         }.value
@@ -953,7 +977,7 @@ extension MediaProcessor {
         )
         try await validateImageDecodability(output, ffmpeg: ffmpeg)
         return try await Task.detached(priority: .utility) {
-            try ImageQualityAuditor.audit(input: input, output: output, profile: profile)
+            try ImageQualityAuditor.auditDecoded(input: input, output: output, profile: profile)
         }.value
     }
 }

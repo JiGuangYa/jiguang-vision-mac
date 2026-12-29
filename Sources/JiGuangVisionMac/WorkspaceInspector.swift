@@ -459,6 +459,7 @@ private struct InspectorEnvironment: InspectorSection {
     /// Native rows for the environment disclosure in the inspector form.
     @ViewBuilder
     var environmentRows: some View {
+        LocalPerformanceRow(model: model)
         environmentStatusRow("FFmpeg", identifier: "environment.ffmpeg", ready: tools.ffmpeg != nil)
         environmentStatusRow(
             "Core ML 超分（神经引擎）",
