@@ -55,10 +55,13 @@ class Workflow:
                 code = proc.wait(timeout=timeout)
             except BaseException:
                 try:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
                     os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=10)
                 except ProcessLookupError:
                     pass
-                proc.wait(timeout=10)
                 raise
         text = log.read_text(errors="replace")
         if interrupt:
@@ -152,14 +155,8 @@ class Workflow:
         width, height = 384, 512
         source = self.work / "original.png"
         ai = self.work / "detail.png"
-        for path, rgb in [(source, (46215, 1396, 2017)), (ai, (1337, 300, 52773))]:
-            raw = self.work / "linear.raw"
-            raw.write_bytes(struct.pack("<HHH", *rgb) * (width * height))
-            self.media("-f", "rawvideo", "-pix_fmt", "rgb48le", "-s", f"{width}x{height}",
-                       "-i", raw, "-frames:v", "1", "-pix_fmt", "rgb48be", path)
         options = self.work / "options.json"
-        selection = {"input": source.as_uri(), "sourceSHA256": hashlib.sha256(source.read_bytes()).hexdigest(),
-                     "rectangles": [dict(id=str(uuid.uuid4()), x=.25, y=.25, width=.5, height=.5)]}
+
         def render(radius, depth):
             result = self.work / f"fused-{depth}-{radius}.png"
             options.write_text(json.dumps(dict(imageProtectionSelections=[selection], imageProtectionFeatherRadius=radius,
@@ -168,7 +165,20 @@ class Workflow:
             if depth == 16:
                 require(result.read_bytes()[24] == 16, "16 位保真中间结果被截断")
             return self.pixels(result, fmt="rgb48le" if depth == 16 else "rgb24")
+
         for depth in (8, 16):
+            # Use native samples at each depth. The independent FFmpeg decode
+            # must not introduce its own 16-to-8 conversion/dithering.
+            for path, rgb in [(source, (46215, 1396, 2017)), (ai, (1337, 300, 52773))]:
+                raw = self.work / "linear.raw"
+                pixel = struct.pack("<HHH", *rgb) if depth == 16 else bytes(v // 257 for v in rgb)
+                raw.write_bytes(pixel * (width * height))
+                self.media("-f", "rawvideo", "-pix_fmt", "rgb48le" if depth == 16 else "rgb24",
+                           "-s", f"{width}x{height}", "-i", raw, "-frames:v", "1",
+                           "-pix_fmt", "rgb48be" if depth == 16 else "rgb24", path)
+                require(path.read_bytes()[24] == depth, "测试输入位深不符")
+            selection = {"input": source.as_uri(), "sourceSHA256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                         "rectangles": [dict(id=str(uuid.uuid4()), x=.25, y=.25, width=.5, height=.5)]}
             hard = render(0, depth)
             feather = render(12, depth)
             fmt = "rgb48le" if depth == 16 else "rgb24"
@@ -196,7 +206,8 @@ class Workflow:
         rows = summary["rows"]
         records = list(csv.DictReader(io.StringIO((self.work / "review.csv").read_text(), newline="")))
         require(len(records) == len(rows) == 4 and summary["failed"] == 2 and summary["succeeded"] == 2, "清单数量异常")
-        require(summary["inputBytes"] == sum(row["inputBytes"] for row in rows), "输入字节统计异常")
+        require(summary["inputBytes"] == sum(row["inputBytes"] for row in rows)
+                == 2 * self.image.stat().st_size + len(b"broken") + len(b"also broken"), "输入字节统计异常")
         require(summary["outputBytes"] == sum(Path(r["output"]).stat().st_size for r in rows if "output" in r), "输出字节统计异常")
         for row, csvrow in zip(rows, records):
             require(csvrow["输入路径"] == row["input"] and csvrow["输出路径"] == row.get("output", "") and
@@ -209,21 +220,55 @@ class Workflow:
         require(len(selected["rows"]) == 1 and selected["rows"][0]["input"] == rows[1]["input"], "选择重跑范围不正确")
         require(self.pixels(selected["rows"][0]["output"]) != self.pixels(rows[1]["output"]), "更换 AI 强度后像素未变")
         print(f"清单核验通过，输入 {summary['inputBytes']} 字节，输出 {summary['outputBytes']} 字节，耗时 {summary['elapsedSeconds']:.3f} 秒")
+
+    def memory(self):
         print(self.run(self.tests, "--comparison-batch-fixture", self.work, "review-memory", timeout=180).strip())
         require(not list(self.work.rglob(".jgv-*")), "存在未清理的暂存文件")
+
+    def native_window(self):
+        # Optional, links the Debug GUI objects built locally by SwiftPM.
+        # An alternate entry point hosts the real views without launching the
+        # installed application or accessing its settings and recovery data.
+        build = ROOT / ".build"
+        debug = build / "debug"
+        matches = list((build / "out/Intermediates.noindex").glob(
+            "*/Debug/JiGuangVisionMac-p.build/Objects-normal/*/JiGuangVisionMac.swiftmodule"))
+        require(len(matches) == 1 and (debug / "JiGuangVisionCore.o").is_file(),
+                "原生窗口验收需要先在本机执行 swift build -j 2 -c debug（SwiftPM 的 Xcode 构建布局）")
+        objects = matches[0].parent
+        app = self.work / "ReviewWindowTests"
+        self.run("xcrun", "swiftc", "-parse-as-library", "-module-name", "ReviewHarness", "-j", "2",
+                 "-swift-version", "6", "-strict-concurrency=complete", "-warnings-as-errors",
+                 "-I", debug, "-I", objects, "-Xfrontend", "-entry-point-function-name", "-Xfrontend", "ReviewMain",
+                 "-Xlinker", "-e", "-Xlinker", "_ReviewMain", ROOT / "scripts/review-window-tests.swift",
+                 debug / "JiGuangVisionCore.o", *sorted(objects.glob("*.o")), "-o", app, timeout=90)
+        print(self.run(app, timeout=120).strip())
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", type=Path, default=ROOT / ".build/release/jgv-cli")
     parser.add_argument("--selftest", type=Path, default=ROOT / ".build/release/jgv-selftest")
+    parser.add_argument("--native-window", action="store_true", help="单独运行隔离的 Debug 原生窗口验收")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="jgv-review-") as directory:
+    # Darwin URL.standardizedFileURL can collapse /private/var to /var.
+    # Use one unambiguous path for the isolation guard and the queue journal.
+    scratch = ROOT / ".build"
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="jgv-review-", dir=scratch) as directory:
         suite = Workflow(Path(directory).resolve(), args)
+        if args.native_window:
+            suite.native_window()
+            return
         suite.fixture()
-        suite.video()
-        suite.protection()
-        suite.review()
+        failures = []
+        for check in [suite.video, suite.protection, suite.review, suite.memory]:
+            try:
+                check()
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+                failures.append(str(error))
+            sys.stdout.flush()
+        require(not failures, "\n".join(failures))
         print(f"审片工作流通过，共 {suite.sequence} 次子进程调用")
 
 
