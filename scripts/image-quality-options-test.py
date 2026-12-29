@@ -402,6 +402,11 @@ class Suite:
         require(np.array_equal(self.pixels(png), self.pixels(webp)), "界面 WebP 无损不一致")
         with Image.open(tif) as image:
             require(image.tag_v2[259] == 8 and set(image.tag_v2[258]) == {16}, "界面 TIFF 未采用 ZIP 或位深不正确")
+        locked = self.root / "gui-locked" / "导出-336x240.tif"
+        signature(locked, "tiff")
+        with Image.open(locked) as image:
+            require(image.size == (336, 240) and image.tag_v2[259] == 8 and set(image.tag_v2[258]) == {16},
+                    "锁定的 TIFF 预设与实际成品不一致")
 
 
 def build_gui(binary, root):

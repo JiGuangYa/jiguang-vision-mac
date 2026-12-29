@@ -169,11 +169,12 @@ private struct InspectorForm: View, Equatable {
             handling: options.videoInputHandling, interpolation: options.interpolationSettings,
             chunkLimit: options.chunkStorageLimitGB
         )
+        let preview = images ? input.map { ImageOutputPreview.options(for: $0, model: model) } ?? options : options
         output = InspectorOutput(actions: actions, mode: mode, input: input, directory: options.outputDirectory,
-                                 naming: options.outputNaming, modelName: options.model, customName: options.customModelName,
-                                 scale: options.scale, sizing: options.imageOutputSizing, imageFormat: options.imageOutputFormat,
-                                 animationFormat: options.animatedImageFormat, animation: input.flatMap { animations[$0] },
-                                 engine: options.imageEngine, natural: images && (input.map(options.requiresPhotoFidelityProcessing) ?? false),
+                                 naming: options.outputNaming, modelName: preview.model, customName: preview.customModelName,
+                                 scale: preview.scale, sizing: preview.imageOutputSizing, imageFormat: preview.imageOutputFormat,
+                                 animationFormat: preview.animatedImageFormat, animation: input.flatMap { animations[$0] },
+                                 engine: preview.imageEngine, natural: images && (input.map(preview.requiresPhotoFidelityProcessing) ?? false),
                                  pixelSize: images ? model.workspacePreviewPixelSize : nil, codec: options.videoCodec,
                                  container: options.videoContainerSettings.container, detectedContainer: images ? .unknown : inspection.container,
                                  interpolationSuffix: options.interpolationOutputSuffix)
@@ -382,22 +383,14 @@ private struct InspectorOutput: InspectorSection {
     }
 
     private func suggestedPreviewURL(for input: URL) -> URL {
-        var width: Int?
-        var height: Int?
-        if mode.expectsImages,
-           let size = pixelSize, size.width > 0, size.height > 0 {
-            let plan = ImageTargetPlan.plan(sourceWidth: Int(size.width), sourceHeight: Int(size.height), sizing: sizing, scale: scale)
-            width = plan.finalWidth
-            height = plan.finalHeight
+        if mode.expectsImages {
+            return ImageOutputPreview.suggestedURL(for: input, model: model, animation: animation)
         }
         var options = model.options
         if options.videoContainerSettings.container == .auto, case .found(let container) = detectedContainer {
             options.videoContainerSettings.container = container
         }
-        let suggested = model.processor.suggestedOutputURL(for: input, mode: mode, options: options, width: width, height: height, fps: nil)
-        guard mode.expectsImages, let animation else { return suggested }
-        return suggested.deletingPathExtension()
-            .appendingPathExtension((options.animatedImageFormat ?? animation.format).fileExtension)
+        return model.processor.suggestedOutputURL(for: input, mode: mode, options: options, width: nil, height: nil, fps: nil)
     }
 }
 

@@ -12,12 +12,14 @@ struct ImageOutputBindings {
     }
 
     var quality: Binding<ImageOutputQuality?> {
-        Binding(get: {
+        let format = options.wrappedValue.imageOutputFormat
+        return Binding(get: {
             let current = options.wrappedValue
             return current.imageCompression.qualityPercent == nil ? current.imageOutputQuality : nil
         }, set: { selected in
             guard let selected else { return }
             var value = options.wrappedValue
+            guard value.imageOutputFormat == format, format.isLossy, !value.imageCompression.lossless else { return }
             value.imageOutputQuality = selected
             value.imageCompression.qualityPercent = nil
             options.wrappedValue = value
@@ -25,12 +27,34 @@ struct ImageOutputBindings {
     }
 
     var percent: Binding<Double> {
-        Binding(get: {
+        // A dragging slider can deliver one final edit after a different
+        // format or preset has replaced the controls.
+        let format = options.wrappedValue.imageOutputFormat
+        return Binding(get: {
             let current = options.wrappedValue
-            return Double(current.imageCompression.percent(current.imageOutputQuality))
+            let percent = current.imageCompression.percent(current.imageOutputQuality)
+            return Double(ImageCompression.qualityRange.contains(percent) ? percent : current.imageOutputQuality.percent)
         }, set: { newValue in
-            guard let value = Int(exactly: newValue.rounded()), ImageCompression.qualityRange.contains(value) else { return }
-            options.wrappedValue.imageCompression.qualityPercent = value
+            var current = options.wrappedValue
+            guard current.imageOutputFormat == format, format.isLossy, !current.imageCompression.lossless,
+                  let value = Int(exactly: newValue.rounded()), ImageCompression.qualityRange.contains(value) else { return }
+            current.imageCompression.qualityPercent = value
+            options.wrappedValue = current
+        })
+    }
+
+    var lossless: Binding<Bool> {
+        let format = options.wrappedValue.imageOutputFormat
+        return Binding(get: { options.wrappedValue.imageCompression.lossless }, set: { enabled in
+            guard format.supportsLosslessOption, options.wrappedValue.imageOutputFormat == format else { return }
+            options.wrappedValue.imageCompression.lossless = enabled
+        })
+    }
+
+    var tiff: Binding<TIFFCompression> {
+        Binding(get: { options.wrappedValue.imageCompression.tiff }, set: { compression in
+            guard options.wrappedValue.imageOutputFormat == .tiff else { return }
+            options.wrappedValue.imageCompression.tiff = compression
         })
     }
 }
@@ -43,7 +67,7 @@ struct ImageQualityControls: View {
 
     var body: some View {
         if format == .tiff {
-            Picker("TIFF 压缩", selection: bindings.options.imageCompression.tiff) {
+            Picker("TIFF 压缩", selection: bindings.tiff) {
                 ForEach(TIFFCompression.allCases, id: \.self) { Text($0.title).tag($0) }
             }
             .pickerStyle(.segmented)
@@ -52,7 +76,7 @@ struct ImageQualityControls: View {
             .help("三种方式均保留 16 位像素。无压缩文件通常更大。")
         } else if format.isLossy {
             if format.supportsLosslessOption {
-                Toggle("无损编码", isOn: bindings.options.imageCompression.lossless)
+                Toggle("无损编码", isOn: bindings.lossless)
                     .accessibilityLabel("静态图片无损编码")
                     .accessibilityIdentifier("settings.imageLossless")
                     .help("原样保存处理后的像素。关闭后恢复有损质量设置。")
@@ -82,6 +106,28 @@ struct ImageQualityControls: View {
     }
 }
 
+@MainActor
+enum ImageOutputPreview {
+    static func options(for url: URL, model: AppModel) -> ProcessingOptions {
+        model.queuePresetLocks.recipe(for: url, mode: model.mode, options: model.options).options
+    }
+
+    static func suggestedURL(for url: URL, model: AppModel, animation: WorkspaceImageMetadata.Animation?) -> URL {
+        let options = options(for: url, model: model)
+        let size = model.isLoadingWorkspacePreview ? nil : model.workspacePreviewPixelSize
+        let estimate = size.flatMap { size -> ImageOutputSizeEstimate? in
+            guard let width = Int(exactly: size.width), let height = Int(exactly: size.height) else { return nil }
+            return ImageOutputSizeEstimate(sourceWidth: width, sourceHeight: height, options: options)
+        }
+        let suggested = model.processor.suggestedOutputURL(
+            for: url, mode: model.mode, options: options, width: estimate?.width, height: estimate?.height, fps: nil
+        )
+        guard let animation else { return suggested }
+        return suggested.deletingPathExtension()
+            .appendingPathExtension((options.animatedImageFormat ?? animation.format).fileExtension)
+    }
+}
+
 enum ImageSizePresentation: Equatable {
     case message(String)
     case estimate(ImageOutputSizeEstimate, locked: Bool)
@@ -96,13 +142,13 @@ enum ImageSizePresentation: Equatable {
             self = .message("动图体积取决于帧数和画面变化，暂不估算。")
             return
         }
-        guard let size = model.workspacePreviewPixelSize, let width = Int(exactly: size.width),
+        guard !model.isLoadingWorkspacePreview, let size = model.workspacePreviewPixelSize, let width = Int(exactly: size.width),
               let height = Int(exactly: size.height) else {
             self = .message(model.unavailableWorkspacePreviewInput == url ? "无法读取图片尺寸，暂不估算。" : "正在读取图片尺寸…")
             return
         }
         let preset = model.queuePresetLocks[url]
-        let options = preset?.options ?? model.options
+        let options = ImageOutputPreview.options(for: url, model: model)
         guard let estimate = ImageOutputSizeEstimate(sourceWidth: width, sourceHeight: height, options: options) else {
             self = .message(options.imageOutputFormat == .webp
                 ? "WebP 每边最多 16383 像素，请检查输出尺寸。" : "无法估算，请检查输出尺寸或压缩设置。")

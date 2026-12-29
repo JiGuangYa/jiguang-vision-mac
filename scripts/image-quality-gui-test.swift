@@ -53,18 +53,32 @@ private enum ImageQualityGUIChecks {
             return value
         }
         guard case .message = display() else { throw Failure("未选择素材时显示了旧区间") }
-        for format in [ImageOutputFormat.jpeg, .webp, .tiff] {
+        for (format, lockedRun) in [(ImageOutputFormat.jpeg, false), (.webp, false), (.tiff, false), (.tiff, true)] {
             model.clearFiles()
-            let output = root.appendingPathComponent("gui-\(format.rawValue)", isDirectory: true)
+            let output = root.appendingPathComponent(lockedRun ? "gui-locked" : "gui-\(format.rawValue)", isDirectory: true)
             model.options = ProcessingOptions(model: .photoFast, outputDirectory: output)
+            model.options.outputNaming.nameTemplate = "导出-{width}x{height}"
             model.openExternalURLs([input])
             guard let url = model.browsingURL else { throw Failure("未载入测试图片") }
             model.workspacePreviewDidStart(url)
             guard case .message = display() else { throw Failure("切换图片时显示了旧区间") }
             let media = try await WorkspaceMediaLoader.shared.load(url)
             model.workspacePreviewDidFinish(url, media: media)
-            controls.format.wrappedValue = format
-            if format == .jpeg {
+            model.workspacePreviewDidStart(url)
+            guard case .message = display() else { throw Failure("重载相同路径时沿用旧预估") }
+            model.workspacePreviewDidFinish(url, media: media)
+            let preset = ProcessingPreset(name: "锁定设置", mode: .imageUpscale,
+                options: ProcessingOptions(imageOutputSizing: .longEdge(336), imageOutputFormat: .tiff,
+                                           imageCompression: .init(tiff: .zip), model: .photoFast))
+            controls.format.wrappedValue = lockedRun ? .jpeg : format
+            if lockedRun {
+                controls.percent.wrappedValue = 68
+                model.lockQueueSelection(to: preset)
+                guard case .estimate(let locked, true) = display(), locked.basis.contains("ZIP"),
+                      locked.width == 336, locked.height == 240, model.options.imageOutputFormat == .jpeg else {
+                    throw Failure("锁定素材误用全局质量、尺寸或格式")
+                }
+            } else if format == .jpeg {
                 let initial = try estimate()
                 guard controls.percent.wrappedValue == 90, initial.width == 448, initial.height == 320 else {
                     throw Failure("默认档位或原生倍率错误")
@@ -78,8 +92,18 @@ private enum ImageQualityGUIChecks {
                 model.options.imageOutputSizing = .longEdge(336)
                 guard try estimate().width == 336 else { throw Failure("长边修改未改变体积预估") }
                 model.options.imageOutputSizing = .scale
-                let preset = ProcessingPreset(name: "锁定设置", mode: .imageUpscale,
-                    options: ProcessingOptions(imageOutputFormat: .tiff, imageCompression: .init(tiff: .zip)))
+                let oldSlider = controls.percent
+                model.applyPreset(preset)
+                oldSlider.wrappedValue = 67
+                guard try estimate().width == 336, model.options.imageCompression == .init(tiff: .zip),
+                      ImageOutputPreview.suggestedURL(for: url, model: model, animation: nil).lastPathComponent == "导出-336x240.tif"
+                else { throw Failure("预设套用后旧控件串改参数或文件名") }
+                let oldTIFF = controls.tiff
+                model.undoPresetApplication()
+                oldTIFF.wrappedValue = .none
+                guard try estimate() == low, model.options.imageCompression == .init(qualityPercent: 74) else {
+                    throw Failure("撤销预设没有恢复原来的 JPEG 质量")
+                }
                 model.lockQueueSelection(to: preset)
                 guard case .estimate(let locked, true) = display(), locked.basis.contains("ZIP") else {
                     throw Failure("锁定素材没有使用自己的预设估算")
@@ -90,24 +114,30 @@ private enum ImageQualityGUIChecks {
             } else if format == .webp {
                 controls.percent.wrappedValue = 88
                 let lossy = try estimate()
-                controls.options.imageCompression.lossless.wrappedValue = true
+                let oldToggle = controls.lossless
+                controls.lossless.wrappedValue = true
                 guard try estimate().bytes.upperBound > lossy.bytes.upperBound else { throw Failure("无损预估未更新") }
                 controls.format.wrappedValue = .jpeg
+                oldToggle.wrappedValue = true
                 guard !model.options.imageCompression.lossless, controls.percent.wrappedValue == 88 else {
                     throw Failure("切换 JPEG 后保留了无损模式或丢失质量")
                 }
                 controls.format.wrappedValue = .webp
-                controls.options.imageCompression.lossless.wrappedValue = true
+                controls.lossless.wrappedValue = true
             } else {
                 let lzw = try estimate()
-                controls.options.imageCompression.tiff.wrappedValue = .none
+                controls.tiff.wrappedValue = .none
                 let raw = try estimate()
-                controls.options.imageCompression.tiff.wrappedValue = .zip
+                controls.tiff.wrappedValue = .zip
                 let zip = try estimate()
                 guard lzw.bytes != raw.bytes, raw.bytes != zip.bytes, zip.basis.contains("ZIP") else {
                     throw Failure("TIFF 压缩方式未改变预估")
                 }
             }
+            let preview = ImageOutputPreview.suggestedURL(for: url, model: model, animation: nil)
+            let expectedName = lockedRun ? "导出-336x240.tif" : "导出-448x320.\(format.fileExtension)"
+            guard preview.lastPathComponent == expectedName else { throw Failure("文件名预览与当前预设不符 \(preview)") }
+            guard case .estimate(let size, _) = display() else { throw Failure("输出时估算缺失") }
             host.layoutSubtreeIfNeeded()
             guard model.canStart, await model.beginProcessing(preservingCompletedOutputs: false) else {
                 throw Failure("无法开始处理 \(model.alertMessage ?? "")")
@@ -121,11 +151,14 @@ private enum ImageQualityGUIChecks {
                 try await Task.sleep(for: .milliseconds(50))
             }
             guard model.failedItems.isEmpty, model.completedOutputs.count == 1,
-                  model.completedOutputs[0].pathExtension == format.fileExtension,
+                  model.completedOutputs[0].standardizedFileURL == preview.standardizedFileURL,
                   model.live.logLines.contains(where: { $0.contains("span-photo-x2") }) else {
                 throw Failure("未使用 SPAN 完成 \(format.title) 输出 \(model.live.logLines.suffix(8))")
             }
-            print("界面实际输出 \(format.title) \(model.completedOutputs[0].lastPathComponent)")
+            guard let actual = try preview.resourceValues(forKeys: [.fileSizeKey]).fileSize, size.bytes.contains(Int64(actual)) else {
+                throw Failure("纹理样本实际体积超出预估 \(size.rangeText)")
+            }
+            print("界面实际输出 \(format.title) \(model.completedOutputs[0].lastPathComponent) \(actual) 字节，预计 \(size.rangeText)")
         }
         model.clearFiles()
         guard case .message = display() else { throw Failure("清空队列后估算未清除") }
