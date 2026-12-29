@@ -38,7 +38,8 @@ extension MediaProcessor {
         output: URL,
         expectedScale: Int,
         expectedFPS: Double,
-        expectedFrameCount: Int? = nil
+        expectedFrameCount: Int? = nil,
+        geometry settings: VideoGeometry = .init()
     ) async throws {
         guard (1...4).contains(expectedScale) else {
             throw ProcessorError.invalidOptions("视频验收倍率必须在 1–4 之间")
@@ -53,7 +54,9 @@ extension MediaProcessor {
         guard let ffmpeg = tools.ffmpeg, let ffprobe = tools.ffprobe else {
             throw ProcessorError.missingTools("缺少 FFmpeg/FFprobe")
         }
-        let inputProbe = try await probe(input, ffprobe: ffprobe)
+        let original = try await probe(input, ffprobe: ffprobe)
+        let geometry = try await resolveVideoGeometry(input, probe: original, settings: settings, ffmpeg: ffmpeg)
+        let inputProbe = original.applying(geometry)
         guard let expectedFrames = expectedFrameCount ?? Self.estimatedFrameCount(
             duration: inputProbe.duration, fps: expectedFPS
         ) else {
@@ -63,6 +66,7 @@ extension MediaProcessor {
             output,
             input: input,
             inputProbe: inputProbe,
+            geometry: geometry,
             expectedScale: expectedScale,
             expectedFPS: expectedFPS,
             expectedFrameCount: expectedFrames,
@@ -80,6 +84,7 @@ extension MediaProcessor {
         _ output: URL,
         input: URL,
         inputProbe: MediaProbe,
+        geometry: VideoGeometryPlan? = nil,
         expectedScale: Int,
         expectedFPS: Double,
         expectedFrameCount: Int,
@@ -225,12 +230,12 @@ extension MediaProcessor {
             input: rangePictures?.source ?? input,
             windows: windows,
             outputFreezeDurations: outputAnalysis.freezeDurations,
-            largeFrames: max(inputProbe.width, inputProbe.height) >= 3840,
+            largeFrames: max(geometry?.canvasWidth ?? inputProbe.width, geometry?.canvasHeight ?? inputProbe.height) >= 3840,
             timeline: inputProbe.source.timeline,
             timelineStart: rangePictures?.start ?? 0,
             videoStreamOrdinal: inputProbe.source.streamOrdinal,
             videoDelay: rangePictures?.seek ?? Self.muxVideoStartOffset(for: inputProbe, preservesSubtitles: preservesSubtitles),
-            slowMotionFactor: slowMotionFactor,
+            slowMotionFactor: slowMotionFactor, geometry: geometry,
             ffmpeg: ffmpeg
         )
     }
@@ -611,6 +616,7 @@ extension MediaProcessor {
         videoStreamOrdinal: Int = 0,
         videoDelay: Double = 0,
         slowMotionFactor: Int = 1,
+        geometry: VideoGeometryPlan? = nil,
         ffmpeg: URL
     ) async throws {
         let suspiciousIndices = windows.indices.filter {
@@ -626,7 +632,7 @@ extension MediaProcessor {
             largeFrames: largeFrames,
             slowMotionFactor: slowMotionFactor,
             videoStreamOrdinal: videoStreamOrdinal,
-            videoDelay: videoDelay,
+            videoDelay: videoDelay, geometry: geometry,
             ffmpeg: ffmpeg
         )
         for (position, outputIndex) in suspiciousIndices.enumerated() {
@@ -662,6 +668,7 @@ extension MediaProcessor {
         slowMotionFactor: Int = 1,
         videoStreamOrdinal: Int = 0,
         videoDelay: Double = 0,
+        geometry: VideoGeometryPlan? = nil,
         ffmpeg: URL
     ) async throws -> TemporalWindowAnalysis {
         guard !windows.isEmpty else { return TemporalWindowAnalysis(lumaSamples: [], freezeDurations: []) }
@@ -675,7 +682,7 @@ extension MediaProcessor {
                 let single = try await analyzeTemporalWindows(
                     in: video, windows: [window], includesLumaSamples: includesLumaSamples && index == 0,
                     largeFrames: true, slowMotionFactor: slowMotionFactor, videoStreamOrdinal: videoStreamOrdinal,
-                    videoDelay: videoDelay, ffmpeg: ffmpeg
+                    videoDelay: videoDelay, geometry: geometry, ffmpeg: ffmpeg
                 )
                 samples += single.lumaSamples
                 freezes += single.freezeDurations
@@ -685,6 +692,7 @@ extension MediaProcessor {
         var arguments = ["-hide_banner", "-loglevel", "info", "-nostats"]
         for window in windows {
             if largeFrames { arguments += ["-threads:v", "2"] }
+            if geometry != nil { arguments.append("-noautorotate") }
             arguments += [
                 "-ss", formatDecimal(videoDelay + window.start / Double(slowMotionFactor)),
                 "-t", formatDecimal(window.duration / Double(slowMotionFactor)),
@@ -694,6 +702,7 @@ extension MediaProcessor {
 
         var filters: [String] = []
         var outputLabels: [String] = []
+        let transform = geometry.map { $0.filters.joined(separator: ",") + "," } ?? ""
         for index in windows.indices {
             let freezeInput: String
             if index == 0, includesLumaSamples {
@@ -706,7 +715,7 @@ extension MediaProcessor {
             }
             let outputLabel = "jgv_freeze_\(index)"
             filters.append(
-                "[\(freezeInput)]\(slowMotionFactor > 1 ? "setpts=\(slowMotionFactor)*PTS," : "")scale=320:-2:force_original_aspect_ratio=decrease," +
+                "[\(freezeInput)]\(transform)\(slowMotionFactor > 1 ? "setpts=\(slowMotionFactor)*PTS," : "")scale=320:-2:force_original_aspect_ratio=decrease," +
                 "freezedetect@jgv\(index)=n=-50dB:d=1[\(outputLabel)]"
             )
             outputLabels.append(outputLabel)
@@ -733,7 +742,8 @@ extension MediaProcessor {
                 try checkCancellation()
                 let single = try await analyzeTemporalWindows(
                     in: video, windows: [window], includesLumaSamples: false, largeFrames: largeFrames,
-                    slowMotionFactor: slowMotionFactor, videoStreamOrdinal: videoStreamOrdinal, videoDelay: videoDelay, ffmpeg: ffmpeg
+                    slowMotionFactor: slowMotionFactor, videoStreamOrdinal: videoStreamOrdinal, videoDelay: videoDelay,
+                    geometry: geometry, ffmpeg: ffmpeg
                 )
                 freezeDurations.append(single.freezeDurations.first ?? 0)
             }

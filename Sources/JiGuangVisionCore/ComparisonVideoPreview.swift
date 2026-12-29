@@ -120,11 +120,12 @@ extension MediaProcessor {
     /// chain. For VFR only, request the unresampled stream and select by
     /// absolute PTS after the temporal filters have seen their preroll.
     static func comparisonSource(input: URL, frame: Int, probe: MediaProbe,
-                                 fieldOrder: VideoFieldOrder?, handling: VideoInputHandling) -> (input: [String], filters: [String]) {
+                                 fieldOrder: VideoFieldOrder?, handling: VideoInputHandling,
+                                 geometry: VideoGeometryPlan? = nil) -> (input: [String], filters: [String]) {
         guard let timestamps = probe.source.timeline?.timestamps, timestamps.indices.contains(frame) else {
             let chunk = VideoChunkFrameRange(index: 0, firstFrame: frame, frameCount: 1)
             let source = videoExtractionSource(input: input, chunk: chunk, probe: probe,
-                fieldOrder: fieldOrder, handling: handling, allowHardwareDecoding: false)
+                fieldOrder: fieldOrder, handling: handling, allowHardwareDecoding: false, geometry: geometry)
             return (source.input, source.filters)
         }
         var traits = probe.source
@@ -134,7 +135,7 @@ extension MediaProcessor {
             containerStartTime: probe.containerStartTime, source: traits)
         let chunk = VideoChunkFrameRange(index: 0, firstFrame: 0, frameCount: nil)
         let source = videoExtractionSource(input: input, chunk: chunk, probe: native,
-            fieldOrder: fieldOrder, handling: handling, allowHardwareDecoding: false)
+            fieldOrder: fieldOrder, handling: handling, allowHardwareDecoding: false, geometry: geometry)
         guard frame > 0 else { return (source.input, source.filters) }
         // Start slightly before this picture and after its predecessor. This
         // avoids ambiguity when FFprobe's six-decimal PTS is rounded up.
@@ -165,7 +166,9 @@ extension PreviewComparisonGenerator {
         progress("读取视频时间轴")
         let probe = try await processor.probe(input)
         try processor.checkCancellation()
-        let sample = try request.sample(in: probe)
+        let geometry = try await processor.resolveVideoGeometry(input, probe: probe, settings: handling.geometry, ffmpeg: ffmpeg)
+        let sample = try request.sample(in: probe.applying(geometry))
+        if let geometry { progress(geometry.summary) }
         if let issue = handling.rejection(of: probe.source) { throw ProcessorError.invalidMedia(issue) }
         if handling.keepsColor(of: probe.source.color) {
             throw ProcessorError.invalidOptions("视频超分局部对比需要将 HDR 转换为 SDR")
@@ -185,7 +188,7 @@ extension PreviewComparisonGenerator {
                 try processor.checkCancellation()
                 let output = root.appendingPathComponent(name + ".png")
                 let source = MediaProcessor.comparisonSource(input: input, frame: sample.frame, probe: probe,
-                    fieldOrder: order, handling: settings)
+                    fieldOrder: order, handling: settings, geometry: geometry)
                 let filters = source.filters + ["format=rgb24", "crop=\(sample.side):\(sample.side):\(sample.x):\(sample.y)"]
                 let args = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"] + source.input
                     + ["-vf", filters.joined(separator: ","), "-frames:v", "1", "-fps_mode", "passthrough",
@@ -200,14 +203,14 @@ extension PreviewComparisonGenerator {
             }
 
             progress("提取 \(description)")
-            let base = VideoInputHandling(deinterlace: handling.deinterlace, hdr: handling.hdr)
+            let base = VideoInputHandling(deinterlace: handling.deinterlace, hdr: handling.hdr, geometry: handling.geometry)
             let original = try await extract(base, name: "preview-source")
             var sources = [(base, original)]
             func run(_ variant: ComparisonVideoVariant, name: String, label: String) async throws -> URL {
                 try processor.checkCancellation()
                 progress("生成\(label)：\(variant.title)")
                 let settings = VideoInputHandling(deinterlace: base.deinterlace, hdr: base.hdr,
-                    denoise: variant.denoise, deblock: variant.deblock, deband: variant.deband)
+                    denoise: variant.denoise, deblock: variant.deblock, deband: variant.deband, geometry: handling.geometry)
                 let inputCrop: URL
                 if let existing = sources.first(where: { $0.0 == settings }) {
                     inputCrop = existing.1

@@ -29,6 +29,7 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
     public let interpolationFactor: Int
     public let interpolationSettings: InterpolationSettings
     public let videoInputHandling: VideoInputHandling
+    public let geometry: VideoGeometryIdentity?
     public let rangeFirstFrame: Int?
     public let rangeFrameCount: Int?
     public let rangeReachesEnd: Bool?
@@ -57,6 +58,7 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
         interpolationFactor: Int,
         interpolationSettings: InterpolationSettings,
         videoInputHandling: VideoInputHandling,
+        geometry: VideoGeometryIdentity? = nil,
         rangeFirstFrame: Int? = nil,
         rangeFrameCount: Int? = nil,
         rangeReachesEnd: Bool? = nil,
@@ -82,6 +84,7 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
         self.interpolationFactor = interpolationFactor
         self.interpolationSettings = interpolationSettings
         self.videoInputHandling = videoInputHandling
+        self.geometry = geometry
         self.rangeFirstFrame = rangeFirstFrame
         self.rangeFrameCount = rangeFrameCount
         self.rangeReachesEnd = rangeReachesEnd
@@ -109,6 +112,7 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
         tools: ToolchainStatus,
         encoderIdentifier: String = "unknown",
         streamsCoreML: Bool = false,
+        geometry: VideoGeometryIdentity? = nil,
         rangeWindow: (firstFrame: Int, frameCount: Int, reachesEnd: Bool)? = nil,
         applicationBuild: String? = nil,
         systemVersion: String? = nil
@@ -131,6 +135,7 @@ public struct VideoSegmentTaskSignature: Codable, Equatable, Sendable {
             interpolationFactor: options.interpolationFactor,
             interpolationSettings: options.interpolationSettings,
             videoInputHandling: options.videoInputHandling,
+            geometry: geometry,
             rangeFirstFrame: range?.firstFrame,
             rangeFrameCount: range?.frameCount,
             rangeReachesEnd: range?.reachesEnd,

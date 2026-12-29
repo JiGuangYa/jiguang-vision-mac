@@ -12,6 +12,7 @@ final class VideoRangePublication {
         let mode: TaskMode
         let model: String
         let recipe: ProcessingOptions
+        let geometry: VideoGeometryIdentity?
     }
 
     private struct Receipt: Codable {
@@ -28,19 +29,19 @@ final class VideoRangePublication {
     private var receipts: [Receipt]
     private var file: URL { root.appendingPathComponent(VideoWorkDirectory.ledgerName) }
 
-    static func identity(input: URL, mode: TaskMode, options: ProcessingOptions) throws -> String {
+    static func identity(input: URL, mode: TaskMode, options: ProcessingOptions, geometry: VideoGeometryIdentity?) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         var recipe = options.scopedToQueueInputs([input])
         recipe.imageProtectionSelections = []
         let data = try encoder.encode(Identity(source: VideoSegmentTaskSignature.fingerprint(of: input),
-                                               mode: mode, model: recipe.currentModel.taskIdentifier, recipe: recipe))
+                                               mode: mode, model: recipe.currentModel.taskIdentifier, recipe: recipe, geometry: geometry))
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    init(input: URL, mode: TaskMode, options: ProcessingOptions, directory: URL,
+    init(input: URL, mode: TaskMode, options: ProcessingOptions, geometry: VideoGeometryIdentity?, directory: URL,
          session: PendingProcessingSession?, record: (URL) throws -> Void) throws {
-        let key = try Self.identity(input: input, mode: mode, options: options)
+        let key = try Self.identity(input: input, mode: mode, options: options, geometry: geometry)
         job = key
         if let session, let first = session.publishedRanges(for: input).first {
             // A locked partial run must never splice two versions of a source
