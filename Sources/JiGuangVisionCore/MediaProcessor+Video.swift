@@ -904,10 +904,11 @@ extension MediaProcessor {
             // segment in series for very long videos.
             var probeResults: [Int: (frameCount: Int, reported: Bool)] = [:]
             let expectedSize = Self.evenEncoderSize(width: probe.width * outputScale, height: probe.height * outputScale)
-            let probeBatchSize = 4
+            let probeBatchSize = QueueExecutionPolicy.current.concurrency(4)
             var batchStart = 0
             while batchStart < candidates.count {
                 let batch = candidates[batchStart ..< min(batchStart + probeBatchSize, candidates.count)]
+                QueueExecutionPolicy.observe?(.probeWave, batch.count)
                 await withTaskGroup(of: (Int, Int, Bool)?.self) { group in
                     for candidate in batch {
                         group.addTask {
@@ -2061,12 +2062,13 @@ extension MediaProcessor {
         leadingSignature: InterpolationSceneSignature?
     ) async throws -> (pairStartPositions: [Int], trailingSignature: InterpolationSceneSignature) {
         guard frameCount > 0 else { throw ProcessorError.noFrames }
-        let workers = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount / 2))
+        let workers = QueueExecutionPolicy.current.concurrency(min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
         var previous = leadingSignature
         var cuts: [Int] = []
         // One small wave at a time also bounds retained 32x32 signatures.
         for first in stride(from: 0, to: frameCount, by: workers) {
             try checkCancellation()
+            QueueExecutionPolicy.observe?(.sceneWave, min(workers, frameCount - first))
             try await withThrowingTaskGroup(of: (Int, InterpolationSceneSignature).self) { group in
                 for index in first..<min(first + workers, frameCount) {
                     group.addTask { [self] in

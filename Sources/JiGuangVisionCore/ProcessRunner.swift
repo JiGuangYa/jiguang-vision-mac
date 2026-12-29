@@ -262,8 +262,7 @@ public final class ProcessRunner: @unchecked Sendable {
                 }
                 let pipeStreams = streams
 
-                process.executableURL = executable
-                process.arguments = arguments
+                let effectiveArguments = QueueExecutionPolicy.current.configure(process, executable: executable, arguments: arguments)
                 process.currentDirectoryURL = currentDirectory
                 process.standardOutput = pipe
                 process.standardError = errorPipe ?? pipe
@@ -331,7 +330,7 @@ public final class ProcessRunner: @unchecked Sendable {
                     } else if finished.terminationStatus == 0 {
                         continuation.resume(returning: output.value)
                     } else {
-                        let command = ([executable.path] + arguments).map(Self.shellQuoted).joined(separator: " ")
+                        let command = ([executable.path] + effectiveArguments).map(Self.shellQuoted).joined(separator: " ")
                         continuation.resume(throwing: ProcessorError.processFailed(
                             command: command,
                             code: finished.terminationStatus,
