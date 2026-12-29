@@ -256,13 +256,16 @@ extension SelfTest {
             var peaks: [Int64] = []
             var released: [UInt64] = []
             var cancelled: [UInt64] = []
-            // Recreate the same two *independent*, native-depth inputs for
-            // each success and cancellation. This also lets us measure the
-            // mapping with both inputs still alive before and after unwinding.
+            // Recreate independent, native-depth inputs for every run. Keep
+            // the three original peak tests unchanged. Cancellation compares
+            // RSS with both input buffers already populated and still alive.
             for iteration in 0..<5 {
                 try autoreleasepool {
                     func solid(_ w: Int, _ h: Int, red: Bool) throws -> CGImage {
                         let flags = (bits == 16 ? CGBitmapInfo.byteOrder16Little : CGBitmapInfo.byteOrder32Big).rawValue
+                        if iteration >= 3 {
+                            return try residentSolid(width: w, height: h, bits: bits, flags: flags, red: red)
+                        }
                         guard let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: bits, bytesPerRow: 0,
                             space: CGColorSpace(name: CGColorSpace.sRGB)!,
                             bitmapInfo: flags | CGImageAlphaInfo.premultipliedLast.rawValue) else {
@@ -320,5 +323,35 @@ extension SelfTest {
             try verifyReview(cancelled.count == 2 && cancelled.allSatisfy { $0 < idle + 80 * 1024 * 1024 },
                              "中途取消未释放映射")
         }
+    }
+
+    /// A solid Quartz snapshot is lazy. Its first draw can fault in the
+    /// entire 120 MB source during the measurement. Populate test pixels
+    /// explicitly, independent of Quartz and the processor's own canvas.
+    nonisolated private static func residentSolid(width: Int, height: Int, bits: Int,
+                                                  flags: UInt32, red: Bool) throws -> CGImage {
+        let stride = width * (bits / 2), length = stride * height
+        guard let data = mmap(nil, length, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0),
+              data != MAP_FAILED else { throw ProcessorError.invalidMedia("无法创建常驻输入") }
+        if bits == 16 {
+            let pattern: [UInt16] = red ? [.max, 0, 0, .max] : [0, 0, .max, .max]
+            pattern.withUnsafeBytes { memset_pattern8(data, $0.baseAddress!, length) }
+        } else {
+            let pattern: [UInt8] = red ? [.max, 0, 0, .max] : [0, 0, .max, .max]
+            pattern.withUnsafeBytes { memset_pattern4(data, $0.baseAddress!, length) }
+        }
+        guard let provider = CGDataProvider(dataInfo: nil, data: data, size: length, releaseData: { _, ptr, bytes in
+            munmap(UnsafeMutableRawPointer(mutating: ptr), bytes)
+        }) else {
+            munmap(data, length)
+            throw ProcessorError.invalidMedia("创建常驻输入数据失败")
+        }
+        let format = CGBitmapInfo(rawValue: flags | CGImageAlphaInfo.premultipliedLast.rawValue)
+        guard let image = CGImage(width: width, height: height, bitsPerComponent: bits, bitsPerPixel: bits * 4,
+            bytesPerRow: stride, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: format,
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else {
+            throw ProcessorError.invalidMedia("创建常驻输入图片失败")
+        }
+        return image
     }
 }
