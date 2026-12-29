@@ -202,9 +202,12 @@ def run(name, source, options=(), *, combo=False, legacy=False, out=None, action
     sent = None
     ready_since = None
     known = {}
-    with (root / (name + ".log")).open("w+") as log:
+    # A cancellation diagnostic on stderr can land in the middle of a
+    # buffered UTF-8 progress character on stdout. Decode each stream alone.
+    with (root / (name + ".log")).open("w+", encoding="utf-8") as log, \
+            (root / (name + ".err")).open("w+", encoding="utf-8") as errors:
         p = subprocess.Popen(command, cwd=root, env=settings, stdin=subprocess.DEVNULL, stdout=log,
-                             stderr=subprocess.STDOUT, start_new_session=True)
+                             stderr=errors, start_new_session=True)
         try:
             while p.poll() is None:
                 now = time.monotonic()
@@ -243,7 +246,8 @@ def run(name, source, options=(), *, combo=False, legacy=False, out=None, action
                 time.sleep(0.012)
             ended = time.monotonic()
             log.seek(0)
-            text = log.read()
+            errors.seek(0)
+            text = log.read() + "\n" + errors.read()
             alive = {pid for pid, start in known.items() if usage(pid)[2] == start}
             if marker.exists():
                 alive.update(pid for pid in map(int, marker.read_text().splitlines()) if usage(pid)[2])
