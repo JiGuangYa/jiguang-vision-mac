@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import CryptoKit
 import Darwin
@@ -190,6 +191,52 @@ public enum PhotoFidelityProcessor {
             intent: image.renderingIntent) ?? image
     }
 
+    /// Cross-depth Quartz draws can keep one converted surface per image.
+    /// Convert only at source resolution, before interpolation. For a 1:1
+    /// draw vImage writes directly into the destination, with no scratch.
+    private static func drawSource(_ source: CGImage, into canvas: CGContext, space: CGColorSpace,
+                                   checkCancellation: () throws -> Void) throws {
+        let image = explicitByteOrder(source)
+        let rect = CGRect(x: 0, y: 0, width: canvas.width, height: canvas.height)
+        let bits = canvas.bitsPerComponent
+        guard image.bitsPerComponent != bits else {
+            canvas.draw(image, in: rect)
+            return
+        }
+        try validateSize(width: image.width, height: image.height)
+        let rowBytes = image.width * (bits / 2)
+        let byteCount = rowBytes * image.height
+        let format = canvas.bitmapInfo
+        func convert(to pixels: UnsafeMutableRawPointer) throws {
+            var description = vImage_CGImageFormat(bitsPerComponent: UInt32(bits), bitsPerPixel: UInt32(bits * 4),
+                colorSpace: Unmanaged.passUnretained(space), bitmapInfo: format, version: 0, decode: nil,
+                renderingIntent: .defaultIntent)
+            var buffer = vImage_Buffer(data: pixels, height: UInt(image.height), width: UInt(image.width), rowBytes: rowBytes)
+            let status = vImageBuffer_InitWithCGImage(&buffer, &description, nil, image, vImage_Flags(kvImageNoAllocate))
+            guard status == kvImageNoError else { throw ProcessorError.invalidMedia("无法转换原图的保真位深，请检查图片格式。") }
+        }
+        if image.width == canvas.width, image.height == canvas.height, rowBytes == canvas.bytesPerRow, let data = canvas.data {
+            try convert(to: data)
+            return
+        }
+        guard let pixels = mmap(nil, byteCount, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0),
+              pixels != MAP_FAILED else { throw ProcessorError.invalidMedia("无法分配原图位深转换缓冲区") }
+        guard let provider = CGDataProvider(dataInfo: nil, data: pixels, size: byteCount, releaseData: { _, data, size in
+            munmap(UnsafeMutableRawPointer(mutating: data), size)
+        }) else {
+            munmap(pixels, byteCount)
+            throw ProcessorError.invalidMedia("无法创建原图位深转换缓冲区")
+        }
+        try withExtendedLifetime(provider) { try convert(to: pixels) }
+        try checkCancellation()
+        guard let converted = CGImage(width: image.width, height: image.height, bitsPerComponent: bits,
+            bitsPerPixel: bits * 4, bytesPerRow: rowBytes, space: space, bitmapInfo: format, provider: provider,
+            decode: nil, shouldInterpolate: true, intent: .defaultIntent) else {
+            throw ProcessorError.invalidMedia("无法读取原图位深转换结果")
+        }
+        canvas.draw(converted, in: rect)
+    }
+
     public static func orientedImage(at url: URL) throws -> CGImage {
         let size = try ImageQualityAuditor.orientedPixelSize(at: url)
         try validateSize(width: size.width, height: size.height)
@@ -351,7 +398,7 @@ public enum PhotoFidelityProcessor {
             throw ProcessorError.invalidMedia("无法分配原图插值画布")
         }
         canvas.interpolationQuality = .high
-        canvas.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        try drawSource(image, into: canvas, space: space, checkCancellation: checkCancellation)
         try checkCancellation()
         guard let result = canvas.makeImage(),
               let destination = CGImageDestinationCreateWithURL(output as CFURL, UTType.png.identifier as CFString, 1, nil) else {
@@ -423,7 +470,7 @@ public enum PhotoFidelityProcessor {
             }
             baseline.interpolationQuality = .high
             let drawable = convertSourceColor ? source : ImageMetadata.retaggedImage(source, as: space)
-            baseline.draw(explicitByteOrder(drawable), in: CGRect(x: 0, y: 0, width: width, height: height))
+            try drawSource(drawable, into: baseline, space: space, checkCancellation: checkCancellation)
         }
         try checkCancellation()
         let weight = Int((strength * 4096).rounded())
@@ -434,8 +481,13 @@ public enum PhotoFidelityProcessor {
             // creating a new provider/decoder for every CGImage crop. The
             // first memory row is at the top of this bottom-up drawing space.
             let rows = min(height, 256, max(1, 1_048_576 / width))
-            guard let band = CGContext(data: nil, width: width, height: rows, bitsPerComponent: bits,
-                                       bytesPerRow: rowBytes, space: space, bitmapInfo: format),
+            // Keep the model's native depth. Expand 8-bit samples by 257
+            // inside the blend instead of converting a full 16-bit image.
+            let detailBits = drawable.bitsPerComponent > 8 ? 16 : 8
+            let detailOrder: CGBitmapInfo = detailBits == 16 ? .byteOrder16Little : .byteOrder32Big
+            let detailFormat = detailOrder.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+            guard let band = CGContext(data: nil, width: width, height: rows, bitsPerComponent: detailBits,
+                                       bytesPerRow: width * (detailBits / 2), space: space, bitmapInfo: detailFormat),
                   let detail = band.data else { throw ProcessorError.invalidMedia("无法读取保真融合像素") }
             band.setBlendMode(.copy)
             band.interpolationQuality = .none
@@ -446,7 +498,13 @@ public enum PhotoFidelityProcessor {
                     band.draw(drawable, in: CGRect(x: 0, y: first + rows - height, width: width, height: height))
                     let target = base.advanced(by: first * rowBytes)
                     withExtendedLifetime(band) {
-                        if sixteenBit {
+                        if sixteenBit && detailBits == 8 {
+                            blend(base: target.assumingMemoryBound(to: UInt16.self), detail: detail.assumingMemoryBound(to: UInt8.self),
+                                  width: width, first: first, count: count, weight: weight, boxes: boxes, radius: featherRadius)
+                        } else if !sixteenBit && detailBits == 16 {
+                            blend(base: target.assumingMemoryBound(to: UInt8.self), detail: detail.assumingMemoryBound(to: UInt16.self),
+                                  width: width, first: first, count: count, weight: weight, boxes: boxes, radius: featherRadius)
+                        } else if sixteenBit {
                             blend(base: target.assumingMemoryBound(to: UInt16.self), detail: detail.assumingMemoryBound(to: UInt16.self),
                                   width: width, first: first, count: count, weight: weight, boxes: boxes, radius: featherRadius)
                         } else {
@@ -472,13 +530,14 @@ public enum PhotoFidelityProcessor {
 
     /// The pointers are valid for the synchronous dispatch only. Each worker
     /// owns distinct destination rows and shares read-only detail samples.
-    private struct BlendBuffers<Sample>: @unchecked Sendable {
+    private struct BlendBuffers<Sample, Detail>: @unchecked Sendable {
         let base: UnsafeMutablePointer<Sample>
-        let detail: UnsafePointer<Sample>
+        let detail: UnsafePointer<Detail>
     }
 
-    private static func blend<Sample: FixedWidthInteger & UnsignedInteger & Sendable>(
-        base: UnsafeMutablePointer<Sample>, detail: UnsafePointer<Sample>, width: Int, first: Int,
+    private static func blend<Sample: FixedWidthInteger & UnsignedInteger & Sendable,
+                              Detail: FixedWidthInteger & UnsignedInteger & Sendable>(
+        base: UnsafeMutablePointer<Sample>, detail: UnsafePointer<Detail>, width: Int, first: Int,
         count: Int, weight: Int, boxes: [PixelBox], radius: Int
     ) {
         let buffers = BlendBuffers(base: base, detail: detail)
@@ -490,11 +549,17 @@ public enum PhotoFidelityProcessor {
         }
     }
 
-    private static func blendRows<Sample: FixedWidthInteger & UnsignedInteger & Sendable>(
-        _ rows: Range<Int>, width: Int, globalWeight: Int, buffers: BlendBuffers<Sample>,
+    private static func blendRows<Sample: FixedWidthInteger & UnsignedInteger & Sendable,
+                                  Detail: FixedWidthInteger & UnsignedInteger & Sendable>(
+        _ rows: Range<Int>, width: Int, globalWeight: Int, buffers: BlendBuffers<Sample, Detail>,
         first: Int, boxes: [PixelBox], radius: Int
     ) {
         let base = buffers.base, detail = buffers.detail
+        func modelValue(_ index: Int) -> Int {
+            let value = Int(detail[index])
+            if Sample.bitWidth == Detail.bitWidth { return value }
+            return Sample.bitWidth == 16 ? value * 257 : (value + 128) / 257
+        }
         // At most 65 distances, including the fully unprotected sentinel.
         // Keep the established integer rounding at both component depths.
         let full = Int(Sample.max)
@@ -519,7 +584,7 @@ public enum PhotoFidelityProcessor {
                 let pixel = y * width + x, offset = pixel * 4
                 let weight = mask.isEmpty ? globalWeight : weights[Int(mask[x])]
                 if weight == 0 { continue }
-                let sourceAlpha = Int(base[offset + 3]), detailAlpha = Int(detail[offset + 3])
+                let sourceAlpha = Int(base[offset + 3]), detailAlpha = modelValue(offset + 3)
                 // Keep the original alpha and integer rounding at both depths.
                 for channel in 0..<3 {
                     let original = Int(base[offset + channel])
@@ -527,9 +592,9 @@ public enum PhotoFidelityProcessor {
                     if detailAlpha == 0 {
                         adjusted = Sample.bitWidth == 16 && sourceAlpha == 0 ? 0 : original
                     } else if detailAlpha == sourceAlpha {
-                        adjusted = min(sourceAlpha, Int(detail[offset + channel]))
+                        adjusted = min(sourceAlpha, modelValue(offset + channel))
                     } else {
-                        adjusted = min(sourceAlpha, (Int(detail[offset + channel]) * sourceAlpha + detailAlpha / 2) / detailAlpha)
+                        adjusted = min(sourceAlpha, (modelValue(offset + channel) * sourceAlpha + detailAlpha / 2) / detailAlpha)
                     }
                     base[offset + channel] = Sample((original * (4096 - weight) + adjusted * weight + 2048) / 4096)
                 }

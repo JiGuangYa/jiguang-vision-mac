@@ -129,6 +129,11 @@ extension SelfTest {
             let band16Result = try PhotoFidelityProcessor.compose16Bit(source: source, ai: bands, strength: 1, rectangles: [])
             check(pixels(bandResult) == raw && pixels(band16Result) == raw,
                   "分带复用保持全图逐行像素、垂直方向、奇数宽和末段不足整带的 8/16 位值", into: &failures)
+            let converted = try PhotoFidelityProcessor.compose(source: band16Result, ai: band16Result,
+                                                               strength: 0.5, rectangles: [])
+            check(pixels(converted) == raw, "原图和模型从 16 位分带回到 8 位保持所有像素", into: &failures)
+            let highBytes = (band16Result.dataProvider!.data! as Data).withUnsafeBytes { Array($0.bindMemory(to: UInt16.self)) }
+            check(highBytes == raw.map { UInt16($0) * 257 }, "8 位模型像素在 16 位融合中按全范围精确扩展", into: &failures)
             let feather64 = pixels(try PhotoFidelityProcessor.compose(source: source, ai: ai, strength: 1,
                 rectangles: [box, box], featherRadius: 64))
             check(feather64[2] == 0 && feather64[edge] > 0 && feather64[edge] < feather64[edge + 96],
