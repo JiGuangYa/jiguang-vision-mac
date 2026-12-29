@@ -323,25 +323,7 @@ struct JiGuangVisionMacApp: App {
                     .keyboardShortcut("p", modifiers: [.command, .control])
                     .disabled(!model.canGenerateEnginePreview)
                 Divider()
-                Button(model.startActionTitle) { model.start() }
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!model.canStart)
-                Button("仅重试失败项") { model.retryFailed() }
-                    .keyboardShortcut("r", modifiers: [.command, .shift])
-                    .disabled(!model.canRetryFailed)
-                if model.isProcessing {
-                    Button(model.isPaused ? "继续任务" : "暂停任务") { model.togglePause() }
-                        .keyboardShortcut("p", modifiers: [.command, .option])
-                    Button("取消任务") { model.cancel() }
-                        .keyboardShortcut(".", modifiers: .command)
-                } else if model.isGeneratingPreview {
-                    Button("取消预览") { model.cancelPreview() }
-                        .keyboardShortcut(".", modifiers: .command)
-                } else if model.isInstallingGenerativeModels {
-                    Button("取消模型安装") { model.cancelGenerativeModelInstall() }
-                        .keyboardShortcut(".", modifiers: .command)
-                        .disabled(model.isCancellingGenerativeModelInstall)
-                }
+                QueueRunCommands(model: model)
                 Divider()
                 Button("打开 Release 下载页") { model.openReleaseDownloads() }
                 Divider()
