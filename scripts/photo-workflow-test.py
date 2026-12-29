@@ -231,6 +231,14 @@ class Workflow:
         distinct = sum(a != b for a, b in zip(changed, pixels))
         require(len(pixels) == len(changed) and distinct > len(pixels)//3, "颗粒种子未改变输出")
         print(f"真实单批三份一致，RGB SHA256 {hashlib.sha256(pixels).hexdigest()}，换种子改变 {distinct} 通道")
+        def grain_only(percent):
+            return self.pixels(self.job(f"弱颗粒-{percent}", "--ai-strength", "0", "--grain", percent,
+                                        "--crop", "1:1"))
+        zero, low, full = (grain_only(percent) for percent in ["0", "1", "100"])
+        weak = [abs(a-b) for a, b in zip(zero, low)]
+        strong = [abs(a-b) for a, b in zip(zero, full)]
+        require(0 < sum(weak) < sum(strong) and max(weak) == 1, "8 位微颗粒低档被舍为零或强度失真")
+        print(f"8 位 1% 颗粒改变 {sum(weak)} 个通道，每个通道最多 1 级")
         alpha = self.work / "透明.png"
         png(alpha, 193, 129, lambda x, y: (*rgb(x, y), 0 if x < 35 else (103 if x < 112 else 255)), True)
         base = self.job("透明对照", "--ai-strength", "0", "--crop", "1:1", "--crop-focus", "0,0", source=alpha)

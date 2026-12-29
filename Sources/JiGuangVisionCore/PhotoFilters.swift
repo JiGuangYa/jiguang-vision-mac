@@ -97,12 +97,12 @@ package enum PhotoFilters {
 
     /// Counter-based SplitMix64. A triangular, zero-mean luminance sample
     /// gives fine grain without adding coloured speckles or moving alpha.
-    private static func noise(_ index: Int, seed: Int) -> Int {
+    private static func noise(_ index: Int, seed: Int) -> (value: Int, rounding: Int) {
         var z = (UInt64(seed) << 32) &+ UInt64(index) &* 0x9e3779b97f4a7c15 &+ 0x9e3779b97f4a7c15
         z = (z ^ (z >> 30)) &* 0xbf58476d1ce4e5b9
         z = (z ^ (z >> 27)) &* 0x94d049bb133111eb
         z ^= z >> 31
-        return Int(z & 0xffff) - Int((z >> 16) & 0xffff)
+        return (Int(z & 0xffff) - Int((z >> 16) & 0xffff), Int((z >> 32) & 0xff))
     }
 
     static func finish<Sample: FixedWidthInteger & UnsignedInteger>(
@@ -125,26 +125,28 @@ package enum PhotoFilters {
                 func luma(_ line: Row<Sample>, _ j: Int) -> Int {
                     (54 * Int(line[j]) + 183 * Int(line[j + 1]) + 19 * Int(line[j + 2]) + 128) >> 8
                 }
-                // Work in sixteenths of a component step before the final
-                // rounding so weak grain remains visible on 8-bit exports.
+                // Keep eight fractional bits until after feathering. Use
+                // independent bits of the same seeded sample to round grain
+                // stochastically. Otherwise levels 1–4% vanish on RGB8.
                 let value = luma(row, i)
-                var delta = 0
+                var delta = 0, rounding = 128
                 if sharpen > 0 {
                     func highPass(_ line: Row<Sample>, _ j: Int) -> Int {
                         line[j + 3] == row[i + 3] ? value - luma(line, j) : 0
                     }
                     let residual = highPass(row, max(i - 4, 0)) + highPass(row, min(i + 4, 4 * width - 4))
                         + highPass(upper, i) + highPass(lower, i)
-                    let cap = alpha * 16 * 9 / 255
-                    delta = min(cap, max(-cap, residual * sharpen * 16 / 400))
+                    let cap = alpha * 256 * 9 / 255
+                    delta = min(cap, max(-cap, residual * sharpen * 256 / 400))
                 }
                 if photo.grainPercent > 0 {
                     let envelope = max(0, min(alpha, min(value, alpha - value) * 4))
-                    delta += noise(y * width + x, seed: photo.grainSeed) * envelope * photo.grainPercent * 12 * 16
-                        / (65535 * 100 * 255)
+                    let sample = noise(y * width + x, seed: photo.grainSeed)
+                    delta += sample.value * envelope * photo.grainPercent * 12 * 256 / (65535 * 100 * 255)
+                    rounding = sample.rounding
                 }
                 delta = delta * distance / Int(outside)
-                let change = (delta + (delta < 0 ? -8 : 8)) / 16
+                let change = (delta + (delta < 0 ? -rounding : rounding)) / 256
                 guard change != 0 else { continue }
                 for c in i..<(i + 3) {
                     target[c] = Sample(min(alpha, maximum, max(0, Int(row[c]) + change)))
