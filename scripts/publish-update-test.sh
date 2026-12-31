@@ -197,7 +197,7 @@ codesign --force -s - "$other"
 "$project/scripts/make-dmg.sh" "$other" "$project/dist/JiGuang-Vision.dmg" >/dev/null
 reject_before_signing "同构建号的磁盘映像内容与 ZIP 不同"
 mv -f "$root/saved.dmg" "$project/dist/JiGuang-Vision.dmg"
-check_publish "正式源首次发布，未跟踪文件不阻断" 404 root@64.81.112.34 \
+check_publish "正式源首次发布，未跟踪文件不阻断" 404 root@apps.jiguang.fun \
   /var/www/updates/vision https://apps.jiguang.fun/updates/vision/update.json
 
 fixture_git commit -q --allow-empty -m newer

@@ -10,7 +10,7 @@ dmg_path="$project_dir/dist/JiGuang-Vision.dmg"
 # apps.jiguang.fun's download button links this fixed name; nginx serves it uncached.
 installer_name="JiGuang-Vision.dmg"
 notes_file="${1:-}"
-ssh_target="${UPDATE_SSH_TARGET:-root@64.81.112.34}"
+ssh_target="${UPDATE_SSH_TARGET:-root@apps.jiguang.fun}"
 # A dropped connection must fail within about a minute instead of hanging the release.
 ssh() { command ssh -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$@"; }
 scp() { command scp -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$@"; }

@@ -79,7 +79,7 @@ git tag vX.Y.Z
 
 版本号由 `scripts/release-version.sh` 选取 HEAD 可追溯的最高 `vX.Y.Z` 标签，build 是 `git rev-list --count HEAD`；可用 `APP_VERSION` / `APP_BUILD` 覆盖，脚本会验证三段式版本和正整数构建号。`build-app.sh` 将两者写入成品 Info.plist，源模板不保存版本值。
 
-发布前可用 `UPDATE_SSH_TARGET` 覆盖默认服务器 `root@64.81.112.34`。`UPDATE_REMOTE_DIR` 与 `UPDATE_FEED_URL` 必须同时设置或同时省略。默认的正式目录 `/var/www/updates/vision` 和正式清单 `https://apps.jiguang.fun/updates/vision/update.json` 只能配对使用。测试源两项都要改，远程目录末级名称必须与 URL 中 `update.json` 的父目录名一致。
+发布前可用 `UPDATE_SSH_TARGET` 覆盖默认服务器 `root@apps.jiguang.fun`。`UPDATE_REMOTE_DIR` 与 `UPDATE_FEED_URL` 必须同时设置或同时省略。默认的正式目录 `/var/www/updates/vision` 和正式清单 `https://apps.jiguang.fun/updates/vision/update.json` 只能配对使用。测试源两项都要改，远程目录末级名称必须与 URL 中 `update.json` 的父目录名一致。
 
 发布脚本在读取签名密钥和联网前核对更新源、`dist/JiGuang Vision.app` 与 `dist/JiGuang-Vision.zip` 内应用的版本和 build、解压后应用的严格代码签名。`v<版本>` 标签必须指向 HEAD，已跟踪文件不能有已暂存或未暂存的修改。随后核对钥匙串公钥，读取线上清单。只有 HTTP 404 视为尚未发布，HTTP 200 时须确认新 build 更大，签名上传前将旧清单原样备份到 `dist/update-backups/update-<build>-<UTC>.json`（使用旧 build）。其他状态或备份失败都会中止。读取密钥前还会只读挂载 `dist/JiGuang-Vision.dmg`，检查签名并逐文件对比其中的应用与 ZIP 里的应用。脚本签名 ZIP，上传 `JiGuang-Vision-<version>-<build>.zip` 和临时磁盘映像，核对磁盘映像的 SHA-256 后再上传临时清单。它先把映像改名为网站下载按钮指向的 `JiGuang-Vision.dmg`，再原子替换 `update.json`，最后核对服务端 build、ZIP 内容以及磁盘映像的 SHA-256 和 `Content-Length`。正式发行仍应先按需要完成 Developer ID 签名与公证，并保留匹配的 app/ZIP。第三方源代码及可选模型包继续单独分发。
 
